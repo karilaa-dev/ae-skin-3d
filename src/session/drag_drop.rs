@@ -106,6 +106,8 @@ mod tests {
         let other = dir.path().join("second library");
         fs::create_dir(&other)?;
         app.add_root(&other)?;
+        // The explorer supplies the registered path (e.g. /private/var on macOS).
+        let other = app.library[1].clone();
         app.create_folder(&root, "Models")?;
         let models = root.join("Models");
         let template = app.skin().unwrap().path.clone();

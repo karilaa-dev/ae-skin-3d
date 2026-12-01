@@ -41,7 +41,9 @@ jobs:
       run:
         shell: bash
     env:
-      CARGO_BUILD_TARGET: ${{ matrix.target }}
+      RUST_HOST_TARGET: ${{ matrix.target }}
+      # Keep rustc and sccache command lines below the native Windows length limit.
+      CARGO_TARGET_DIR: ${{ matrix.platform == 'windows' && 'C:/t' || 'target' }}
       PLATFORM: ${{ matrix.platform }}
       ASSET: ${{ matrix.asset }}
       RUSTC_WRAPPER: sccache
@@ -60,7 +62,7 @@ jobs:
           version: v0.18.0
       - name: Verify native toolchain and release tag
         run: |
-          rustc -vV | grep -Fx "host: $CARGO_BUILD_TARGET"
+          rustc -vV | grep -Fx "host: $RUST_HOST_TARGET"
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             python -c "import os,tomllib; v=tomllib.load(open('Cargo.toml','rb'))['package']['version']; assert os.environ['GITHUB_REF_NAME'] == 'v'+v, 'Tag must match Cargo.toml version'"
           fi
@@ -77,15 +79,15 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           export XDG_RUNTIME_DIR="$(mktemp -d)"
-          cargo test --locked --release -p mcskin-renderer --test viewport -- --ignored
-          xvfb-run -a -s "-screen 0 1280x850x24" dbus-run-session -- /usr/bin/python3 tests/linux_desktop.py "target/$CARGO_BUILD_TARGET/release/ae-skin-3d"
+          cargo test --workspace --locked --release --test viewport -- --ignored
+          xvfb-run -a -s "-screen 0 1280x850x24" dbus-run-session -- /usr/bin/python3 tests/linux_desktop.py "$CARGO_TARGET_DIR/release/ae-skin-3d"
       - name: Package executable, Minimal and Full downloads
         run: |
           mkdir -p dist
           suffix=""
           if [[ "$PLATFORM" == windows ]]; then suffix=".exe"; fi
-          cp "target/$CARGO_BUILD_TARGET/release/ae-skin-3d$suffix" "dist/$ASSET"
-          python packaging/package.py "dist/$ASSET" "$PLATFORM" "${CARGO_BUILD_TARGET%%-*}" dist
+          cp "$CARGO_TARGET_DIR/release/ae-skin-3d$suffix" "dist/$ASSET"
+          python packaging/package.py "dist/$ASSET" "$PLATFORM" "${RUST_HOST_TARGET%%-*}" dist
       - name: Verify unsigned Apple Silicon package
         if: runner.os == 'macOS'
         run: |
