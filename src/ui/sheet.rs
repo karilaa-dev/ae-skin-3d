@@ -171,39 +171,39 @@ pub(super) fn label(
 pub(super) const OVERLAYS: &[(&str, &[u8])] = &[
     (
         "Default white.png",
-        include_bytes!("../../extras/Overlays/Default white.png"),
+        include_bytes!("../../assets/Overlays/Default white.png"),
     ),
     (
         "Default.png",
-        include_bytes!("../../extras/Overlays/Default.png"),
+        include_bytes!("../../assets/Overlays/Default.png"),
     ),
     (
         "No text white.png",
-        include_bytes!("../../extras/Overlays/No text white.png"),
+        include_bytes!("../../assets/Overlays/No text white.png"),
     ),
     (
         "No text.png",
-        include_bytes!("../../extras/Overlays/No text.png"),
+        include_bytes!("../../assets/Overlays/No text.png"),
     ),
     (
         "Ponyblacktransparent.png",
-        include_bytes!("../../extras/Overlays/Ponyblacktransparent.png"),
+        include_bytes!("../../assets/Overlays/Ponyblacktransparent.png"),
     ),
     (
         "Ponyoverlay.png",
-        include_bytes!("../../extras/Overlays/Ponyoverlay.png"),
+        include_bytes!("../../assets/Overlays/Ponyoverlay.png"),
     ),
     (
         "Ponywhitetransparent.png",
-        include_bytes!("../../extras/Overlays/Ponywhitetransparent.png"),
+        include_bytes!("../../assets/Overlays/Ponywhitetransparent.png"),
     ),
     (
         "ponysolidblack.png",
-        include_bytes!("../../extras/Overlays/ponysolidblack.png"),
+        include_bytes!("../../assets/Overlays/ponysolidblack.png"),
     ),
     (
         "ponysolidwhite.png",
-        include_bytes!("../../extras/Overlays/ponysolidwhite.png"),
+        include_bytes!("../../assets/Overlays/ponysolidwhite.png"),
     ),
 ];
 

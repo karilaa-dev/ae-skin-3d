@@ -10,8 +10,6 @@ use std::{
 
 use tempfile::NamedTempFile;
 
-use crate::STARTER_SKIN;
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Entry {
     pub path: PathBuf,
@@ -207,23 +205,6 @@ fn validate_name(name: &str, extension: &str) -> io::Result<()> {
         ));
     }
     Ok(())
-}
-
-/// An existing empty library is a user choice. Seed only a newly created directory.
-pub fn seed_library(root: &Path) -> io::Result<()> {
-    if let Some(parent) = root.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    match fs::create_dir(root) {
-        Ok(()) => {
-            let tmp = staged(root, STARTER_SKIN)?;
-            tmp.persist_noclobber(root.join("Steve.png"))
-                .map_err(|e| e.error)?;
-            Ok(())
-        }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && root.is_dir() => Ok(()),
-        Err(e) => Err(e),
-    }
 }
 
 pub fn create_folder(root: &Path, parent: &Path, name: &str) -> io::Result<PathBuf> {

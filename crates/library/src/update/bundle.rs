@@ -1,29 +1,52 @@
 use super::{HELPER, MAX_SIZE, PAYLOAD, checksum, launch_checked, spawn_editor};
 use anyhow::{Context, Result, ensure};
-use std::{
-    collections::HashSet,
-    fs::{self, File},
-    io::{self, Read},
-    path::Path,
-    process::Command,
-};
-use zip::ZipArchive;
+use std::{fs, io, path::Path, process::Command};
 
-const ARCHIVED_APP: &str = "MCSkin3D.app";
+#[cfg(target_os = "macos")]
+const DISK_APP: &str = "MCSkin3D.app";
 const EXECUTABLE: &str = "Contents/MacOS/ae-skin-3d";
 const INFO: &str = "Contents/Info.plist";
 const ICON: &str = "Contents/Resources/MCSkin3D.icns";
 pub(super) const BACKUP_APP: &str = "previous.app";
-const DOCUMENTS: [&str; 5] = [
-    "LICENSE",
-    "README.md",
-    "CREDITS.txt",
-    "LICENSE-LUCIDE",
-    "Cape credits.md",
-];
+const SEAL: &str = "Contents/_CodeSignature/CodeResources";
 
-fn valid_info(bytes: &[u8]) -> Result<()> {
-    let plist = plist::Value::from_reader(io::Cursor::new(bytes))?;
+fn validate_app(app: &Path) -> Result<()> {
+    ensure!(
+        fs::symlink_metadata(app)?.is_dir(),
+        "Expected an app directory"
+    );
+    // Only the app is copied from the image. The Applications symlink is a Finder shortcut.
+    let mut folders = vec![app.to_owned()];
+    let mut count = 0;
+    let mut size = 0u64;
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder)? {
+            let entry = entry?;
+            count += 1;
+            ensure!(count <= 4096, "Too many files in the app bundle");
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                folders.push(entry.path());
+            } else {
+                ensure!(kind.is_file(), "Unexpected file type in the app bundle");
+                size = size.saturating_add(entry.metadata()?.len());
+                ensure!(size <= MAX_SIZE * 2, "The app bundle is too large");
+            }
+        }
+    }
+    for file in [INFO, EXECUTABLE, ICON, SEAL] {
+        let metadata = fs::metadata(app.join(file))?;
+        ensure!(
+            metadata.is_file() && metadata.len() > 0,
+            "Missing bundle file: {file}"
+        );
+    }
+    let info_path = app.join(INFO);
+    ensure!(
+        fs::metadata(&info_path)?.len() <= 1024 * 1024,
+        "Oversized Info.plist"
+    );
+    let plist = plist::Value::from_file(info_path)?;
     let info = plist.as_dictionary().context("Invalid bundle Info.plist")?;
     for (key, value) in [
         ("CFBundleExecutable", "ae-skin-3d"),
@@ -38,135 +61,71 @@ fn valid_info(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Validate before shutdown, then repeat against the checksum-verified archive in the
-/// helper. When a destination is supplied it is a new directory inside the private stage.
-pub(super) fn inspect(archive: &Path, destination: Option<&Path>) -> Result<()> {
-    let mut zip = ZipArchive::new(File::open(archive)?)?;
-    ensure!(zip.len() <= 4096, "Unexpected number of bundle entries");
-    if let Some(dest) = destination {
-        fs::create_dir(dest)?;
-    }
-    let mut seen = HashSet::new();
-    let mut folders = HashSet::new();
-    let mut files = HashSet::new();
-    let mut required = [false; 3];
-    let mut total = 0u64;
-    for i in 0..zip.len() {
-        let mut file = zip.by_index(i)?;
-        let name = file.name().trim_end_matches('/').to_owned();
-        ensure!(
-            file.enclosed_name().is_some()
-                && !name.contains(['\\', '\0', ':'])
-                && name.split('/').all(|part| !matches!(part, "" | "." | "..")),
-            "Invalid bundle entry path"
-        );
-        ensure!(
-            seen.insert(name.to_lowercase()),
-            "Duplicate bundle entry: {name}"
-        );
-        // Check path conflicts during the preflight too, including APFS's common
-        // case-insensitive configuration. Creation on disk additionally uses create_new.
-        let lower = name.to_lowercase();
-        for parent in Path::new(&lower).ancestors().skip(1) {
-            let key = parent.to_string_lossy().into_owned();
-            ensure!(
-                !files.contains(&key),
-                "File conflicts with a bundle directory"
-            );
-            folders.insert(key);
-        }
-        if file.is_dir() {
-            folders.insert(lower);
-        } else {
-            ensure!(
-                !folders.contains(&lower),
-                "Directory conflicts with a bundle file"
-            );
-            files.insert(lower);
-        }
-        let mode = file.unix_mode().unwrap_or(0) & 0o170000;
-        ensure!(
-            !file.is_symlink() && matches!(mode, 0 | 0o100000 | 0o040000),
-            "Unsupported file type: {name}"
-        );
-        let size = file.size();
-        total = total.checked_add(size).context("Archive size overflow")?;
-        ensure!(total <= MAX_SIZE * 2, "Uncompressed bundle is too large");
-        let is_doc = DOCUMENTS.contains(&name.as_str());
-        let relative = Path::new(&name).strip_prefix(ARCHIVED_APP).ok();
-        ensure!(
-            is_doc
-                || relative.is_some_and(|p| p.as_os_str().is_empty() || p.starts_with("Contents")),
-            "Unexpected entry outside the Minimal app bundle: {name}"
-        );
-        if file.is_dir() {
-            ensure!(
-                !is_doc && size == 0 && mode != 0o100000,
-                "Unexpected bundle directory"
-            );
-            if let (Some(parent), Some(path)) = (destination, relative) {
-                fs::create_dir_all(parent.join(path))?;
-            }
-            continue;
-        }
-        ensure!(
-            mode != 0o040000 && relative.is_none_or(|p| p.components().count() > 1),
-            "Invalid app bundle file"
-        );
-        let mut output = None;
-        if let (Some(parent), Some(path)) = (destination, relative) {
-            let out = parent.join(path);
-            fs::create_dir_all(out.parent().context("Missing file parent")?)?;
-            output = Some(File::create_new(&out)?);
-        }
-        let roles = [INFO, EXECUTABLE, ICON];
-        for (present, path) in required.iter_mut().zip(roles) {
-            if relative == Some(Path::new(path)) {
-                ensure!(size > 0, "Empty bundle file: {name}");
-                *present = true;
-            }
-        }
-        let mut input = file.by_ref().take(size.saturating_add(1));
-        let count = if relative == Some(Path::new(INFO)) {
-            ensure!(
-                size <= 1024 * 1024,
-                "Bundle Info.plist exceeds its maximum size"
-            );
-            let mut bytes = Vec::new();
-            input.read_to_end(&mut bytes)?;
-            valid_info(&bytes)?;
-            if let Some(out) = &mut output {
-                use std::io::Write;
-                out.write_all(&bytes)?;
-            }
-            bytes.len() as u64
-        } else if let Some(out) = &mut output {
-            io::copy(&mut input, out)?
-        } else {
-            io::copy(&mut input, &mut io::sink())?
-        };
-        ensure!(count == size, "Invalid expanded size for {name}");
-        if let Some(out) = output {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let perms = if relative == Some(Path::new(EXECUTABLE))
-                    || (file.unix_mode().unwrap_or(0) & 0o111) != 0
-                {
-                    0o755
-                } else {
-                    0o644
-                };
-                out.set_permissions(fs::Permissions::from_mode(perms))?;
-            }
-            out.sync_all()?;
-        }
-    }
+#[cfg(target_os = "macos")]
+fn run(command: &mut Command, operation: &str) -> Result<()> {
+    let result = command.output().with_context(|| operation.to_owned())?;
     ensure!(
-        required.into_iter().all(|p| p),
-        "The app bundle lacks its executable, Info.plist or icon"
+        result.status.success(),
+        "{operation}: {} ({})",
+        String::from_utf8_lossy(&result.stderr).trim(),
+        result.status
     );
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn verify_signature(app: &Path) -> Result<()> {
+    run(
+        Command::new("/usr/bin/codesign")
+            .args(["--verify", "--strict", "--verbose=2"])
+            .arg(app),
+        "Verifying the app signature",
+    )
+}
+
+/// Mount just long enough to inspect or stage the app. Never use the image's Applications link.
+#[cfg(target_os = "macos")]
+pub(super) fn inspect(image: &Path, destination: Option<&Path>) -> Result<()> {
+    let mount = tempfile::tempdir()?;
+    let mountpoint = mount.path().canonicalize()?;
+    run(
+        Command::new("/usr/bin/hdiutil")
+            .args([
+                "attach",
+                "-readonly",
+                "-nobrowse",
+                "-noautoopen",
+                "-mountpoint",
+            ])
+            .arg(&mountpoint)
+            .arg(image.canonicalize()?),
+        "Mounting the update disk image",
+    )?;
+    let result = (|| -> Result<()> {
+        let source = mountpoint.join(DISK_APP);
+        validate_app(&source)?;
+        verify_signature(&source)?;
+        if let Some(dest) = destination {
+            fs::create_dir(dest)?;
+            run(
+                Command::new("/usr/bin/ditto").arg(source).arg(dest),
+                "Copying the app from the update disk image",
+            )?;
+            verify_signature(dest)?;
+        }
+        Ok(())
+    })();
+    let unmount = run(
+        Command::new("/usr/bin/hdiutil")
+            .arg("detach")
+            .arg(&mountpoint),
+        "Ejecting the update disk image",
+    );
+    if unmount.is_err() {
+        // Leave the mount point alone while its read-only volume is still attached.
+        let _ = mount.keep();
+    }
+    result.and(unmount)
 }
 
 // Exchange two directories on one volume. Neither an interruption nor a failed swap
@@ -210,7 +169,20 @@ pub(super) fn clean_backup(job: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 pub(super) fn install(job: &Path, installed: &Path, helper: &Path, digest: &str) -> Result<()> {
+    install_with(job, installed, helper, digest, |image, dest| {
+        inspect(image, Some(dest))
+    })
+}
+
+fn install_with(
+    job: &Path,
+    installed: &Path,
+    helper: &Path,
+    digest: &str,
+    stage_app: impl FnOnce(&Path, &Path) -> Result<()>,
+) -> Result<()> {
     let binary = installed.join(EXECUTABLE);
     let archive = job.join(PAYLOAD);
     let backup = job.join(BACKUP_APP);
@@ -229,7 +201,7 @@ pub(super) fn install(job: &Path, installed: &Path, helper: &Path, digest: &str)
             checksum(&archive)? == digest,
             "Bundle checksum does not match the release"
         );
-        inspect(&archive, Some(&backup))?;
+        stage_app(&archive, &backup)?;
         exchange(installed, &backup)
     })();
     if let Err(error) = prepare {
@@ -246,84 +218,66 @@ pub(super) fn install(job: &Path, installed: &Path, helper: &Path, digest: &str)
 mod tests {
     use super::*;
     use crate::update::{Builder, CLEANUP, PREFIX, READY};
-    use std::{io::Write, os::unix::fs::PermissionsExt};
-    use zip::{ZipWriter, write::SimpleFileOptions};
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     const PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.mcskin3d.editor</string><key>CFBundleExecutable</key><string>ae-skin-3d</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>"#;
     const HEALTHY: &[u8] = b"#!/bin/sh\ntouch \"$MCSKIN3D_UPDATE_JOB/started\"\n";
 
-    fn archive(path: &Path, script: &[u8], plist: &str, extra: Option<&str>) -> Result<()> {
-        let mut out = ZipWriter::new(File::create(path)?);
-        let contents = [
-            ("MCSkin3D.app/Contents/Info.plist", plist.as_bytes()),
-            (
-                "MCSkin3D.app/Contents/Resources/MCSkin3D.icns",
-                b"icon".as_slice(),
-            ),
-            ("MCSkin3D.app/Contents/MacOS/ae-skin-3d", script),
-            ("LICENSE", b"license".as_slice()),
-        ];
-        for (name, bytes) in contents {
-            out.start_file(name, SimpleFileOptions::default())?;
-            out.write_all(bytes)?;
-        }
-        if let Some(name) = extra {
-            out.start_file(name, SimpleFileOptions::default())?;
-            out.write_all(b"fixture")?;
-        }
-        out.finish()?;
-        Ok(())
-    }
-
-    #[test]
-    fn preflight_rejects_incomplete_or_unrelated_archives_and_path_conflicts() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let path = root.path().join("update.zip");
-        archive(&path, HEALTHY, PLIST, None)?;
-        inspect(&path, None)?;
-        for extra in [
-            "extras/Full-only.png",
-            "Other.app/Contents/Info.plist",
-            "MCSkin3D.app/Contents/Resources",
-            "MCSkin3D.app/Contents/info.plist",
+    fn stage_fixture(payload: &Path, dest: &Path) -> Result<()> {
+        fs::create_dir(dest)?;
+        for (name, bytes) in [
+            (INFO, PLIST.as_bytes()),
+            (ICON, b"icon".as_slice()),
+            (SEAL, b"fixture seal".as_slice()),
         ] {
-            archive(&path, HEALTHY, PLIST, Some(extra))?;
-            assert!(inspect(&path, None).is_err(), "{extra}");
+            let path = dest.join(name);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, bytes)?;
         }
-        archive(
-            &path,
-            HEALTHY,
-            &PLIST.replace("org.mcskin3d.editor", "org.example.other"),
-            None,
-        )?;
-        assert!(inspect(&path, None).is_err());
-        archive(&path, b"", PLIST, None)?;
-        assert!(inspect(&path, None).is_err());
+        let bin = dest.join(EXECUTABLE);
+        fs::create_dir_all(bin.parent().unwrap())?;
+        fs::copy(payload, &bin)?;
+        fs::set_permissions(bin, fs::Permissions::from_mode(0o755))?;
         Ok(())
     }
 
-    /// Run against a real release-candidate archive immediately after packaging.
     #[test]
-    #[ignore = "set MCSKIN3D_TEST_MAC_BUNDLE to a packaged Minimal ZIP"]
-    fn packaged_minimal_update_extracts_complete_app() -> Result<()> {
-        let archive = std::env::var_os("MCSKIN3D_TEST_MAC_BUNDLE")
-            .context("Set MCSKIN3D_TEST_MAC_BUNDLE to a Minimal ZIP")?;
+    fn validates_app_identity_required_files_and_links() -> Result<()> {
         let root = tempfile::tempdir()?;
+        let payload = root.path().join(PAYLOAD);
+        fs::write(&payload, HEALTHY)?;
+        let app = root.path().join("MCSkin3D.app");
+        stage_fixture(&payload, &app)?;
+        validate_app(&app)?;
+        let link = app.join("unexpected");
+        symlink(root.path(), &link)?;
+        assert!(validate_app(&app).is_err());
+        fs::remove_file(link)?;
+        fs::write(
+            app.join(INFO),
+            PLIST.replace("org.mcskin3d.editor", "org.example.other"),
+        )?;
+        assert!(validate_app(&app).is_err());
+        fs::write(app.join(INFO), PLIST)?;
+        fs::remove_file(app.join(SEAL))?;
+        assert!(validate_app(&app).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "set MCSKIN3D_TEST_MAC_DMG to a packaged disk image"]
+    fn packaged_dmg_stages_verified_app() -> Result<()> {
+        let image = std::env::var_os("MCSKIN3D_TEST_MAC_DMG")
+            .context("Set MCSKIN3D_TEST_MAC_DMG to the release disk image")?;
+        let root = tempfile::tempdir()?;
+        // The downloaded payload has no extension in a real update job.
+        let payload = root.path().join(PAYLOAD);
+        fs::copy(image, &payload)?;
         let app = root.path().join("editor.app");
-        inspect(Path::new(&archive), Some(&app))?;
+        inspect(&payload, Some(&app))?;
         assert!(app.join(EXECUTABLE).is_file());
-        #[cfg(target_os = "macos")]
-        {
-            assert!(app.join("Contents/_CodeSignature/CodeResources").is_file());
-            let status = Command::new("/usr/bin/codesign")
-                .args(["--verify", "--strict", "--verbose=2"])
-                .arg(&app)
-                .status()?;
-            ensure!(
-                status.success(),
-                "The extracted app failed signature verification"
-            );
-        }
+        assert!(!root.path().join("Applications").exists());
         Ok(())
     }
 
@@ -364,8 +318,15 @@ mod tests {
         let helper = job.join(HELPER);
         fs::copy(&bin, &helper)?;
         let payload = job.join(PAYLOAD);
-        archive(&payload,b"#!/bin/sh\necho 'bad configuration' > \"$MCSKIN3D_UPDATE_JOB/startup-error\"\nexit 19\n",PLIST,None)?;
-        let failed = install(job, &installed, &helper, &checksum(&payload)?).unwrap_err();
+        fs::write(&payload,b"#!/bin/sh\necho 'bad configuration' > \"$MCSKIN3D_UPDATE_JOB/startup-error\"\nexit 19\n")?;
+        let failed = install_with(
+            job,
+            &installed,
+            &helper,
+            &checksum(&payload)?,
+            stage_fixture,
+        )
+        .unwrap_err();
         assert!(
             failed.to_string().contains("bad configuration"),
             "{failed:#}"
@@ -378,11 +339,17 @@ mod tests {
         let helper = job.join(HELPER);
         fs::copy(&bin, &helper)?;
         let payload = job.join(PAYLOAD);
-        archive(&payload, HEALTHY, PLIST, None)?;
-        assert!(install(job, &installed, &helper, "wrong").is_err());
+        fs::write(&payload, HEALTHY)?;
+        assert!(install_with(job, &installed, &helper, "wrong", stage_fixture).is_err());
         wait_for_old(2)?;
         assert_eq!(fs::read(&bin)?, old);
-        install(job, &installed, &helper, &checksum(&payload)?)?;
+        install_with(
+            job,
+            &installed,
+            &helper,
+            &checksum(&payload)?,
+            stage_fixture,
+        )?;
         assert!(job.join(READY).is_file() && job.join(CLEANUP).is_file());
         assert_eq!(fs::read(&bin)?, HEALTHY);
         assert_eq!(fs::read(installed.join(ICON))?, b"icon");

@@ -937,7 +937,7 @@ impl EditorWindow {
                     })
                     .collect(),
             };
-            let path = cx.prompt_for_new_path(&self.app.paths.skins, Some("Palette.swtch"));
+            let path = cx.prompt_for_new_path(self.app.primary_library(), Some("Palette.swtch"));
             cx.spawn(async move |this, cx| {
                 let result: Result<()> = async {
                     if let Some(path) = path.await?? {

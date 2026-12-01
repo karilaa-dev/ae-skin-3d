@@ -146,7 +146,7 @@ impl Network {
         let asset = data
             .assets
             .into_iter()
-            .find(|a| Some(a.name.as_str()) == crate::update::release_asset_name())
+            .find(|a| Some(a.name.as_str()) == crate::update::native_asset_name())
             .and_then(|a| {
                 crate::UpdateAsset::from_github(
                     &data.tag_name,

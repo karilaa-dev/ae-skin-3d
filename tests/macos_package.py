@@ -1,4 +1,5 @@
-"""Verify the shipped ZIPs with macOS tools and start the packaged editor."""
+"""Mount the DMG, copy the app as Finder would, and open it on a clean CI account."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -33,22 +34,46 @@ def launch_editor(binary, directory):
                         app.kill()
 
 
-def verify(archive, launch):
+def verify(dmg):
     with tempfile.TemporaryDirectory() as scratch:
         directory = Path(scratch).resolve()
-        subprocess.run(["/usr/bin/ditto", "-x", "-k", archive, directory], check=True)
+        volume = directory / "volume"
+        volume.mkdir()
+        subprocess.run(["/usr/bin/hdiutil", "verify", dmg], check=True)
+        subprocess.run(["/usr/bin/hdiutil", "attach", "-readonly", "-nobrowse",
+                        "-mountpoint", volume, dmg], check=True)
         app = directory / "MCSkin3D.app"
+        try:
+            items = {p.name for p in volume.iterdir() if not p.name.startswith(".")}
+            assert items == {"Applications", app.name}, items
+            assert (volume / "Applications").readlink() == Path("/Applications")
+            subprocess.run(["/usr/bin/ditto", volume / app.name, app], check=True)
+        finally:
+            subprocess.run(["/usr/bin/hdiutil", "detach", volume], check=True)
+
         binary = app / "Contents/MacOS/ae-skin-3d"
-        if not (app / "Contents/_CodeSignature/CodeResources").is_file():
-            raise ValueError(f"{archive} has no bundle resource seal")
+        assert (app / "Contents/_CodeSignature/CodeResources").is_file()
+        assert {p.name for p in (app / "Contents/Resources").iterdir()} == {"MCSkin3D.icns"}
         subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "--verbose=2", app], check=True)
         subprocess.run(["/usr/bin/lipo", binary, "-verify_arch", "arm64"], check=True)
-        if launch:
+
+        # Linux CI exercises the first-run chooser. Here we launch the installed app
+        # with an empty, previously selected library. Never overwrite a real profile.
+        profile = directory / "profile"
+        profile.mkdir()
+        skins = directory / "My Skins"
+        skins.mkdir()
+        (profile / "settings.json").write_text(json.dumps({
+            "skin_directories": [str(skins)], "auto_update": False,
+        }))
+        app_data = Path.home() / "Library/Application Support/org.MCSkin3D.MCSkin3D"
+        app_data.symlink_to(profile, target_is_directory=True)
+        try:
             launch_editor(binary, directory)
-            print("The packaged editor opened its window.", flush=True)
+            assert not list(skins.iterdir()), "The app added files to an empty skin folder"
+        finally:
+            app_data.unlink()
 
 
 if __name__ == "__main__":
-    minimal, full = map(Path, sys.argv[1:])
-    verify(full, launch=False)
-    verify(minimal, launch=True)
+    verify(Path(sys.argv[1]).resolve())

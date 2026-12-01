@@ -6,7 +6,8 @@ use std::{fs, io::ErrorKind};
 fn tree_and_moves_preserve_files_at_colliding_destinations() {
     let t = tempfile::tempdir().unwrap();
     let root = t.path().join("Skins");
-    seed_library(&root).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("Steve.png"), STARTER_SKIN).unwrap();
     let folder = create_folder(&root, &root, "Players").unwrap();
     let file = duplicate_skin(&root, &root.join("Steve.png")).unwrap();
     let moved = move_entry(&root, &file, &folder, "Alex").unwrap();
@@ -33,7 +34,6 @@ fn tree_and_moves_preserve_files_at_colliding_destinations() {
 fn imports_do_not_clobber_or_create_broken_entries() {
     let t = tempfile::tempdir().unwrap();
     let root = t.path();
-    seed_library(root).unwrap();
     assert!(scan(root).unwrap().is_empty());
     assert!(import_bytes(root, root, "broken", b"broken").is_err());
     let names = std::thread::scope(|s| {
@@ -53,7 +53,8 @@ fn imports_do_not_clobber_or_create_broken_entries() {
 fn links_inside_library_cannot_move_or_overwrite_outside_files() {
     let t = tempfile::tempdir().unwrap();
     let root = t.path().join("Skins");
-    seed_library(&root).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("Steve.png"), STARTER_SKIN).unwrap();
     std::os::unix::fs::symlink(t.path(), root.join("escape")).unwrap();
     assert!(
         move_entry(
@@ -103,8 +104,8 @@ fn cross_root_directory_copy_preserves_children_and_refuses_recursive_moves() {
     let data = tempfile::tempdir().unwrap();
     let a = data.path().join("Library A");
     let b = data.path().join("Library B");
-    seed_library(&a).unwrap();
-    seed_library(&b).unwrap();
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&b).unwrap();
     let folder = create_folder(&a, &a, "Group").unwrap();
     fs::write(folder.join("notes.txt"), "preserved").unwrap();
     let child = create_folder(&a, &folder, "nested").unwrap();

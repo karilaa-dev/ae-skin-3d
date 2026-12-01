@@ -9,6 +9,7 @@ pub(super) struct Splash {
     artwork: Arc<Image>,
     pub phase: &'static str,
     pub error: Option<String>,
+    pub(super) folder: Option<super::folder::FolderPrompt>,
 }
 
 impl Splash {
@@ -20,12 +21,16 @@ impl Splash {
             )),
             phase: "Starting…",
             error: None,
+            folder: None,
         }
     }
 }
 
 impl Render for Splash {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(prompt) = &self.folder {
+            return prompt.render(cx);
+        }
         if let Some(detail) = &self.error {
             let copied = detail.clone();
             return div()

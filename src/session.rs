@@ -1,12 +1,13 @@
 //! An open document keeps the same editing history when its library path changes.
 mod asset_files;
-mod bundled_samples;
 mod drag_drop;
 mod legacy_install;
 mod library_watch;
 mod models;
 mod new_skin;
+mod setup;
 mod workspace;
+pub(crate) use setup::SessionSetup;
 
 use crate::language::Languages;
 use anyhow::{Context, Result, ensure};
@@ -53,35 +54,29 @@ pub struct Session {
 
 impl Session {
     pub fn load(progress: impl FnMut(&'static str)) -> Result<Self> {
-        Self::at_with_progress(AppPaths::discover()?, progress)
+        Self::from_setup(SessionSetup::read(AppPaths::discover()?)?, progress)
     }
 
     #[cfg(test)]
     fn at(paths: AppPaths) -> Result<Self> {
-        Self::at_with_progress(paths, |_| {})
+        if !paths.skins.exists() {
+            fs::create_dir_all(&paths.skins)?;
+            fs::write(paths.skins.join("Steve.png"), library::STARTER_SKIN)?;
+        }
+        Self::from_setup(SessionSetup::read(paths)?, |_| {})
     }
 
-    fn at_with_progress(paths: AppPaths, mut progress: impl FnMut(&'static str)) -> Result<Self> {
-        progress("Loading settings…");
-        let mut settings = Settings::load(&paths.settings)?;
-        let sample_error = if !settings.sample_pack_installed
-            && let Ok(executable) = std::env::current_exe()
-            && let Some(extras) = bundled_samples::location(&executable)
-        {
-            progress("Adding bundled skins and palettes…");
-            bundled_samples::install(&paths, &extras, &mut settings).err()
-        } else {
-            None
-        };
-        let mut library: Vec<_> = settings
+    pub(crate) fn from_setup(
+        setup: SessionSetup,
+        mut progress: impl FnMut(&'static str),
+    ) -> Result<Self> {
+        ensure!(!setup.needs_library(), "Choose a skin folder first");
+        let SessionSetup { paths, settings } = setup;
+        let library = settings
             .skin_directories
             .iter()
             .map(|path| dunce::simplified(path).to_owned())
             .collect();
-        if library.is_empty() {
-            library::seed_library(&paths.skins)?;
-            library.push(dunce::canonicalize(&paths.skins)?);
-        }
         progress("Opening the skin library…");
         let db = MetadataDb::open(&paths.database)?;
         let data = paths.database.parent().context("Missing data directory")?;
@@ -125,9 +120,6 @@ impl Session {
                     Err(error) => session.status = format!("{}: {error}", root.display()),
                 }
             }
-        }
-        if let Some(error) = sample_error {
-            session.status = format!("Could not finish importing bundled samples: {error:#}");
         }
         Ok(session)
     }
@@ -395,6 +387,12 @@ impl Session {
             .max_by_key(|root| root.components().count())
             .map(PathBuf::as_path)
             .context("Select a folder inside a skin library")
+    }
+    pub(crate) fn primary_library(&self) -> &Path {
+        self.library
+            .first()
+            .map(PathBuf::as_path)
+            .unwrap_or(&self.paths.skins)
     }
     pub(crate) fn current_folder(&self) -> Result<PathBuf> {
         if let Some(parent) = self

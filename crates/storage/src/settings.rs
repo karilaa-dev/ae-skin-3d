@@ -63,7 +63,6 @@ pub enum Transparency {
 #[serde(default)]
 pub struct Settings {
     pub theme: Theme,
-    pub sample_pack_installed: bool,
     pub render_benchmark: bool,
     pub infinite_mouse: bool,
     pub overlay: Option<String>,
@@ -131,7 +130,6 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: Theme::Light,
-            sample_pack_installed: false,
             render_benchmark: false,
             infinite_mouse: true,
             overlay: None,
