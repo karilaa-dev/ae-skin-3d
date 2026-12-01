@@ -1,6 +1,7 @@
 //! Open a small responsive splash while the first editable document loads.
 mod errors;
 mod files;
+mod folder;
 mod splash;
 
 use crate::{assets::Assets, session::Session, ui, updates};
@@ -88,19 +89,24 @@ fn run(paths: Vec<PathBuf>) -> Result<ExitCode> {
             }
         })
         .detach();
-        let load = cx.background_executor().spawn(async move {
-            errors::guard(|| {
-                let mut session = Session::load(|phase| {
-                    let _ = progress.try_send(phase);
-                })?;
-                for path in paths {
-                    session.load_path(&path)?;
-                }
-                Ok(session)
-            })
-        });
         cx.spawn(async move |cx| {
-            let session = load.await;
+            let session = match folder::configure(&splash, window, cx).await {
+                Ok(setup) => {
+                    cx.background_spawn(async move {
+                        errors::guard(|| {
+                            let mut session = Session::from_setup(setup, |phase| {
+                                let _ = progress.try_send(phase);
+                            })?;
+                            for path in paths {
+                                session.load_path(&path)?;
+                            }
+                            Ok(session)
+                        })
+                    })
+                    .await
+                }
+                Err(error) => Err(error),
+            };
             cx.update(|cx| {
                 if !cx.windows().contains(&window) {
                     return;

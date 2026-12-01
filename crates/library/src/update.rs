@@ -38,8 +38,7 @@ pub fn native_asset_name() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", "x86_64") => Some("ae-skin-3d-windows-x86_64.exe"),
         ("linux", "x86_64") => Some("ae-skin-3d-linux-x86_64"),
-        ("macos", "x86_64") => Some("ae-skin-3d-macos-x86_64"),
-        ("macos", "aarch64") => Some("ae-skin-3d-macos-aarch64"),
+        ("macos", "aarch64") => Some("ae-skin-3d-macos-aarch64.dmg"),
         _ => None,
     }
 }
@@ -52,22 +51,6 @@ fn bundle_root(exe: &Path) -> Option<&Path> {
         && contents.file_name() == Some(OsStr::new("Contents"))
         && bundle.extension() == Some(OsStr::new("app")))
     .then_some(bundle)
-}
-
-fn is_app_bundle_binary(exe: &Path) -> bool {
-    bundle_root(exe).is_some()
-}
-
-pub(crate) fn release_asset_name() -> Option<&'static str> {
-    if cfg!(target_os = "macos") && std::env::current_exe().is_ok_and(|p| is_app_bundle_binary(&p))
-    {
-        return match std::env::consts::ARCH {
-            "aarch64" => Some("ae-skin-3d-macos-aarch64-Minimal.zip"),
-            "x86_64" => Some("ae-skin-3d-macos-x86_64-Minimal.zip"),
-            _ => None,
-        };
-    }
-    native_asset_name()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -87,7 +70,7 @@ impl UpdateAsset {
         digest: Option<&str>,
     ) -> Option<Self> {
         let digest = digest?.strip_prefix("sha256:")?;
-        if Some(name) != release_asset_name()
+        if Some(name) != native_asset_name()
             || !tag
                 .bytes()
                 .all(|b| b.is_ascii_digit() || b"vV.".contains(&b))
@@ -107,7 +90,7 @@ impl UpdateAsset {
     }
 
     pub fn is_bundle(&self) -> bool {
-        self.name.ends_with(".zip")
+        self.name.ends_with(".dmg")
     }
 
     /// Probing the install directory also handles read-only volumes and app translocation.
@@ -120,16 +103,16 @@ impl UpdateAsset {
                 .is_some_and(|parent| Builder::new().prefix(PREFIX).tempdir_in(parent).is_ok())
     }
 
-    /// Save the full macOS bundle archive without modifying the running app.
+    /// Save the verified macOS disk image for manual installation in Finder.
     pub async fn save_bundle(&self, dest: &Path) -> Result<()> {
-        ensure!(self.is_bundle(), "Expected a macOS bundle release");
+        ensure!(self.is_bundle(), "Expected a macOS disk image");
         let parent = dest.parent().context("Missing destination directory")?;
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
         self.download_verified(file.as_file_mut()).await?;
         #[cfg(target_os = "macos")]
         bundle::inspect(file.path(), None)?;
         file.persist_noclobber(dest)
-            .context("Choose a new filename for the downloaded bundle")?;
+            .context("Choose a new filename for the downloaded disk image")?;
         Ok(())
     }
 
@@ -465,18 +448,21 @@ mod tests {
     use super::*;
     #[test]
     fn distinguishes_bundle_binary_from_portable_binary() {
-        assert!(is_app_bundle_binary(Path::new(
-            "/Applications/MCSkin3D.app/Contents/MacOS/ae-skin-3d"
-        )));
-        assert!(!is_app_bundle_binary(Path::new("/Applications/ae-skin-3d")));
-        assert!(!is_app_bundle_binary(Path::new(
-            "/home/Contents/MacOS/ae-skin-3d"
-        )));
+        assert_eq!(
+            bundle_root(Path::new(
+                "/Applications/MCSkin3D.app/Contents/MacOS/ae-skin-3d"
+            )),
+            Some(Path::new("/Applications/MCSkin3D.app"))
+        );
+        assert!(bundle_root(Path::new("/Applications/ae-skin-3d")).is_none());
+        assert!(bundle_root(Path::new("/home/Contents/MacOS/ae-skin-3d")).is_none());
     }
 
     #[test]
     fn only_verified_native_release_assets_are_eligible() {
-        let name = release_asset_name().unwrap();
+        let Some(name) = native_asset_name() else {
+            return;
+        };
         let url = format!("{UPDATES_BASE}v1.2.0/{name}");
         let digest = format!("sha256:{}", "a".repeat(64));
         assert!(UpdateAsset::from_github("v1.2.0", name, url.clone(), 45, Some(&digest)).is_some());

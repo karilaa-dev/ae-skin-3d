@@ -1042,7 +1042,7 @@ impl EditorWindow {
         ensure!(img.width() > 0, "Empty viewport");
         if save {
             let data = encode_png(&img)?;
-            let picker = cx.prompt_for_new_path(&self.app.paths.skins, Some("Preview.png"));
+            let picker = cx.prompt_for_new_path(self.app.primary_library(), Some("Preview.png"));
             cx.spawn(async move |this, cx| {
                 let r: Result<()> = async {
                     if let Some(p) = picker.await?? {

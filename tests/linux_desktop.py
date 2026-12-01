@@ -1,4 +1,4 @@
-"""Run the editor's rename, paint, save and undo workflow in an isolated X11 session."""
+"""Choose a library, restart, then paint, rename, save and undo in an isolated X11 session."""
 import json
 import os
 from pathlib import Path
@@ -27,10 +27,50 @@ def xdotool(*args, check=True):
     ).stdout.strip()
 
 
+def choose_library(binary, env, skins, settings):
+    def visible(title, pid=None):
+        args = ["search", "--onlyvisible", "--all"]
+        if pid is not None:
+            args.extend(["--pid", str(pid)])
+        return xdotool(*args, "--name", title, check=False).splitlines()
+
+    with subprocess.Popen([binary], env=env) as app:
+        try:
+            setup = wait_for(lambda: visible("^Choose a skin folder$", app.pid), "library setup")[0]
+            dialog = wait_for(lambda: visible("^Open Folder$"), "the native folder picker")[0]
+            xdotool("windowfocus", dialog, "key", "Escape")
+            wait_for(lambda: not visible("^Open Folder$"), "the cancelled picker to close")
+            assert not settings.exists()
+
+            # Retry from the setup window even when cancellation completes asynchronously.
+            def retry_picker():
+                if opened := visible("^Open Folder$"):
+                    return opened[0]
+                xdotool("windowfocus", setup, "key", "Return")
+
+            dialog = wait_for(retry_picker, "the reopened folder picker")
+            # Leave GTK's Recent view so it accepts an absolute directory in the location field.
+            xdotool("windowfocus", dialog, "key", "--delay", "200", "alt+Home", "ctrl+l")
+            xdotool("type", "--clearmodifiers", "--delay", "3", str(skins))
+            xdotool("key", "Return")
+            wait_for(lambda: visible("^MCSkin3D.*MCSkin3D$", app.pid), "the empty editor")
+            assert json.loads(settings.read_text())["skin_directories"] == [str(skins)]
+            assert not list(skins.iterdir())
+        finally:
+            app.terminate()
+            app.wait(timeout=15)
+
+
 def verify(binary, profile):
     data = profile / "data" / "mcskin3d"
-    skins = data / "Skins"
-    skins.mkdir(parents=True)
+    settings = profile / "config" / "mcskin3d" / "settings.json"
+    skins = profile / "My skin library"
+    skins.mkdir()
+    env = dict(os.environ, XDG_CONFIG_HOME=str(settings.parent.parent), XDG_DATA_HOME=str(data.parent))
+    env.pop("WAYLAND_DISPLAY", None)
+    choose_library(binary, env, skins, settings)
+    assert not (data / "Skins").exists()
+
     original = skins / "Hero.png"
     moved = skins / "Renamed.png"
     fixture = Path(__file__).resolve().parents[1] / "crates/library/assets/Steve.png"
@@ -41,12 +81,10 @@ def verify(binary, profile):
         image.save(original, pnginfo=tags)
         before = image.convert("RGBA").tobytes()
 
-    config = profile / "config" / "mcskin3d"
-    config.mkdir(parents=True)
-    (config / "settings.json").write_text(json.dumps({"auto_update": False, "grass": False}))
-    env = dict(os.environ, XDG_CONFIG_HOME=str(config.parent), XDG_DATA_HOME=str(data.parent))
-    env.pop("WAYLAND_DISPLAY", None)
-    with subprocess.Popen([binary, original], env=env) as app:
+    preferences = json.loads(settings.read_text())
+    preferences.update(auto_update=False, grass=False)
+    settings.write_text(json.dumps(preferences))
+    with subprocess.Popen([binary], env=env) as app:
         try:
             window = wait_for(
                 lambda: xdotool("search", "--onlyvisible", "--all", "--pid", str(app.pid),

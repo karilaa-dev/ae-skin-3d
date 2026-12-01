@@ -86,7 +86,7 @@ fn offer(
         .as_ref()
         .is_some_and(|a| a.is_bundle() && !a.can_install_bundle());
     let action = if manual_bundle {
-        "Download app bundle…"
+        "Download disk image…"
     } else if has_asset {
         "Update and restart"
     } else {
@@ -135,7 +135,7 @@ fn save_bundle(
     this.updates.busy = true;
     let directory = std::env::var_os("HOME")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| this.app.paths.skins.clone());
+        .unwrap_or_else(|| this.app.primary_library().to_owned());
     let picker = cx.prompt_for_new_path(&directory, Some(&asset.name));
     cx.spawn_in(window, async move |weak, cx| {
         let result = async {
@@ -155,7 +155,7 @@ fn save_bundle(
             match result {
                 Ok(Some(path)) => {
                     this.app.status = format!(
-                        "Verified app bundle saved to {}. Quit MCSkin3D before replacing your app.",
+                        "Disk image saved to {}. Quit MCSkin3D, open the disk image, and drag the app to Applications.",
                         path.display()
                     );
                     cx.reveal_path(&path);

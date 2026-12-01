@@ -1,7 +1,7 @@
 use super::*;
 use crate::assets::icon;
 use gpui_kit::component::{
-    Disableable, Selectable, Sizable,
+    Disableable, Selectable, Sizable, WindowExt as _,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
 };
@@ -25,6 +25,7 @@ pub(super) enum Action {
     Capes,
     Update,
     AutoUpdate,
+    Licenses,
     HelpLink(&'static str),
     Mode(ViewMode),
     Tool(Option<Tool>),
@@ -177,6 +178,28 @@ impl EditorWindow {
                     settings = true;
                 }
                 HelpLink(url) => cx.open_url(url),
+                Licenses => {
+                    let title = self.app.tr("Licenses and credits");
+                    w.open_dialog(cx, move |dialog, _, _| {
+                        dialog.title(title.clone()).w(px(620.)).child(
+                            div()
+                                .id("license-notices")
+                                .h(px(360.))
+                                .overflow_y_scroll()
+                                .text_sm()
+                                .child(concat!(
+                                    "MCSkin3D is licensed under GPL-3.0-or-later.\n",
+                                    "Source: https://github.com/karilaa-dev/ae-skin-3d\n\n",
+                                    "Minecraft cape artwork belongs to Mojang Studios / Microsoft and its respective creators.\n\n",
+                                    include_str!("../../assets/CREDITS.txt"),
+                                    "\n\nLucide and Feather icons\n\n",
+                                    include_str!("../../assets/icons/LICENSE-LUCIDE"),
+                                    "\n\n",
+                                    include_str!("../../LICENSE"),
+                                )),
+                        )
+                    });
+                }
                 Menu(m) => {
                     self.menu = Some(m);
                     self.menu_index = None;
@@ -435,7 +458,10 @@ impl EditorWindow {
 
     fn save_as(&self, cx: &mut Context<Self>) {
         let Some(doc) = self.app.skin() else { return };
-        let dir = doc.path.parent().unwrap_or(&self.app.paths.skins);
+        let dir = doc
+            .path
+            .parent()
+            .unwrap_or_else(|| self.app.primary_library());
         let path = cx.prompt_for_new_path(dir, doc.path.file_name().and_then(|n| n.to_str()));
         cx.spawn(async move |this, cx| {
             let r: Result<Option<PathBuf>> = async { Ok(path.await??) }.await;
@@ -1084,6 +1110,7 @@ impl EditorWindow {
                     },
                     AutoUpdate,
                 ),
+                ("Licenses and credits", Licenses),
                 (
                     "Planet Minecraft submission",
                     HelpLink("https://www.planetminecraft.com/mod/mcskin3d/"),
