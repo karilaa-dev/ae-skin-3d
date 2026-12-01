@@ -1,0 +1,18 @@
+[package]
+name = "mcskin-renderer"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+bytemuck = { version = "1", features = ["derive"] }
+glam = "0.30"
+image = { version = "0.25", default-features = false, features = ["png"] }
+roxmltree = "0.21"
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "metal", "vulkan", "dx12", "gles"] }
+zip = { version = "4", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+pollster = "0.4"

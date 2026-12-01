@@ -1,0 +1,121 @@
+name: Desktop CI and releases
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v[0-9]*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    name: Build and test ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            runner: avrea-windows-2025-16-vcpu
+            target: x86_64-pc-windows-msvc
+            platform: windows
+            asset: ae-skin-3d-windows-x86_64.exe
+          - name: macOS ARM64 (unsigned)
+            runner: avrea-macos-26-16-vcpu
+            target: aarch64-apple-darwin
+            platform: macos
+            asset: ae-skin-3d-macos-aarch64
+          - name: Linux x64
+            runner: avrea-ubuntu-24.04-16-vcpu
+            target: x86_64-unknown-linux-gnu
+            platform: linux
+            asset: ae-skin-3d-linux-x86_64
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+      PLATFORM: ${{ matrix.platform }}
+      ASSET: ${{ matrix.asset }}
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: 'false'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Enable Avrea's compiler cache
+        uses: mozilla-actions/sccache-action@v0.0.11
+        with:
+          version: v0.18.0
+      - name: Verify native toolchain and release tag
+        run: |
+          rustc -vV | grep -Fx "host: $CARGO_BUILD_TARGET"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            python -c "import os,tomllib; v=tomllib.load(open('Cargo.toml','rb'))['package']['version']; assert os.environ['GITHUB_REF_NAME'] == 'v'+v, 'Tag must match Cargo.toml version'"
+          fi
+      - name: Install Linux build and desktop test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake pkg-config libfontconfig1-dev libfreetype6-dev libx11-dev libx11-xcb-dev libxi-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev libwayland-dev libssl-dev libasound2-dev libvulkan-dev mesa-vulkan-drivers libxdo-dev xdotool xvfb xauth dbus-daemon python3-pil
+      - name: Build release
+        run: cargo build --workspace --locked --release
+      - name: Test workspace
+        run: cargo test --workspace --locked --release
+      - name: Test Linux rendering and editing
+        if: runner.os == 'Linux'
+        run: |
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          cargo test --locked --release -p mcskin-renderer --test viewport -- --ignored
+          xvfb-run -a -s "-screen 0 1280x850x24" dbus-run-session -- /usr/bin/python3 tests/linux_desktop.py "target/$CARGO_BUILD_TARGET/release/ae-skin-3d"
+      - name: Package executable, Minimal and Full downloads
+        run: |
+          mkdir -p dist
+          suffix=""
+          if [[ "$PLATFORM" == windows ]]; then suffix=".exe"; fi
+          cp "target/$CARGO_BUILD_TARGET/release/ae-skin-3d$suffix" "dist/$ASSET"
+          python packaging/package.py "dist/$ASSET" "$PLATFORM" "${CARGO_BUILD_TARGET%%-*}" dist
+      - name: Verify unsigned Apple Silicon package
+        if: runner.os == 'macOS'
+        run: |
+          lipo -verify_arch arm64 "dist/$ASSET"
+          export MCSKIN3D_TEST_MAC_BUNDLE="$PWD/dist/$ASSET-Minimal.zip"
+          cargo test --locked --release -p mcskin-library --lib packaged_minimal_update_extracts_complete_app -- --ignored
+      - name: Upload native downloads
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 1
+
+  publish:
+    name: Publish GitHub release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: avrea-ubuntu-24.04-2-vcpu
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish tested packages and SHA-256 checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum ae-skin-3d-* > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes ./*

@@ -1,0 +1,370 @@
+use anyhow::Result;
+use image::{Rgba, RgbaImage};
+use mcskin_storage::{IconSet, MetadataDb, Settings, Theme};
+use sha2::{Digest, Sha256};
+use std::{fs, path::Path, time::UNIX_EPOCH};
+use tempfile::tempdir;
+
+fn skin(path: &Path, w: u32, h: u32) -> Result<()> {
+    RgbaImage::new(w, h).save(path)?;
+    Ok(())
+}
+
+fn chunk(kind: &[u8; 4], value: &[u8]) -> Vec<u8> {
+    let mut data = Vec::from((value.len() as u32).to_be_bytes());
+    data.extend(kind);
+    data.extend(value);
+    data.extend(crc32fast::hash(&data[4..]).to_be_bytes());
+    data
+}
+
+#[test]
+fn legacy_tags_migrate_once_without_changing_png() -> Result<()> {
+    let temp = tempdir()?;
+    let root = temp.path();
+    let path = root.join("Cape.png");
+    let database = root.join("prefs.db");
+    skin(&path, 64, 32)?;
+    let mut bytes = fs::read(&path)?;
+    let mut tags = chunk(b"tEXt", b"Author\0Example");
+    tags.extend(chunk(
+        b"iTXt",
+        "Model\0\0\0en\0model\0Players/自作".as_bytes(),
+    ));
+    tags.extend(chunk(b"tEXt", b"ModelChecked\x001"));
+    bytes.splice(bytes.len() - 12..bytes.len() - 12, tags);
+    fs::write(&path, &bytes)?;
+    let mut db = MetadataDb::open(&database)?;
+    assert_eq!(db.resolve(&path)?, "Players/自作");
+    db.remember(&path, "Players/Steve (Minimal)")?;
+    drop(db);
+    let moved = root.join("renamed.png");
+    fs::rename(path, &moved)?;
+    let mut db = MetadataDb::open(&database)?;
+    assert_eq!(db.resolve(&moved)?, "Players/Steve (Minimal)");
+    assert_eq!(fs::read(moved)?, bytes);
+    Ok(())
+}
+
+#[test]
+fn payload_crc_after_iend_and_latin1_survive_import() -> Result<()> {
+    let temp = tempdir()?;
+    let path = temp.path().join("old.png");
+    skin(&path, 64, 64)?;
+    let mut png = fs::read(&path)?;
+    let mut old = chunk(b"tEXt", b"Model\0Mobs/Gu\xe9pard");
+    let end = old.len();
+    old[end - 4..].copy_from_slice(&crc32fast::hash(b"Model\0Mobs/Gu\xe9pard").to_be_bytes());
+    png.extend(old);
+    fs::write(&path, png)?;
+    assert_eq!(
+        MetadataDb::open(&temp.path().join("db"))?.resolve(&path)?,
+        "Mobs/Guépard"
+    );
+    Ok(())
+}
+
+#[test]
+fn identical_siblings_keep_separate_choices_after_moves_and_atomic_save() -> Result<()> {
+    let tmp = tempdir()?;
+    let (a, b, c, d) = (
+        tmp.path().join("a.png"),
+        tmp.path().join("b.png"),
+        tmp.path().join("c.png"),
+        tmp.path().join("d.png"),
+    );
+    let mut db = MetadataDb::open(&tmp.path().join("db"))?;
+    skin(&a, 64, 64)?;
+    fs::copy(&a, &b)?;
+    db.remember(&a, "Players/Alex")?;
+    db.remember(&b, "Mobs/Cat")?;
+    let first = db.identify(&a)?;
+    let second = db.identify(&b)?;
+    assert_ne!(first.0, second.0);
+    fs::rename(&b, &c)?;
+    assert_eq!(db.identify(&c)?, second);
+    fs::rename(&a, &b)?;
+    assert_eq!(db.identify(&b)?, first);
+    skin(&d, 128, 128)?;
+    fs::remove_file(&b)?;
+    fs::rename(&d, &b)?;
+    db.record_save(first.0, &b, "Players/Alex")?;
+    assert_eq!(db.identify(&b)?, first);
+    assert_eq!(db.identify(&c)?, second);
+    Ok(())
+}
+
+#[test]
+fn copy_then_delete_and_reencoding_can_recover_model() -> Result<()> {
+    let tmp = tempdir()?;
+    let src = tmp.path().join("original.png");
+    let dest = tmp.path().join("moved.png");
+    let mut db = MetadataDb::open(&tmp.path().join("db"))?;
+    skin(&src, 64, 64)?;
+    db.remember(&src, "Custom/Model")?;
+    let expected = db.identify(&src)?;
+    let mut bytes = fs::read(&src)?;
+    bytes.splice(
+        bytes.len() - 12..bytes.len() - 12,
+        chunk(b"tEXt", b"Artist\0Owner"),
+    );
+    fs::write(&dest, bytes)?;
+    fs::remove_file(src)?;
+    assert_eq!(db.identify(&dest)?, expected);
+    Ok(())
+}
+
+#[test]
+fn read_only_fallback_cache_overrides_embedded_model() -> Result<()> {
+    let temp = tempdir()?;
+    let root = temp.path();
+    let path = root.join("Library PNG.png");
+    let cache = root.join("ModelChoices");
+    fs::create_dir(&cache)?;
+    skin(&path, 64, 64)?;
+    let mut bytes = fs::read(&path)?;
+    bytes.extend(chunk(b"tEXt", b"Model\0Mobs/FromPNG"));
+    fs::write(&path, &bytes)?;
+    fs::File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(UNIX_EPOCH)?;
+    let path_upper = dunce::canonicalize(&path)?.to_str().unwrap().to_uppercase();
+    let key = format!("{}\n{}\n621355968000000000", path_upper, bytes.len());
+    fs::write(
+        cache.join(format!("{:X}", Sha256::digest(key))),
+        "Mobs/FromCache",
+    )?;
+    let mut db = MetadataDb::open_with_legacy_cache(&root.join("db"), Some(cache.clone()))?;
+    assert_eq!(db.resolve(&path)?, "Mobs/FromCache");
+    fs::remove_dir_all(cache)?;
+    assert_eq!(db.resolve(&path)?, "Mobs/FromCache");
+    assert_eq!(fs::read(&path)?, bytes);
+    Ok(())
+}
+
+#[test]
+fn detect_scaled_arm_markers_on_first_use_and_honor_explicit_model() -> Result<()> {
+    let tmp = tempdir()?;
+    let mut db = MetadataDb::open(&tmp.path().join("db"))?;
+    for (file, h, expected) in [
+        ("alex.png", 128, "Players/Alex"),
+        ("legacy.png", 64, "Players/Alex (Minimal)"),
+    ] {
+        let path = tmp.path().join(file);
+        let mut image = RgbaImage::new(128, h);
+        image.put_pixel(90, 48, Rgba([202, 98, 1, 255]));
+        image.save(&path)?;
+        assert_eq!(db.resolve(&path)?, expected);
+    }
+    let path = tmp.path().join("profile.png");
+    let mut image = RgbaImage::new(128, 128);
+    image.put_pixel(93, 109, Rgba([200, 0, 0, 255]));
+    image.save(&path)?;
+    let wide = tmp.path().join("wide.png");
+    fs::copy(&path, &wide)?;
+    assert_eq!(db.resolve(&wide)?, "Players/Steve");
+    let mut png = fs::read(&path)?;
+    png.extend(chunk(b"tEXt", b"Model\0Players/Alex"));
+    png.extend(chunk(b"tEXt", b"ModelChecked\x001"));
+    fs::write(&path, png)?;
+    assert_eq!(db.resolve(&path)?, "Players/Alex");
+    Ok(())
+}
+
+#[test]
+fn settings_defaults_atomic_roundtrip_and_invalid_input() -> Result<()> {
+    let tmp = tempdir()?;
+    let path = tmp.path().join("nested").join("prefs.json");
+    let defaults = Settings::load(&path)?;
+    assert_eq!(defaults.theme, Theme::Light);
+    assert_eq!(defaults.icons, IconSet::Lucide);
+    defaults.save(&path)?;
+    fs::write(
+        &path,
+        br#"{"theme":"dark","future":42,"light_angle":120,"preview_resolution":10}"#,
+    )?;
+    let mut loaded = Settings::load(&path)?;
+    assert_eq!(loaded.theme, Theme::Dark);
+    assert_eq!(loaded.preview_resolution, 50);
+    assert_eq!(loaded.light_angle, -60);
+    assert_eq!(loaded.icons, IconSet::Lucide);
+    for (set, key) in [
+        (IconSet::Lucide, "lucide"),
+        (IconSet::Original, "original"),
+        (IconSet::SkinStudio, "skin_studio"),
+    ] {
+        loaded.icons = set;
+        loaded.save(&path)?;
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(json["future"], 42);
+        assert_eq!(json["icons"], key);
+        assert_eq!(Settings::load(&path)?.icons, set);
+    }
+    fs::write(&path, "{")?;
+    assert!(Settings::load(&path).is_err());
+    assert_eq!(fs::read(&path)?, b"{");
+    Ok(())
+}
+
+#[test]
+fn foreground_save_absorbs_provisional_id_from_worker() -> Result<()> {
+    let tmp = tempdir()?;
+    let path = tmp.path().join("skin.png");
+    let replacement = tmp.path().join("new.png");
+    skin(&path, 64, 64)?;
+    let database = tmp.path().join("db");
+    let mut ui = MetadataDb::open(&database)?;
+    let mut worker = MetadataDb::open(&database)?;
+    let (id, _) = ui.identify(&path)?;
+    ui.remember(&path, "Custom/Bird")?;
+    assert_eq!(worker.cached(&path)?, Some((id, "Custom/Bird".into())));
+    skin(&replacement, 128, 128)?;
+    fs::remove_file(&path)?;
+    fs::rename(&replacement, &path)?;
+    assert_eq!(worker.cached(&path)?, None);
+    let provisional = worker.identify_cached(&path)?.0;
+    assert_ne!(provisional, id);
+    ui.record_save(id, &path, "Custom/Bird")?;
+    assert_eq!(worker.identify_cached(&path)?, (id, "Custom/Bird".into()));
+    assert_eq!(worker.identify(&path)?, (id, "Custom/Bird".into()));
+    Ok(())
+}
+
+#[test]
+fn physically_distinct_ambiguous_moves_do_not_steal_an_open_document() -> Result<()> {
+    let tmp = tempdir()?;
+    let p = |name: &str| tmp.path().join(name);
+    skin(&p("first.png"), 64, 64)?;
+    fs::copy(p("first.png"), p("second.png"))?;
+    let mut db = MetadataDb::open(&p("db"))?;
+    db.remember(&p("first.png"), "One")?;
+    db.remember(&p("second.png"), "Two")?;
+    let first = db.identify(&p("first.png"))?.0;
+    let second = db.identify(&p("second.png"))?.0;
+    fs::copy(p("first.png"), p("third.png"))?;
+    fs::remove_file(p("first.png"))?;
+    fs::remove_file(p("second.png"))?;
+    let (id, model) = db.identify(&p("third.png"))?;
+    assert!(id != first && id != second);
+    assert_eq!(model, "Players/Steve");
+    Ok(())
+}
+
+#[test]
+fn orphan_checked_flag_does_not_disable_model_detection() -> Result<()> {
+    let tmp = tempdir()?;
+    let path = tmp.path().join("slim.png");
+    let mut image = RgbaImage::new(64, 64);
+    image.put_pixel(45, 24, Rgba([255, 20, 30, 255]));
+    image.save(&path)?;
+    let mut bytes = fs::read(&path)?;
+    bytes.extend(chunk(b"tEXt", b"ModelChecked\x001"));
+    fs::write(&path, bytes)?;
+    assert_eq!(
+        MetadataDb::open(&tmp.path().join("db"))?.resolve(&path)?,
+        "Players/Alex"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn non_unicode_library_and_skin_names_roundtrip_and_restore_after_rename() -> Result<()> {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    let root = tempdir()?;
+    let library = root.path().join(OsString::from_vec(b"lib\xff".to_vec()));
+    fs::create_dir(&library)?;
+    let a = library.join(OsString::from_vec(b"a\xff.png".to_vec()));
+    let b = library.join(OsString::from_vec(b"b\xfe.png".to_vec()));
+    skin(&a, 64, 64)?;
+    let mut db = MetadataDb::open(&root.path().join("db"))?;
+    db.remember(&a, "Custom/Creature")?;
+    fs::rename(&a, &b)?;
+    assert_eq!(db.resolve(&b)?, "Custom/Creature");
+    let mut preferences = Settings::default();
+    preferences.skin_directories.push(library.clone());
+    preferences.last_skin = Some(b.clone());
+    let path = root.path().join("settings.json");
+    preferences.save(&path)?;
+    let read = Settings::load(&path)?;
+    assert_eq!(read.skin_directories, vec![library]);
+    assert_eq!(read.last_skin, Some(b));
+    Ok(())
+}
+
+#[test]
+fn published_replacement_recovers_identity_across_restart_and_rejects_stale_writers() -> Result<()>
+{
+    use std::io::Write;
+    let tmp = tempdir()?;
+    let path = tmp.path().join("skin.png");
+    let database = tmp.path().join("db");
+    skin(&path, 64, 64)?;
+    let original: [u8; 32] = Sha256::digest(fs::read(&path)?).into();
+    let mut db = MetadataDb::open(&database)?;
+    let (id, _) = db.identify(&path)?;
+    let source = tmp.path().join("edit.png");
+    skin(&source, 128, 128)?;
+    let updated = fs::read(&source)?;
+    let stage = || -> Result<tempfile::NamedTempFile> {
+        let mut file = tempfile::NamedTempFile::new_in(tmp.path())?;
+        file.write_all(&updated)?;
+        file.as_file().sync_all()?;
+        Ok(file)
+    };
+    db.publish_save(id, &path, stage()?, &original, "Custom/New")?;
+    drop(db);
+    let moved = tmp.path().join("outside rename.png");
+    fs::copy(&path, &moved)?;
+    fs::remove_file(&path)?;
+    let mut reopened = MetadataDb::open(&database)?;
+    assert_eq!(reopened.identify(&moved)?, (id, "Custom/New".into()));
+    assert!(
+        reopened
+            .publish_save(id, &moved, stage()?, &original, "Outdated")
+            .is_err()
+    );
+    assert_eq!(fs::read(&moved)?, updated);
+    assert_eq!(reopened.identify(&moved)?, (id, "Custom/New".into()));
+    Ok(())
+}
+
+#[test]
+fn pending_model_notice_is_delivered_once_after_indexing_but_never_for_manual_choices() -> Result<()>
+{
+    let tmp = tempdir()?;
+    let db_path = tmp.path().join("db");
+    let mut db = MetadataDb::open(&db_path)?;
+    let path = tmp.path().join("slim.png");
+    let mut image = RgbaImage::new(64, 64);
+    image.put_pixel(45, 24, Rgba([255, 20, 30, 255]));
+    image.save(&path)?;
+    let (id, choice) = db.identify_cached(&path)?;
+    assert_eq!(choice, "Players/Alex");
+    drop(db);
+    let mut db = MetadataDb::open(&db_path)?;
+    let moved = tmp.path().join("Renamed.png");
+    fs::rename(path, moved.clone())?;
+    assert_eq!(db.identify(&moved)?.0, id);
+    assert_eq!(
+        db.take_detection_notice(id)?.as_deref(),
+        Some("Players/Alex")
+    );
+    assert_eq!(db.take_detection_notice(id)?, None);
+    let checked = tmp.path().join("tagged.png");
+    let mut tagged = fs::read(&moved)?;
+    tagged.extend(chunk(b"tEXt", b"Model\0Players/Steve"));
+    tagged.extend(chunk(b"tEXt", b"ModelChecked\x001"));
+    fs::write(&checked, tagged)?;
+    let (tagged_id, model) = db.identify_cached(&checked)?;
+    assert_eq!(model, "Players/Steve");
+    assert_eq!(db.take_detection_notice(tagged_id)?, None);
+    let explicit = tmp.path().join("manual.png");
+    image.put_pixel(12, 12, Rgba([0, 70, 5, 255]));
+    image.save(&explicit)?;
+    let manual_id = db.identify_cached(&explicit)?.0;
+    db.remember(&explicit, "Players/Steve")?;
+    assert_eq!(db.take_detection_notice(manual_id)?, None);
+    Ok(())
+}

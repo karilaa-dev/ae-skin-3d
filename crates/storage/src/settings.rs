@@ -1,0 +1,251 @@
+mod native_paths;
+
+use anyhow::{Context, Result};
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct AppPaths {
+    pub settings: PathBuf,
+    pub database: PathBuf,
+    pub skins: PathBuf,
+}
+
+impl AppPaths {
+    pub fn discover() -> Result<Self> {
+        let dirs = ProjectDirs::from("org", "MCSkin3D", "MCSkin3D")
+            .context("The user's application data directory is unavailable")?;
+        Ok(Self {
+            settings: dirs.config_dir().join("settings.json"),
+            database: dirs.data_local_dir().join("library.sqlite3"),
+            skins: dirs.data_local_dir().join("Skins"),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IconSet {
+    Lucide,
+    Original,
+    SkinStudio,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewMode {
+    Perspective,
+    Texture,
+    Hybrid,
+    FirstPerson,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Transparency {
+    Off,
+    Helmet,
+    All,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub theme: Theme,
+    pub sample_pack_installed: bool,
+    pub render_benchmark: bool,
+    pub infinite_mouse: bool,
+    pub overlay: Option<String>,
+    pub use_texture_bases: bool,
+    #[serde(with = "native_paths::list")]
+    pub imported_installations: Vec<PathBuf>,
+    pub shortcuts: BTreeMap<String, String>,
+    pub auto_update: bool,
+    pub skipped_update_version: Option<String>,
+    pub language: String,
+    pub icons: IconSet,
+    pub view_mode: ViewMode,
+    #[serde(with = "native_paths::list")]
+    pub skin_directories: Vec<PathBuf>,
+    #[serde(with = "native_paths::optional")]
+    pub last_skin: Option<PathBuf>,
+    pub transparency: Transparency,
+    pub layer_parts: u8,
+    pub pixel_scale: f32,
+    pub head_scale: f32,
+    pub body_width: f32,
+    pub layer_distance: u8,
+    pub layer_fast_render: bool,
+    pub swatch_names: Vec<String>,
+    pub swatch_size: u16,
+    pub saved_palettes: BTreeMap<String, Vec<([u8; 4], String)>>,
+    pub swatch_palette: String,
+    pub grid: bool,
+    pub explorer_row_height: u16,
+    pub grass: bool,
+    pub ghost: bool,
+    pub texture_overlay: bool,
+    pub checkerboard: bool,
+    pub minecraft_lighting: bool,
+    pub light_level: u8,
+    pub light_angle: i16,
+    pub light_surroundings: bool,
+    pub preview_resolution: u16,
+    pub multisamples: u8,
+    pub first_person_left_hand: bool,
+    pub skin_layers_3d: bool,
+    pub square_color_picker: bool,
+    pub background_color: [u8; 4],
+    pub grid_color: [u8; 4],
+    pub guide_line_color: [u8; 4],
+    pub guide_text_color: [u8; 4],
+    pub guide_line_size: u8,
+    pub guide_text_size: u8,
+    pub brush_size: u32,
+    pub brush_circle: bool,
+    pub pencil_incremental: bool,
+    pub dodge_burn_incremental: bool,
+    pub darken_lighten_incremental: bool,
+    pub dodge_burn_exposure: f32,
+    pub darken_lighten_exposure: f32,
+    pub noise_saturation: f32,
+    pub flood_fill_threshold: f32,
+    pub swatches: Vec<[u8; 4]>,
+    // Retain preferences written by newer versions when changing individual settings.
+    #[serde(flatten)]
+    other: BTreeMap<String, serde_json::Value>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: Theme::Light,
+            sample_pack_installed: false,
+            render_benchmark: false,
+            infinite_mouse: true,
+            overlay: None,
+            use_texture_bases: true,
+            imported_installations: Vec::new(),
+            shortcuts: BTreeMap::new(),
+            auto_update: true,
+            skipped_update_version: None,
+            language: "English".into(),
+            icons: IconSet::Lucide,
+            view_mode: ViewMode::Perspective,
+            skin_directories: Vec::new(),
+            last_skin: None,
+            transparency: Transparency::Helmet,
+            layer_parts: 63,
+            pixel_scale: 1.15,
+            head_scale: 1.18,
+            body_width: 1.05,
+            layer_distance: 14,
+            layer_fast_render: true,
+            swatch_names: Vec::new(),
+            swatch_size: 11,
+            saved_palettes: BTreeMap::new(),
+            swatch_palette: String::new(),
+            grid: false,
+            explorer_row_height: 25,
+            grass: true,
+            ghost: false,
+            texture_overlay: true,
+            checkerboard: true,
+            minecraft_lighting: true,
+            light_level: 15,
+            light_angle: 0,
+            light_surroundings: true,
+            preview_resolution: 100,
+            multisamples: 0,
+            first_person_left_hand: false,
+            skin_layers_3d: false,
+            square_color_picker: true,
+            background_color: [135, 206, 235, 255],
+            grid_color: [255, 255, 255, 127],
+            guide_line_color: [255; 4],
+            guide_text_color: [255; 4],
+            guide_line_size: 1,
+            guide_text_size: 1,
+            brush_size: 1,
+            brush_circle: false,
+            pencil_incremental: false,
+            dodge_burn_incremental: false,
+            darken_lighten_incremental: false,
+            dodge_burn_exposure: 0.70,
+            darken_lighten_exposure: 0.25,
+            noise_saturation: 0.20,
+            flood_fill_threshold: 0.0,
+            swatches: Vec::new(),
+            other: BTreeMap::new(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn load(path: &Path) -> Result<Self> {
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e).with_context(|| format!("Reading {}", path.display())),
+        };
+        let mut settings: Self = serde_json::from_reader(file)
+            .with_context(|| format!("Invalid settings in {}", path.display()))?;
+        settings.layer_parts &= 63;
+        settings.pixel_scale = settings.pixel_scale.clamp(1.001, 1.4);
+        settings.head_scale = settings.head_scale.clamp(1.001, 1.25);
+        settings.body_width = settings.body_width.clamp(1.001, 1.4);
+        settings.layer_distance = settings.layer_distance.clamp(5, 40);
+        settings.light_level = settings.light_level.min(15);
+        settings.light_angle %= 180;
+        if settings.light_angle > 90 {
+            settings.light_angle -= 180;
+        }
+        if settings.light_angle < -90 {
+            settings.light_angle += 180;
+        }
+        settings.preview_resolution = settings.preview_resolution.clamp(50, 200);
+        settings.multisamples = match settings.multisamples {
+            0..=1 => 0,
+            2..=3 => 2,
+            4..=7 => 4,
+            _ => 8,
+        };
+        settings.swatch_size = settings.swatch_size.clamp(11, 128);
+        settings.brush_size = settings.brush_size.clamp(1, 256);
+        settings.guide_line_size = settings.guide_line_size.clamp(1, 16);
+        settings.guide_text_size = settings.guide_text_size.clamp(1, 16);
+        settings.explorer_row_height = settings.explorer_row_height.clamp(12, 32766);
+        settings.dodge_burn_exposure = settings.dodge_burn_exposure.clamp(0.0, 1.0);
+        settings.darken_lighten_exposure = settings.darken_lighten_exposure.clamp(0.0, 1.0);
+        settings.noise_saturation = settings.noise_saturation.clamp(0.0, 1.0);
+        settings.flood_fill_threshold = settings.flood_fill_threshold.clamp(0.0, 1.0);
+        Ok(settings)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let directory = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(directory)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+        serde_json::to_writer_pretty(&mut temporary, self)?;
+        temporary.write_all(b"\n")?;
+        temporary.as_file().sync_all()?;
+        temporary
+            .persist(path)
+            .with_context(|| format!("Saving {}", path.display()))?;
+        Ok(())
+    }
+}
