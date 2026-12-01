@@ -1,0 +1,7 @@
+//! Local preferences and skin identity for MCSkin3D.
+mod database;
+mod legacy;
+mod settings;
+
+pub use database::MetadataDb;
+pub use settings::{AppPaths, IconSet, Settings, Theme, Transparency, ViewMode};

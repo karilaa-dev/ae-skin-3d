@@ -1,0 +1,49 @@
+[package]
+name = "ae-skin-3d"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Native Minecraft skin editor"
+
+[workspace]
+members = ["crates/editor", "crates/library", "crates/renderer", "crates/storage"]
+resolver = "3"
+
+[dependencies]
+dunce = "1"
+url = "2"
+arboard = { version = "3.7", features = ["wayland-data-control"] }
+async-channel = "2"
+notify = "8"
+raw-window-handle = "0.6"
+anyhow = "1"
+gpui = { package = "gpui-pre", version = "=0.3.15" }
+gpui-kit = { version = "=0.12.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+mcskin-editor = { path = "crates/editor" }
+mcskin-library = { path = "crates/library" }
+mcskin-renderer = { path = "crates/renderer" }
+mcskin-storage = { path = "crates/storage" }
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0
+
+[build-dependencies]
+embed-resource = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_UI_Shell", "Win32_System_Com", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
+windows-core = "0.62"
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
+raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = "0.13"

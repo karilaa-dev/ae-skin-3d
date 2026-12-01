@@ -1,0 +1,622 @@
+use super::*;
+
+impl EditorWindow {
+    pub(super) fn begin_dialog(
+        &mut self,
+        dialog: FileDialog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let value = match &dialog {
+            FileDialog::Rename(p) | FileDialog::Move { source: p, .. } => Some(entry_name(p)),
+            FileDialog::Folder(_) => Some(String::new()),
+            _ => None,
+        };
+        let moving = if let FileDialog::Move { parent, .. } = &dialog {
+            self.panels
+                .move_expanded
+                .extend(parent.ancestors().map(Path::to_owned));
+            true
+        } else {
+            false
+        };
+        self.panels.dialog = Some(dialog);
+        self.panels.dialog_error.clear();
+        if let Some(value) = value {
+            self.panels.name.update(cx, |s, cx| {
+                s.set_value(value, window, cx);
+                s.focus(window, cx);
+            });
+        }
+        if moving {
+            self.panels.move_focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn close_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let from_explorer = self.panels.dialog.is_some();
+        self.panels.show_settings = false;
+        self.panels.show_capes = false;
+        self.panels.show_download = false;
+        self.panels.dialog = None;
+        self.panels.move_return = None;
+        self.panels.dialog_error.clear();
+        if from_explorer {
+            self.panels.focus.focus(window, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn submit_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.panels.dialog.clone() else {
+            return;
+        };
+        let name = self.panels.name.read(cx).value().trim().to_owned();
+        let r = match dialog {
+            FileDialog::Folder(parent) => self.app.create_folder(&parent, &name).map(|_| {
+                self.panels.expanded.insert(parent.clone());
+                self.panels.selected = Some(parent.join(name));
+            }),
+            FileDialog::Rename(path) => self.app.rename(&path, &name).map(|_| {
+                let path = if path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+                {
+                    path.with_file_name(format!("{name}.png"))
+                } else {
+                    path.with_file_name(name)
+                };
+                self.panels.selected = Some(path);
+            }),
+            FileDialog::Delete(path) => self
+                .app
+                .delete(&path)
+                .map(|_| self.panels.selected = path.parent().map(Path::to_owned)),
+            FileDialog::Move { source, parent } => {
+                let folder = source.is_dir();
+                self.app.move_named(&source, &parent, &name).map(|_| {
+                    self.panels.expanded.insert(parent.clone());
+                    self.panels.selected =
+                        Some(parent.join(if folder { name } else { format!("{name}.png") }));
+                })
+            }
+        };
+        match r {
+            Ok(()) => {
+                self.panels.dialog = None;
+                self.panels.focus.focus(window, cx);
+                self.panels.dialog_error.clear();
+                if let Some(source) = self.panels.move_return.take() {
+                    if let Some(parent) = self.panels.selected.clone() {
+                        self.begin_dialog(FileDialog::Move { source, parent }, window, cx);
+                    }
+                }
+            }
+            Err(error) => self.panels.dialog_error = format!("{error:#}"),
+        }
+        self.changed(cx);
+    }
+
+    pub(super) fn download_username(&mut self, cx: &mut Context<Self>) {
+        if !self.panels.show_download || self.panels.downloading {
+            return;
+        }
+        let name = self.panels.username.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            self.panels.dialog_error = "Enter a Minecraft username.".into();
+            cx.notify();
+            return;
+        }
+        self.panels.downloading = true;
+        self.panels.dialog_error.clear();
+        cx.spawn(async move |this, cx| {
+            let download = crate::network::download_skin(name.clone()).await;
+            let _ = this.update(cx, |this, cx| {
+                this.panels.downloading = false;
+                let r = download.and_then(|skin| this.app.import_download(&name, skin));
+                match r {
+                    Ok(()) => {
+                        this.panels.show_download = false;
+                        this.app.status = format!("Imported {name}");
+                    }
+                    Err(error) => {
+                        this.panels.dialog_error = format!("{error:#}");
+                        this.app.status = this.panels.dialog_error.clone();
+                    }
+                }
+                this.changed(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn panels_overlay(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.panels.modal_open() {
+            // Applying a cape or finishing an asynchronous download removes the
+            // focused input together with its dialog.
+            if self.panels.modal_visible && !self.panels.focus.is_focused(window) {
+                self.focus.focus(window, cx);
+            }
+            self.panels.modal_visible = false;
+            return None;
+        }
+        if !self.panels.modal_visible {
+            self.panels.modal_visible = true;
+            match &self.panels.dialog {
+                Some(FileDialog::Move { .. }) => self.panels.move_focus.focus(window, cx),
+                Some(FileDialog::Folder(_) | FileDialog::Rename(_)) => {
+                    self.panels.name.update(cx, |s, cx| s.focus(window, cx))
+                }
+                None if self.panels.show_download => {
+                    self.panels.username.update(cx, |s, cx| s.focus(window, cx))
+                }
+                None if self.panels.show_capes => self
+                    .panels
+                    .cape_search
+                    .update(cx, |s, cx| s.focus(window, cx)),
+                _ => self.panels.modal_focus.focus(window, cx),
+            }
+        }
+        let (title, width, body) = if let Some(dialog) = self.panels.dialog.clone() {
+            self.file_dialog(dialog, cx)
+        } else if self.panels.show_settings {
+            ("Settings".into(), 665., self.settings(window, cx))
+        } else if self.panels.show_capes {
+            ("Official capes".into(), 665., self.cape_catalog(window, cx))
+        } else if self.panels.show_download {
+            let busy = self.panels.downloading;
+            let body = div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(Input::new(&self.panels.username).aria_label("Minecraft username"))
+                .child(
+                    Button::new("fetch")
+                        .label(if busy {
+                            "Downloading…"
+                        } else {
+                            "Download skin"
+                        })
+                        .primary()
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.download_username(cx))),
+                );
+            ("Download player skin".into(), 380., body.into_any_element())
+        } else {
+            return None;
+        };
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(self.app.tr(&title)),
+            )
+            .child(
+                self.explore_button("close-dialog", "Close", "x", cx, |this, w, cx| {
+                    this.close_panels(w, cx)
+                }),
+            );
+        let mut panel = div()
+            .id("library-dialog")
+            .track_focus(&self.panels.modal_focus)
+            .role(Role::Dialog)
+            .aria_label(title)
+            .occlude()
+            .bg(cx.theme().background)
+            .border_1()
+            .border_color(cx.theme().border)
+            .text_color(cx.theme().foreground)
+            .shadow_lg()
+            .rounded_lg()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w(px(width))
+            .max_w(relative(0.93))
+            .max_h(relative(0.89))
+            .child(header)
+            .child(body);
+        if !self.panels.dialog_error.is_empty() {
+            panel = panel.child(
+                div()
+                    .text_color(cx.theme().danger)
+                    .child(self.panels.dialog_error.clone()),
+            );
+        }
+        Some(
+            div()
+                .id("modal-scrim")
+                .absolute()
+                .inset_0()
+                .size_full()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x00000068))
+                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
+                    if event.keystroke.key == "escape" {
+                        this.close_panels(w, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(panel)
+                .into_any_element(),
+        )
+    }
+
+    fn file_dialog(&self, dialog: FileDialog, cx: &mut Context<Self>) -> (String, f32, AnyElement) {
+        let body = div().flex().flex_col().gap_3().min_h_0();
+        let mut confirm = Button::new("accept-library")
+            .primary()
+            .on_click(cx.listener(|this, _, w, cx| this.submit_file_dialog(w, cx)));
+        match dialog {
+            FileDialog::Folder(dir) => (
+                "New folder".into(),
+                410.,
+                body.child(
+                    div()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(dir.display().to_string()),
+                )
+                .child(Input::new(&self.panels.name).aria_label("Folder name"))
+                .child(confirm.label("Create folder"))
+                .into_any_element(),
+            ),
+            FileDialog::Rename(path) => (
+                format!("Rename {}", entry_name(&path)),
+                410.,
+                body.child(Input::new(&self.panels.name).aria_label("New name"))
+                    .child(confirm.label("Rename"))
+                    .into_any_element(),
+            ),
+            FileDialog::Delete(path) => {
+                confirm = confirm.danger().label("Move to trash");
+                let detail = if path.is_dir() {
+                    "The folder and its contents will be moved to the trash."
+                } else {
+                    "The skin and its unsaved edits will be removed from the library."
+                };
+                (
+                    format!("Delete {}?", entry_name(&path)),
+                    410.,
+                    body.child(detail).child(confirm).into_any_element(),
+                )
+            }
+            FileDialog::Move { source, parent } => {
+                let root = self
+                    .app
+                    .library
+                    .iter()
+                    .filter(|r| parent.starts_with(r))
+                    .max_by_key(|p| p.components().count());
+                let mut destinations = div()
+                    .id("move-destinations")
+                    .track_focus(&self.panels.move_focus)
+                    .on_key_down(cx.listener(Self::move_keys))
+                    .overflow_y_scroll()
+                    .max_h(px(190.))
+                    .flex()
+                    .flex_col();
+                for e in self.destination_rows(&source) {
+                    let p = e.path.clone();
+                    let src = source.clone();
+                    let expanded = self.panels.move_expanded.contains(&p);
+                    let toggle = p.clone();
+                    let toggle_button = Button::new(format!("expand:{}", p.display()))
+                        .ghost()
+                        .small()
+                        .p_0()
+                        .w(px(21.))
+                        .accessibility_label(format!(
+                            "{} {}",
+                            if expanded { "Collapse" } else { "Expand" },
+                            e.name
+                        ))
+                        .child(self.explorer_icon(
+                            if expanded {
+                                "chevron-down"
+                            } else {
+                                "chevron-right"
+                            },
+                            cx.theme().muted_foreground,
+                            12.,
+                        ))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            if !this.panels.move_expanded.remove(&toggle) {
+                                this.panels.move_expanded.insert(toggle.clone());
+                            }
+                            this.panels.move_focus.focus(w, cx);
+                            cx.notify();
+                        }));
+                    let select = Button::new(format!("dest:{}", p.display()))
+                        .ghost()
+                        .small()
+                        .justify_start()
+                        .flex_1()
+                        .when(p == parent, |s| s.secondary())
+                        .label(e.name.clone())
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.select_destination(src.clone(), p.clone(), w, cx)
+                        }));
+                    destinations = destinations.child(
+                        div()
+                            .pl(px(10. * e.depth as f32))
+                            .flex()
+                            .items_center()
+                            .child(toggle_button)
+                            .child(select),
+                    );
+                }
+                let root_label = root.and_then(|r| r.file_name()).unwrap_or_default();
+                let destination = root
+                    .and_then(|r| parent.strip_prefix(r).ok())
+                    .map(|p| Path::new(root_label).join(p))
+                    .unwrap_or_else(|| parent.clone());
+                let up = parent
+                    .parent()
+                    .filter(|_| root.is_some_and(|r| r != &parent))
+                    .map(Path::to_owned);
+                let src = source.clone();
+                let path_row = div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("move-up")
+                            .small()
+                            .label("Up")
+                            .disabled(up.is_none())
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                if let Some(p) = &up {
+                                    this.select_destination(src.clone(), p.clone(), w, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(destination.display().to_string()),
+                    );
+                let new_folder = parent.clone();
+                let src = source.clone();
+                let footer = div()
+                    .flex()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        Button::new("move-new-folder")
+                            .label("New folder…")
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.panels.move_return = Some(src.clone());
+                                this.begin_dialog(FileDialog::Folder(new_folder.clone()), w, cx);
+                            })),
+                    )
+                    .child(confirm.label("Move here"));
+                (
+                    format!("Move {}", entry_name(&source)),
+                    460.,
+                    body.child(path_row)
+                        .child(destinations)
+                        .child(Input::new(&self.panels.name).aria_label("Destination name"))
+                        .child(footer)
+                        .into_any_element(),
+                )
+            }
+        }
+    }
+
+    fn destination_rows(&self, source: &Path) -> Vec<&Entry> {
+        self.panels
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.is_dir
+                    && !entry.path.starts_with(source)
+                    && entry
+                        .path
+                        .ancestors()
+                        .skip(1)
+                        .take(entry.depth)
+                        .all(|ancestor| self.panels.move_expanded.contains(ancestor))
+            })
+            .collect()
+    }
+
+    fn select_destination(
+        &mut self,
+        source: PathBuf,
+        parent: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.panels
+            .move_expanded
+            .extend(parent.ancestors().map(Path::to_owned));
+        self.panels.dialog = Some(FileDialog::Move { source, parent });
+        self.panels.dialog_error.clear();
+        self.panels.move_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn move_keys(&mut self, event: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.panels.move_focus.is_focused(w) {
+            return;
+        }
+        let Some(FileDialog::Move { source, parent }) = self.panels.dialog.clone() else {
+            return;
+        };
+        let rows = self.destination_rows(&source);
+        let Some(index) = rows.iter().position(|e| e.path == parent) else {
+            return;
+        };
+        let key = event.keystroke.key.as_str();
+        let next = match key {
+            "up" => rows.get(index.saturating_sub(1)).map(|e| e.path.clone()),
+            "down" => rows.get(index + 1).map(|e| e.path.clone()),
+            "left" if self.panels.move_expanded.contains(&parent) => {
+                self.panels.move_expanded.remove(&parent);
+                None
+            }
+            "left" => parent
+                .parent()
+                .filter(|p| rows.iter().any(|e| e.path == *p))
+                .map(Path::to_owned),
+            "right" if self.panels.move_expanded.contains(&parent) => rows
+                .get(index + 1)
+                .filter(|e| e.path.parent() == Some(&parent))
+                .map(|e| e.path.clone()),
+            "right" => {
+                self.panels.move_expanded.insert(parent);
+                None
+            }
+            _ => return,
+        };
+        if let Some(next) = next {
+            self.select_destination(source, next, w, cx);
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn cape_catalog(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let query = self
+            .panels
+            .cape_search
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let mut grid = div()
+            .id("cape-gallery")
+            .flex()
+            .flex_wrap()
+            .items_start()
+            .gap_2()
+            .overflow_y_scroll()
+            .h((window.viewport_size().height * 0.5).min(px(380.)))
+            .min_h_0()
+            .content_start();
+        let mut count = 0;
+        for (index, cape) in mcskin_library::OFFICIAL_CAPES
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.name.to_lowercase().contains(&query))
+        {
+            count += 1;
+            let active = self.panels.selected_cape == Some(index);
+            let thumb = window
+                .use_asset::<Thumbnail>(&Thumbnail::Cape(index), cx)
+                .flatten();
+            grid = grid.child(
+                div()
+                    .id(("official-cape", index))
+                    .cursor_pointer()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if active {
+                        cx.theme().primary
+                    } else {
+                        cx.theme().border
+                    })
+                    .bg(cx.theme().muted)
+                    .w(px(108.))
+                    .h(px(112.))
+                    .p_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .w(px(36.))
+                            .h(px(57.))
+                            .when_some(thumb, |s, thumb| s.child(img(thumb).size_full())),
+                    )
+                    .child(div().text_size(px(12.)).text_center().child(cape.name))
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        this.panels.selected_cape = Some(index);
+                        if event.click_count() == 2 {
+                            this.apply_cape(index, cx);
+                        } else {
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        let selected = self.panels.selected_cape.filter(|i| {
+            mcskin_library::OFFICIAL_CAPES[*i]
+                .name
+                .to_lowercase()
+                .contains(&query)
+        });
+        let footer = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(div().text_color(cx.theme().muted_foreground).child(format!(
+                "{count} / {} capes",
+                mcskin_library::OFFICIAL_CAPES.len()
+            )))
+            .child(
+                Button::new("use-cape")
+                    .primary()
+                    .label("Use cape")
+                    .disabled(selected.is_none())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(index) = selected {
+                            this.apply_cape(index, cx);
+                        }
+                    })),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .gap_3()
+            .child(
+                Input::new(&self.panels.cape_search)
+                    .aria_label("Search official capes")
+                    .cleanable(true),
+            )
+            .child(grid)
+            .child(footer)
+            .into_any_element()
+    }
+
+    fn apply_cape(&mut self, index: usize, cx: &mut Context<Self>) {
+        match self.app.use_official_cape(index) {
+            Ok(()) => {
+                self.panels.show_capes = false;
+                self.panels.dialog_error.clear();
+            }
+            Err(e) => self.panels.dialog_error = e.to_string(),
+        }
+        self.changed(cx);
+    }
+}
+
+fn entry_name(p: &Path) -> String {
+    (if p.is_dir() {
+        p.file_name()
+    } else {
+        p.file_stem()
+    })
+    .unwrap_or_default()
+    .to_string_lossy()
+    .into_owned()
+}

@@ -1,0 +1,59 @@
+# MCSkin3D for Rust
+
+A native desktop editor for Minecraft skins, ported from [karilaa-dev/mcskin3d at e4b5a3b](https://github.com/karilaa-dev/mcskin3d/tree/e4b5a3b59663ed9e8a4b17f7a18eea08c2d55dae). The skin explorer and color picker sit on the left. The workspace offers 3D, texture, hybrid and first-person views.
+
+## Build and run
+
+Install stable Rust and your platform's native build tools. The lockfile is shared by all four workspace crates and the desktop application.
+
+| Platform | Build tools |
+| --- | --- |
+| Windows | Visual Studio Build Tools with Desktop development with C++ and the Windows SDK. Use the MSVC Rust toolchain. |
+| macOS | Xcode and its command-line tools. Enable Metal development support for your Xcode version. |
+| Linux | A C/C++ compiler, pkg-config, fontconfig, X11/XCB, xkbcommon, Wayland, ALSA, SSL development libraries and a Vulkan-capable display driver. The CI workflow lists Ubuntu packages. |
+
+```sh
+cargo run --locked --release
+cargo run --locked --release -- "/path/to/skin.png"
+```
+
+On first launch, the editor creates a local library with the fork's Steve texture. **Settings → Library** lets you attach other skin directories. Use **Import MCSkin3D installation** to bring over a portable C# installation's compatible preferences, models, palettes and libraries. On the first launch of a **Full** package, the explorer gains 93 editable skins under **Samples** and the color picker offers the 18 bundled palettes. The app copies the samples into your local library and remembers that it installed them. Edits, deletions and palette choices survive upgrades. Existing custom roots stay attached. A macOS Full download carries the examples inside the app bundle, so you can drag it into Applications. **Minimal** starts with Steve and Quick Picks.
+
+## Editing
+
+- Choose **Pencil** or press **P** to paint on the 3D model or texture sheet. The editor shares pixels, brush settings and history between the views. **C** selects the camera. The orientation cube snaps the camera to a face.
+- Use the RGB/HSV controls, square or wheel picker, hex field, or palette to select colors. **S** swaps the primary and secondary colors. The palette importer reads MCSkin3D, GIMP, ACT and ACO files.
+- **Skin + Cape** has separate document and edit-target selectors. Custom capes and elytra support editing. The **Official capes** gallery contains the 51 read-only reference textures from the fork. Undo and redo follow the order of strokes across documents.
+- Choose a built-in model or import a Techne XML/TCN. Enable **Minecraft lighting** to adjust daylight and light angle. **Settings → Skin layers** controls raised overlay geometry. Texture sheets show the original pixel colors.
+- Explorer filtering keeps matching ancestors visible. Drop PNGs from a file manager to import them. Drag within the library to move a skin, or hold Ctrl (Option on macOS) to copy it. Holding a dragged skin over a folder expands it. The editor keeps pending edits and history through moves.
+- Choose a light or dark theme and an icon set under **Settings → Appearance**. **Lucide** is the default. **Skin Studio** pairs familiar Lucide editing tools with Minecraft-specific icons for the texture sheet, first-person arm, skin layers, capes and body parts. **Original** uses the fork’s classic artwork. Appearance also includes language selection. **Options → Keyboard shortcuts** lets you change bindings. **Options → Language editor** opens the companion catalog editor.
+
+## Model choices and local data
+
+The editor uses platform application-data directories. Preferences are stored in `settings.json`, and `library.sqlite3` records skin identities and model choices. The library watches its roots for filesystem changes and indexes PNGs on a background thread.
+
+The first index or open reads the fork's `Model` and `ModelChecked` tags, including legacy chunks after the PNG end marker. On Windows it also checks the fork's local read-only model-choice cache while the original file path and revision are available. Assigning a model updates SQLite immediately. A normal PNG save writes the edited RGBA texture. A skin still carrying old tags can be imported without modification.
+
+Within a filesystem, the database uses native file identity. For moves across filesystems, it also considers the original encoding and decoded pixel content, including dimensions. Two existing copies can have independent model choices. If several missing, identical files had conflicting assignments, the new path can require a manual selection. To transfer preferences to another machine, back up the database along with your skins.
+
+## Verification
+
+```sh
+cargo test --workspace --locked
+cargo test --locked -p mcskin-renderer --test viewport -- --ignored
+```
+
+The second command needs a graphics adapter. It renders through wgpu and checks framebuffer pixels and picking. Tests cover editor history, skin and cape workflows, legacy PNG/cache migration, model identity, filesystem operations, palette formats, native updater integrity and recovery, and the fork's bundled reference assets. CI defines native jobs for Windows, macOS and Linux.
+
+Desktop checks on Linux exercised painting, saving and undo in real GPUI windows on X11 and Wayland. An X11 check renamed an open PNG outside the editor and confirmed that the next save used its new path and retained its Alex assignment. The Windows x64 test executables and GPU checks have also run under Wine.
+
+The fork’s Windows v2.1.0.0 release (OpenTK under Wine) and the Rust renderer (Vulkan with Mesa lavapipe) produced identical RGB values for all 28,158 visible Steve pixels in one reference frame. To reproduce it, use the built-in Steve texture, front view at the default zoom, a 930 × 575 viewport and the sky-blue background. Set Minecraft lighting to 15 at 0°, enable surroundings, disable grass, ghosting, 3D layers and multisampling, and select 100% resolution and helmet transparency. The leftmost 800 columns contain the entire model and exclude the orientation widget. The model also matched exactly with lighting disabled. The SHA-256 of the lit crop over top-to-bottom RGB bytes is `155d11b59a2c8a4d22f70e08be83db202c109dd41bd110b2f337f0987e0e9b3a`. Orbiting 130 pixels right and 48 pixels down with the camera tool produced another exact match across all 29,378 visible model pixels. At 930 × 591, first-person Steve matched all 27,323 visible pixels on the left hand and 27,322 on the right. A striped test skin with 3D layers enabled matched the original across 30,150 model pixels from the front and 31,366 after the same camera drag. The GPU tests include the front, orbit, hand and raised-layer crops. Other models and graphics drivers still need direct comparison.
+
+## Implementation and releases
+
+- GPUI Kit 0.12 uses its default Zed GPUI engine, the pinned `gpui-pre` snapshot. Kit supplies themed controls, inputs and assets.
+- The viewport uses wgpu/WGSL, glam and nearest-neighbor atlas sampling. Image processing uses the Rust image and PNG libraries. Networking uses reqwest on a Tokio runtime off the event loop.
+- GitHub Actions builds and tests Windows x64, macOS ARM64 and Linux x64 in parallel on 16-vCPU Avrea runners. The Avrea GitHub App needs runner access to the repository. Each successful platform job uploads the executable and its Minimal and Full archives. The macOS app is distributed without Developer ID signing or notarization. Apple Silicon executables retain the linker's ad-hoc signature.
+- Pushing a tag such as `v0.1.0` that matches the version in `Cargo.toml` publishes the tested downloads and their SHA-256 checksums to GitHub Releases. Update discovery selects the release for the current platform and CPU. **Update and restart** verifies the download and replaces the portable executable or writable macOS app bundle. An early startup failure restores the previous installation. On macOS, read-only installations can save the verified ZIP for installation in Finder.
+
+MCSkin3D is distributed under GPL-3.0-or-later. The repository retains the original artwork credits, sample license and official cape provenance. [License](LICENSE) · [Credits](assets/CREDITS.txt)
