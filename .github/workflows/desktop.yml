@@ -92,6 +92,7 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           lipo "dist/$ASSET" -verify_arch arm64
+          python tests/macos_package.py "dist/$ASSET-Minimal.zip" "dist/$ASSET-Full.zip"
           export MCSKIN3D_TEST_MAC_BUNDLE="$PWD/dist/$ASSET-Minimal.zip"
           cargo test --locked --release -p mcskin-library --lib packaged_minimal_update_extracts_complete_app -- --ignored
       - name: Upload native downloads
