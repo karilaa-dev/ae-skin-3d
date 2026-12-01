@@ -2,6 +2,7 @@
 import argparse
 import plistlib
 import shutil
+import subprocess
 import tarfile
 import tempfile
 import tomllib
@@ -45,6 +46,12 @@ def bundle(stage, executable, platform, version):
 
 
 def archive(folder, output, platform):
+    if platform == "macos":
+        # Full adds resources after Minimal is archived, so each edition needs its own seal.
+        subprocess.run(
+            ["/usr/bin/codesign", "--force", "--sign", "-", folder / "MCSkin3D.app"],
+            check=True,
+        )
     if platform == "linux":
         with tarfile.open(str(output) + ".tar.gz", "w:gz") as tar:
             tar.add(folder, arcname="MCSkin3D")

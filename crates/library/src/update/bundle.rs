@@ -309,8 +309,21 @@ mod tests {
         let archive = std::env::var_os("MCSKIN3D_TEST_MAC_BUNDLE")
             .context("Set MCSKIN3D_TEST_MAC_BUNDLE to a Minimal ZIP")?;
         let root = tempfile::tempdir()?;
-        inspect(Path::new(&archive), Some(&root.path().join("editor.app")))?;
-        assert!(root.path().join("editor.app").join(EXECUTABLE).is_file());
+        let app = root.path().join("editor.app");
+        inspect(Path::new(&archive), Some(&app))?;
+        assert!(app.join(EXECUTABLE).is_file());
+        #[cfg(target_os = "macos")]
+        {
+            assert!(app.join("Contents/_CodeSignature/CodeResources").is_file());
+            let status = Command::new("/usr/bin/codesign")
+                .args(["--verify", "--strict", "--verbose=2"])
+                .arg(&app)
+                .status()?;
+            ensure!(
+                status.success(),
+                "The extracted app failed signature verification"
+            );
+        }
         Ok(())
     }
 
