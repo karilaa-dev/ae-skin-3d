@@ -2,7 +2,7 @@ use anyhow::Result;
 use image::{Rgba, RgbaImage};
 use mcskin_storage::{IconSet, MetadataDb, Settings, Theme};
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path, time::UNIX_EPOCH};
+use std::{ffi::OsStr, fs, path::Path, time::UNIX_EPOCH};
 use tempfile::tempdir;
 
 fn skin(path: &Path, w: u32, h: u32) -> Result<()> {
@@ -268,15 +268,33 @@ fn orphan_checked_flag_does_not_disable_model_detection() -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[test]
+fn unicode_library_and_skin_names_roundtrip_and_restore_after_rename() -> Result<()> {
+    check_renamed_skin_paths(
+        "Bibliothèque".as_ref(),
+        "勇者.png".as_ref(),
+        "Été.png".as_ref(),
+    )
+}
+
+// Linux permits non-UTF-8 filenames. The macOS runner's APFS volume rejects them.
+#[cfg(target_os = "linux")]
 #[test]
 fn non_unicode_library_and_skin_names_roundtrip_and_restore_after_rename() -> Result<()> {
-    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    use std::os::unix::ffi::OsStrExt;
+    check_renamed_skin_paths(
+        OsStr::from_bytes(b"lib\xff"),
+        OsStr::from_bytes(b"a\xff.png"),
+        OsStr::from_bytes(b"b\xfe.png"),
+    )
+}
+
+fn check_renamed_skin_paths(folder: &OsStr, original: &OsStr, renamed: &OsStr) -> Result<()> {
     let root = tempdir()?;
-    let library = root.path().join(OsString::from_vec(b"lib\xff".to_vec()));
+    let library = root.path().join(folder);
     fs::create_dir(&library)?;
-    let a = library.join(OsString::from_vec(b"a\xff.png".to_vec()));
-    let b = library.join(OsString::from_vec(b"b\xfe.png".to_vec()));
+    let a = library.join(original);
+    let b = library.join(renamed);
     skin(&a, 64, 64)?;
     let mut db = MetadataDb::open(&root.path().join("db"))?;
     db.remember(&a, "Custom/Creature")?;
