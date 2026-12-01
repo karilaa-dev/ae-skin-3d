@@ -91,7 +91,7 @@ jobs:
       - name: Verify unsigned Apple Silicon package
         if: runner.os == 'macOS'
         run: |
-          lipo -verify_arch arm64 "dist/$ASSET"
+          lipo "dist/$ASSET" -verify_arch arm64
           export MCSKIN3D_TEST_MAC_BUNDLE="$PWD/dist/$ASSET-Minimal.zip"
           cargo test --locked --release -p mcskin-library --lib packaged_minimal_update_extracts_complete_app -- --ignored
       - name: Upload native downloads
