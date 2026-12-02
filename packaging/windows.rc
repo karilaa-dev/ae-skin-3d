@@ -1,5 +1,5 @@
 #include <winver.h>
-100 ICON "MCSkin3D.ico"
+1 ICON "ae-skin-3d.ico"
 
 1 VERSIONINFO
 FILEVERSION @VERSION_NUMERIC@
@@ -11,8 +11,8 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "FileDescription", "MCSkin3D skin editor"
-            VALUE "ProductName", "MCSkin3D"
+            VALUE "FileDescription", "AE Skin 3D skin editor"
+            VALUE "ProductName", "AE Skin 3D"
             VALUE "InternalName", "ae-skin-3d"
             VALUE "OriginalFilename", "ae-skin-3d.exe"
             VALUE "FileVersion", "@VERSION@"

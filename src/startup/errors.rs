@@ -24,7 +24,7 @@ fn write_log(directory: &Path, detail: &str) -> Result<PathBuf> {
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
     writeln!(
         temporary,
-        "MCSkin3D {}\n{detail}",
+        "AE Skin 3D {}\n{detail}",
         env!("CARGO_PKG_VERSION")
     )?;
     temporary.as_file().sync_all()?;
@@ -40,7 +40,7 @@ pub(super) fn report(error: &anyhow::Error) -> String {
     {
         detail.push_str(&format!("\n\nLog: {}", log.display()));
     }
-    eprintln!("MCSkin3D could not start\n{detail}");
+    eprintln!("AE Skin 3D could not start\n{detail}");
     detail
 }
 
@@ -54,7 +54,7 @@ pub(super) fn native_alert(detail: &str) {
             .chain(std::iter::once(0))
             .collect::<Vec<_>>()
     };
-    let title = wide("MCSkin3D could not start");
+    let title = wide("AE Skin 3D could not start");
     let message = wide(detail);
     // Both NUL-terminated buffers remain alive for the duration of the modal call.
     unsafe {
@@ -69,7 +69,7 @@ pub(super) fn native_alert(detail: &str) {
 
 #[cfg(target_os = "macos")]
 pub(super) fn native_alert(detail: &str) {
-    let script = "on run argv\ndisplay alert \"MCSkin3D could not start\" message (item 1 of argv) as critical\nend run";
+    let script = "on run argv\ndisplay alert \"AE Skin 3D could not start\" message (item 1 of argv) as critical\nend run";
     let _ = std::process::Command::new("/usr/bin/osascript")
         .args(["-e", script, "--", detail])
         .status();
@@ -84,7 +84,7 @@ pub(super) fn native_alert(detail: &str) {
         .args([
             "--error",
             "--no-markup",
-            "--title=MCSkin3D could not start",
+            "--title=AE Skin 3D could not start",
             "--width=520",
             "--text",
             detail,
@@ -93,7 +93,7 @@ pub(super) fn native_alert(detail: &str) {
         .is_err()
     {
         let _ = std::process::Command::new("kdialog")
-            .args(["--title", "MCSkin3D could not start", "--error", detail])
+            .args(["--title", "AE Skin 3D could not start", "--error", detail])
             .status();
     }
 }

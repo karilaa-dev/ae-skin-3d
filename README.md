@@ -1,4 +1,4 @@
-# MCSkin3D for Rust
+# AE Skin 3D
 
 A native desktop editor for Minecraft skins, ported from [karilaa-dev/mcskin3d at e4b5a3b](https://github.com/karilaa-dev/mcskin3d/tree/e4b5a3b59663ed9e8a4b17f7a18eea08c2d55dae). The skin explorer and color picker sit on the left. The workspace offers 3D, texture, hybrid and first-person views.
 
@@ -17,9 +17,9 @@ cargo run --locked --release
 cargo run --locked --release -- "/path/to/skin.png"
 ```
 
-On first launch, choose the folder that should appear in the skin explorer. You can select an empty folder or one that already contains PNG skins. The editor remembers it for subsequent launches. Existing installations keep their libraries. **Settings → Library** lets you attach more folders. **Import MCSkin3D installation** imports compatible preferences, models, palettes and libraries from a portable C# installation.
+On first launch, click **Add folders…** and select one or more skin folders. Click it again to add folders from another location, then click **Open editor**. Empty folders work too. The editor remembers your folders for subsequent launches. **Settings → Library** lets you manage them later. **Import MCSkin3D installation** imports compatible preferences, models, palettes and libraries from a portable C# installation.
 
-**Installing on Apple Silicon.** Open `ae-skin-3d-macos-aarch64.dmg`, drag **MCSkin3D** onto **Applications** in the disk image, then eject it. Launch MCSkin3D from Applications. The app has an ad-hoc signature and is unnotarized. If macOS says it cannot verify the developer and you trust the download, try opening the app once, then select **System Settings → Privacy & Security → Open Anyway** if offered. If macOS says the app is damaged, replace it with a fresh copy from a passing build. [Apple’s guidance on opening downloaded apps](https://support.apple.com/en-us/102445)
+**Installing on Apple Silicon.** Open `ae-skin-3d-macos-aarch64.dmg`, drag **AE Skin 3D** onto **Applications** in the disk image, then eject it. Launch AE Skin 3D from Applications. The app has an ad-hoc signature and is unnotarized. If macOS says it cannot verify the developer and you trust the download, try opening the app once, then select **System Settings → Privacy & Security → Open Anyway** if offered. If macOS says the app is damaged, replace it with a fresh copy from a passing build. [Apple’s guidance on opening downloaded apps](https://support.apple.com/en-us/102445)
 
 **Installing on Windows and Linux.** Download the executable for your platform and open it. On Linux, use `chmod +x ae-skin-3d-linux-x86_64` once to make the download executable.
 
@@ -28,9 +28,10 @@ On first launch, choose the folder that should appear in the skin explorer. You 
 - Choose **Pencil** or press **P** to paint on the 3D model or texture sheet. The editor shares pixels, brush settings and history between the views. **C** selects the camera. The orientation cube snaps the camera to a face.
 - Use the RGB/HSV controls, square or wheel picker, hex field, or palette to select colors. **S** swaps the primary and secondary colors. The palette importer reads MCSkin3D, GIMP, ACT and ACO files.
 - **Skin + Cape** has separate document and edit-target selectors. Custom capes and elytra support editing. The **Official capes** gallery contains the 51 read-only reference textures from the fork. Undo and redo follow the order of strokes across documents.
-- Choose a built-in model or import a Techne XML/TCN. Enable **Minecraft lighting** to adjust daylight and light angle. **Settings → Skin layers** controls raised overlay geometry. Texture sheets show the original pixel colors.
+- Open the model picker from **Skin** or the toolbar. Alex and Steve appear first, followed by the Minimal, Mobs and Blocks folders. **Skin → Import custom model…** accepts Techne XML/TCN. Use **Parts** to toggle individual body parts or meshes. Enable **Minecraft lighting** to adjust daylight and light angle. **Settings → Raised layers** controls which outer-layer parts render as raised pixels. Texture sheets show the original pixel colors.
 - Explorer filtering keeps matching ancestors visible. Drop PNGs from a file manager to import them. Drag within the library to move a skin, or hold Ctrl (Option on macOS) to copy it. Holding a dragged skin over a folder expands it. The editor keeps pending edits and history through moves.
-- Choose a light or dark theme and an icon set under **Settings → Appearance**. **Lucide** is the default. **Skin Studio** pairs familiar Lucide editing tools with Minecraft-specific icons for the texture sheet, first-person arm, skin layers, capes and body parts. **Original** uses the fork’s classic artwork. Appearance also includes language selection. **Options → Keyboard shortcuts** lets you change bindings. **Options → Language editor** opens the companion catalog editor.
+- Choose a light or dark theme and an icon set under **Settings → Appearance**. **Lucide** is the default. **Skin Studio** pairs familiar Lucide editing tools with Minecraft-specific icons for the texture sheet, first-person arm, skin layers, capes and body parts. **Original** uses the fork’s classic artwork. Appearance also includes language selection. **Tools → Language editor…** opens the companion catalog editor.
+- On macOS, the system menu bar contains **AE Skin 3D → Settings…** (⌘,) and **Keyboard shortcuts…**. ⌘W closes the current window and ⌘Q quits the app. On Windows and Linux, Settings and Keyboard shortcuts are under **Edit** in the app window.
 
 ## Model choices and local data
 
@@ -60,4 +61,4 @@ The fork’s Windows v2.1.0.0 release (OpenTK under Wine) and the Rust renderer 
 - GitHub Actions builds and tests Windows x64, macOS ARM64 and Linux x64 in parallel on 16-vCPU Avrea runners. Each platform uploads one download. Windows and Linux ship a standalone executable. The macOS disk image contains an ad-hoc-signed app and an Applications shortcut. CI mounts the image, copies the app off the disk, verifies its signature and opens its editor window.
 - Pushing a tag such as `v0.1.0` that matches the version in `Cargo.toml` publishes the tested downloads and their SHA-256 checksums to GitHub Releases. **Update and restart** verifies the download and replaces the executable or writable macOS app. An early startup failure restores the previous installation. On macOS, read-only installations can save the DMG for installation in Finder.
 
-MCSkin3D is distributed under GPL-3.0-or-later. **Help → Licenses and credits** includes the license text, icon notices and artwork credits. [License](LICENSE) · [Credits](assets/CREDITS.txt)
+AE Skin 3D is distributed under GPL-3.0-or-later. **Help → Licenses and credits** includes the license text, icon notices and artwork credits. [License](LICENSE) · [Credits](assets/CREDITS.txt)

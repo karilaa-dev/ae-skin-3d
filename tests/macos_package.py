@@ -1,6 +1,7 @@
 """Mount the DMG, copy the app as Finder would, and open it on a clean CI account."""
 import json
 import os
+import plistlib
 from pathlib import Path
 import subprocess
 import sys
@@ -53,7 +54,21 @@ def verify(dmg):
 
         binary = app / "Contents/MacOS/ae-skin-3d"
         assert (app / "Contents/_CodeSignature/CodeResources").is_file()
-        assert {p.name for p in (app / "Contents/Resources").iterdir()} == {"MCSkin3D.icns"}
+        resources = app / "Contents/Resources"
+        assert {p.name for p in resources.iterdir()} == {"MCSkin3D.icns", "en.lproj"}
+        metadata = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+        assert metadata["CFBundleName"] == "AE Skin 3D"
+        assert metadata["CFBundleDisplayName"] == app.stem
+        assert (resources / metadata["CFBundleIconFile"]).stat().st_size > 0
+        strings = plistlib.loads((resources / "en.lproj/InfoPlist.strings").read_bytes())
+        assert strings["CFBundleDisplayName"] == "AE Skin 3D"
+        finder_name = subprocess.check_output([
+            "/usr/bin/osascript", "-l", "JavaScript", "-e",
+            "ObjC.import('Foundation'); function run(argv) {"
+            "return ObjC.unwrap($.NSFileManager.defaultManager.displayNameAtPath(argv[0]));}",
+            str(app),
+        ], text=True).strip()
+        assert finder_name.removesuffix(".app") == "AE Skin 3D", finder_name
         subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "--verbose=2", app], check=True)
         subprocess.run(["/usr/bin/lipo", binary, "-verify_arch", "arm64"], check=True)
 

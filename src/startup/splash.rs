@@ -17,7 +17,7 @@ impl Splash {
         Self {
             artwork: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
-                include_bytes!("../../assets/splash.png").to_vec(),
+                crate::assets::APP_ICON.to_vec(),
             )),
             phase: "Starting…",
             error: None,
@@ -41,7 +41,7 @@ impl Render for Splash {
                 .flex_col()
                 .bg(cx.theme().background)
                 .text_color(cx.theme().foreground)
-                .child(div().text_xl().child("MCSkin3D could not start"))
+                .child(div().text_xl().child("AE Skin 3D could not start"))
                 .child(
                     div()
                         .id("startup-error")
@@ -71,50 +71,21 @@ impl Render for Splash {
                 .into_any_element();
         }
         div()
-            .relative()
             .size_full()
-            .bg(rgb(0x252d33))
-            .text_color(rgb(0xffffff))
-            .text_size(px(12.))
-            .child(
-                img(self.artwork.clone())
-                    .absolute()
-                    .inset_0()
-                    .size_full()
-                    .object_fit(ObjectFit::Fill),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(6.))
-                    .right(px(6.))
-                    .top(px(2.))
-                    .flex()
-                    .justify_between()
-                    .child(format!("MCSkin3D v{}", env!("CARGO_PKG_VERSION")))
-                    .child("Maintained by karilaa-dev"),
-            )
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(img(self.artwork.clone()).size(px(96.)))
+            .child(div().text_xl().child("AE Skin 3D"))
             .child(
                 div()
-                    .absolute()
-                    .bottom(px(46.))
-                    .left(px(6.))
-                    .right(px(6.))
-                    .flex()
-                    .justify_between()
-                    .child("Program assets © Paril & whtdragon")
-                    .child("Splash © DezoLord"),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .bottom(px(9.))
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .text_size(px(13.))
-                    .child(self.phase),
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("v{} · {}", env!("CARGO_PKG_VERSION"), self.phase)),
             )
             .into_any_element()
     }

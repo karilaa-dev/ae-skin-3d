@@ -1,6 +1,6 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use mcskin_storage::{AppPaths, Settings};
-use std::{fs, path::Path};
+use std::{fs, path::PathBuf};
 
 pub(crate) struct SessionSetup {
     pub(crate) paths: AppPaths,
@@ -23,10 +23,17 @@ impl SessionSetup {
         self.settings.skin_directories.is_empty()
     }
 
-    pub(crate) fn choose(paths: AppPaths, folder: &Path) -> Result<Self> {
-        let folder =
-            dunce::canonicalize(folder).with_context(|| format!("Opening {}", folder.display()))?;
-        fs::read_dir(&folder).with_context(|| format!("Reading {}", folder.display()))?;
+    pub(crate) fn choose(paths: AppPaths, folders: &[PathBuf]) -> Result<Self> {
+        ensure!(!folders.is_empty(), "Choose at least one skin folder");
+        let mut roots = Vec::new();
+        for path in folders {
+            let root =
+                dunce::canonicalize(path).with_context(|| format!("Opening {}", path.display()))?;
+            fs::read_dir(&root).with_context(|| format!("Reading {}", root.display()))?;
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
         let directory = paths
             .settings
             .parent()
@@ -42,7 +49,7 @@ impl SessionSetup {
         lock.lock()?;
         let mut settings = Settings::load(&paths.settings)?;
         if settings.skin_directories.is_empty() {
-            settings.skin_directories.push(folder);
+            settings.skin_directories = roots;
             settings.save(&paths.settings)?;
         }
         Ok(Self { paths, settings })
@@ -53,6 +60,7 @@ impl SessionSetup {
 mod tests {
     use super::*;
     use crate::session::Session;
+    use std::path::Path;
 
     fn paths(dir: &Path) -> AppPaths {
         AppPaths {
@@ -63,26 +71,33 @@ mod tests {
     }
 
     #[test]
-    fn first_run_waits_for_an_existing_folder_and_remembers_an_empty_choice() -> Result<()> {
+    fn first_run_validates_all_roots_and_remembers_the_first_selection_in_order() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let paths = paths(directory.path());
         let setup = SessionSetup::read(paths.clone())?;
         assert!(setup.needs_library());
         assert!(Session::from_setup(setup, |_| {}).is_err());
         let folder = directory.path().join("My skin library");
-        assert!(SessionSetup::choose(paths.clone(), &folder).is_err());
-        assert!(!paths.settings.exists() && !paths.skins.exists() && !paths.database.exists());
+        let other = directory.path().join("another");
         fs::create_dir(&folder)?;
-        let chosen = SessionSetup::choose(paths.clone(), &folder)?;
+        assert!(SessionSetup::choose(paths.clone(), &[]).is_err());
+        assert!(SessionSetup::choose(paths.clone(), &[folder.clone(), other.clone()]).is_err());
+        assert!(!paths.settings.exists() && !paths.skins.exists() && !paths.database.exists());
+        fs::create_dir(&other)?;
+        let chosen = SessionSetup::choose(
+            paths.clone(),
+            &[folder.clone(), other.clone(), folder.join(".")],
+        )?;
         let session = Session::from_setup(chosen, |_| {})?;
         assert!(session.skin().is_none());
-        assert_eq!(session.library, [dunce::canonicalize(&folder)?]);
+        assert_eq!(
+            session.library,
+            [dunce::canonicalize(&folder)?, dunce::canonicalize(&other)?]
+        );
         assert_eq!(session.primary_library(), dunce::canonicalize(&folder)?);
         assert_eq!(fs::read_dir(&folder)?.count(), 0);
         assert!(!paths.skins.exists());
-        let other = directory.path().join("another");
-        fs::create_dir(&other)?;
-        let second = SessionSetup::choose(paths.clone(), &other)?;
+        let second = SessionSetup::choose(paths.clone(), &[other])?;
         assert_eq!(second.settings.skin_directories, session.library);
         assert_eq!(
             SessionSetup::read(paths)?.settings.skin_directories,
@@ -99,7 +114,7 @@ mod tests {
         fs::create_dir(&folder)?;
         let skin = folder.join("Existing skin.png");
         fs::write(&skin, mcskin_library::STARTER_SKIN)?;
-        let chosen = SessionSetup::choose(paths.clone(), &folder)?;
+        let chosen = SessionSetup::choose(paths.clone(), &[folder])?;
         let session = Session::from_setup(chosen, |_| {})?;
         assert_eq!(session.skin().unwrap().path, dunce::canonicalize(skin)?);
         fs::create_dir_all(&paths.skins)?;

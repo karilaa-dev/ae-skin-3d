@@ -119,7 +119,7 @@ impl UpdateAsset {
     async fn download_verified(&self, out: &mut File) -> Result<()> {
         let client = Client::builder()
             .https_only(true)
-            .user_agent(concat!("MCSkin3D-Rust/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("ae-skin-3d/", env!("CARGO_PKG_VERSION")))
             .redirect(Policy::custom(|attempt| {
                 let u = attempt.url();
                 let allowed = u.scheme() == "https"

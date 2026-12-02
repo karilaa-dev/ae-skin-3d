@@ -5,7 +5,7 @@ fn main() {
         return;
     }
     println!("cargo:rerun-if-changed=packaging/windows.rc");
-    println!("cargo:rerun-if-changed=packaging/MCSkin3D.ico");
+    println!("cargo:rerun-if-changed=packaging/ae-skin-3d.ico");
     let numeric = format!(
         "{},{},{},0",
         env!("CARGO_PKG_VERSION_MAJOR"),

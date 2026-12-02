@@ -11,6 +11,7 @@ enum Form {
     New {
         folder: PathBuf,
         model: String,
+        model_folder: String,
         dimensions: [u32; 2],
         use_base: bool,
         name: Entity<InputState>,
@@ -72,6 +73,7 @@ impl EditorWindow {
             form: Form::New {
                 folder,
                 model,
+                model_folder: String::new(),
                 dimensions,
                 use_base: self.app.settings.use_texture_bases,
                 name,
@@ -121,25 +123,35 @@ impl EditorWindow {
         Ok(())
     }
 
-    fn choose_new_model(&mut self, id: &str, w: &mut Window, cx: &mut Context<Self>) {
+    fn browse_new_model(
+        &mut self,
+        target: model_picker::Target,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(dialog) = &mut self.model_dialog else {
             return;
         };
         let Form::New {
             model,
             dimensions,
+            model_folder,
             name,
             ..
         } = &mut dialog.form
         else {
             return;
         };
-        match self.app.model(id) {
+        let Some(id) = target.open(model_folder) else {
+            cx.notify();
+            return;
+        };
+        match self.app.model(&id) {
             Ok(new) => {
                 if name.read(cx).value().as_ref() == skin_name(model) {
-                    name.update(cx, |input, cx| input.set_value(skin_name(id), w, cx));
+                    name.update(cx, |input, cx| input.set_value(skin_name(&id), w, cx));
                 }
-                *model = id.to_owned();
+                *model = id;
                 *dimensions = new.texture_size;
                 dialog.error.clear();
             }
@@ -258,15 +270,18 @@ impl EditorWindow {
             match &dialog.form {
                 Form::New {
                     model,
+                    model_folder,
                     folder,
                     name,
                     filter,
                     dimensions,
                     use_base,
                 } => {
-                    let query = filter.read(cx).value().to_lowercase();
+                    let query = filter.read(cx).value();
                     let mut rows = div()
                         .id("new-skin-models")
+                        .role(Role::ListBox)
+                        .aria_label("Models")
                         .flex()
                         .flex_col()
                         .h(px(154.))
@@ -274,17 +289,22 @@ impl EditorWindow {
                         .border_1()
                         .rounded_sm()
                         .border_color(cx.theme().border);
-                    for (index, id) in self
-                        .app
-                        .model_ids()
-                        .into_iter()
-                        .filter(|id| id.to_lowercase().contains(&query))
-                        .enumerate()
+                    for (index, (label, target)) in
+                        model_picker::entries(&self.app.model_ids(), model_folder, query.trim())
+                            .into_iter()
+                            .enumerate()
                     {
-                        let selected = &id == model;
+                        let selected =
+                            matches!(&target, model_picker::Target::Model(id) if id == model);
                         rows = rows.child(
                             div()
                                 .id(("new-model", index))
+                                .role(Role::ListBoxOption)
+                                .aria_label(label.clone())
+                                .aria_selected(selected)
+                                .focusable()
+                                .tab_stop(true)
+                                .focus_visible(|r| r.bg(cx.theme().muted))
                                 .cursor_pointer()
                                 .px_2()
                                 .py_1()
@@ -292,9 +312,18 @@ impl EditorWindow {
                                     r.bg(cx.theme().muted).font_weight(FontWeight::SEMIBOLD)
                                 })
                                 .hover(|r| r.bg(cx.theme().muted))
-                                .child(id.clone())
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(crate::assets::icon(
+                                    target.icon(),
+                                    self.app.settings.icons,
+                                    cx.theme().foreground,
+                                    15.,
+                                ))
+                                .child(label)
                                 .on_click(cx.listener(move |this, _, w, cx| {
-                                    this.choose_new_model(&id, w, cx)
+                                    this.browse_new_model(target.clone(), w, cx)
                                 })),
                         );
                     }

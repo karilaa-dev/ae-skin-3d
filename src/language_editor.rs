@@ -29,17 +29,13 @@ pub(crate) fn has_unsaved(cx: &App) -> bool {
     dirty_catalog(cx).is_some()
 }
 
-/// Called after the shared save-and-restart confirmation. Each untitled catalog gets
-/// its own picker. Canceling any picker leaves its editor and the application running.
-pub(crate) fn save_before_restart(cx: &App) -> Task<Result<bool>> {
+/// Save dirty catalogs for Quit or Update and restart. Canceling a picker keeps the app open.
+pub(crate) fn save_all(cx: &App) -> Task<Result<bool>> {
     cx.spawn(async move |cx| {
         while let Some(catalog) = cx.update(|cx| dirty_catalog(cx)) {
             let (path, confirming) =
                 catalog.read_with(cx, |this, _| (this.path.clone(), this.confirming))?;
-            ensure!(
-                !confirming,
-                "Finish the open language catalog dialog before restarting"
-            );
+            ensure!(!confirming, "Finish the open language catalog dialog first");
             let path = if let Some(path) = path {
                 path
             } else {
@@ -71,11 +67,20 @@ pub(crate) fn save_before_restart(cx: &App) -> Task<Result<bool>> {
     })
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn close_catalog(view: AnyView, w: &mut Window, cx: &mut App) -> bool {
+    let Ok(catalog) = view.downcast::<CatalogWindow>() else {
+        return false;
+    };
+    catalog.update(cx, |this, cx| this.request(Change::Close, w, cx));
+    true
+}
+
 pub(crate) fn open(cx: &mut App) -> Result<()> {
     let base = english()?;
     let options = WindowOptions {
         titlebar: Some(TitlebarOptions {
-            title: Some("MCSkin3D Language Editor".into()),
+            title: Some("AE Skin 3D Language Editor".into()),
             ..Default::default()
         }),
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -83,7 +88,7 @@ pub(crate) fn open(cx: &mut App) -> Result<()> {
             size(px(740.), px(600.)),
             cx,
         ))),
-        ..Default::default()
+        ..crate::assets::window_options()
     };
     let (_, view) = gpui_kit::open_window(options, cx, move |w, cx| {
         cx.new(|cx| CatalogWindow::new(base, w, cx))
@@ -317,7 +322,7 @@ impl Render for CatalogWindow {
             .map(|n| n.to_string_lossy())
             .unwrap_or("New language".into());
         w.set_window_title(&format!(
-            "{name}{} — MCSkin3D Language Editor",
+            "{name}{} — AE Skin 3D Language Editor",
             if self.dirty { " *" } else { "" }
         ));
         let query = self.search.read(cx).value().to_lowercase();

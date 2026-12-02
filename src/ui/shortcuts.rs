@@ -5,12 +5,19 @@ use gpui_kit::component::{
 };
 use mcskin_editor::Tool;
 use mcskin_storage::Transparency;
+use std::collections::BTreeMap;
 
 #[derive(Default)]
 pub(super) struct ShortcutEditor {
     pub open: bool,
     recording: Option<&'static str>,
     message: String,
+}
+
+impl ShortcutEditor {
+    pub(super) fn is_recording(&self) -> bool {
+        self.recording.is_some()
+    }
 }
 
 #[derive(Clone)]
@@ -29,8 +36,27 @@ struct Shortcut {
     command: Command,
 }
 
+impl Shortcut {
+    fn binding<'a>(&self, custom: &'a BTreeMap<String, String>) -> &'a str {
+        if let Some(key) = custom.get(self.name) {
+            return key;
+        }
+        // A new default must not take a key already assigned in an older profile.
+        if custom.values().any(|assigned| assigned == self.key) {
+            return "";
+        }
+        self.key
+    }
+}
+
 // Keep the fork's editing keys available across desktop platforms. "Mod" is Command on macOS.
-fn commands() -> Vec<Shortcut> {
+fn commands() -> &'static [Shortcut] {
+    static COMMANDS: std::sync::LazyLock<Vec<Shortcut>> =
+        std::sync::LazyLock::new(default_commands);
+    &COMMANDS
+}
+
+fn default_commands() -> Vec<Shortcut> {
     use Action as A;
     use Command::*;
     let mut bindings = vec![
@@ -42,8 +68,8 @@ fn commands() -> Vec<Shortcut> {
         ("Save all", "mod-shift-a", Run(A::SaveAll)),
         ("Undo", "mod-z", Run(A::Undo)),
         ("Redo", "mod-y", Run(A::Redo)),
-        ("3D view", "mod-q", Run(A::Mode(ViewMode::Perspective))),
-        ("2D view", "mod-w", Run(A::Mode(ViewMode::Texture))),
+        ("3D view", "alt-1", Run(A::Mode(ViewMode::Perspective))),
+        ("2D view", "alt-2", Run(A::Mode(ViewMode::Texture))),
         ("Hybrid view", "mod-h", Run(A::Mode(ViewMode::Hybrid))),
         ("First-person view", "", Run(A::Mode(ViewMode::FirstPerson))),
         ("Cycle view", "mod-v", CycleView),
@@ -84,6 +110,8 @@ fn commands() -> Vec<Shortcut> {
         ("Remove swatch", "shift-r", Run(A::SwatchRemove)),
         ("Double resolution", "mod-shift-i", Run(A::Resize(true))),
         ("Halve resolution", "mod-shift-d", Run(A::Resize(false))),
+        ("Close window", "mod-w", Run(A::Close)),
+        ("Quit AE Skin 3D", "mod-q", Run(A::Quit)),
         ("Settings", "mod-,", Run(A::Settings)),
         ("Smaller brush", "[", Run(A::Brush(-1))),
         ("Larger brush", "]", Run(A::Brush(1))),
@@ -145,7 +173,7 @@ fn chord(k: &Keystroke) -> String {
     text
 }
 
-fn display(key: &str) -> String {
+pub(super) fn display(key: &str) -> String {
     if key.is_empty() {
         return "Unassigned".into();
     }
@@ -154,14 +182,54 @@ fn display(key: &str) -> String {
     } else {
         "Ctrl+"
     };
-    key.replace("mod-", modifier)
+    let mut label = key
+        .replace("mod-", modifier)
         .replace("shift-", "Shift+")
         .replace("alt-", "Alt+")
         .replace("ctrl-", "Ctrl+")
-        .replace("super-", "Super+")
+        .replace("super-", "Super+");
+    let key_start = label.rfind('+').map_or(0, |index| index + 1);
+    if let Some(first) = label.get_mut(key_start..key_start + 1) {
+        first.make_ascii_uppercase();
+    }
+    label
 }
 
 impl EditorWindow {
+    pub(super) fn shortcut_for(&self, action: &Action) -> &str {
+        commands()
+            .iter()
+            .find(|binding| matches!(&binding.command, Command::Run(a) if a == action))
+            .map_or("", |binding| binding.binding(&self.app.settings.shortcuts))
+    }
+
+    pub(super) fn application_shortcut(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = event.keystroke.modifiers;
+        if self.shortcuts.recording.is_some()
+            || !(modifiers.platform || modifiers.control || modifiers.alt)
+        {
+            return;
+        }
+        let key = chord(&event.keystroke);
+        if let Some(action) = [Action::Close, Action::Quit, Action::Settings]
+            .into_iter()
+            .find(|action| self.shortcut_for(action) == key)
+        {
+            if matches!(action, Action::Settings)
+                && (self.panels.modal_open() || self.shortcuts.open || self.model_dialog.is_some())
+            {
+                return;
+            }
+            cx.stop_propagation();
+            self.act(action, window, cx);
+        }
+    }
+
     pub(crate) fn open_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.shortcuts = ShortcutEditor {
             open: true,
@@ -189,17 +257,10 @@ impl EditorWindow {
                 } else {
                     chord(k)
                 };
-                let conflict = commands().into_iter().find(|c| {
+                let conflict = commands().iter().find(|c| {
                     !key.is_empty()
                         && c.name != name
-                        && self
-                            .app
-                            .settings
-                            .shortcuts
-                            .get(c.name)
-                            .map(String::as_str)
-                            .unwrap_or(c.key)
-                            == key
+                        && c.binding(&self.app.settings.shortcuts) == key
                 });
                 if let Some(other) = conflict {
                     self.shortcuts.message = format!(
@@ -232,17 +293,11 @@ impl EditorWindow {
             return;
         }
         let key = chord(k);
-        let action = commands().into_iter().find(|c| {
+        let action = commands().iter().find(|c| {
             if matches!(c.command, Command::SwatchZoom(_)) && !self.swatches_focused(w) {
                 return false;
             }
-            let bound = self
-                .app
-                .settings
-                .shortcuts
-                .get(c.name)
-                .map(String::as_str)
-                .unwrap_or(c.key);
+            let bound = c.binding(&self.app.settings.shortcuts);
             bound == key
                 || (matches!(c.command, Command::SwatchZoom(true))
                     && bound == "="
@@ -256,7 +311,7 @@ impl EditorWindow {
             return;
         };
         cx.stop_propagation();
-        match binding.command {
+        match binding.command.clone() {
             Command::Run(action) => self.act(action, w, cx),
             Command::SwatchZoom(grow) => self.zoom_swatches(grow, cx),
             Command::CycleView => self.act(
@@ -301,15 +356,9 @@ impl EditorWindow {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll();
-        for (i, command) in commands().into_iter().enumerate() {
+        for (i, command) in commands().iter().enumerate() {
             let name = command.name;
-            let binding = self
-                .app
-                .settings
-                .shortcuts
-                .get(name)
-                .map(String::as_str)
-                .unwrap_or(command.key);
+            let binding = command.binding(&self.app.settings.shortcuts);
             let label = if self.shortcuts.recording == Some(name) {
                 "Press keys…".into()
             } else {
@@ -397,5 +446,34 @@ impl EditorWindow {
             .bg(rgba(0x00000068))
             .child(panel)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BTreeMap, commands};
+
+    #[test]
+    fn window_shortcuts_respect_existing_assignments() {
+        let defaults = BTreeMap::new();
+        let old_profile = BTreeMap::from([("2D view".to_string(), "mod-w".to_string())]);
+        for (name, key) in [
+            ("Close window", "mod-w"),
+            ("Quit AE Skin 3D", "mod-q"),
+            ("Settings", "mod-,"),
+        ] {
+            let matches: Vec<_> = commands()
+                .iter()
+                .filter(|item| item.binding(&defaults) == key)
+                .map(|item| item.name)
+                .collect();
+            assert_eq!(matches, [name]);
+        }
+        let matched: Vec<_> = commands()
+            .iter()
+            .filter(|item| item.binding(&old_profile) == "mod-w")
+            .map(|item| item.name)
+            .collect();
+        assert_eq!(matched, ["2D view"]);
     }
 }

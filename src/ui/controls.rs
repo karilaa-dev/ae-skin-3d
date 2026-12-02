@@ -7,7 +7,7 @@ use gpui_kit::component::{
 };
 use mcskin_editor::{ResizeMode, Tool};
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) enum Action {
     New,
     QuickNew,
@@ -20,6 +20,7 @@ pub(super) enum Action {
     Redo,
     History { redo: bool, count: usize },
     Close,
+    Quit,
     Settings,
     Download,
     Capes,
@@ -46,7 +47,7 @@ pub(super) enum Action {
     Spread(f32),
     Reset,
     Menu(Menu),
-    Model(String),
+    Model(model_picker::Target),
     Part(String),
     PartGroup(&'static str),
     PartPanel,
@@ -75,7 +76,7 @@ pub(super) enum Action {
     Wheel,
 }
 
-const TOOLS: &[(&str, &str, Option<Tool>)] = &[
+pub(super) const TOOLS: &[(&str, &str, Option<Tool>)] = &[
     ("camera", "Camera (C)", None),
     ("pencil", "Pencil (P)", Some(Tool::Pencil)),
     ("eraser", "Eraser (E)", Some(Tool::Eraser)),
@@ -167,6 +168,7 @@ impl EditorWindow {
                         w.remove_window()
                     }
                 }
+                Quit => super::request_quit(cx),
                 LanguageEditor => crate::language_editor::open(cx)?,
                 Shortcuts => self.shortcuts.open = true,
                 Settings => self.panels.show_settings = true,
@@ -188,9 +190,10 @@ impl EditorWindow {
                                 .overflow_y_scroll()
                                 .text_sm()
                                 .child(concat!(
-                                    "MCSkin3D is licensed under GPL-3.0-or-later.\n",
+                                    "AE Skin 3D is licensed under GPL-3.0-or-later.\n",
                                     "Source: https://github.com/karilaa-dev/ae-skin-3d\n\n",
                                     "Minecraft cape artwork belongs to Mojang Studios / Microsoft and its respective creators.\n\n",
+                                    "Original program assets © Paril & whtdragon. Original splash © DezoLord.\n\n",
                                     include_str!("../../assets/CREDITS.txt"),
                                     "\n\nLucide and Feather icons\n\n",
                                     include_str!("../../assets/icons/LICENSE-LUCIDE"),
@@ -201,6 +204,9 @@ impl EditorWindow {
                     });
                 }
                 Menu(m) => {
+                    if m == super::Menu::Model {
+                        self.model_folder.clear();
+                    }
                     self.menu = Some(m);
                     self.menu_index = None;
                     self.menu_scroll = ScrollHandle::new();
@@ -269,7 +275,15 @@ impl EditorWindow {
                         self.viewport.reset(self.app.combined)
                     }
                 }
-                Model(id) => self.choose_model(&id, w, cx)?,
+                Model(target) => {
+                    if let Some(id) = target.open(&mut self.model_folder) {
+                        self.choose_model(&id, w, cx)?;
+                    } else {
+                        self.menu = Some(super::Menu::Model);
+                        self.menu_index = None;
+                        self.menu_scroll = ScrollHandle::new();
+                    }
+                }
                 PartPanel => self.layers_open ^= true,
                 PartGroup(kind) => {
                     if let Some(model) = self.view_model() {
@@ -516,6 +530,23 @@ impl EditorWindow {
         .detach();
     }
 
+    pub(super) fn action_disabled(&self, action: &Action) -> bool {
+        match action {
+            Action::Undo | Action::Menu(Menu::Undo) => !self.app.editor.can_undo(),
+            Action::Redo | Action::Menu(Menu::Redo) => !self.app.editor.can_redo(),
+            Action::PartPanel => self.view_is_player().is_none(),
+            Action::Save => self.app.skin().is_none_or(|f| f.read_only),
+            Action::SaveAll => !self.app.has_dirty(),
+            Action::Mode(ViewMode::FirstPerson) => self.view_is_player() != Some(true),
+            Action::Slot(true) => self
+                .app
+                .cape_slot
+                .and_then(|id| self.app.documents.get(&id))
+                .is_none_or(|f| f.read_only),
+            _ => false,
+        }
+    }
+
     pub(super) fn control(
         &self,
         id: impl Into<ElementId>,
@@ -525,20 +556,10 @@ impl EditorWindow {
         action: Action,
         cx: &Context<Self>,
     ) -> Button {
-        let disabled = match &action {
-            Action::Undo | Action::Menu(Menu::Undo) => !self.app.editor.can_undo(),
-            Action::Redo | Action::Menu(Menu::Redo) => !self.app.editor.can_redo(),
-            Action::Save => self.app.skin().is_none_or(|f| f.read_only),
-            Action::SaveAll => !self.app.has_dirty(),
-            Action::Mode(ViewMode::FirstPerson) => {
-                !self.view_model().is_some_and(|m| m.is_player())
-            }
-            Action::Slot(true) => self
-                .app
-                .cape_slot
-                .and_then(|id| self.app.documents.get(&id))
-                .is_none_or(|f| f.read_only),
-            _ => false,
+        let disabled = self.action_disabled(&action);
+        let navigation_icon = match &action {
+            Action::Menu(menu) => menu.navigation().map(|(_, icon)| icon),
+            _ => None,
         };
         let label = self.app.tr(label);
         let mut button = Button::new(id)
@@ -560,14 +581,17 @@ impl EditorWindow {
                 }
                 this.act(action.clone(), w, cx)
             }));
-        if let Some(key) = key {
+        if let Some(key) = key.or(navigation_icon) {
             button = button.child(icon(
                 key,
                 self.app.settings.icons,
                 cx.theme().foreground,
                 16.,
             ));
-        } else {
+        }
+        if navigation_icon.is_some() {
+            button = button.px_2().child(label);
+        } else if key.is_none() {
             button = button.label(label);
         }
         button
@@ -658,7 +682,7 @@ impl EditorWindow {
             ),
             (
                 "skin-layers",
-                "3D skin layers",
+                "Raised outer layer",
                 self.app.settings.skin_layers_3d,
                 Action::Layers,
             ),
@@ -968,7 +992,7 @@ impl EditorWindow {
                 &slot_name(self.app.skin_slot, "Choose skin"),
                 None,
                 false,
-                Action::Menu(Menu::Skin),
+                Action::Menu(Menu::SkinFiles),
                 cx,
             ))
             .child(self.control(
@@ -976,7 +1000,7 @@ impl EditorWindow {
                 &slot_name(self.app.cape_slot, "Choose cape"),
                 None,
                 false,
-                Action::Menu(Menu::Cape),
+                Action::Menu(Menu::CapeFiles),
                 cx,
             ))
             .child(self.control(
@@ -1018,14 +1042,8 @@ impl EditorWindow {
             .flex_shrink_0()
             .border_b_1()
             .border_color(cx.theme().border);
-        for (text, m) in [
-            ("File", Menu::File),
-            ("Edit", Menu::Edit),
-            ("View", Menu::View),
-            ("Tools", Menu::Tools),
-            ("Options", Menu::Options),
-            ("Help", Menu::Help),
-        ] {
+        for &m in super::navigation::TOP_MENUS {
+            let (text, _) = m.navigation().expect("top-level menu");
             bar = bar.child(self.control(
                 text,
                 text,
@@ -1040,86 +1058,15 @@ impl EditorWindow {
 
     fn menu_items(&mut self, m: Menu) -> Vec<(String, Action)> {
         use self::Action::*;
-        let items = match m {
-            super::Menu::File => vec![
-                ("New skin", New),
-                ("Open PNG…", Open),
-                ("Import skins…", Import),
-                ("Import Minecraft player…", Download),
-                ("Save", Save),
-                ("Save as…", SaveAs),
-                ("Save all", SaveAll),
-                ("Close", Close),
-            ],
-            super::Menu::Edit => vec![
-                ("Undo", Undo),
-                ("Redo", Redo),
-                ("Swap colors", Swap),
-                ("Edit swatches", SwatchEdit),
-                ("Add swatch", SwatchAdd),
-                ("Remove selected swatch", SwatchRemove),
-                ("Import palette…", PaletteFile(false)),
-                ("Export palette…", PaletteFile(true)),
-                ("Resize texture…", ResizeExact),
-                ("Double resolution", Resize(true)),
-                ("Halve resolution", Resize(false)),
-            ],
-            super::Menu::View => vec![
-                ("3D", Mode(ViewMode::Perspective)),
-                ("2D", Mode(ViewMode::Texture)),
-                ("Hybrid", Mode(ViewMode::Hybrid)),
-                ("First person", Mode(ViewMode::FirstPerson)),
-                ("Model…", Menu(super::Menu::Model)),
-                ("Visible parts…", Menu(super::Menu::Parts)),
-                ("Reset camera", Reset),
-                ("Grid", Grid),
-                ("Checkerboard", Checker),
-                ("Texture guide", Guide),
-                ("Texture guide style…", Menu(super::Menu::Overlays)),
-                ("Grass", Grass),
-                ("Ghost hidden parts", Ghost),
-                ("Minecraft lighting", Lighting),
-                ("3D skin layers", Layers),
-                ("Skin + Cape", Combine),
-                ("Official capes…", Capes),
-                ("Copy screenshot", Capture(false)),
-                ("Save screenshot…", Capture(true)),
-            ],
-            super::Menu::Tools => TOOLS
-                .iter()
-                .map(|(_, t, k)| (*t, Tool(*k)))
-                .chain([
-                    ("Brush presets…", Menu(super::Menu::Brushes)),
-                    ("Load brush PNG…", BrushFile),
-                ])
-                .collect(),
-            super::Menu::Options => vec![
-                ("Settings…", Settings),
-                ("Keyboard shortcuts…", Shortcuts),
-                ("Language editor…", LanguageEditor),
-                ("Import custom model…", CustomModel),
-                ("Square / wheel color picker", Wheel),
-            ],
-            super::Menu::Help => vec![
-                ("Check for updates", Update),
-                (
-                    if self.app.settings.auto_update {
-                        "✓  Check at startup"
-                    } else {
-                        "Check at startup"
-                    },
-                    AutoUpdate,
-                ),
-                ("Licenses and credits", Licenses),
-                (
-                    "Planet Minecraft submission",
-                    HelpLink("https://www.planetminecraft.com/mod/mcskin3d/"),
-                ),
-                (
-                    "MCSkin3D on GitHub",
-                    HelpLink("https://github.com/karilaa-dev/mcskin3d"),
-                ),
-            ],
+        if let Some(section) = self.navigation_section(m) {
+            return section
+                .items
+                .into_iter()
+                .flatten()
+                .map(|item| (item.label, item.action))
+                .collect();
+        }
+        match m {
             super::Menu::Undo | super::Menu::Redo => {
                 let redo = m == super::Menu::Redo;
                 return self
@@ -1173,39 +1120,21 @@ impl EditorWindow {
                     .collect();
             }
             super::Menu::Model => {
-                let mut ids = self.app.model_ids();
-                ids.sort_by_key(|name| (!name.starts_with("Players/"), name.clone()));
-                return ids
+                let selected = self.app.skin().map(|skin| &skin.model);
+                return model_picker::entries(&self.app.model_ids(), &self.model_folder, "")
                     .into_iter()
-                    .map(|id| {
-                        let label = if self.app.skin().is_some_and(|s| s.model == id) {
-                            format!("✓  {id}")
+                    .map(|(label, target)| {
+                        let label = if matches!(&target, model_picker::Target::Model(id) if Some(id) == selected) {
+                            format!("✓  {label}")
                         } else {
-                            id.clone()
+                            label
                         };
-                        (label, Model(id))
+                        (label, Model(target))
                     })
                     .collect();
             }
-            super::Menu::Parts => {
-                return self
-                    .view_model()
-                    .map(|m| {
-                        m.parts
-                            .into_iter()
-                            .map(|p| {
-                                let checked = p.visible ^ self.hidden.contains(&p.name);
-                                (
-                                    format!("{}  {}", if checked { "✓" } else { "·" }, p.name),
-                                    Part(p.name),
-                                )
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-            }
-            super::Menu::Skin | super::Menu::Cape => {
-                let cape = m == super::Menu::Cape;
+            super::Menu::SkinFiles | super::Menu::CapeFiles => {
+                let cape = m == super::Menu::CapeFiles;
                 let mut items = Vec::new();
                 if cape {
                     items.push(("Clear accessory".into(), ClearCape));
@@ -1224,16 +1153,22 @@ impl EditorWindow {
                 }));
                 return items;
             }
-        };
-        items
-            .into_iter()
-            .map(|(s, a)| (self.app.tr(s), a))
-            .collect()
+            _ => unreachable!("handled by navigation_section"),
+        }
     }
 
     pub(super) fn menu_overlay(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let m = self.menu.expect("open menu");
-        let items = self.menu_items(m);
+        let groups = if let Some(section) = self.navigation_section(m) {
+            section.items
+        } else {
+            let entries = self
+                .menu_items(m)
+                .into_iter()
+                .map(|(label, action)| self.menu_entry(label, action))
+                .collect();
+            vec![entries]
+        };
         let mut list = div()
             .id("menu-items")
             .occlude()
@@ -1250,19 +1185,54 @@ impl EditorWindow {
             .rounded_md()
             .shadow_lg()
             .p_1();
-        for (i, (label, action)) in items.into_iter().enumerate() {
-            list = list.child(
-                div()
-                    .id(("menu-command", i))
+        let mut index = 0;
+        for (group_index, group) in groups.into_iter().enumerate() {
+            for (item_index, entry) in group.into_iter().enumerate() {
+                let selected = self.menu_index == Some(index);
+                let action = entry.action;
+                let color = if entry.enabled {
+                    cx.theme().foreground
+                } else {
+                    cx.theme().muted_foreground
+                };
+                let mut row = div()
+                    .id(("menu-command", index))
+                    .role(Role::MenuItem)
+                    .aria_label(entry.label.clone())
+                    .when(group_index > 0 && item_index == 0, |row| {
+                        row.border_t_1().border_color(cx.theme().border)
+                    })
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .py_1()
                     .px_2()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(cx.theme().muted))
-                    .when(self.menu_index == Some(i), |s| s.bg(cx.theme().muted))
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, w, cx| this.act(action.clone(), w, cx))),
-            );
+                    .text_color(color)
+                    .when(selected, |s| s.bg(cx.theme().muted))
+                    .child(icon(entry.icon, self.app.settings.icons, color, 15.))
+                    .child(div().flex_1().child(entry.label))
+                    .when(entry.checked, |row| {
+                        row.child(icon("check", self.app.settings.icons, color, 12.))
+                    })
+                    .when(!entry.shortcut.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(shortcuts::display(&entry.shortcut)),
+                        )
+                    });
+                if entry.enabled {
+                    row = row
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().muted))
+                        .on_click(
+                            cx.listener(move |this, _, w, cx| this.act(action.clone(), w, cx)),
+                        );
+                }
+                list = list.child(row);
+                index += 1;
+            }
         }
         div()
             .id("menu-layer")
@@ -1294,6 +1264,16 @@ impl EditorWindow {
             let len = items.len();
             match event.keystroke.key.as_str() {
                 "escape" => self.menu = None,
+                "left" | "backspace" if menu == Menu::Model && !self.model_folder.is_empty() => {
+                    self.act(Action::Model(model_picker::Target::Back), w, cx);
+                }
+                "right" if menu == Menu::Model => {
+                    if let Some((_, action @ Action::Model(model_picker::Target::Folder(_)))) =
+                        self.menu_index.and_then(|i| items.get(i))
+                    {
+                        self.act(action.clone(), w, cx);
+                    }
+                }
                 "up" if len > 0 => {
                     self.menu_index = Some(self.menu_index.map_or(len - 1, |i| (i + len - 1) % len))
                 }
@@ -1303,7 +1283,9 @@ impl EditorWindow {
                 "home" if len > 0 => self.menu_index = Some(0),
                 "end" if len > 0 => self.menu_index = Some(len - 1),
                 "enter" | "space" => {
-                    if let Some((_, a)) = self.menu_index.and_then(|i| items.get(i)) {
+                    if let Some((_, a)) = self.menu_index.and_then(|i| items.get(i))
+                        && !self.action_disabled(a)
+                    {
                         self.act(a.clone(), w, cx);
                     }
                 }

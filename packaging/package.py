@@ -8,6 +8,7 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+APP_NAME = "AE Skin 3D"
 
 
 def build_app(app, executable, version):
@@ -19,11 +20,19 @@ def build_app(app, executable, version):
 
     resources = contents / "Resources"
     resources.mkdir()
-    shutil.copyfile(ROOT / "packaging/MCSkin3D.icns", resources / "MCSkin3D.icns")
+    # Existing releases look for these exact bundle and icon paths when validating updates.
+    # Finder localizes the matching on-disk bundle name via InfoPlist.strings.
+    shutil.copyfile(ROOT / "packaging/ae-skin-3d.icns", resources / "MCSkin3D.icns")
+    localized = resources / "en.lproj"
+    localized.mkdir()
+    with (localized / "InfoPlist.strings").open("wb") as strings:
+        plistlib.dump({"CFBundleDisplayName": APP_NAME, "CFBundleName": APP_NAME}, strings)
+
     with (contents / "Info.plist").open("wb") as info:
         plistlib.dump({
-            "CFBundleName": "MCSkin3D",
+            "CFBundleName": APP_NAME,
             "CFBundleDisplayName": "MCSkin3D",
+            "CFBundleDevelopmentRegion": "en",
             "CFBundleIdentifier": "org.mcskin3d.editor",
             "CFBundleExecutable": binary.name,
             "CFBundlePackageType": "APPL",
@@ -55,9 +64,9 @@ def main():
         stage = Path(scratch) / "volume"
         build_app(stage / "MCSkin3D.app", args.binary, version)
         (stage / "Applications").symlink_to("/Applications", target_is_directory=True)
-        image = Path(scratch) / "MCSkin3D.dmg"
+        image = Path(scratch) / "AE Skin 3D.dmg"
         subprocess.run([
-            "/usr/bin/hdiutil", "create", "-srcfolder", stage, "-volname", "MCSkin3D",
+            "/usr/bin/hdiutil", "create", "-srcfolder", stage, "-volname", APP_NAME,
             "-fs", "HFS+", "-format", "UDZO", image,
         ], check=True)
         image.replace(args.output)

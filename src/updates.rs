@@ -79,7 +79,7 @@ fn offer(
     cx: &mut Context<EditorWindow>,
 ) {
     this.updates.busy = true;
-    this.app.status = format!("MCSkin3D {} is available", release.version);
+    this.app.status = format!("AE Skin 3D {} is available", release.version);
     let has_asset = release.asset.is_some();
     let manual_bundle = release
         .asset
@@ -155,7 +155,7 @@ fn save_bundle(
             match result {
                 Ok(Some(path)) => {
                     this.app.status = format!(
-                        "Disk image saved to {}. Quit MCSkin3D, open the disk image, and drag the app to Applications.",
+                        "Disk image saved to {}. Quit AE Skin 3D, open the disk image, and drag the app to Applications.",
                         path.display()
                     );
                     cx.reveal_path(&path);
@@ -177,7 +177,7 @@ fn download(
 ) {
     let Some(asset) = release.asset else { return };
     this.updates.busy = true;
-    this.app.status = format!("Downloading and verifying MCSkin3D {}…", release.version);
+    this.app.status = format!("Downloading and verifying AE Skin 3D {}…", release.version);
     cx.spawn_in(window, async move |weak, cx| {
         let result = async {
             network::runtime()?
@@ -221,9 +221,8 @@ fn restart(
     cx.spawn_in(window, async move |weak, cx| {
         let answer = reply.await.unwrap_or(1);
         let catalogs = if answer == 0 {
-            let Ok(save) = weak.update_in(cx, |_, _, cx| {
-                crate::language_editor::save_before_restart(cx)
-            }) else {
+            let Ok(save) = weak.update_in(cx, |_, _, cx| crate::language_editor::save_all(cx))
+            else {
                 return;
             };
             save.await

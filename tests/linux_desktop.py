@@ -1,4 +1,4 @@
-"""Choose a library, restart, then paint, rename, save and undo in an isolated X11 session."""
+"""Choose library folders, restart, then paint, rename, save and undo in isolated X11."""
 import json
 import os
 from pathlib import Path
@@ -27,7 +27,7 @@ def xdotool(*args, check=True):
     ).stdout.strip()
 
 
-def choose_library(binary, env, skins, settings):
+def choose_library(binary, env, folders, settings):
     def visible(title, pid=None):
         args = ["search", "--onlyvisible", "--all"]
         if pid is not None:
@@ -36,26 +36,51 @@ def choose_library(binary, env, skins, settings):
 
     with subprocess.Popen([binary], env=env) as app:
         try:
-            setup = wait_for(lambda: visible("^Choose a skin folder$", app.pid), "library setup")[0]
-            dialog = wait_for(lambda: visible("^Open Folder$"), "the native folder picker")[0]
+            setup = wait_for(lambda: visible("^Choose skin folders$", app.pid), "library setup")[0]
+            geometry = dict(line.split("=") for line in
+                            xdotool("getwindowgeometry", "--shell", setup).splitlines())
+
+            # Let first-run setup settle before pressing its Add folders button.
+            time.sleep(1)
+            assert not visible("^Open Folder$"), "picker appeared before user interaction"
+
+            def open_picker():
+                if opened := visible("^Open Folder$"):
+                    return opened[0]
+                xdotool("windowfocus", setup, "mousemove", "--window", setup,
+                        str(int(geometry["WIDTH"]) // 7), str(int(geometry["HEIGHT"]) * 9 // 10),
+                        "click", "1")
+
+            dialog = wait_for(open_picker, "the native folder picker")
             xdotool("windowfocus", dialog, "key", "Escape")
             wait_for(lambda: not visible("^Open Folder$"), "the cancelled picker to close")
             assert not settings.exists()
 
-            # Retry from the setup window even when cancellation completes asynchronously.
-            def retry_picker():
-                if opened := visible("^Open Folder$"):
-                    return opened[0]
-                xdotool("windowfocus", setup, "key", "Return")
+            for folder in folders:
+                dialog = wait_for(open_picker, "the reopened folder picker")
+                # Leave GTK's Recent view so it accepts an absolute location.
+                xdotool("windowfocus", dialog, "key", "--delay", "200", "alt+Home", "ctrl+l")
+                xdotool("type", "--clearmodifiers", "--delay", "3", str(folder))
+                xdotool("key", "Return")
+                # Some GTK versions first navigate into the typed directory.
+                time.sleep(0.5)
+                if dialog in visible("^Open Folder$"):
+                    xdotool("windowfocus", dialog, "key", "Return")
+                wait_for(lambda: not visible("^Open Folder$"), "the selected folder")
+                assert not settings.exists()
 
-            dialog = wait_for(retry_picker, "the reopened folder picker")
-            # Leave GTK's Recent view so it accepts an absolute directory in the location field.
-            xdotool("windowfocus", dialog, "key", "--delay", "200", "alt+Home", "ctrl+l")
-            xdotool("type", "--clearmodifiers", "--delay", "3", str(skins))
-            xdotool("key", "Return")
-            wait_for(lambda: visible("^MCSkin3D.*MCSkin3D$", app.pid), "the empty editor")
-            assert json.loads(settings.read_text())["skin_directories"] == [str(skins)]
-            assert not list(skins.iterdir())
+            # Activate Open editor after both selections have returned to the setup window.
+            def editor_open():
+                if opened := visible("^AE Skin 3D$", app.pid):
+                    return opened[0]
+                if visible("^Choose skin folders$", app.pid):
+                    xdotool("windowfocus", setup, "mousemove", "--window", setup,
+                            str(int(geometry["WIDTH"]) * 6 // 7),
+                            str(int(geometry["HEIGHT"]) * 9 // 10), "click", "1")
+
+            wait_for(editor_open, "the empty editor")
+            assert json.loads(settings.read_text())["skin_directories"] == [str(p) for p in folders]
+            assert all(not list(folder.iterdir()) for folder in folders)
         finally:
             app.terminate()
             app.wait(timeout=15)
@@ -64,11 +89,13 @@ def choose_library(binary, env, skins, settings):
 def verify(binary, profile):
     data = profile / "data" / "mcskin3d"
     settings = profile / "config" / "mcskin3d" / "settings.json"
+    empty = profile / "Blank library"
+    empty.mkdir()
     skins = profile / "My skin library"
     skins.mkdir()
     env = dict(os.environ, XDG_CONFIG_HOME=str(settings.parent.parent), XDG_DATA_HOME=str(data.parent))
     env.pop("WAYLAND_DISPLAY", None)
-    choose_library(binary, env, skins, settings)
+    choose_library(binary, env, [empty, skins], settings)
     assert not (data / "Skins").exists()
 
     original = skins / "Hero.png"

@@ -1,4 +1,4 @@
-//! Local preferences and skin identity for MCSkin3D.
+//! Local preferences and skin identity for AE Skin 3D.
 mod database;
 mod legacy;
 mod settings;

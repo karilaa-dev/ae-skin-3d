@@ -158,7 +158,7 @@ impl MetadataDb {
             ensure!(
                 original_native == native_key(&path)
                     && Sha256::digest(fs::read(&path)?).as_slice() == expected,
-                "The file changed outside MCSkin3D. Use Save As to keep both versions"
+                "The file changed outside AE Skin 3D. Use Save As to keep both versions"
             );
             staged
                 .persist(&path)

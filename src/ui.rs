@@ -1,7 +1,13 @@
 mod color;
 mod controls;
 mod cube;
+mod lifecycle;
+pub(crate) use lifecycle::request_quit;
+#[cfg(target_os = "macos")]
+pub(crate) use lifecycle::{CloseWindow, OpenSettings, QuitApplication, startup_menu};
 mod model_dialog;
+mod model_picker;
+mod navigation;
 mod parts;
 mod sheet;
 mod shortcuts;
@@ -30,10 +36,10 @@ pub(crate) fn open_editor(
         ))),
         window_min_size: Some(size(px(700.), px(470.))),
         titlebar: Some(TitlebarOptions {
-            title: Some("MCSkin3D".into()),
+            title: Some("AE Skin 3D".into()),
             ..Default::default()
         }),
-        ..Default::default()
+        ..crate::assets::window_options()
     };
     let (window, editor) = gpui_kit::open_window(opts, cx, move |window, cx| {
         cx.new(|cx| EditorWindow::new(session, window, cx))
@@ -52,16 +58,17 @@ fn theme_mode(theme: Theme) -> ThemeMode {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Menu {
+    #[cfg(target_os = "macos")]
+    Application,
     File,
     Edit,
+    Skin,
     View,
     Tools,
-    Options,
     Help,
     Model,
-    Parts,
-    Skin,
-    Cape,
+    SkinFiles,
+    CapeFiles,
     Overlays,
     Brushes,
     Undo,
@@ -81,7 +88,10 @@ pub(crate) struct EditorWindow {
     circle: bool,
     lighting_inputs: [Entity<gpui_kit::component::input::InputState>; 2],
     hidden: BTreeSet<String>,
+    #[cfg(target_os = "macos")]
+    native_menu: navigation::NativeMenu,
     menu: Option<Menu>,
+    model_folder: String,
     menu_anchor: Point<Pixels>,
     menu_index: Option<usize>,
     menu_scroll: ScrollHandle,
@@ -136,7 +146,10 @@ impl EditorWindow {
             circle,
             lighting_inputs,
             hidden: BTreeSet::new(),
+            #[cfg(target_os = "macos")]
+            native_menu: Default::default(),
             menu: None,
+            model_folder: String::new(),
             menu_anchor: point(px(4.), px(29.)),
             menu_index: None,
             menu_scroll: Default::default(),
@@ -219,7 +232,7 @@ impl EditorWindow {
             .skin()
             .and_then(|s| s.path.file_name())
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "MCSkin3D".into())
+            .unwrap_or_else(|| "AE Skin 3D".into())
     }
 
     fn tab_bar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -351,7 +364,7 @@ impl EditorWindow {
 impl Render for EditorWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.app.settings.view_mode == ViewMode::FirstPerson
-            && !self.view_model().is_some_and(|m| m.is_player())
+            && self.view_is_player() != Some(true)
         {
             self.app.settings.view_mode = ViewMode::Perspective;
             let r = self.app.persist_settings();
@@ -393,11 +406,20 @@ impl Render for EditorWindow {
             .active
             .and_then(|id| self.app.editor.document(id))
             .is_some_and(|d| d.is_dirty());
-        window.set_window_title(&format!(
-            "{}{} — MCSkin3D",
-            self.title(),
-            if dirty { " •" } else { "" }
-        ));
+        if self.app.skin().is_some() {
+            window.set_window_title(&format!(
+                "{}{} — AE Skin 3D",
+                self.title(),
+                if dirty { " •" } else { "" }
+            ));
+        } else {
+            window.set_window_title("AE Skin 3D");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let menus = self.navigation_sections();
+            self.native_menu.sync(menus, &self.app, cx);
+        }
         let theme = cx.theme();
         let (bg, fg, border, muted) = (
             theme.background,
@@ -489,8 +511,11 @@ impl Render for EditorWindow {
             .text_color(fg)
             .text_size(px(13.))
             .track_focus(&self.focus)
+            .capture_key_down(cx.listener(Self::application_shortcut))
             .on_key_down(cx.listener(Self::key_down))
-            .child(self.menu_bar(cx))
+            .when(cfg!(not(target_os = "macos")), |root| {
+                root.child(self.menu_bar(cx))
+            })
             .child(
                 div().flex().flex_1().min_h_0().child(
                     h_resizable("editor-columns")
@@ -505,6 +530,10 @@ impl Render for EditorWindow {
                 ),
             )
             .child(status);
+        #[cfg(target_os = "macos")]
+        {
+            root = root.on_action(cx.listener(navigation::dispatch_native));
+        }
         if self.menu.is_some() {
             root = root.child(self.menu_overlay(cx));
         }

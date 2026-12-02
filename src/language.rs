@@ -104,6 +104,8 @@ impl Languages {
             ("Checkerboard", "M_ALPHACHECKER"),
             ("Texture guide", "M_OVERLAY"),
             ("Skin libraries", "M_SKINDIRS"),
+            ("Raised outer layer", "M_3D_SKIN_LAYERS"),
+            ("Raised layers", "M_3D_SKIN_LAYERS"),
             ("Double resolution", "T_INCRES"),
             ("Halve resolution", "T_DECRES"),
         ] {

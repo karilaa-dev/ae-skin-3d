@@ -19,7 +19,7 @@ impl EditorWindow {
             (Page::Appearance, "settings", "Appearance"),
             (Page::Canvas, "grid", "Canvas"),
             (Page::Preview, "lighting", "3D preview"),
-            (Page::Layers, "skin-layers", "Skin layers"),
+            (Page::Layers, "skin-layers", "Raised layers"),
             (Page::Library, "library", "Library"),
         ] {
             nav = nav.child(
@@ -252,9 +252,11 @@ impl EditorWindow {
                     );
             }
             Page::Layers => {
-                body = body.child(self.flag("3D skin layers", s.skin_layers_3d, cx, |s, v| {
-                    s.skin_layers_3d = v
-                }));
+                body = body.child(
+                    self.flag("Raised outer layer", s.skin_layers_3d, cx, |s, v| {
+                        s.skin_layers_3d = v
+                    }),
+                );
                 for scale in SCALES {
                     let input = NumberInput::new(&self.panels.scale_inputs[scale.label])
                         .small()
@@ -300,7 +302,7 @@ impl EditorWindow {
                             })),
                     );
                 }
-                body = body.child(parts).child(
+                body = body.child(self.app.tr("Render in 3D")).child(parts).child(
                     Button::new("restore-preview-quality")
                         .small()
                         .label("Reset layer and quality settings")

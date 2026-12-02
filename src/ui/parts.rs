@@ -20,7 +20,9 @@ const OUTER: [(&str, &str, &str); 6] = [
 ];
 impl EditorWindow {
     pub(super) fn layer_controls(&self, cx: &Context<Self>) -> AnyElement {
-        let model = self.view_model();
+        let Some(model) = self.view_model() else {
+            return div().into_any_element();
+        };
         let mut row = div()
             .px_2()
             .py_1()
@@ -29,6 +31,41 @@ impl EditorWindow {
             .gap_3()
             .border_b_1()
             .border_color(cx.theme().border);
+        // Humanoid icons have a one-to-one meaning on the standard player models.
+        // Mob, block, and custom models expose their own named parts in the same panel.
+        let mut kinds = BTreeSet::new();
+        let player_layout = model.is_player()
+            && model.parts.iter().all(|p| {
+                kinds.insert(&p.kind)
+                    && BASE
+                        .iter()
+                        .chain(&OUTER)
+                        .any(|(kind, _, _)| *kind == p.kind)
+            });
+        if !player_layout {
+            let mut names = BTreeSet::new();
+            let mut buttons = div()
+                .id("model-parts")
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .w_full()
+                .max_h(px(105.))
+                .overflow_y_scroll();
+            for (index, part) in model.parts.iter().enumerate() {
+                if names.insert(&part.name) {
+                    buttons = buttons.child(self.control(
+                        ("part", index),
+                        &part.name,
+                        None,
+                        part.visible ^ self.hidden.contains(&part.name),
+                        Action::Part(part.name.clone()),
+                        cx,
+                    ));
+                }
+            }
+            return row.child(buttons).into_any_element();
+        }
         for (title, parts) in [("Base layer", &BASE), ("Outer layer", &OUTER)] {
             let mut group = div()
                 .flex()
@@ -39,14 +76,8 @@ impl EditorWindow {
             for set in [&parts[0..1], &parts[1..4], &parts[4..6]] {
                 let mut band = div().flex().items_center();
                 for &(kind, label, icon) in set {
-                    let matches = model
-                        .iter()
-                        .flat_map(|m| m.parts.iter())
-                        .filter(|p| p.kind == kind)
-                        .collect::<Vec<_>>();
-                    let visible = matches
-                        .iter()
-                        .any(|part| part.visible ^ self.hidden.contains(&part.name));
+                    let part = model.parts.iter().find(|p| p.kind == kind);
+                    let visible = part.is_some_and(|p| p.visible ^ self.hidden.contains(&p.name));
                     let button = self
                         .control(
                             icon,
@@ -58,7 +89,7 @@ impl EditorWindow {
                         )
                         .w(px(23.))
                         .h(px(19.))
-                        .disabled(matches.is_empty());
+                        .disabled(part.is_none());
                     band = band.child(button);
                 }
                 grid = grid.child(band);
@@ -66,14 +97,6 @@ impl EditorWindow {
             group = group.child(grid);
             row = row.child(group);
         }
-        row.child(self.control(
-            "mesh-list",
-            "Meshes…",
-            None,
-            false,
-            Action::Menu(Menu::Parts),
-            cx,
-        ))
-        .into_any_element()
+        row.into_any_element()
     }
 }

@@ -51,6 +51,11 @@ fn valid_extension(path: &Path) -> bool {
 }
 
 impl Session {
+    #[cfg(target_os = "macos")]
+    pub fn custom_model_ids(&self) -> impl Iterator<Item = &String> {
+        self.custom_models.keys()
+    }
+
     pub fn model_ids(&self) -> Vec<String> {
         let mut ids: BTreeSet<_> = Model::ids().into_iter().map(str::to_owned).collect();
         ids.extend(self.custom_models.keys().cloned());

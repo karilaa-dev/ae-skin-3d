@@ -192,7 +192,7 @@ async fn viewport_device() -> Result<(Adapter, Device, Queue)> {
         let supported = adapter.features() & Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
         let result = adapter
             .request_device(&DeviceDescriptor {
-                label: Some("MCSkin3D viewport"),
+                label: Some("AE Skin 3D viewport"),
                 required_features: supported,
                 required_limits: Limits::downlevel_defaults().using_resolution(adapter.limits()),
                 ..Default::default()
