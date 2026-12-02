@@ -90,9 +90,19 @@ pub(super) const TOOLS: &[(&str, &str, Option<Tool>)] = &[
 impl EditorWindow {
     pub(super) fn act(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
+        if !matches!(
+            action,
+            Action::PartPanel | Action::Part(_) | Action::PartGroup(_) | Action::InterfaceZoom(_)
+        ) {
+            self.layers_open = false;
+        }
         if !matches!(action, Action::InterfaceZoom(_)) {
             self.app.editor.end();
-            self.focus.focus(w, cx);
+            // Keep keyboard focus on visibility controls so Space can toggle the
+            // same piece again, and Tab can move directly to the next one.
+            if !matches!(action, Action::Part(_) | Action::PartGroup(_)) {
+                self.focus.focus(w, cx);
+            }
         }
         use self::Action::*;
         let mut settings = false;
@@ -485,6 +495,11 @@ impl EditorWindow {
             _ => None,
         };
         let navigation_icon = menu.and_then(|m| m.navigation()).map(|(_, icon)| icon);
+        let label_icon = if menu == Some(Menu::Model) {
+            Some(action.menu_icon(self.app.skin().map(|skin| skin.model.as_str())))
+        } else {
+            navigation_icon
+        };
         let selected = pressed.unwrap_or_else(|| menu.is_some_and(|m| self.menu == Some(m)));
         let fg = if disabled {
             cx.theme().muted_foreground
@@ -523,7 +538,7 @@ impl EditorWindow {
             }
             this.act(action.clone(), w, cx)
         }));
-        if let Some(key) = key.or(navigation_icon) {
+        if let Some(key) = key.or(label_icon) {
             button = button.child(
                 div()
                     .flex()
@@ -531,7 +546,7 @@ impl EditorWindow {
                     .child(icon(key, self.app.settings.icons, fg, 16.)),
             );
         }
-        if navigation_icon.is_some() {
+        if label_icon.is_some() {
             button = button.px_2().child(label);
         } else if key.is_none() {
             button = button.label(label);
@@ -693,14 +708,7 @@ impl EditorWindow {
                 Action::Menu(Menu::Model),
                 cx,
             ))
-            .child(self.control(
-                "part-vis",
-                "Parts",
-                None,
-                Some(self.layers_open),
-                Action::PartPanel,
-                cx,
-            ));
+            .child(self.parts_picker(cx));
         if !self.camera_tool && !matches!(self.options.tool, Tool::Dropper | Tool::Fill) {
             row = row
                 .child(self.paired_controls(

@@ -4,7 +4,7 @@ use gpui_kit::component::color_picker::{
 };
 use gpui_kit::component::input::NumberInput;
 use gpui_kit::component::switch::Switch;
-use mcskin_storage::{IconSet, Settings, Theme, Transparency};
+use mcskin_storage::{IconSet, Settings, Theme, Transparency, UpdateChannel};
 
 fn rgba_bytes(color: Hsla) -> [u8; 4] {
     let rgb = color.to_rgb();
@@ -16,6 +16,12 @@ const ACCENT_LABEL: &str = "Accent color";
 const ICON_CHOICES: [(IconSet, &str); 2] =
     [(IconSet::Lucid, "Lucid"), (IconSet::Classic, "Classic")];
 
+const UPDATE_CHANNELS: [UpdateChannel; 3] = [
+    UpdateChannel::Stable,
+    UpdateChannel::PreRelease,
+    UpdateChannel::Nightly,
+];
+
 impl EditorWindow {
     pub(crate) fn settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if self.panels.page == Page::Layers {
@@ -25,13 +31,13 @@ impl EditorWindow {
             .flex()
             .flex_col()
             .gap_1()
-            .w(ui_size(133.))
+            .w(ui_size(150.))
             .flex_shrink_0();
         for (page, key, label) in [
             (Page::Appearance, "settings", "Appearance"),
             (Page::Canvas, "grid", "Canvas"),
-            (Page::Preview, "lighting", "3D preview"),
-            (Page::Layers, "skin-layers", "Raised layers"),
+            (Page::Layers, "skin-layers", "3D skin layers"),
+            (Page::Lighting, "lighting", "Lighting"),
             (Page::Library, "library", "Library"),
         ] {
             nav = nav.child(
@@ -46,7 +52,8 @@ impl EditorWindow {
                         },
                         15.,
                     ))
-                    .label(self.app.tr(label))
+                    .child(self.app.tr(label))
+                    .accessibility_label(self.app.tr(label))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.panels.page = page;
                         cx.notify();
@@ -107,6 +114,18 @@ impl EditorWindow {
                 body = body
                     .child(self.preference_row("Language", languages, cx))
                     .child(
+                        self.choice(
+                            "Update channel",
+                            &UPDATE_CHANNELS.map(UpdateChannel::label),
+                            UPDATE_CHANNELS
+                                .iter()
+                                .position(|channel| *channel == s.update_channel())
+                                .expect("each update channel has a choice"),
+                            cx,
+                            |s, i| s.update_channel = Some(UPDATE_CHANNELS[i]),
+                        ),
+                    )
+                    .child(
                         self.flag("Check for updates at startup", s.auto_update, cx, |s, v| {
                             s.auto_update = v
                         }),
@@ -119,6 +138,11 @@ impl EditorWindow {
             }
             Page::Canvas => {
                 body = body
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(self.app.tr("Color and texture guides")),
+                    )
                     .child(self.choice(
                         "Color picker",
                         &["Square", "Wheel"],
@@ -176,60 +200,27 @@ impl EditorWindow {
                         cx,
                         |s, v| s.grid_color[3] = v as u8,
                     ));
-            }
-            Page::Preview => {
                 body = body
+                    .child(
+                        div()
+                            .mt_2()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(self.app.tr("3D viewport")),
+                    )
+                    .child(
+                        self.flag("Show grass beneath the model", s.grass, cx, |s, enabled| {
+                            s.grass = enabled
+                        }),
+                    )
                     .child(self.flag(
-                        "Continue camera drag at viewport edges",
-                        s.infinite_mouse,
+                        "Show hidden parts translucently",
+                        s.ghost,
                         cx,
-                        |s, v| s.infinite_mouse = v,
+                        |s, enabled| s.ghost = enabled,
                     ))
-                    .child(
-                        self.flag("Show render statistics", s.render_benchmark, cx, |s, v| {
-                            s.render_benchmark = v
-                        }),
-                    )
-                    .child(
-                        self.flag("Minecraft lighting", s.minecraft_lighting, cx, |s, v| {
-                            s.minecraft_lighting = v
-                        }),
-                    )
-                    .child(self.stepper(
-                        "Light level",
-                        s.light_level.into(),
-                        0,
-                        15,
-                        1,
-                        "",
-                        cx,
-                        |s, v| s.light_level = v as u8,
-                    ))
-                    .when(
-                        s.view_mode == mcskin_storage::ViewMode::FirstPerson,
-                        |body| {
-                            body.child(self.stepper(
-                                "Lighting angle",
-                                s.light_angle.into(),
-                                -90,
-                                90,
-                                5,
-                                "°",
-                                cx,
-                                |s, v| s.light_angle = v as i16,
-                            ))
-                        },
-                    )
-                    .child(
-                        self.flag("Light surroundings", s.light_surroundings, cx, |s, v| {
-                            s.light_surroundings = v
-                        }),
-                    )
-                    .child(self.flag("Show grass", s.grass, cx, |s, v| s.grass = v))
-                    .child(self.flag("Ghost hidden parts", s.ghost, cx, |s, v| s.ghost = v))
                     .child(self.choice(
-                        "Transparency",
-                        &["Off", "Helmet", "All"],
+                        "Texture transparency",
+                        &["Off", "Model default", "All parts"],
                         match s.transparency {
                             Transparency::Off => 0,
                             Transparency::Helmet => 1,
@@ -248,35 +239,78 @@ impl EditorWindow {
                         cx,
                         |s, i| s.first_person_left_hand = i == 1,
                     ))
+                    .child(self.flag(
+                        "Continue camera drag at viewport edges",
+                        s.infinite_mouse,
+                        cx,
+                        |s, enabled| s.infinite_mouse = enabled,
+                    ))
                     .child(self.stepper(
-                        "Render resolution",
+                        "3D render resolution",
                         s.preview_resolution.into(),
                         50,
                         200,
                         10,
                         "%",
                         cx,
-                        |s, v| s.preview_resolution = v as u16,
+                        |s, percent| s.preview_resolution = percent as u16,
                     ))
-                    .child(
-                        self.choice(
-                            "Antialiasing",
-                            &["Off", "2×", "4×", "8×"],
-                            [0, 2, 4, 8]
-                                .iter()
-                                .position(|v| *v == s.multisamples)
-                                .unwrap_or(0),
+                    .child(self.flag(
+                        "Show render statistics",
+                        s.render_benchmark,
+                        cx,
+                        |s, enabled| s.render_benchmark = enabled,
+                    ));
+            }
+            Page::Lighting => {
+                body = body.child(self.flag(
+                    "Minecraft lighting",
+                    s.minecraft_lighting,
+                    cx,
+                    |s, enabled| s.minecraft_lighting = enabled,
+                ));
+                if s.minecraft_lighting {
+                    body = body
+                        .child(self.stepper(
+                            "Light level",
+                            s.light_level.into(),
+                            0,
+                            15,
+                            1,
+                            "",
                             cx,
-                            |s, i| s.multisamples = [0, 2, 4, 8][i],
-                        ),
-                    );
+                            |s, level| s.light_level = level as u8,
+                        ))
+                        .child(self.flag(
+                            "Apply light level to the sky and grass",
+                            s.light_surroundings,
+                            cx,
+                            |s, enabled| s.light_surroundings = enabled,
+                        ))
+                        .when(
+                            s.view_mode == mcskin_storage::ViewMode::FirstPerson,
+                            |body| {
+                                body.child(self.stepper(
+                                    "First-person light angle",
+                                    s.light_angle.into(),
+                                    -90,
+                                    90,
+                                    5,
+                                    "°",
+                                    cx,
+                                    |s, angle| s.light_angle = angle as i16,
+                                ))
+                            },
+                        );
+                }
             }
             Page::Layers => {
-                body = body.child(
-                    self.flag("Raised outer layer", s.skin_layers_3d, cx, |s, v| {
-                        s.skin_layers_3d = v
-                    }),
-                );
+                body = body.child(self.flag(
+                    "Render outer skin layers in 3D",
+                    s.skin_layers_3d,
+                    cx,
+                    |s, v| s.skin_layers_3d = v,
+                ));
                 for scale in SCALES {
                     let input = NumberInput::new(&self.panels.scale_inputs[scale.label])
                         .small()
@@ -284,24 +318,14 @@ impl EditorWindow {
                         .accessibility_label(scale.label);
                     body = body.child(self.preference_row(scale.label, input, cx));
                 }
-                body = body.child(self.stepper(
-                    "Render distance",
-                    s.layer_distance.into(),
-                    5,
-                    40,
-                    1,
-                    "",
-                    cx,
-                    |s, v| s.layer_distance = v as u8,
-                ));
                 let mut parts = div().flex().flex_wrap().gap_2();
                 for (i, label) in [
                     "Hat",
                     "Jacket",
                     "Left sleeve",
                     "Right sleeve",
-                    "Left trouser",
-                    "Right trouser",
+                    "Left trouser leg",
+                    "Right trouser leg",
                 ]
                 .into_iter()
                 .enumerate()
@@ -322,19 +346,16 @@ impl EditorWindow {
                             })),
                     );
                 }
-                body = body.child(self.app.tr("Render in 3D")).child(parts).child(
-                    Button::new("restore-preview-quality")
+                body = body.child(self.app.tr("Raised parts")).child(parts).child(
+                    Button::new("restore-layer-settings")
                         .small()
-                        .label("Reset layer and quality settings")
+                        .label(self.app.tr("Reset part selection and scales"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             let defaults = Settings::default();
                             this.app.settings.layer_parts = defaults.layer_parts;
-                            this.app.settings.layer_distance = defaults.layer_distance;
                             this.app.settings.pixel_scale = defaults.pixel_scale;
                             this.app.settings.head_scale = defaults.head_scale;
                             this.app.settings.body_width = defaults.body_width;
-                            this.app.settings.preview_resolution = defaults.preview_resolution;
-                            this.app.settings.multisamples = defaults.multisamples;
                             this.save_preferences(cx);
                         })),
                 );
@@ -660,19 +681,19 @@ struct Scale {
 }
 const SCALES: &[Scale] = &[
     Scale {
-        label: "Pixel scale",
+        label: "Jacket depth and limb thickness",
         max: 1.4,
         read: |s| s.pixel_scale,
         write: |s, v| s.pixel_scale = v,
     },
     Scale {
-        label: "Head scale",
+        label: "Hat scale",
         max: 1.25,
         read: |s| s.head_scale,
         write: |s, v| s.head_scale = v,
     },
     Scale {
-        label: "Body width",
+        label: "Jacket width",
         max: 1.4,
         read: |s| s.body_width,
         write: |s, v| s.body_width = v,

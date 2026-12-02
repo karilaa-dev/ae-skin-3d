@@ -381,12 +381,11 @@ impl EditorWindow {
             cx.stop_propagation();
             return;
         }
-        if !(self.focus.is_focused(w)
+        let editor_focused = self.focus.is_focused(w)
             || self.parameter_controls.track_focused(w, cx)
             || self.panels.explorer_focused(w)
-            || self.swatches_focused(w))
-            || self.panels.modal_open()
-        {
+            || self.swatches_focused(w);
+        if !(editor_focused || self.layers_open) || self.panels.modal_open() {
             return;
         }
         if k.key == "escape" {
@@ -396,6 +395,9 @@ impl EditorWindow {
         }
         let key = chord(k);
         let action = commands().iter().find(|c| {
+            if !editor_focused && !matches!(c.command, Command::PartKind(_)) {
+                return false;
+            }
             if matches!(c.command, Command::SwatchZoom(_)) && !self.swatches_focused(w) {
                 return false;
             }
@@ -406,7 +408,10 @@ impl EditorWindow {
                     && matches!(key.as_str(), "+" | "shift-+" | "shift-="))
         });
         let Some(binding) = action else {
-            if key == "mod-shift-z" && !self.app.settings.shortcuts.contains_key("Redo") {
+            if editor_focused
+                && key == "mod-shift-z"
+                && !self.app.settings.shortcuts.contains_key("Redo")
+            {
                 self.act(Action::Redo, w, cx);
                 cx.stop_propagation();
             }

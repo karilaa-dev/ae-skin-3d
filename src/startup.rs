@@ -1,19 +1,12 @@
-//! Open a small responsive splash while the first editable document loads.
+//! Load the session before opening the editor or asking for a first-run library.
 mod errors;
 mod files;
 mod folder;
-mod splash;
 
 use crate::{assets::Assets, session::Session, ui, updates};
 use anyhow::Result;
 use gpui_kit::{prelude::*, *};
-use splash::Splash;
-use std::{
-    cell::{Cell, RefCell},
-    path::PathBuf,
-    process::ExitCode,
-    rc::Rc,
-};
+use std::{cell::Cell, path::PathBuf, process::ExitCode, rc::Rc};
 
 pub(crate) fn launch() -> ExitCode {
     let result = errors::guard(|| {
@@ -34,113 +27,70 @@ pub(crate) fn launch() -> ExitCode {
     }
 }
 
+fn dialog_options(cx: &App) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(512.), px(420.)),
+            cx,
+        ))),
+        is_resizable: false,
+        is_minimizable: false,
+        titlebar: None,
+        ..crate::assets::window_options()
+    }
+}
+
 fn run(paths: Vec<PathBuf>) -> Result<ExitCode> {
-    let failed = Rc::new(Cell::new(false));
-    let presented = failed.clone();
-    let startup_error = Rc::new(RefCell::new(None));
-    let unavailable = startup_error.clone();
+    let status = Rc::new(Cell::new(ExitCode::SUCCESS));
+    let exit_status = status.clone();
     let app = gpui_kit::application().with_assets(Assets);
     let pending = files::subscribe(&app);
     app.run(move |cx| {
         gpui_kit::init(cx);
         #[cfg(target_os = "macos")]
         ui::startup_menu(cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(512.), px(420.)),
-                cx,
-            ))),
-            is_resizable: false,
-            is_minimizable: false,
-            titlebar: None,
-            ..crate::assets::window_options()
-        };
-        let (window, splash) = match gpui_kit::open_window(options, cx, |w, cx| {
-            w.set_window_title("AE Skin 3D");
-            cx.new(|_| Splash::new())
-        }) {
-            Ok(open) => open,
-            Err(error) => {
-                *unavailable.borrow_mut() = Some(error);
-                cx.quit();
-                return;
-            }
-        };
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit()
             }
         })
         .detach();
-        cx.activate(true);
 
-        let (progress, updates) = async_channel::unbounded();
-        let view = splash.downgrade();
         cx.spawn(async move |cx| {
-            while let Ok(phase) = updates.recv().await {
-                if view
-                    .update(cx, |s, cx| {
-                        s.phase = phase;
-                        cx.notify();
+            let mut folder_window = None;
+            let session = async {
+                let (setup, window) = folder::configure(cx).await?;
+                folder_window = window;
+                cx.background_spawn(async move {
+                    errors::guard(|| {
+                        let mut session = Session::from_setup(setup)?;
+                        for path in paths {
+                            session.load_path(&path)?;
+                        }
+                        Ok(session)
                     })
-                    .is_err()
-                {
-                    break;
-                }
+                })
+                .await
             }
-        })
-        .detach();
-        cx.spawn(async move |cx| {
-            let session = match folder::configure(&splash, window, cx).await {
-                Ok(setup) => {
-                    cx.background_spawn(async move {
-                        errors::guard(|| {
-                            let mut session = Session::from_setup(setup, |phase| {
-                                let _ = progress.try_send(phase);
-                            })?;
-                            for path in paths {
-                                session.load_path(&path)?;
-                            }
-                            Ok(session)
-                        })
-                    })
-                    .await
-                }
-                Err(error) => Err(error),
-            };
+            .await;
             cx.update(|cx| {
-                if !cx.windows().contains(&window) {
+                if folder_window.is_some_and(|window| !cx.windows().contains(&window)) {
                     return;
                 }
                 match session.and_then(|session| ui::open_editor(session, cx)) {
-                    Ok(editor) => {
-                        let _ = cx.update_window(window, |_, w, _| w.remove_window());
-                        files::listen(editor, pending, cx);
-                    }
+                    Ok(editor) => files::listen(editor, pending, cx),
                     Err(error) => {
-                        presented.set(true);
-                        let detail = errors::report(&error);
-                        if mcskin_library::report_update_startup_failure(&detail) {
-                            cx.quit();
-                            return;
-                        }
-                        splash.update(cx, |s, cx| {
-                            s.error = Some(detail);
-                            cx.notify();
-                        });
+                        exit_status.set(ExitCode::FAILURE);
+                        errors::present(&error, cx);
                     }
+                }
+                if let Some(window) = folder_window {
+                    let _ = cx.update_window(window, |_, w, _| w.remove_window());
                 }
             });
         })
         .detach();
     });
-    if let Some(error) = startup_error.take() {
-        return Err(error);
-    }
-    Ok(if failed.get() {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    })
+    Ok(status.get())
 }

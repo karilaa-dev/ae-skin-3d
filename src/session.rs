@@ -53,8 +53,8 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn load(progress: impl FnMut(&'static str)) -> Result<Self> {
-        Self::from_setup(SessionSetup::read(AppPaths::discover()?)?, progress)
+    pub fn load() -> Result<Self> {
+        Self::from_setup(SessionSetup::read(AppPaths::discover()?)?)
     }
 
     #[cfg(test)]
@@ -63,13 +63,10 @@ impl Session {
             fs::create_dir_all(&paths.skins)?;
             fs::write(paths.skins.join("Steve.png"), library::STARTER_SKIN)?;
         }
-        Self::from_setup(SessionSetup::read(paths)?, |_| {})
+        Self::from_setup(SessionSetup::read(paths)?)
     }
 
-    pub(crate) fn from_setup(
-        setup: SessionSetup,
-        mut progress: impl FnMut(&'static str),
-    ) -> Result<Self> {
+    pub(crate) fn from_setup(setup: SessionSetup) -> Result<Self> {
         ensure!(!setup.needs_library(), "Choose a skin folder first");
         let SessionSetup { paths, settings } = setup;
         let library = settings
@@ -77,12 +74,9 @@ impl Session {
             .iter()
             .map(|path| dunce::simplified(path).to_owned())
             .collect();
-        progress("Opening the skin library…");
         let db = MetadataDb::open(&paths.database)?;
         let data = paths.database.parent().context("Missing data directory")?;
-        progress("Loading languages…");
         let languages = Languages::load(&data.join("Languages"))?;
-        progress("Loading models…");
         let custom_models = models::discover(&data.join("Models"))?;
         let mut session = Self {
             settings,
@@ -103,7 +97,6 @@ impl Session {
             indexed_version: None,
             custom_models,
         };
-        progress("Opening skins…");
         let try_skin = |session: &mut Self, path: &Path| match session.load_path(path) {
             Ok(()) => true,
             Err(error) => {

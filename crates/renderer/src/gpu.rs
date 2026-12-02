@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use image::RgbaImage;
-use std::{collections::HashMap, ops::Range};
+use std::ops::Range;
 use wgpu::*;
 
 const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
@@ -44,25 +44,23 @@ struct Targets {
     viewport: [u32; 2],
     blit: Option<BlitTarget>,
     size: [u32; 2],
-    samples: u32,
     color: Texture,
     color_view: TextureView,
     depth: TextureView,
-    multisampled: Option<TextureView>,
     staging: Buffer,
     stride: u32,
 }
 
 impl Targets {
-    fn new(renderer: &Renderer, size: [u32; 2], viewport: [u32; 2], samples: u32) -> Self {
+    fn new(renderer: &Renderer, size: [u32; 2], viewport: [u32; 2]) -> Self {
         let device = &renderer.device;
-        let target = |label, format, sample_count, usage| {
+        let target = |label, format, usage| {
             device.create_texture(&TextureDescriptor {
                 label: Some(label),
                 size: extent(size),
                 dimension: TextureDimension::D2,
                 format,
-                sample_count,
+                sample_count: 1,
                 mip_level_count: 1,
                 usage,
                 view_formats: &[],
@@ -71,28 +69,13 @@ impl Targets {
         let color = target(
             "Viewport RGBA",
             COLOR,
-            1,
             TextureUsages::RENDER_ATTACHMENT
                 | TextureUsages::TEXTURE_BINDING
                 | TextureUsages::COPY_SRC,
         );
         let color_view = color.create_view(&Default::default());
-        let depth = target(
-            "Viewport depth",
-            DEPTH,
-            samples,
-            TextureUsages::RENDER_ATTACHMENT,
-        )
-        .create_view(&Default::default());
-        let multisampled = (samples > 1).then(|| {
-            target(
-                "Viewport MSAA",
-                COLOR,
-                samples,
-                TextureUsages::RENDER_ATTACHMENT,
-            )
-            .create_view(&Default::default())
-        });
+        let depth = target("Viewport depth", DEPTH, TextureUsages::RENDER_ATTACHMENT)
+            .create_view(&Default::default());
         let blit = (size != viewport).then(|| {
             let output = device.create_texture(&TextureDescriptor {
                 label: Some("Display-resolution viewport"),
@@ -136,11 +119,9 @@ impl Targets {
             viewport,
             blit,
             size,
-            samples,
             color,
             color_view,
             depth,
-            multisampled,
             staging,
             stride,
         }
@@ -158,22 +139,19 @@ pub struct Renderer {
     device: Device,
     queue: Queue,
     texture_layout: BindGroupLayout,
-    layout: PipelineLayout,
-    shader: ShaderModule,
     sampler: Sampler,
     grass_sampler: Sampler,
     linear: Sampler,
     blit_pipeline: RenderPipeline,
     uniform: Buffer,
     uniform_bind: BindGroup,
-    pipelines: HashMap<(u32, bool), RenderPipeline>,
-    supported: Vec<u32>,
+    pipelines: [RenderPipeline; 2],
     targets: Option<Targets>,
     textures: [Option<Atlas>; 3],
     vertices: Option<Buffer>,
 }
 
-async fn viewport_device() -> Result<(Adapter, Device, Queue)> {
+async fn viewport_device() -> Result<(Device, Queue)> {
     let descriptor = InstanceDescriptor::new_without_display_handle_from_env();
     let backends = descriptor.backends;
     let instance = Instance::new(descriptor);
@@ -189,17 +167,15 @@ async fn viewport_device() -> Result<(Adapter, Device, Queue)> {
     });
     let mut errors = Vec::new();
     for adapter in adapters {
-        let supported = adapter.features() & Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
         let result = adapter
             .request_device(&DeviceDescriptor {
                 label: Some("AE Skin 3D viewport"),
-                required_features: supported,
                 required_limits: Limits::downlevel_defaults().using_resolution(adapter.limits()),
                 ..Default::default()
             })
             .await;
         match result {
-            Ok((device, queue)) => return Ok((adapter, device, queue)),
+            Ok(pair) => return Ok(pair),
             Err(error) => {
                 let info = adapter.get_info();
                 errors.push(format!("{} ({:?}): {error}", info.name, info.backend));
@@ -215,18 +191,7 @@ async fn viewport_device() -> Result<(Adapter, Device, Queue)> {
 
 impl Renderer {
     pub async fn new() -> Result<Self> {
-        let (adapter, device, queue) = viewport_device().await?;
-        let supported = [1, 2, 4, 8]
-            .into_iter()
-            .filter(|&s| {
-                [COLOR, DEPTH].iter().all(|&f| {
-                    adapter
-                        .get_texture_format_features(f)
-                        .flags
-                        .sample_count_supported(s)
-                })
-            })
-            .collect();
+        let (device, queue) = viewport_device().await?;
         let uniform_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("Viewport uniforms"),
             entries: &[BindGroupLayoutEntry {
@@ -320,20 +285,19 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
+        let pipelines =
+            [false, true].map(|back_faces| Self::pipeline(&device, &layout, &shader, back_faces));
         let mut renderer = Self {
             device,
             queue,
             texture_layout,
-            layout,
-            shader,
             sampler,
             grass_sampler,
             linear,
             blit_pipeline,
             uniform,
             uniform_bind,
-            pipelines: HashMap::new(),
-            supported,
+            pipelines,
             targets: None,
             textures: [None, None, None],
             vertices: None,
@@ -410,55 +374,56 @@ impl Renderer {
         Ok(())
     }
 
-    fn pipeline(&self, samples: u32, back_faces: bool) -> RenderPipeline {
+    fn pipeline(
+        device: &Device,
+        layout: &PipelineLayout,
+        shader: &ShaderModule,
+        back_faces: bool,
+    ) -> RenderPipeline {
         const ATTRIBUTES: [VertexAttribute; 4] =
             vertex_attr_array![0=>Float32x3,1=>Float32x2,2=>Float32x3,3=>Float32x4];
-        self.device
-            .create_render_pipeline(&RenderPipelineDescriptor {
-                label: Some("Skin editor"),
-                layout: Some(&self.layout),
-                vertex: VertexState {
-                    module: &self.shader,
-                    entry_point: Some("vs"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(VertexBufferLayout {
-                        array_stride: std::mem::size_of::<Vertex>() as u64,
-                        step_mode: VertexStepMode::Vertex,
-                        attributes: &ATTRIBUTES,
-                    })],
-                },
-                primitive: PrimitiveState {
-                    cull_mode: Some(if back_faces {
-                        wgpu::Face::Front
-                    } else {
-                        wgpu::Face::Back
-                    }),
-                    ..Default::default()
-                },
-                depth_stencil: Some(DepthStencilState {
-                    format: DEPTH,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(CompareFunction::LessEqual),
-                    stencil: Default::default(),
-                    bias: Default::default(),
+        device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("Skin editor"),
+            layout: Some(layout),
+            vertex: VertexState {
+                module: shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[Some(VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Vertex>() as u64,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: &ATTRIBUTES,
+                })],
+            },
+            primitive: PrimitiveState {
+                cull_mode: Some(if back_faces {
+                    wgpu::Face::Front
+                } else {
+                    wgpu::Face::Back
                 }),
-                multisample: MultisampleState {
-                    count: samples,
-                    ..Default::default()
-                },
-                fragment: Some(FragmentState {
-                    module: &self.shader,
-                    entry_point: Some("fs"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(ColorTargetState {
-                        format: COLOR,
-                        blend: Some(BlendState::ALPHA_BLENDING),
-                        write_mask: ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
+                ..Default::default()
+            },
+            depth_stencil: Some(DepthStencilState {
+                format: DEPTH,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(FragmentState {
+                module: shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(ColorTargetState {
+                    format: COLOR,
+                    blend: Some(BlendState::ALPHA_BLENDING),
+                    write_mask: ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
     }
 
     pub fn render(&mut self, scene: &Scene<'_>, size: [u32; 2]) -> Result<RgbaImage> {
@@ -481,25 +446,12 @@ impl Renderer {
         if let Some((_, image, _)) = scene.accessory {
             self.upload(1, image)?;
         }
-        let samples = self
-            .supported
-            .iter()
-            .copied()
-            .filter(|&s| s <= opts.samples)
-            .max()
-            .unwrap_or(1);
-        for back_faces in [false, true] {
-            if !self.pipelines.contains_key(&(samples, back_faces)) {
-                let pipeline = self.pipeline(samples, back_faces);
-                self.pipelines.insert((samples, back_faces), pipeline);
-            }
-        }
         if self
             .targets
             .as_ref()
-            .is_none_or(|t| t.size != gpu_size || t.viewport != size || t.samples != samples)
+            .is_none_or(|t| t.size != gpu_size || t.viewport != size)
         {
-            self.targets = Some(Targets::new(self, gpu_size, size, samples));
+            self.targets = Some(Targets::new(self, gpu_size, size));
         }
 
         let ambient = daylight(opts.level);
@@ -620,9 +572,9 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("Draw character"),
                 color_attachments: &[Some(RenderPassColorAttachment {
-                    view: targets.multisampled.as_ref().unwrap_or(&targets.color_view),
+                    view: &targets.color_view,
                     depth_slice: None,
-                    resolve_target: targets.multisampled.as_ref().map(|_| &targets.color_view),
+                    resolve_target: None,
                     ops: Operations {
                         load: LoadOp::Clear(clear),
                         store: StoreOp::Store,
@@ -644,7 +596,7 @@ impl Renderer {
             pass.set_bind_group(0, &self.uniform_bind, &[]);
             pass.set_vertex_buffer(0, vertices.slice(..));
             for (slot, range, back_faces) in batches {
-                pass.set_pipeline(&self.pipelines[&(samples, back_faces)]);
+                pass.set_pipeline(&self.pipelines[usize::from(back_faces)]);
                 pass.set_bind_group(1, &self.textures[slot].as_ref().unwrap().bind, &[]);
                 pass.draw(range, 0..1);
             }

@@ -30,6 +30,9 @@ def build_app(app, executable, version):
     with (localized / "InfoPlist.strings").open("wb") as strings:
         plistlib.dump({"CFBundleDisplayName": APP_NAME, "CFBundleName": APP_NAME}, strings)
 
+    # Apple's version fields require numeric components. The executable retains
+    # the full Cargo version, including prerelease identifiers and build metadata.
+    bundle_version = version.partition("+")[0].partition("-")[0]
     with (contents / "Info.plist").open("wb") as info:
         plistlib.dump({
             "CFBundleName": APP_NAME,
@@ -39,8 +42,8 @@ def build_app(app, executable, version):
             "CFBundleExecutable": binary.name,
             "CFBundlePackageType": "APPL",
             "CFBundleIconFile": "MCSkin3D.icns",
-            "CFBundleShortVersionString": version,
-            "CFBundleVersion": version,
+            "CFBundleShortVersionString": bundle_version,
+            "CFBundleVersion": bundle_version,
             "NSHighResolutionCapable": True,
             "CFBundleDocumentTypes": [{
                 "CFBundleTypeName": "PNG skin",

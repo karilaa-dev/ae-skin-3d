@@ -1,109 +1,268 @@
-//! The base and outer layer controls mirror the skin's body layout.
+//! Visible parts are laid out as the front of the player, with the player's right on the left.
 use super::{controls::Action, *};
-use gpui_kit::component::Disableable;
+use gpui_kit::{
+    base::Button as HitRegion,
+    component::{Disableable, Sizable, checkbox::Checkbox, popover::Popover, tooltip::Tooltip},
+};
 
-const BASE: [(&str, &str, &str); 6] = [
-    ("Head", "Head", "head"),
-    ("RightArm", "Right arm", "right-arm"),
-    ("Chest", "Torso", "body"),
-    ("LeftArm", "Left arm", "left-arm"),
-    ("RightLeg", "Right leg", "right-leg"),
-    ("LeftLeg", "Left leg", "left-leg"),
+struct Region {
+    base: (&'static str, &'static str),
+    outer: (&'static str, &'static str),
+    // Each cell has a 24 × 24 target. The artwork within it follows the silhouette.
+    origin: [u8; 2],
+    inset: [u8; 4], // left, top, right, bottom
+}
+
+const REGIONS: [Region; 6] = [
+    Region {
+        base: ("Head", "Head"),
+        outer: ("Helmet", "Hat"),
+        origin: [24, 0],
+        inset: [2, 4, 2, 0],
+    },
+    Region {
+        base: ("RightArm", "Right arm"),
+        outer: ("RightArmArmor", "Right sleeve"),
+        origin: [0, 24],
+        inset: [12, 0, 0, 0],
+    },
+    Region {
+        base: ("Chest", "Torso"),
+        outer: ("ChestArmor", "Jacket"),
+        origin: [24, 24],
+        inset: [0, 0, 0, 0],
+    },
+    Region {
+        base: ("LeftArm", "Left arm"),
+        outer: ("LeftArmArmor", "Left sleeve"),
+        origin: [48, 24],
+        inset: [0, 0, 12, 0],
+    },
+    Region {
+        base: ("RightLeg", "Right leg"),
+        outer: ("RightLegArmor", "Right trouser layer"),
+        origin: [12, 48],
+        inset: [12, 0, 0, 0],
+    },
+    Region {
+        base: ("LeftLeg", "Left leg"),
+        outer: ("LeftLegArmor", "Left trouser layer"),
+        origin: [36, 48],
+        inset: [0, 0, 12, 0],
+    },
 ];
-const OUTER: [(&str, &str, &str); 6] = [
-    ("Helmet", "Hat", "hat"),
-    ("RightArmArmor", "Right sleeve", "right-sleeve"),
-    ("ChestArmor", "Jacket", "jacket"),
-    ("LeftArmArmor", "Left sleeve", "left-sleeve"),
-    ("RightLegArmor", "Right trouser layer", "right-trouser"),
-    ("LeftLegArmor", "Left trouser layer", "left-trouser"),
-];
+
 impl EditorWindow {
-    pub(super) fn layer_controls(&self, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn parts_picker(&self, cx: &Context<Self>) -> AnyElement {
+        let disabled = self.action_disabled(&Action::PartPanel);
+        let open = self.layers_open && !disabled;
+        let label = self.app.tr("Visible parts");
+        let trigger = choice_button("part-vis", open)
+            .small()
+            .compact()
+            .disabled(disabled)
+            .when(!disabled, |button| button.cursor_pointer())
+            .aria_expanded(open)
+            .accessibility_label(label.clone())
+            .tooltip(label)
+            .child(crate::assets::icon(
+                "parts",
+                self.app.settings.icons,
+                if disabled {
+                    cx.theme().muted_foreground
+                } else if open {
+                    cx.theme().primary_foreground
+                } else {
+                    cx.theme().foreground
+                },
+                16.,
+            ));
+        if disabled {
+            return trigger.into_any_element();
+        }
+        Popover::new("visible-parts-popover")
+            .open(open)
+            .p_2()
+            .trigger(trigger)
+            .on_open_change(cx.listener(|this, open, _, cx| {
+                this.layers_open = *open;
+                if *open {
+                    this.app.editor.end();
+                    this.menu = None;
+                }
+                cx.notify();
+            }))
+            .when(open, |popover| popover.child(self.layer_controls(cx)))
+            .into_any_element()
+    }
+
+    fn layer_controls(&self, cx: &Context<Self>) -> AnyElement {
         let Some(model) = self.view_model() else {
             return div().into_any_element();
         };
-        let mut row = div()
-            .id("visible-parts")
-            .overflow_x_scroll()
-            .flex_shrink_0()
-            .px_2()
-            .py_1()
-            .flex()
-            .items_center()
-            .gap_3()
-            .border_b_1()
-            .border_color(cx.theme().border);
-        // Humanoid icons have a one-to-one meaning on the standard player models.
-        // Mob, block, and custom models expose their own named parts in the same panel.
         let mut kinds = BTreeSet::new();
         let player_layout = model.is_player()
             && model.parts.iter().all(|p| {
                 kinds.insert(&p.kind)
-                    && BASE
+                    && REGIONS
                         .iter()
-                        .chain(&OUTER)
-                        .any(|(kind, _, _)| *kind == p.kind)
+                        .any(|r| r.base.0 == p.kind || r.outer.0 == p.kind)
             });
-        if !player_layout {
-            let mut names = BTreeSet::new();
-            let mut buttons = div()
-                .id("model-parts")
+        if player_layout {
+            return div()
                 .flex()
-                .flex_wrap()
+                .items_start()
                 .gap_1()
-                .w_full()
-                .max_h(ui_size(105.))
-                .overflow_y_scroll();
-            for (index, part) in model.parts.iter().enumerate() {
-                if names.insert(&part.name) {
-                    buttons = buttons.child(self.control(
-                        ("part", index),
-                        &part.name,
-                        None,
-                        Some(part.visible ^ self.hidden.contains(&part.name)),
-                        Action::Part(part.name.clone()),
-                        cx,
-                    ));
+                .child(self.player_layer(&model, false, cx))
+                .child(self.player_layer(&model, true, cx))
+                .into_any_element();
+        }
+
+        let mut names = BTreeSet::new();
+        let mut parts = div()
+            .id("model-parts")
+            .w(ui_size(168.))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_h(ui_size(220.))
+            .overflow_y_scroll();
+        for (index, part) in model.parts.iter().enumerate() {
+            if names.insert(&part.name) {
+                let name = part.name.clone();
+                let visible = part.visible ^ self.hidden.contains(&name);
+                parts = parts.child(
+                    Checkbox::new(("model-part", index))
+                        .small()
+                        .label(name.clone())
+                        .checked(visible)
+                        .tooltip(format!(
+                            "{} · {}",
+                            name,
+                            self.app.tr(if visible { "Visible" } else { "Hidden" })
+                        ))
+                        .on_change(cx.listener(move |this, _, w, cx| {
+                            this.act(Action::Part(name.clone()), w, cx)
+                        })),
+                );
+            }
+        }
+        parts.into_any_element()
+    }
+
+    fn player_layer(
+        &self,
+        model: &mcskin_renderer::Model,
+        outer: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        const CELL: f32 = 24.;
+        let title = self.app.tr(if outer { "Outer" } else { "Base" });
+        let mut figure = div().relative().size(ui_size(3. * CELL)).flex_shrink_0();
+        let slim = matches!(model.id.as_str(), "Players/Alex" | "Players/Alex (Minimal)");
+        for region in &REGIONS {
+            let (kind, label) = if outer { region.outer } else { region.base };
+            let part = model.parts.iter().find(|part| part.kind == kind);
+            let visible = part.is_some_and(|part| part.visible ^ self.hidden.contains(&part.name));
+            let [x, y] = region.origin.map(f32::from);
+            let [mut left, top, mut right, bottom] = region.inset.map(f32::from);
+            if slim {
+                match region.base.0 {
+                    "RightArm" => left += 3.,
+                    "LeftArm" => right += 3.,
+                    _ => {}
                 }
             }
-            return row.child(buttons).into_any_element();
+            let label = self.app.tr(label);
+            let state = self.app.tr(if part.is_none() {
+                "Unavailable"
+            } else if visible {
+                "Visible"
+            } else {
+                "Hidden"
+            });
+            let description = format!("{label} · {state}");
+            let t = cx.theme();
+            let shape = div()
+                .absolute()
+                .left(ui_size(left + 1.))
+                .right(ui_size(right + 1.))
+                .top(ui_size(top + 1.))
+                .bottom(ui_size(bottom + 1.))
+                .rounded(ui_size(1.5))
+                .border_1()
+                .border_color(if visible {
+                    t.primary
+                } else {
+                    t.muted_foreground
+                })
+                .bg(if visible { t.primary } else { t.background })
+                .when(!visible, |shape| shape.border_dashed())
+                .when(part.is_some(), |shape| {
+                    shape.group_hover(kind, |s| {
+                        s.border_color(t.foreground).bg(if visible {
+                            t.primary_hover
+                        } else {
+                            t.accent
+                        })
+                    })
+                })
+                .when(visible && kind == "Head", |shape| {
+                    let eye = || div().w(ui_size(3.)).h(ui_size(2.)).bg(t.primary_foreground);
+                    shape
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(ui_size(5.))
+                        .child(eye())
+                        .child(eye())
+                });
+            let piece = HitRegion::new(kind)
+                .group(kind)
+                .absolute()
+                .left(ui_size(x))
+                .top(ui_size(y))
+                .size(ui_size(CELL))
+                .rounded(ui_size(2.))
+                .disabled(part.is_none())
+                .when(part.is_none(), |piece| piece.opacity(0.32))
+                .when(part.is_some(), |piece| piece.cursor_pointer())
+                .hover(|piece| piece.bg(t.accent))
+                .focus_visible(|piece| {
+                    piece.bg(t.accent).shadow(vec![BoxShadow {
+                        color: t.ring,
+                        offset: point(px(0.), px(0.)),
+                        blur_radius: px(0.),
+                        spread_radius: px(2.),
+                        inset: false,
+                    }])
+                })
+                .role(Role::CheckBox)
+                .aria_toggled(if visible {
+                    Toggled::True
+                } else {
+                    Toggled::False
+                })
+                .accessibility_label(format!("{title} · {label}"))
+                .tooltip(move |w, cx| Tooltip::new(description.clone()).build(w, cx))
+                .child(shape)
+                .on_click(
+                    cx.listener(move |this, _, w, cx| this.act(Action::PartGroup(kind), w, cx)),
+                );
+            figure = figure.child(piece);
         }
-        for (title, parts) in [("Base layer", &BASE), ("Outer layer", &OUTER)] {
-            let mut group = div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(self.app.tr(title));
-            let mut grid = div().flex().flex_col().items_center();
-            for set in [&parts[0..1], &parts[1..4], &parts[4..6]] {
-                let mut band = div().flex().items_center();
-                for &(kind, label, icon) in set {
-                    let part = model.parts.iter().find(|p| p.kind == kind);
-                    let visible = part.is_some_and(|p| p.visible ^ self.hidden.contains(&p.name));
-                    let button = self
-                        .control(
-                            icon,
-                            label,
-                            Some(icon),
-                            Some(visible),
-                            Action::PartGroup(kind),
-                            cx,
-                        )
-                        .min_w_0()
-                        .p_0()
-                        .w(ui_size(23.))
-                        .h(ui_size(19.))
-                        .when(part.is_none(), |button| {
-                            button.disabled(true).cursor_default().opacity(0.45)
-                        });
-                    band = band.child(button);
-                }
-                grid = grid.child(band);
-            }
-            group = group.child(grid);
-            row = row.child(group);
-        }
-        row.into_any_element()
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(figure)
+            .into_any_element()
     }
 }

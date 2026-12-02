@@ -7,46 +7,14 @@ use serde::Deserialize;
 
 const MAX_RESPONSE: usize = 1 << 20;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const RELEASE_API: &str = "https://api.github.com/repos/karilaa-dev/ae-skin-3d/releases/latest";
-const RELEASES: &str = "https://github.com/karilaa-dev/ae-skin-3d/releases";
+pub(crate) mod releases;
+pub use releases::{CurrentBuild, Release};
 
 #[derive(Debug)]
 pub struct DownloadedSkin {
     pub png: Vec<u8>,
     /// Persist this choice in the local database when creating the imported document.
     pub model_path: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Release {
-    pub name: String,
-    pub version: String,
-    pub body: String,
-    pub url: String,
-    pub asset: Option<crate::UpdateAsset>,
-}
-
-impl Release {
-    /// Releases of the fork use four-component .NET versions. Rust package
-    /// versions usually have three components. Compare by component in both cases.
-    pub fn newer_than(&self, current_version: &str) -> bool {
-        match (version_parts(&self.version), version_parts(current_version)) {
-            (Some(remote), Some(local)) => remote > local,
-            _ => false,
-        }
-    }
-}
-
-fn version_parts(version: &str) -> Option<[u32; 4]> {
-    let version = version.strip_prefix(['v', 'V']).unwrap_or(version);
-    let mut parts = [0; 4];
-    for (i, part) in version.split('.').enumerate() {
-        if !part.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        *parts.get_mut(i)? = part.parse().ok()?;
-    }
-    Some(parts)
 }
 
 /// Cloneable connection pool. Call the async methods on a Tokio runtime.
@@ -109,65 +77,28 @@ impl Network {
     }
 
     async fn get(&self, url: &str) -> Result<Vec<u8>> {
-        let mut response = self.client.get(url).send().await?;
-        ensure!(
-            response.status().is_success(),
-            "Service returned HTTP {}",
-            response.status()
-        );
-        if let Some(size) = response.content_length() {
-            ensure!(size <= MAX_RESPONSE as u64, "Response is too large");
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            ensure!(
-                chunk.len() <= MAX_RESPONSE - bytes.len(),
-                "Response is too large"
-            );
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok(bytes)
+        response_bytes(self.client.get(url).send().await?).await
     }
+}
 
-    /// Inspect release notes. The old Windows updater ships a different
-    /// application, so its .NET artifacts are never installed into this editor.
-    pub async fn latest_release(&self) -> Result<Release> {
-        let bytes = self
-            .get(RELEASE_API)
-            .await
-            .context("Could not load native Rust releases on GitHub")?;
-        let data: GitHubRelease = serde_json::from_slice(&bytes)?;
-        ensure!(!data.draft && !data.prerelease, "No stable release found");
-        ensure!(
-            version_parts(&data.tag_name).is_some(),
-            "Unsupported release tag"
-        );
-        let url = format!("{RELEASES}/tag/{}", data.tag_name);
-        let asset = data
-            .assets
-            .into_iter()
-            .find(|a| Some(a.name.as_str()) == crate::update::native_asset_name())
-            .and_then(|a| {
-                crate::UpdateAsset::from_github(
-                    &data.tag_name,
-                    &a.name,
-                    a.browser_download_url,
-                    a.size,
-                    a.digest.as_deref(),
-                )
-            });
-        let version = data.tag_name.trim_start_matches(['v', 'V']).to_owned();
-        Ok(Release {
-            name: data
-                .name
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(data.tag_name),
-            version,
-            body: data.body.unwrap_or_default(),
-            url,
-            asset,
-        })
+async fn response_bytes(mut response: reqwest::Response) -> Result<Vec<u8>> {
+    ensure!(
+        response.status().is_success(),
+        "Service returned HTTP {}",
+        response.status()
+    );
+    if let Some(size) = response.content_length() {
+        ensure!(size <= MAX_RESPONSE as u64, "Response is too large");
     }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            chunk.len() <= MAX_RESPONSE - bytes.len(),
+            "Response is too large"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 fn hex(s: &str) -> bool {
@@ -260,25 +191,6 @@ fn skin_property(session: Session) -> Result<SkinTexture> {
     }
 }
 
-#[derive(Deserialize)]
-struct GitHubRelease {
-    name: Option<String>,
-    tag_name: String,
-    body: Option<String>,
-    draft: bool,
-    prerelease: bool,
-    #[serde(default)]
-    assets: Vec<GitHubAsset>,
-}
-
-#[derive(Deserialize)]
-struct GitHubAsset {
-    name: String,
-    browser_download_url: String,
-    size: u64,
-    digest: Option<String>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,7 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn profile_texture_and_four_component_releases() {
+    fn profile_texture() {
         let value = STANDARD.encode(br#"{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/aa","metadata":{"model":"slim"}}}}"#);
         let result = skin_property(Session {
             properties: vec![Property {
@@ -314,8 +226,5 @@ mod tests {
         .unwrap();
         assert_eq!(result.metadata.unwrap().model.as_deref(), Some("slim"));
         assert_eq!(validate_player_png(crate::STARTER_SKIN).unwrap(), 64);
-        assert!(version_parts("v2.10.0.0") > version_parts("2.9.10"));
-        assert_eq!(version_parts("2.0.0"), version_parts("2.0.0.0"));
-        assert_eq!(version_parts("2.0.0-alpha"), None);
     }
 }

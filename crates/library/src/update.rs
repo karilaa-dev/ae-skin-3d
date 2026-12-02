@@ -64,17 +64,17 @@ pub struct UpdateAsset {
 impl UpdateAsset {
     pub(crate) fn from_github(
         tag: &str,
+        expected_native_name: &str,
         name: &str,
         url: String,
         size: u64,
         digest: Option<&str>,
     ) -> Option<Self> {
         let digest = digest?.strip_prefix("sha256:")?;
-        if Some(name) != native_asset_name()
-            || !tag
-                .bytes()
-                .all(|b| b.is_ascii_digit() || b"vV.".contains(&b))
-            || url != format!("{UPDATES_BASE}{tag}/{name}")
+        if name != expected_native_name
+            || !crate::network::releases::safe_tag(tag)
+            // GitHub may escape SemVer's build-metadata separator in the tag path segment.
+            || url.replace("%2B", "+").replace("%2b", "+") != format!("{UPDATES_BASE}{tag}/{name}")
             || !(1..=MAX_SIZE).contains(&size)
             || digest.len() != 64
             || !digest.bytes().all(|b| b.is_ascii_hexdigit())
@@ -465,11 +465,26 @@ mod tests {
         };
         let url = format!("{UPDATES_BASE}v1.2.0/{name}");
         let digest = format!("sha256:{}", "a".repeat(64));
-        assert!(UpdateAsset::from_github("v1.2.0", name, url.clone(), 45, Some(&digest)).is_some());
-        assert!(UpdateAsset::from_github("v1.2.0", name, url.clone(), 45, None).is_none());
+        assert!(
+            UpdateAsset::from_github(
+                "v1.2.0-rc.1+5",
+                name,
+                name,
+                format!("{UPDATES_BASE}v1.2.0-rc.1%2B5/{name}"),
+                45,
+                Some(&digest)
+            )
+            .is_some()
+        );
+        assert!(
+            UpdateAsset::from_github("v1.2.0", name, name, url.clone(), 45, Some(&digest))
+                .is_some()
+        );
+        assert!(UpdateAsset::from_github("v1.2.0", name, name, url.clone(), 45, None).is_none());
         assert!(
             UpdateAsset::from_github(
                 "v1.2.0",
+                name,
                 "MCSkin3D-Minimal.zip",
                 url.clone(),
                 45,
@@ -478,12 +493,20 @@ mod tests {
             .is_none()
         );
         assert!(
-            UpdateAsset::from_github("v1.2.0", name, url.clone(), MAX_SIZE + 1, Some(&digest))
-                .is_none()
+            UpdateAsset::from_github(
+                "v1.2.0",
+                name,
+                name,
+                url.clone(),
+                MAX_SIZE + 1,
+                Some(&digest)
+            )
+            .is_none()
         );
         assert!(
             UpdateAsset::from_github(
                 "v1.2.0",
+                name,
                 name,
                 url.replace("ae-skin-3d", "mcskin3d"),
                 45,

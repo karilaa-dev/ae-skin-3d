@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
-use mcskin_library::{DownloadedSkin, Network, Release};
+use mcskin_library::{CurrentBuild, DownloadedSkin, Network, Release};
+use mcskin_storage::UpdateChannel;
 use std::sync::OnceLock;
 use tokio::runtime::{Builder, Runtime};
 
@@ -22,9 +23,19 @@ pub async fn download_skin(name: String) -> Result<DownloadedSkin> {
         .context("Minecraft download task stopped")?
 }
 
-pub async fn latest_release() -> Result<Release> {
+pub async fn latest_release(
+    channel: UpdateChannel,
+    installed: CurrentBuild<'static>,
+) -> Result<Option<Release>> {
     runtime()?
-        .spawn(async { Network::new()?.latest_release().await })
+        .spawn(async move {
+            let network = Network::new()?;
+            match channel {
+                UpdateChannel::Stable => network.latest_stable_release().await,
+                UpdateChannel::PreRelease => network.latest_prerelease_release(installed).await,
+                UpdateChannel::Nightly => network.latest_nightly_release().await,
+            }
+        })
         .await
         .context("Release check stopped")?
 }

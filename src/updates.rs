@@ -2,7 +2,7 @@ use std::process::ChildStdin;
 
 use anyhow::{Context as _, Result, ensure};
 use gpui::{Context, PromptLevel, Window};
-use mcskin_library::{PreparedUpdate, Release};
+use mcskin_library::{CurrentBuild, PreparedUpdate, Release};
 
 use crate::{network, ui::EditorWindow};
 
@@ -10,6 +10,25 @@ use crate::{network, ui::EditorWindow};
 pub(crate) struct Updates {
     busy: bool,
     shutdown_pipe: Option<ChildStdin>,
+}
+
+fn installed_build() -> CurrentBuild<'static> {
+    CurrentBuild {
+        version: env!("CARGO_PKG_VERSION"),
+        tag: option_env!("AE_SKIN_BUILD_TAG").filter(|tag| !tag.is_empty()),
+        run: option_env!("AE_SKIN_BUILD_RUN").and_then(|run| run.parse().ok()),
+        utc: option_env!("AE_SKIN_BUILD_UTC").filter(|utc| !utc.is_empty()),
+    }
+}
+
+pub(crate) fn installed_build_name() -> String {
+    match (
+        installed_build().run,
+        option_env!("AE_SKIN_NIGHTLY_DATE").filter(|date| !date.is_empty()),
+    ) {
+        (Some(run), Some(date)) => format!("Nightly {run} · {date}"),
+        _ => format!("v{}", env!("CARGO_PKG_VERSION")),
+    }
 }
 
 pub(crate) fn handle_helper_mode() -> Result<bool> {
@@ -34,35 +53,45 @@ pub(crate) fn startup_ready() {
 pub(crate) fn check(manual: bool, window: &mut Window, cx: &mut Context<EditorWindow>) {
     // Defer the startup check until EditorWindow has completed construction.
     cx.spawn_in(window, async move |weak, cx| {
-        let start = weak
+        let channel = weak
             .update_in(cx, |this, _, cx| {
                 if this.updates.busy || (!manual && !this.app.settings.auto_update) {
-                    return false;
+                    return None;
                 }
                 this.updates.busy = true;
                 if manual {
                     this.app.status = "Checking for updates…".into();
                     cx.notify();
                 }
-                true
+                Some(this.app.settings.update_channel())
             })
-            .unwrap_or(false);
-        if !start {
+            .ok()
+            .flatten();
+        let Some(channel) = channel else {
             return;
-        }
-        let result = network::latest_release().await;
+        };
+        let installed = installed_build();
+        let result = network::latest_release(channel, installed).await;
         let _ = weak.update_in(cx, |this, window, cx| {
             this.updates.busy = false;
+            if channel != this.app.settings.update_channel() {
+                // A check can finish after the user has chosen another channel.
+                check(manual, window, cx);
+                return;
+            }
             match result {
-                Ok(release)
-                    if release.newer_than(env!("CARGO_PKG_VERSION"))
+                Ok(Some(release))
+                    if release.is_newer_than(installed)
                         && (manual
-                            || this.app.settings.skipped_update_version.as_deref()
-                                != Some(&release.version)) =>
+                            || !release.was_skipped(
+                                this.app.settings.skipped_update_version.as_deref(),
+                            )) =>
                 {
                     offer(release, this, window, cx);
                 }
-                Ok(_) if manual => this.app.status = "You have the latest version.".into(),
+                Ok(_) if manual => {
+                    this.app.status = format!("No newer build on the {} channel.", channel.label())
+                }
                 Err(error) if manual => this.report(Err(error)),
                 _ => {}
             }
@@ -113,7 +142,7 @@ fn offer(
                 0 if has_asset => download(release, this, window, cx),
                 0 => cx.open_url(&release.url),
                 1 => {
-                    this.app.settings.skipped_update_version = Some(release.version);
+                    this.app.settings.skipped_update_version = Some(release.skip_id());
                     let result = this.app.persist_settings();
                     this.report(result);
                 }

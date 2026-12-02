@@ -415,12 +415,9 @@ impl Render for EditorWindow {
             .active
             .and_then(|id| self.app.editor.document(id))
             .is_some_and(|d| d.is_dirty());
+        window.set_window_edited(dirty);
         if self.app.skin().is_some() {
-            window.set_window_title(&format!(
-                "{}{} — AE Skin 3D",
-                self.title(),
-                if dirty { " •" } else { "" }
-            ));
+            window.set_window_title(&format!("{} — AE Skin 3D", self.title()));
         } else {
             window.set_window_title("AE Skin 3D");
         }
@@ -470,9 +467,6 @@ impl Render for EditorWindow {
             .child(self.tab_bar(cx))
             .child(self.toolbar(cx))
             .child(self.parameters(compact, cx));
-        if self.layers_open {
-            tools = tools.child(self.layer_controls(cx));
-        }
         if self.app.combined {
             tools = tools.child(self.accessories(compact, cx));
         }

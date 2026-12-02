@@ -14,6 +14,7 @@ use mcskin_storage::IconSet;
 use objc2::{AnyThread, MainThreadMarker, rc::Retained, runtime::Sel};
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSImage, NSMenu, NSMenuItem};
 use objc2_foundation::{NSData, NSSize, NSString};
+use std::collections::HashMap;
 
 #[derive(Clone, PartialEq, gpui::Action)]
 #[action(no_json, no_register)]
@@ -147,14 +148,14 @@ impl NativeMenu {
                     || selected != self.selected_model.as_deref()
                     || old.is_none_or(|old| old.enabled != entry.enabled))
             {
-                let folder_icon = refresh_icons.then(|| menu_icon("folder", icons)).flatten();
-                let model_icon = refresh_icons.then(|| menu_icon("view-3d", icons)).flatten();
+                let mut model_icons = HashMap::new();
                 for (target, row) in &self.model_items {
                     if refresh_icons {
-                        row.item.setImage(match target {
-                            Target::Folder(_) => folder_icon.as_deref(),
-                            _ => model_icon.as_deref(),
-                        });
+                        let key = target.icon();
+                        let image = model_icons
+                            .entry(key)
+                            .or_insert_with(|| menu_icon(key, icons));
+                        row.item.setImage(image.as_deref());
                     }
                     if rebuild || selected != self.selected_model.as_deref() {
                         row.item

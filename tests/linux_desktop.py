@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 
-from PIL import Image, PngImagePlugin
+from PIL import Image, ImageGrab, PngImagePlugin
 
 
 def wait_for(probe, description):
@@ -27,6 +27,13 @@ def xdotool(*args, check=True):
     ).stdout.strip()
 
 
+def first_window(pid):
+    return wait_for(
+        lambda: xdotool("search", "--onlyvisible", "--pid", str(pid), check=False).splitlines(),
+        "the first visible app window",
+    )[0]
+
+
 def choose_library(binary, env, folders, settings):
     def visible(title, pid=None):
         args = ["search", "--onlyvisible", "--all"]
@@ -36,7 +43,9 @@ def choose_library(binary, env, folders, settings):
 
     with subprocess.Popen([binary], env=env) as app:
         try:
-            setup = wait_for(lambda: visible("^Choose skin folders$", app.pid), "library setup")[0]
+            setup = first_window(app.pid)
+            wait_for(lambda: xdotool("getwindowname", setup) == "Choose skin folders",
+                     "the initial folder chooser")
             geometry = dict(line.split("=") for line in
                             xdotool("getwindowgeometry", "--shell", setup).splitlines())
 
@@ -106,33 +115,34 @@ def verify(binary, profile):
         tags.add_text("Model", "Players/Alex")
         tags.add_text("ModelChecked", "1")
         image.save(original, pnginfo=tags)
-        before = image.convert("RGBA").tobytes()
+        rgba = image.convert("RGBA")
+        before = rgba.tobytes()
+        skin_colors = {(r, g, b) for _, (r, g, b, a) in rgba.getcolors(rgba.width * rgba.height)
+                       if a == 255 and (r != g or g != b)}
 
     preferences = json.loads(settings.read_text())
-    preferences.update(auto_update=False, grass=False)
+    preferences.update(auto_update=False, grass=False, minecraft_lighting=False)
     settings.write_text(json.dumps(preferences))
     with subprocess.Popen([binary], env=env) as app:
         try:
-            window = wait_for(
-                lambda: xdotool("search", "--onlyvisible", "--all", "--pid", str(app.pid),
-                                "--name", "Hero.png", check=False),
-                "the editable window",
-            ).splitlines()[0]
+            window = first_window(app.pid)
+            wait_for(lambda: xdotool("getwindowname", window) == "Hero.png — AE Skin 3D",
+                     "the first window to display the skin")
             xdotool("windowfocus", window)
             geometry = dict(line.split("=") for line in
                             xdotool("getwindowgeometry", "--shell", window).splitlines())
             # The default left panel is 260 logical pixels wide. Aim at the player's torso.
-            x = str((int(geometry["WIDTH"]) + 260) // 2)
-            y = str(int(geometry["HEIGHT"]) * 54 // 100)
+            x = (int(geometry["WIDTH"]) + 260) // 2
+            y = int(geometry["HEIGHT"]) * 54 // 100
+            point = (int(geometry["X"]) + x, int(geometry["Y"]) + y)
+            wait_for(lambda: ImageGrab.grab().getpixel(point)[:3] in skin_colors,
+                     "the player's torso to render")
             xdotool("key", "p")
-
-            def paint():
-                xdotool("mousemove", "--window", window, x, y, "click", "1")
-                return "•" in xdotool("getwindowname", window)
-
-            wait_for(paint, "a painted texel")
+            xdotool("mousemove", "--window", window, str(x), str(y), "click", "1")
+            assert xdotool("getwindowname", window) == "Hero.png — AE Skin 3D"
             original.rename(moved)
             wait_for(lambda: "Renamed.png" in xdotool("getwindowname", window), "external rename")
+            assert xdotool("getwindowname", window) == "Renamed.png — AE Skin 3D"
             xdotool("key", "ctrl+s")
 
             def pixels():

@@ -35,6 +35,33 @@ pub enum Theme {
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    Stable,
+    PreRelease,
+    Nightly,
+}
+
+impl UpdateChannel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::PreRelease => "Pre-release",
+            Self::Nightly => "Nightly",
+        }
+    }
+
+    /// Defaults new and legacy preferences to the channel this binary shipped on.
+    pub fn installed() -> Self {
+        match option_env!("AE_SKIN_BUILD_CHANNEL") {
+            Some("nightly") => Self::Nightly,
+            Some("prerelease") => Self::PreRelease,
+            _ => Self::Stable,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IconSet {
     #[serde(alias = "lucide", alias = "skin_studio")]
@@ -74,6 +101,8 @@ pub struct Settings {
     pub imported_installations: Vec<PathBuf>,
     pub shortcuts: BTreeMap<String, String>,
     pub auto_update: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_channel: Option<UpdateChannel>,
     pub skipped_update_version: Option<String>,
     pub language: String,
     pub icons: IconSet,
@@ -87,7 +116,6 @@ pub struct Settings {
     pub pixel_scale: f32,
     pub head_scale: f32,
     pub body_width: f32,
-    pub layer_distance: u8,
     pub layer_fast_render: bool,
     pub swatch_names: Vec<String>,
     pub swatch_size: u16,
@@ -104,7 +132,6 @@ pub struct Settings {
     pub light_angle: i16,
     pub light_surroundings: bool,
     pub preview_resolution: u16,
-    pub multisamples: u8,
     pub first_person_left_hand: bool,
     pub skin_layers_3d: bool,
     pub square_color_picker: bool,
@@ -142,6 +169,7 @@ impl Default for Settings {
             imported_installations: Vec::new(),
             shortcuts: BTreeMap::new(),
             auto_update: true,
+            update_channel: None,
             skipped_update_version: None,
             language: "English".into(),
             icons: IconSet::Lucid,
@@ -153,7 +181,6 @@ impl Default for Settings {
             pixel_scale: 1.15,
             head_scale: 1.18,
             body_width: 1.05,
-            layer_distance: 14,
             layer_fast_render: true,
             swatch_names: Vec::new(),
             swatch_size: 11,
@@ -170,7 +197,6 @@ impl Default for Settings {
             light_angle: 0,
             light_surroundings: true,
             preview_resolution: 100,
-            multisamples: 0,
             first_person_left_hand: false,
             skin_layers_3d: false,
             square_color_picker: true,
@@ -196,6 +222,11 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Follow the installed build until the user explicitly chooses a channel.
+    pub fn update_channel(&self) -> UpdateChannel {
+        self.update_channel.unwrap_or_else(UpdateChannel::installed)
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let file = match fs::File::open(path) {
             Ok(file) => file,
@@ -209,7 +240,9 @@ impl Settings {
         settings.pixel_scale = settings.pixel_scale.clamp(1.001, 1.4);
         settings.head_scale = settings.head_scale.clamp(1.001, 1.25);
         settings.body_width = settings.body_width.clamp(1.001, 1.4);
-        settings.layer_distance = settings.layer_distance.clamp(5, 40);
+        // These retired keys otherwise round-trip through the unknown-preference map.
+        settings.other.remove("layer_distance");
+        settings.other.remove("multisamples");
         settings.light_level = settings.light_level.min(15);
         settings.light_angle %= 180;
         if settings.light_angle > 90 {
@@ -219,12 +252,6 @@ impl Settings {
             settings.light_angle += 180;
         }
         settings.preview_resolution = settings.preview_resolution.clamp(50, 200);
-        settings.multisamples = match settings.multisamples {
-            0..=1 => 0,
-            2..=3 => 2,
-            4..=7 => 4,
-            _ => 8,
-        };
         settings.swatch_size = settings.swatch_size.clamp(11, 128);
         settings.brush_size = settings.brush_size.clamp(1, 256);
         settings.guide_line_size = settings.guide_line_size.clamp(1, 16);

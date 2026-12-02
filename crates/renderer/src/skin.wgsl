@@ -39,7 +39,7 @@ struct Fragment {
     return vec4<f32>(color.rgb * input.material.x, alpha);
 }
 
-// Match GL's linear framebuffer blit after resolving multisampled geometry.
+// Match GL's linear framebuffer blit when scaling the viewport.
 struct BlitFragment {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
