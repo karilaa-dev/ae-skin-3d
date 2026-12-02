@@ -45,7 +45,7 @@ macro_rules! lucid_icons {
 }
 
 lucid_icons!(
-    "alex" => "png",
+    "alex" => "svg",
     "steve" => "svg",
     "parts" => "svg",
     "view-2d" => "svg",
@@ -196,6 +196,8 @@ pub(crate) fn icon_path(key: &str, set: IconSet) -> &'static str {
         "more" => ("icons/ellipsis.svg", None),
         "library" => ("icons/library-big.svg", Some("original/Folder_32x32.png")),
         "controls" => ("icons/sliders-horizontal.svg", None),
+        "lock" => ("icons/lock.svg", None),
+        "lock-open" => ("icons/lock-open.svg", None),
         "eye" => ("icons/eye.svg", Some("original/eye (1).png")),
         "parts" => ("icons/person-standing.svg", None),
         "arrow-left" => ("icons/arrow-left.svg", None),

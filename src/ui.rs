@@ -19,7 +19,7 @@ mod viewport;
 use crate::{panels::PanelState, session::Session};
 use anyhow::Result;
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
-use gpui_kit::component::{ActiveTheme, Theme as KitTheme, ThemeMode};
+use gpui_kit::component::{ActiveTheme, Theme as KitTheme, ThemeMode, WindowExt as _};
 use gpui_kit::{prelude::*, *};
 use mcskin_editor::{Brush, PaintOptions};
 use mcskin_storage::{Theme, ViewMode};
@@ -82,6 +82,8 @@ pub(crate) struct EditorWindow {
     pub(crate) options: PaintOptions,
     pub(crate) focus: FocusHandle,
     layers_open: bool,
+    parts_locked: bool,
+    parts_focus: FocusHandle,
     watch: crate::watch::LibraryWatch,
     observed_model_notice: Option<i64>,
     viewport: Viewport,
@@ -144,6 +146,8 @@ impl EditorWindow {
             options,
             focus,
             layers_open: false,
+            parts_locked: false,
+            parts_focus: cx.focus_handle(),
             watch,
             observed_model_notice: None,
             viewport: Viewport::new(cx),
@@ -256,7 +260,7 @@ impl EditorWindow {
                 continue;
             }
             let selected = self.app.active == Some(id);
-            let dirty = self.app.editor.document(id).is_some_and(|d| d.is_dirty());
+            let dirty = self.app.dirty(id);
             let name = doc.path.file_name().unwrap_or_default().to_string_lossy();
             row = row.child(
                 div()
@@ -306,7 +310,7 @@ impl EditorWindow {
 
     fn close_tab(&mut self, id: mcskin_editor::DocId, w: &mut Window, cx: &mut Context<Self>) {
         self.app.editor.end();
-        if !self.app.editor.document(id).is_some_and(|d| d.is_dirty()) {
+        if !self.app.dirty(id) {
             let r = self.app.close_document(id);
             self.report(r);
             self.changed(cx);
@@ -410,11 +414,7 @@ impl Render for EditorWindow {
             self.applied_appearance = appearance;
             theme::apply_theme(&self.app.settings, Some(window), cx);
         }
-        let dirty = self
-            .app
-            .active
-            .and_then(|id| self.app.editor.document(id))
-            .is_some_and(|d| d.is_dirty());
+        let dirty = self.app.active.is_some_and(|id| self.app.dirty(id));
         window.set_window_edited(dirty);
         if self.app.skin().is_some() {
             window.set_window_title(&format!("{} — AE Skin 3D", self.title()));
@@ -455,6 +455,10 @@ impl Render for EditorWindow {
         let rem = window.rem_size();
         let view = window.viewport_size();
         let compact = view.height < ui_size(560.).to_pixels(rem);
+        let modal_open = self.panels.modal_open()
+            || self.shortcuts.open
+            || self.model_dialog.is_some()
+            || window.has_active_dialog(cx);
         let mut tools = div()
             .id("editor-tool-rows")
             .flex()
@@ -466,7 +470,7 @@ impl Render for EditorWindow {
             })
             .child(self.tab_bar(cx))
             .child(self.toolbar(cx))
-            .child(self.parameters(compact, cx));
+            .child(self.parameters(compact, modal_open, cx));
         if self.app.combined {
             tools = tools.child(self.accessories(compact, cx));
         }
@@ -536,6 +540,7 @@ impl Render for EditorWindow {
             .bg(bg)
             .text_color(fg)
             .text_size(ui_size(13.))
+            .key_context("SkinEditor")
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::application_shortcut))
             .on_key_down(cx.listener(Self::key_down))
@@ -573,7 +578,13 @@ impl Render for EditorWindow {
             root = root.on_action(cx.listener(navigation::dispatch_native));
         }
         if self.menu.is_some() {
-            root = root.child(self.menu_overlay(cx));
+            let menu = self.menu_overlay(cx);
+            root = if self.parts_locked && self.layers_open && !modal_open {
+                // The model menu and other commands can overlap the pinned Parts palette.
+                root.child(deferred(menu).with_priority(gpui_kit::base::POPUP_PRIORITY + 1))
+            } else {
+                root.child(menu)
+            };
         }
         if let Some(panel) = self.panels_overlay(window, cx) {
             root = root.child(panel);

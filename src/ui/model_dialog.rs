@@ -178,7 +178,7 @@ impl EditorWindow {
         };
         let (model, filename) = (model.to_owned(), self.title());
         let detail = format!(
-            "{filename} uses another texture shape. Scale resamples to {width} × {height}. Canvas crops or pads at the top left. Both save the PNG and clear its undo history."
+            "{filename} uses another texture shape. Scale resamples to {width} × {height}. Canvas crops or pads at the top left. Both save the PNG. You can undo the resize."
         );
         let reply = w.prompt(
             PromptLevel::Warning,
@@ -425,7 +425,7 @@ impl EditorWindow {
                                         })),
                                 ),
                         )
-                        .child("Resizing saves the texture and clears its undo history.");
+                        .child("Resizing saves the texture. You can undo the resize.");
                     ("Resize texture", "Resize and save")
                 }
             };

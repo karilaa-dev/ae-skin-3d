@@ -48,6 +48,13 @@ fn run(paths: Vec<PathBuf>) -> Result<ExitCode> {
     let pending = files::subscribe(&app);
     app.run(move |cx| {
         gpui_kit::init(cx);
+        // In debug builds GPUI's global inspector claims the editor's Double resolution shortcut.
+        #[cfg(all(debug_assertions, not(target_os = "macos")))]
+        cx.bind_keys([KeyBinding::new(
+            "ctrl-shift-i",
+            gpui::NoAction,
+            Some("SkinEditor"),
+        )]);
         #[cfg(target_os = "macos")]
         ui::startup_menu(cx);
         cx.on_window_closed(|cx, _| {

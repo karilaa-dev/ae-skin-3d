@@ -77,7 +77,7 @@ impl MetadataDb {
 
     /// Reads a real skin and returns its stable document ID and selected model.
     pub fn identify(&mut self, path: &Path) -> Result<(i64, String)> {
-        self.record(path, None, None)
+        self.record(path, None, RecordTarget::Identify)
     }
 
     /// Indexing may skip decoding a known path when the file ID and high-resolution
@@ -111,13 +111,30 @@ impl MetadataDb {
 
     /// A model selection changes the database immediately, including on read-only libraries.
     pub fn remember(&mut self, path: &Path, model: &str) -> Result<()> {
-        self.record(path, Some(model), None)?;
+        self.record(path, Some(model), RecordTarget::Identify)?;
         Ok(())
     }
 
     /// After the app replaces a saved PNG, bind its new pixels and file ID to the same document.
     pub fn record_save(&mut self, id: i64, path: &Path, model: &str) -> Result<()> {
-        self.record(path, Some(model), Some(id))?;
+        self.record(path, Some(model), RecordTarget::Rebind(id))?;
+        Ok(())
+    }
+
+    /// Update an open document's model without rewriting or rebinding its PNG.
+    pub fn save_model(
+        &mut self,
+        id: i64,
+        path: &Path,
+        expected: &[u8; 32],
+        expected_model: &str,
+        model: &str,
+    ) -> Result<()> {
+        self.record(
+            path,
+            Some(model),
+            RecordTarget::Original(id, expected, expected_model),
+        )?;
         Ok(())
     }
 
@@ -129,6 +146,7 @@ impl MetadataDb {
         destination: &Path,
         staged: tempfile::NamedTempFile,
         expected: &[u8; 32],
+        expected_model: &str,
         model: &str,
     ) -> Result<[u8; 32]> {
         ensure!(
@@ -151,10 +169,15 @@ impl MetadataDb {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let result = (|| -> Result<()> {
-            let original_native: Option<Vec<u8>> =
-                tx.query_row("SELECT native_id FROM skin WHERE id=?1", [id], |row| {
-                    row.get(0)
-                })?;
+            let (original_native, original_model): (Option<Vec<u8>>, String) = tx.query_row(
+                "SELECT native_id, model FROM skin WHERE id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            ensure!(
+                original_model == expected_model,
+                "The model changed in another editor. Use Save As to keep both versions"
+            );
             ensure!(
                 original_native == native_key(&path)
                     && Sha256::digest(fs::read(&path)?).as_slice() == expected,
@@ -180,7 +203,7 @@ impl MetadataDb {
         &mut self,
         path: &Path,
         choice: Option<&str>,
-        known_id: Option<i64>,
+        target: RecordTarget<'_>,
     ) -> Result<(i64, String)> {
         if let Some(value) = choice {
             ensure!(
@@ -203,6 +226,21 @@ impl MetadataDb {
             model: prior_choice,
             published,
         } = find_skin(&tx, &file)?;
+        let known_id = match target {
+            RecordTarget::Identify => None,
+            RecordTarget::Rebind(id) => Some(id),
+            RecordTarget::Original(id, expected, expected_model) => {
+                ensure!(
+                    found == Some(id) && file.encoded.as_slice() == expected,
+                    "The file changed outside AE Skin 3D. Use Save As to keep both versions"
+                );
+                ensure!(
+                    prior_choice.as_deref() == Some(expected_model),
+                    "The model changed in another editor. Use Save As to keep both versions"
+                );
+                None
+            }
+        };
         let matched = known_id.or(found);
         let (model, switched) = if let Some(value) = choice {
             (value.to_owned(), false)
@@ -253,6 +291,12 @@ impl MetadataDb {
         tx.commit()?;
         Ok((id, model))
     }
+}
+
+enum RecordTarget<'a> {
+    Identify,
+    Rebind(i64),
+    Original(i64, &'a [u8; 32], &'a str),
 }
 
 struct SkinFile {

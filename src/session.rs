@@ -30,6 +30,8 @@ pub struct SkinFile {
     database_id: Option<i64>,
     // Detect another editor's save before replacing its work.
     disk_digest: [u8; 32],
+    disk_dimensions: (u32, u32),
+    disk_model: String,
 }
 
 pub struct Session {
@@ -126,8 +128,12 @@ impl Session {
     pub fn has_dirty(&self) -> bool {
         self.documents.keys().any(|&id| self.dirty(id))
     }
-    fn dirty(&self, id: DocId) -> bool {
+    pub(crate) fn dirty(&self, id: DocId) -> bool {
         self.editor.document(id).is_some_and(|d| d.is_dirty())
+            || self
+                .documents
+                .get(&id)
+                .is_some_and(|file| file.model != file.disk_model)
     }
     pub fn persist_settings(&self) -> Result<()> {
         self.settings.save(&self.paths.settings)
@@ -158,11 +164,14 @@ impl Session {
         }
         let bytes = fs::read(&path)?;
         let pixels = decode_png(&bytes)?;
+        let disk_dimensions = pixels.dimensions();
         let id = self.editor.insert(pixels, false);
         self.documents.insert(
             id,
             SkinFile {
                 path,
+                disk_dimensions,
+                disk_model: model.clone(),
                 model,
                 read_only: false,
                 database_id: Some(database_id),
@@ -241,17 +250,41 @@ impl Session {
         let id = self.active.context("Select a skin first")?;
         self.locate_open_file(id)?;
         let file = self.documents.get_mut(&id).context("Document closed")?;
-        self.db.remember(&file.path, name)?;
-        self.model_notice = None;
-        file.model = name.to_owned();
-        if self.skin_slot == Some(id) && !workspace::is_player(name) {
-            self.skin_slot = None;
+        // An undone resize can leave a different texture on disk. In that case publish
+        // the new model together with its matching PNG on the next save.
+        if self
+            .editor
+            .document(id)
+            .context("Missing texture")?
+            .image()
+            .dimensions()
+            == file.disk_dimensions
+        {
+            self.db.save_model(
+                file.database_id.context("Missing document identity")?,
+                &file.path,
+                &file.disk_digest,
+                &file.disk_model,
+                name,
+            )?;
+            file.disk_model = name.to_owned();
         }
-        if self.cape_slot == Some(id) && !workspace::is_cape(name) {
+        self.editor.record_model_change(id, &file.model, name)?;
+        self.restore_model(id, name.to_owned());
+        self.activate(id)
+    }
+
+    fn restore_model(&mut self, id: DocId, name: String) {
+        if self.skin_slot == Some(id) && !workspace::is_player(&name) {
+            self.skin_slot = None;
+            self.combined = false;
+        }
+        if self.cape_slot == Some(id) && !workspace::is_cape(&name) {
             self.cape_slot = None;
         }
+        self.documents.get_mut(&id).unwrap().model = name;
+        self.model_notice = None;
         self.library_version += 1;
-        self.activate(id)
     }
 
     pub fn resize(&mut self, w: u32, h: u32, mode: ResizeMode) -> Result<()> {
@@ -259,13 +292,17 @@ impl Session {
         self.apply_resize(id, w, h, mode, None)
     }
     pub fn undo(&mut self) -> Result<()> {
-        if let Some(id) = self.editor.undo() {
-            self.activate(id)?;
-        }
-        Ok(())
+        self.replay(false)
     }
     pub fn redo(&mut self) -> Result<()> {
-        if let Some(id) = self.editor.redo() {
+        self.replay(true)
+    }
+
+    fn replay(&mut self, redo: bool) -> Result<()> {
+        if let Some((id, model)) = self.editor.replay(redo) {
+            if let Some(model) = model {
+                self.restore_model(id, model);
+            }
             self.activate(id)?;
         }
         Ok(())
@@ -277,7 +314,13 @@ impl Session {
     pub fn close_document(&mut self, id: DocId) -> Result<()> {
         ensure!(self.documents.contains_key(&id), "Document already closed");
         self.editor.remove(id);
-        self.documents.remove(&id);
+        if self
+            .documents
+            .remove(&id)
+            .is_some_and(|file| file.model != file.disk_model)
+        {
+            self.library_version += 1;
+        }
         if self.cape_slot == Some(id) {
             self.cape_slot = None;
         }
@@ -310,21 +353,37 @@ impl Session {
     fn save_id(&mut self, id: DocId) -> Result<()> {
         self.editor.end();
         self.locate_open_file(id)?;
-        let file = &self.documents[&id];
-        let bytes = encode_png(self.editor.document(id).context("Document closed")?.image())?;
+        let file = self.documents.get_mut(&id).unwrap();
+        let doc = self.editor.document(id).context("Document closed")?;
+        let database_id = file.database_id.context("Missing document identity")?;
+        if !doc.is_dirty() && file.model != file.disk_model {
+            self.db.save_model(
+                database_id,
+                &file.path,
+                &file.disk_digest,
+                &file.disk_model,
+                &file.model,
+            )?;
+            file.disk_model.clone_from(&file.model);
+            self.status = format!("Saved {}", file.path.display());
+            return Ok(());
+        }
+        let image = doc.image();
+        let dimensions = image.dimensions();
+        let bytes = encode_png(image)?;
         let path = file.path.clone();
         let staged = stage_png(&path, &bytes)?;
         let digest = self.db.publish_save(
-            file.database_id.context("Missing document identity")?,
+            database_id,
             &path,
             staged,
             &file.disk_digest,
+            &file.disk_model,
             &file.model,
         )?;
-        self.documents
-            .get_mut(&id)
-            .context("Document closed")?
-            .disk_digest = digest;
+        file.disk_digest = digest;
+        file.disk_dimensions = dimensions;
+        file.disk_model.clone_from(&file.model);
         self.editor.mark_saved(id);
         self.status = format!("Saved {}", path.display());
         Ok(())
@@ -346,7 +405,9 @@ impl Session {
             "Destination is already open"
         );
         let model = file.model.clone();
-        let bytes = encode_png(self.image().context("Missing texture")?)?;
+        let image = self.image().context("Missing texture")?;
+        let dimensions = image.dimensions();
+        let bytes = encode_png(image)?;
         write_png(path, &bytes)?;
         self.db.remember(path, &model)?;
         let (db_id, _) = self.db.identify(path)?;
@@ -354,6 +415,8 @@ impl Session {
         file.path = dunce::canonicalize(path)?;
         file.disk_digest = Sha256::digest(&bytes).into();
         file.database_id = Some(db_id);
+        file.disk_dimensions = dimensions;
+        file.disk_model = model;
         self.editor.mark_saved(id);
         self.library_version += 1;
         self.activate(id)
@@ -523,7 +586,7 @@ impl Session {
         self.indexed.clear();
         for path in paths {
             match self.db.identify_cached(&path) {
-                Ok((identity, model)) => {
+                Ok((identity, mut model)) => {
                     // Retain unsaved pixels and undo history across filesystem renames.
                     if let Some(doc) = self
                         .documents
@@ -531,6 +594,7 @@ impl Session {
                         .find(|doc| doc.database_id == Some(identity))
                     {
                         doc.path = path.clone();
+                        model.clone_from(&doc.model);
                     }
                     self.indexed.insert(path, model);
                 }
@@ -657,6 +721,48 @@ mod tests {
             decode_png(&fs::read(&copy)?)?.get_pixel(0, 0).0,
             [123, 42, 80, 255]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn saving_model_undo_preserves_png_bytes_and_rejects_external_replacement() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = editor_in(dir.path())?;
+        let path = app.skin().unwrap().path.clone();
+        let first = app.skin().unwrap().model.clone();
+        let second = if first == "Players/Alex" {
+            "Players/Steve"
+        } else {
+            "Players/Alex"
+        };
+        let bytes = fs::read(&path)?;
+        app.set_model(second)?;
+        app.undo()?;
+        let permissions = fs::metadata(&path)?.permissions();
+        let mut read_only = permissions.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&path, read_only)?;
+        app.save_all()?;
+        assert_eq!(fs::read(&path)?, bytes);
+        assert_eq!(app.db.resolve(&path)?, first);
+        assert!(!app.has_dirty());
+        fs::set_permissions(&path, permissions)?;
+
+        app.redo()?;
+        let mut another_editor = MetadataDb::open(&app.paths.database)?;
+        another_editor.remember(&path, "Players/Cape")?;
+        assert!(app.save().is_err());
+        assert!(app.resize(128, 128, ResizeMode::Scale).is_err());
+        assert!(app.has_dirty());
+        assert_eq!(another_editor.resolve(&path)?, "Players/Cape");
+        assert_eq!(fs::read(&path)?, bytes);
+        another_editor.remember(&path, &first)?;
+        let other = encode_png(&RgbaImage::new(32, 32))?;
+        fs::write(&path, &other)?;
+        assert!(app.save().is_err());
+        assert!(app.has_dirty());
+        assert_eq!(app.db.resolve(&path)?, first);
+        assert_eq!(fs::read(&path)?, other);
         Ok(())
     }
 

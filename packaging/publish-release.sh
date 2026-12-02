@@ -4,7 +4,7 @@ cd "$1"
 export GH_REPO="$GITHUB_REPOSITORY"
 
 suffix=${AE_SKIN_NIGHTLY_DATE:+-$AE_SKIN_NIGHTLY_DATE}
-downloads=("ae-skin-3d-windows-x86_64${suffix}.exe" "ae-skin-3d-macos-aarch64${suffix}.dmg" "ae-skin-3d-linux-x86_64${suffix}")
+downloads=("ae-skin-3d-windows-x86_64${suffix}.exe" "ae-skin-3d-macos-aarch64${suffix}.dmg")
 if [[ "$GITHUB_REF" != refs/heads/main ]]; then
     sha256sum "${downloads[@]}" > SHA256SUMS.txt
     flags=()
@@ -43,21 +43,23 @@ if [[ $previous_title =~ ^Nightly\ ([0-9]+)\.([0-9]+)\  ]]; then
     fi
 fi
 
-# Stage a distinct set so that the previous links work throughout the upload.
-prefix="nightly-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}-"
+# Stage a distinct set so the previous links keep working throughout the upload.
+build="-nightly-${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
 title="Nightly ${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT} · ${AE_SKIN_NIGHTLY_DATE:?nightly date is required}"
 assets=()
 notes="$RUNNER_TEMP/nightly-notes.md"
 base_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
 printf 'Built from [`%s`](%s/commit/%s).\n\n' "${GITHUB_SHA:0:12}" "$base_url" "$GITHUB_SHA" > "$notes"
 for file in "${downloads[@]}"; do
-    mv -- "$file" "$prefix$file"
-    assets+=("$prefix$file")
+    filename=${file/"$suffix"/"$build$suffix"}
+    mv -- "$file" "$filename"
+    assets+=("$filename")
 done
-sha256sum "${assets[@]}" > "${prefix}SHA256SUMS${suffix}.txt"
-assets+=("${prefix}SHA256SUMS${suffix}.txt")
+checksum="ae-skin-3d-SHA256SUMS${build}${suffix}.txt"
+sha256sum "${assets[@]}" > "$checksum"
+assets+=("$checksum")
 for file in "${assets[@]}"; do
-    printf -- '- [%s](%s/releases/download/nightly/%s)\n' "${file#"$prefix"}" "$base_url" "$file" >> "$notes"
+    printf -- '- [%s](%s/releases/download/nightly/%s)\n' "$file" "$base_url" "$file" >> "$notes"
 done
 
 if [[ -z "$previous_title" ]]; then
@@ -69,10 +71,22 @@ if [[ -n "$tag_sha" && "$tag_sha" != "$GITHUB_SHA" ]]; then
     gh api --method PATCH "$repo/git/refs/tags/nightly" -f sha="$GITHUB_SHA" -F force=true --silent
 fi
 
-# Only retire superseded downloads after the complete new set is linked.
+# Only retire our known platform files and checksums after the new set is linked.
 old_names=$(gh release view nightly --json assets --jq '.assets[].name')
+date_pattern='[0-9]{4}-[0-9]{2}-[0-9]{2}'
 while IFS= read -r name; do
-    if [[ "$name" == nightly-* && "$name" != "$prefix"* ]]; then
-        gh release delete-asset nightly "$name" --yes
-    fi
+    [[ " ${assets[*]} " != *" $name "* ]] || continue
+    # Previous nightlies also shipped a Linux executable.
+    for file in "${downloads[@]}" "ae-skin-3d-linux-x86_64${suffix}" "SHA256SUMS${suffix}.txt"; do
+        stem=${file%"$suffix"*}
+        ext=${file#*"$suffix"}
+        ext=${ext/./\\.}
+        legacy="^nightly-[0-9]+-[0-9]+-$stem(-$date_pattern)?$ext$"
+        [[ $stem != SHA256SUMS ]] || stem=ae-skin-3d-SHA256SUMS
+        current="^$stem-nightly-[0-9]+\.[0-9]+-$date_pattern$ext$"
+        if [[ $name =~ $legacy || $name =~ $current ]]; then
+            gh release delete-asset nightly "$name" --yes
+            break
+        fi
+    done
 done <<< "$old_names"

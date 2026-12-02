@@ -1,7 +1,7 @@
 use image::Rgba;
 use mcskin_editor::{
-    Brush, DocId, Editor, PaintOptions, Palette, ResizeMode, RgbaImage, Swatch, Tool, decode_png,
-    encode_png,
+    Brush, DocId, Editor, HistoryAction, PaintOptions, Palette, ResizeMode, RgbaImage, Swatch,
+    Tool, decode_png, encode_png,
 };
 
 fn empty(editor: &mut Editor) -> DocId {
@@ -31,6 +31,10 @@ fn timeline_survives_document_changes_and_restores_saved_revision() {
     stroke(&mut editor, cape, (2, 2), &options);
     assert!(!editor.can_redo());
     editor.resize(cape, 16, 16, ResizeMode::Scale).unwrap();
+    assert_eq!(editor.undo(), Some(cape));
+    assert_eq!(editor.document(cape).unwrap().image().dimensions(), (8, 8));
+    assert_eq!(editor.undo(), Some(cape));
+    assert_eq!(editor.undo(), Some(cape));
     assert_eq!(editor.undo(), Some(player));
     assert!(editor.document(player).unwrap().is_dirty());
     assert!(editor.undo().is_none());
@@ -295,14 +299,85 @@ fn history_menu_lists_next_document_tool_and_unique_texel_count() {
         ..Default::default()
     };
     stroke(&mut editor, b, (0, 0), &fill);
+    let pencil_entry = (
+        a,
+        HistoryAction::Paint {
+            tool: Tool::Pencil,
+            pixels: 4,
+        },
+    );
+    let fill_entry = (
+        b,
+        HistoryAction::Paint {
+            tool: Tool::Fill,
+            pixels: 4,
+        },
+    );
     assert_eq!(
         editor.history(false).collect::<Vec<_>>(),
-        vec![(b, Tool::Fill, 4), (a, Tool::Pencil, 4)]
+        vec![fill_entry, pencil_entry]
     );
     editor.undo();
     editor.undo();
     assert_eq!(
         editor.history(true).collect::<Vec<_>>(),
-        vec![(a, Tool::Pencil, 4), (b, Tool::Fill, 4)]
+        vec![pencil_entry, fill_entry]
     );
+}
+
+#[test]
+fn half_double_and_canvas_restore_exact_rgba_and_saved_revisions() {
+    for mode in [ResizeMode::Scale, ResizeMode::Canvas] {
+        let mut editor = Editor::default();
+        let original = RgbaImage::from_fn(8, 4, |x, y| {
+            Rgba([x as u8, (x + y) as u8, y as u8, (48 * y) as u8])
+        });
+        let id = editor.insert(original.clone(), false);
+        editor.resize(id, 4, 2, mode).unwrap();
+        let half = editor.document(id).unwrap().image().clone();
+        editor.mark_saved(id);
+        editor.resize(id, 8, 4, mode).unwrap();
+        let double = editor.document(id).unwrap().image().clone();
+        assert_eq!(
+            editor.history(false).next(),
+            Some((
+                id,
+                HistoryAction::Resize {
+                    from: (4, 2),
+                    to: (8, 4)
+                }
+            ))
+        );
+        stroke(&mut editor, id, (7, 3), &PaintOptions::default());
+        for expected in [&double, &half, &original] {
+            assert_eq!(editor.undo(), Some(id));
+            let doc = editor.document(id).unwrap();
+            assert_eq!(doc.image(), expected);
+            assert_eq!(doc.is_dirty(), expected != &half);
+        }
+        for expected in [&half, &double] {
+            assert_eq!(editor.redo(), Some(id));
+            let doc = editor.document(id).unwrap();
+            assert_eq!(doc.image(), expected);
+            assert_eq!(doc.is_dirty(), expected != &half);
+        }
+        assert_eq!(editor.redo(), Some(id));
+        assert_ne!(editor.document(id).unwrap().image(), &double);
+    }
+}
+
+#[test]
+fn only_a_real_resize_invalidates_redo_across_documents() {
+    let mut editor = Editor::default();
+    let a = empty(&mut editor);
+    let b = empty(&mut editor);
+    stroke(&mut editor, a, (0, 0), &PaintOptions::default());
+    assert_eq!(editor.undo(), Some(a));
+    editor.resize(b, 8, 8, ResizeMode::Scale).unwrap();
+    assert!(editor.resize(b, 0, 4, ResizeMode::Canvas).is_err());
+    assert!(editor.can_redo());
+    editor.resize(b, 4, 4, ResizeMode::Scale).unwrap();
+    assert!(!editor.can_redo());
+    editor.remove(b);
+    assert!(!editor.can_undo());
 }

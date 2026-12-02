@@ -15,10 +15,18 @@ pub(super) enum Parameter {
     Spread,
     Strength,
     Threshold,
+    RenderResolution,
 }
 
 use Parameter::*;
-const PARAMETERS: [Parameter; 5] = [Brightness, Angle, Spread, Strength, Threshold];
+const PARAMETERS: [Parameter; 6] = [
+    Brightness,
+    Angle,
+    Spread,
+    Strength,
+    Threshold,
+    RenderResolution,
+];
 pub(super) const DEFAULT_SPREAD: f32 = 0.;
 
 impl Parameter {
@@ -29,6 +37,7 @@ impl Parameter {
             Spread => "Spread",
             Strength => "Strength",
             Threshold => "Threshold",
+            RenderResolution => "3D render resolution",
         }
     }
 
@@ -36,6 +45,7 @@ impl Parameter {
         match self {
             Brightness => (0, 15),
             Angle => (-90, 90),
+            RenderResolution => (50, 200),
             _ => (0, 100),
         }
     }
@@ -52,6 +62,7 @@ impl Parameter {
         let fraction = match self {
             Brightness => return settings.light_level.into(),
             Angle => return settings.light_angle,
+            RenderResolution => return settings.preview_resolution as i16,
             Spread => spread,
             Strength => match tool {
                 Tool::Noise => settings.noise_saturation,
@@ -154,6 +165,7 @@ impl EditorWindow {
             Spread => self.spread = fraction,
             Brightness => s.light_level = value as u8,
             Angle => s.light_angle = value,
+            RenderResolution => s.preview_resolution = value as u16,
             Threshold => {
                 self.options.threshold = fraction;
                 s.flood_fill_threshold = fraction;
@@ -185,19 +197,25 @@ impl EditorWindow {
     }
 
     pub(super) fn slider(&self, parameter: Parameter, cx: &Context<Self>) -> AnyElement {
+        let row = div().px_1().child(self.app.tr(parameter.label()));
+        self.slider_fields(parameter, row, cx)
+    }
+
+    pub(crate) fn render_resolution_control(&self, cx: &Context<Self>) -> AnyElement {
+        self.slider_fields(RenderResolution, div(), cx)
+    }
+
+    fn slider_fields(&self, parameter: Parameter, row: Div, cx: &Context<Self>) -> AnyElement {
         let control = &self.parameter_controls.0[parameter as usize];
         let label = self.app.tr(parameter.label());
         let unit = parameter.unit();
         let disabled =
             matches!(parameter, Angle | Brightness) && !self.app.settings.minecraft_lighting;
-        div()
-            .flex()
+        row.flex()
             .flex_shrink_0()
             .items_center()
             .gap_1p5()
-            .px_1()
             .when(disabled, |row| row.opacity(0.5))
-            .child(label.clone())
             .child(
                 div()
                     .id(parameter.label())
