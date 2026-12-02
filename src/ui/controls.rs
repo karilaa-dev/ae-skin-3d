@@ -1,9 +1,8 @@
-use super::*;
+use super::{sliders::Parameter, *};
 use crate::assets::icon;
 use gpui_kit::component::{
     Disableable, Selectable, Sizable, WindowExt as _,
-    button::{Button, ButtonVariants},
-    input::{Input, InputEvent, InputState},
+    button::{Button, ButtonGroup, ButtonVariants},
 };
 use mcskin_editor::{ResizeMode, Tool};
 
@@ -21,6 +20,7 @@ pub(super) enum Action {
     History { redo: bool, count: usize },
     Close,
     Quit,
+    InterfaceZoom(shortcuts::Zoom),
     Settings,
     Download,
     Capes,
@@ -38,13 +38,12 @@ pub(super) enum Action {
     Lighting,
     Surroundings,
     Layers,
-    Hand,
+    SetHand(mcskin_renderer::Hand),
     Combine,
     Slot(bool),
     SelectFile(PathBuf, bool),
     ClearCape,
-    Elytra,
-    Spread(f32),
+    Elytra(bool),
     Reset,
     Menu(Menu),
     Model(model_picker::Target),
@@ -52,13 +51,9 @@ pub(super) enum Action {
     PartGroup(&'static str),
     PartPanel,
     Brush(i32),
-    Shape,
+    CircleBrush(bool),
     Incremental,
     Invert,
-    Strength(f32),
-    Threshold(f32),
-    Level(i16),
-    Angle(i16),
     Swap,
     SwatchEdit,
     SwatchAdd,
@@ -93,54 +88,12 @@ pub(super) const TOOLS: &[(&str, &str, Option<Tool>)] = &[
 ];
 
 impl EditorWindow {
-    pub(super) fn lighting_fields(
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> [Entity<InputState>; 2] {
-        std::array::from_fn(|i| {
-            let input = cx.new(|cx| InputState::new(w, cx));
-            cx.subscribe_in(&input, w, move |this, input, event: &InputEvent, w, cx| {
-                if !matches!(event, InputEvent::PressEnter { .. }) {
-                    return;
-                }
-                let raw = input.read(cx).value();
-                if let Ok(n) = raw.trim().trim_end_matches('°').parse::<i16>() {
-                    this.act(
-                        if i == 0 {
-                            Action::Level(n)
-                        } else {
-                            Action::Angle(n)
-                        },
-                        w,
-                        cx,
-                    );
-                } else {
-                    this.app.status = "Enter a whole number".into();
-                    this.focus.focus(w, cx);
-                    cx.notify();
-                }
-            })
-            .detach();
-            input
-        })
-    }
-    pub(super) fn sync_lighting_fields(&self, w: &mut Window, cx: &mut Context<Self>) {
-        for (input, n) in self.lighting_inputs.iter().zip([
-            self.app.settings.light_level as i16,
-            self.app.settings.light_angle,
-        ]) {
-            let value = n.to_string();
-            if !input.read(cx).focus_handle(cx).is_focused(w)
-                && input.read(cx).value().as_str() != value
-            {
-                input.update(cx, |s, cx| s.set_value(value, w, cx));
-            }
-        }
-    }
     pub(super) fn act(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
-        self.app.editor.end();
-        self.focus.focus(w, cx);
+        if !matches!(action, Action::InterfaceZoom(_)) {
+            self.app.editor.end();
+            self.focus.focus(w, cx);
+        }
         use self::Action::*;
         let mut settings = false;
         let result: Result<()> = (|| {
@@ -169,6 +122,7 @@ impl EditorWindow {
                     }
                 }
                 Quit => super::request_quit(cx),
+                InterfaceZoom(zoom) => self.zoom_interface(zoom, cx),
                 LanguageEditor => crate::language_editor::open(cx)?,
                 Shortcuts => self.shortcuts.open = true,
                 Settings => self.panels.show_settings = true,
@@ -182,11 +136,11 @@ impl EditorWindow {
                 HelpLink(url) => cx.open_url(url),
                 Licenses => {
                     let title = self.app.tr("Licenses and credits");
-                    w.open_dialog(cx, move |dialog, _, _| {
-                        dialog.title(title.clone()).w(px(620.)).child(
+                    w.open_dialog(cx, move |dialog, w, _| {
+                        dialog.title(title.clone()).w(ui_size(620.).to_pixels(w.rem_size())).child(
                             div()
                                 .id("license-notices")
-                                .h(px(360.))
+                                .h(ui_size(360.))
                                 .overflow_y_scroll()
                                 .text_sm()
                                 .child(concat!(
@@ -256,8 +210,8 @@ impl EditorWindow {
                     self.app.settings.light_surroundings ^= true;
                     settings = true;
                 }
-                Hand => {
-                    self.app.settings.first_person_left_hand ^= true;
+                SetHand(hand) => {
+                    self.app.settings.first_person_left_hand = hand == mcskin_renderer::Hand::Left;
                     settings = true;
                 }
                 Wheel => {
@@ -268,8 +222,7 @@ impl EditorWindow {
                 Slot(cape) => self.app.edit_slot(cape)?,
                 SelectFile(path, cape) => self.app.select_slot(&path, cape)?,
                 ClearCape => self.app.clear_cape()?,
-                Elytra => self.elytra ^= true,
-                Spread(v) => self.spread = v,
+                Elytra(enabled) => self.elytra = enabled,
                 Reset => {
                     if self.app.settings.view_mode != ViewMode::FirstPerson {
                         self.viewport.reset(self.app.combined)
@@ -309,8 +262,8 @@ impl EditorWindow {
                         self.hidden.insert(id);
                     }
                 }
-                Shape => {
-                    self.circle ^= true;
+                CircleBrush(circle) => {
+                    self.circle = circle;
                     self.app.settings.brush_circle = self.circle;
                     self.set_brush_size(self.app.settings.brush_size);
                     settings = true;
@@ -336,37 +289,6 @@ impl EditorWindow {
                     settings = true;
                 }
                 Invert => self.options.inverted ^= true,
-                Strength(v) => {
-                    let s = &mut self.app.settings;
-                    match self.options.tool {
-                        mcskin_editor::Tool::Noise => {
-                            self.options.noise = v;
-                            s.noise_saturation = v;
-                        }
-                        mcskin_editor::Tool::DarkenLighten => {
-                            self.options.exposure = v;
-                            s.darken_lighten_exposure = v;
-                        }
-                        _ => {
-                            self.options.exposure = v;
-                            s.dodge_burn_exposure = v;
-                        }
-                    }
-                    settings = true;
-                }
-                Threshold(v) => {
-                    self.options.threshold = v;
-                    self.app.settings.flood_fill_threshold = v;
-                    settings = true;
-                }
-                Level(v) => {
-                    self.app.settings.light_level = v.clamp(0, 15) as u8;
-                    settings = true;
-                }
-                Angle(v) => {
-                    self.app.settings.light_angle = v.clamp(-90, 90);
-                    settings = true;
-                }
                 Swap => {
                     std::mem::swap(&mut self.options.color, &mut self.options.secondary);
                     std::mem::swap(&mut self.selected_swatch, &mut self.color.secondary_swatch);
@@ -535,6 +457,7 @@ impl EditorWindow {
             Action::Undo | Action::Menu(Menu::Undo) => !self.app.editor.can_undo(),
             Action::Redo | Action::Menu(Menu::Redo) => !self.app.editor.can_redo(),
             Action::PartPanel => self.view_is_player().is_none(),
+            Action::Surroundings => !self.app.settings.minecraft_lighting,
             Action::Save => self.app.skin().is_none_or(|f| f.read_only),
             Action::SaveAll => !self.app.has_dirty(),
             Action::Mode(ViewMode::FirstPerson) => self.view_is_player() != Some(true),
@@ -552,42 +475,61 @@ impl EditorWindow {
         id: impl Into<ElementId>,
         label: &str,
         key: Option<&'static str>,
-        selected: bool,
+        pressed: Option<bool>,
         action: Action,
         cx: &Context<Self>,
     ) -> Button {
         let disabled = self.action_disabled(&action);
-        let navigation_icon = match &action {
-            Action::Menu(menu) => menu.navigation().map(|(_, icon)| icon),
+        let menu = match action {
+            Action::Menu(m) => Some(m),
             _ => None,
         };
+        let navigation_icon = menu.and_then(|m| m.navigation()).map(|(_, icon)| icon);
+        let selected = pressed.unwrap_or_else(|| menu.is_some_and(|m| self.menu == Some(m)));
+        let fg = if disabled {
+            cx.theme().muted_foreground
+        } else if selected {
+            cx.theme().primary_foreground
+        } else {
+            cx.theme().foreground
+        };
         let label = self.app.tr(label);
-        let mut button = Button::new(id)
-            .ghost()
-            .xsmall()
-            .compact()
-            .selected(selected)
-            .disabled(disabled)
-            .accessibility_label(label.clone())
-            .tooltip(label.clone())
-            .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
-                if matches!(action, Action::Menu(_)) {
-                    let pos = event.position();
-                    let view = w.viewport_size();
-                    this.menu_anchor = point(
-                        (pos.x - px(12.)).clamp(px(0.), (view.width - px(247.)).max(px(0.))),
-                        (pos.y + px(13.)).min(view.height * 0.3),
-                    );
-                }
-                this.act(action.clone(), w, cx)
-            }));
+        let mut button = if let Some(pressed) = pressed {
+            choice_button(id, pressed)
+        } else {
+            Button::new(id)
+                .when(navigation_icon.is_some(), |b| b.ghost())
+                .when(selected, |b| b.primary().selected(true))
+        }
+        .when_some(menu, |b, _| b.aria_expanded(selected))
+        .dropdown_caret(menu.is_some() && key.is_none() && navigation_icon.is_none())
+        .small()
+        .compact()
+        .disabled(disabled)
+        .when(!disabled, |b| b.cursor_pointer())
+        .accessibility_label(label.clone())
+        .tooltip(label.clone())
+        .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
+            if matches!(action, Action::Menu(_)) {
+                let pos = event.position();
+                let view = w.viewport_size();
+                this.menu_anchor = point(
+                    (pos.x - ui_size(12.).to_pixels(w.rem_size())).clamp(
+                        px(0.),
+                        (view.width - ui_size(247.).to_pixels(w.rem_size())).max(px(0.)),
+                    ),
+                    (pos.y + ui_size(13.).to_pixels(w.rem_size())).min(view.height * 0.3),
+                );
+            }
+            this.act(action.clone(), w, cx)
+        }));
         if let Some(key) = key.or(navigation_icon) {
-            button = button.child(icon(
-                key,
-                self.app.settings.icons,
-                cx.theme().foreground,
-                16.,
-            ));
+            button = button.child(
+                div()
+                    .flex()
+                    .when(disabled, |el| el.opacity(0.5))
+                    .child(icon(key, self.app.settings.icons, fg, 16.)),
+            );
         }
         if navigation_icon.is_some() {
             button = button.px_2().child(label);
@@ -595,6 +537,20 @@ impl EditorWindow {
             button = button.label(label);
         }
         button
+    }
+
+    fn paired_controls(
+        &self,
+        id: &'static str,
+        choices: [(&'static str, Action); 2],
+        selected: usize,
+        cx: &Context<Self>,
+    ) -> ButtonGroup {
+        ButtonGroup::new(id).children(choices.into_iter().enumerate().map(
+            |(i, (label, action))| {
+                self.control((id, i), label, None, Some(i == selected), action, cx)
+            },
+        ))
     }
 
     pub(super) fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -615,7 +571,7 @@ impl EditorWindow {
             ("undo", "Undo", Action::Undo),
             ("redo", "Redo", Action::Redo),
         ] {
-            row = row.child(self.control(key, label, Some(key), false, cmd, cx));
+            row = row.child(self.control(key, label, Some(key), None, cmd, cx));
             if matches!(key, "undo" | "redo") {
                 let redo = key == "redo";
                 let name = if redo { "Redo history" } else { "Undo history" };
@@ -624,18 +580,20 @@ impl EditorWindow {
                         name,
                         name,
                         Some("chevron-down"),
-                        false,
+                        None,
                         Action::Menu(if redo { Menu::Redo } else { Menu::Undo }),
                         cx,
                     )
-                    .w(px(13.)),
+                    .w_5()
+                    .min_w_0()
+                    .p_0(),
                 );
             }
         }
         let divider = || {
             div()
                 .w(px(1.))
-                .h(px(16.))
+                .h(ui_size(16.))
                 .mx_1()
                 .bg(cx.theme().border)
                 .flex_shrink_0()
@@ -646,11 +604,7 @@ impl EditorWindow {
                 key,
                 label,
                 Some(key),
-                tool == if self.camera_tool {
-                    None
-                } else {
-                    Some(self.options.tool)
-                },
+                Some(tool == (!self.camera_tool).then_some(self.options.tool)),
                 Action::Tool(tool),
                 cx,
             ));
@@ -666,50 +620,58 @@ impl EditorWindow {
                 key,
                 label,
                 Some(key),
-                self.app.settings.view_mode == mode,
+                Some(self.app.settings.view_mode == mode),
                 Action::Mode(mode),
                 cx,
             ));
         }
         row = row.child(divider());
         for (key, label, sel, cmd) in [
-            ("reset", "Reset camera", false, Action::Reset),
+            ("reset", "Reset camera", None, Action::Reset),
             (
                 "screenshot",
                 "Copy screenshot",
-                false,
+                None,
                 Action::Capture(false),
             ),
             (
                 "skin-layers",
                 "Raised outer layer",
-                self.app.settings.skin_layers_3d,
+                Some(self.app.settings.skin_layers_3d),
                 Action::Layers,
             ),
             (
                 "lighting",
                 "Minecraft lighting",
-                self.app.settings.minecraft_lighting,
+                Some(self.app.settings.minecraft_lighting),
                 Action::Lighting,
             ),
             (
                 "skin-cape",
                 "Skin + Cape",
-                self.app.combined,
+                Some(self.app.combined),
                 Action::Combine,
             ),
-            ("capes", "Official capes", false, Action::Capes),
+            ("capes", "Official capes", None, Action::Capes),
         ] {
             row = row.child(self.control(key, label, Some(key), sel, cmd, cx));
         }
         row.into_any_element()
     }
 
-    pub(super) fn parameters(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn parameters(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         let s = &self.app.settings;
         let mut row = div()
+            .id("tool-parameters")
             .flex()
-            .flex_wrap()
+            .flex_shrink_0()
+            .map(|row| {
+                if compact {
+                    row.overflow_x_scroll()
+                } else {
+                    row.flex_wrap()
+                }
+            })
             .items_center()
             .gap_x_1()
             .gap_y_1()
@@ -727,7 +689,7 @@ impl EditorWindow {
                 "select-model",
                 model,
                 None,
-                false,
+                None,
                 Action::Menu(Menu::Model),
                 cx,
             ))
@@ -735,25 +697,26 @@ impl EditorWindow {
                 "part-vis",
                 "Parts",
                 None,
-                self.layers_open,
+                Some(self.layers_open),
                 Action::PartPanel,
                 cx,
             ));
         if !self.camera_tool && !matches!(self.options.tool, Tool::Dropper | Tool::Fill) {
             row = row
-                .child(self.control(
+                .child(self.paired_controls(
                     "brush-shape",
-                    if self.circle { "Circle" } else { "Square" },
-                    None,
-                    false,
-                    Action::Shape,
+                    [
+                        ("Square", Action::CircleBrush(false)),
+                        ("Circle", Action::CircleBrush(true)),
+                    ],
+                    usize::from(self.circle),
                     cx,
                 ))
                 .child(self.control(
                     "brush-minus",
                     "Smaller brush",
                     Some("minus"),
-                    false,
+                    None,
                     Action::Brush(-1),
                     cx,
                 ))
@@ -762,7 +725,7 @@ impl EditorWindow {
                     "brush-plus",
                     "Larger brush",
                     Some("plus"),
-                    false,
+                    None,
                     Action::Brush(1),
                     cx,
                 ))
@@ -776,7 +739,7 @@ impl EditorWindow {
                             "incremental",
                             "Incremental",
                             None,
-                            self.options.incremental,
+                            Some(self.options.incremental),
                             Action::Incremental,
                             cx,
                         ))
@@ -786,52 +749,31 @@ impl EditorWindow {
         if !self.camera_tool {
             match self.options.tool {
                 Tool::DodgeBurn | Tool::DarkenLighten | Tool::Noise => {
-                    let v = if self.options.tool == Tool::Noise {
-                        self.options.noise
-                    } else {
-                        self.options.exposure
-                    };
-                    row = row.child(self.slider(
-                        "strength",
-                        "Strength",
-                        v,
-                        |p| Action::Strength(p),
-                        cx,
-                    ));
+                    row = row.child(self.slider(Parameter::Strength, cx));
                     if self.options.tool != Tool::Noise {
                         row = row.child(self.control(
                             "invert-effect",
                             "Invert",
                             None,
-                            self.options.inverted,
+                            Some(self.options.inverted),
                             Action::Invert,
                             cx,
                         ));
                     }
                 }
-                Tool::Fill => {
-                    row = row.child(self.slider(
-                        "threshold",
-                        "Threshold",
-                        self.options.threshold,
-                        Action::Threshold,
-                        cx,
-                    ))
-                }
+                Tool::Fill => row = row.child(self.slider(Parameter::Threshold, cx)),
                 _ => {}
             }
         }
         if s.view_mode == ViewMode::FirstPerson {
-            row = row.child(self.control(
-                "hand",
-                if s.first_person_left_hand {
-                    "Left hand"
-                } else {
-                    "Right hand"
-                },
-                None,
-                false,
-                Action::Hand,
+            use mcskin_renderer::Hand;
+            row = row.child(self.paired_controls(
+                "first-person-hand",
+                [
+                    ("Left hand", Action::SetHand(Hand::Left)),
+                    ("Right hand", Action::SetHand(Hand::Right)),
+                ],
+                usize::from(!s.first_person_left_hand),
                 cx,
             ));
         }
@@ -839,139 +781,23 @@ impl EditorWindow {
             && (s.minecraft_lighting || s.view_mode == ViewMode::FirstPerson)
         {
             row = row
-                .child(self.slider(
-                    "light",
-                    "Brightness",
-                    s.light_level as f32 / 15.,
-                    |v| Action::Level((v * 15.).round() as i16),
+                .child(self.slider(Parameter::Brightness, cx))
+                .when(s.view_mode == ViewMode::FirstPerson, |row| {
+                    row.child(self.slider(Parameter::Angle, cx))
+                })
+                .child(self.control(
+                    "surround",
+                    "Surroundings",
+                    None,
+                    Some(s.light_surroundings),
+                    Action::Surroundings,
                     cx,
-                ))
-                .child(self.slider(
-                    "angle",
-                    "Angle",
-                    (s.light_angle as f32 + 90.) / 180.,
-                    |v| Action::Angle((v * 180. - 90.).round() as i16),
-                    cx,
-                ))
-                .child(
-                    self.control(
-                        "surround",
-                        "Surroundings",
-                        None,
-                        s.light_surroundings,
-                        Action::Surroundings,
-                        cx,
-                    )
-                    .disabled(!s.minecraft_lighting),
-                )
-                .child(
-                    self.control(
-                        "angle-default",
-                        "Default angle",
-                        Some("reset-angle"),
-                        false,
-                        Action::Angle(0),
-                        cx,
-                    )
-                    .disabled(!s.minecraft_lighting),
-                );
+                ));
         }
         row.into_any_element()
     }
 
-    fn slider(
-        &self,
-        id: &'static str,
-        title: &str,
-        value: f32,
-        action: fn(f32) -> Action,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        use std::{cell::Cell, rc::Rc};
-        let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
-        let measured = bounds.clone();
-        let drag = bounds.clone();
-        let val = move |p: Point<Pixels>, b: Bounds<Pixels>| -> f32 {
-            (f32::from(p.x - b.origin.x) / f32::from(b.size.width).max(1.)).clamp(0., 1.)
-        };
-        let disabled = matches!(id, "light" | "angle") && !self.app.settings.minecraft_lighting;
-        let label = match id {
-            "light" => format!("{}", (value * 15.).round() as i32),
-            "angle" => format!("{}°", (value * 180. - 90.).round() as i32),
-            _ => format!("{}%", (value * 100.).round() as u32),
-        };
-        let number = match id {
-            "light" | "angle" => div()
-                .w(px(if id == "angle" { 40. } else { 31. }))
-                .child(
-                    Input::new(&self.lighting_inputs[usize::from(id == "angle")])
-                        .xsmall()
-                        .disabled(disabled)
-                        .aria_label(title.to_owned()),
-                )
-                .into_any_element(),
-            _ => label.into_any_element(),
-        };
-        let fg = cx.theme().primary;
-        div()
-            .when(disabled, |s| s.opacity(0.5))
-            .flex()
-            .items_center()
-            .gap_1()
-            .px_1()
-            .child(self.app.tr(title))
-            .child(
-                div()
-                    .id(id)
-                    .relative()
-                    .w(px(44.))
-                    .h(px(20.))
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .child(
-                        canvas(
-                            move |b, _, _| measured.set(b),
-                            move |b, (), w, _| {
-                                let y = b.center().y;
-                                let track = Bounds::new(
-                                    point(b.origin.x, y - px(1.)),
-                                    size(b.size.width, px(2.)),
-                                );
-                                w.paint_quad(fill(track, fg.opacity(0.32)));
-                                w.paint_quad(fill(
-                                    Bounds::new(
-                                        point(
-                                            b.origin.x + (b.size.width - px(5.)) * value,
-                                            y - px(5.),
-                                        ),
-                                        size(px(5.), px(10.)),
-                                    ),
-                                    fg,
-                                ));
-                            },
-                        )
-                        .size_full(),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, e: &MouseDownEvent, w, cx| {
-                            if !disabled {
-                                this.act(action(val(e.position, bounds.get())), w, cx)
-                            }
-                        }),
-                    )
-                    .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, w, cx| {
-                        if !disabled && e.dragging() {
-                            this.act(action(val(e.position, drag.get())), w, cx)
-                        }
-                    })),
-            )
-            .child(number)
-            .into_any_element()
-    }
-
-    pub(super) fn accessories(&self, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn accessories(&self, compact: bool, cx: &Context<Self>) -> AnyElement {
         let slot_name = |slot: Option<u64>, default: &str| {
             slot.and_then(|id| self.app.documents.get(&id))
                 .and_then(|s| s.path.file_stem())
@@ -979,10 +805,18 @@ impl EditorWindow {
                 .unwrap_or_else(|| default.into())
         };
         let mut row = div()
+            .id("accessory-controls")
             .flex()
+            .flex_shrink_0()
             .items_center()
             .gap_1()
-            .flex_wrap()
+            .map(|row| {
+                if compact {
+                    row.overflow_x_scroll()
+                } else {
+                    row.flex_wrap()
+                }
+            })
             .px_2()
             .py_1()
             .border_b_1()
@@ -991,7 +825,7 @@ impl EditorWindow {
                 "skin-slot",
                 &slot_name(self.app.skin_slot, "Choose skin"),
                 None,
-                false,
+                None,
                 Action::Menu(Menu::SkinFiles),
                 cx,
             ))
@@ -999,7 +833,7 @@ impl EditorWindow {
                 "cape-slot",
                 &slot_name(self.app.cape_slot, "Choose cape"),
                 None,
-                false,
+                None,
                 Action::Menu(Menu::CapeFiles),
                 cx,
             ))
@@ -1007,7 +841,7 @@ impl EditorWindow {
                 "edit-skin",
                 "Edit skin",
                 None,
-                self.app.active == self.app.skin_slot,
+                Some(self.app.active == self.app.skin_slot),
                 Action::Slot(false),
                 cx,
             ))
@@ -1015,43 +849,42 @@ impl EditorWindow {
                 "edit-cape",
                 "Edit cape",
                 None,
-                self.app.cape_slot.is_some() && self.app.active == self.app.cape_slot,
+                Some(self.app.cape_slot.is_some() && self.app.active == self.app.cape_slot),
                 Action::Slot(true),
                 cx,
             ))
-            .child(self.control(
+            .child(self.paired_controls(
                 "cape-mode",
-                if self.elytra { "Elytra" } else { "Cape" },
-                None,
-                self.elytra,
-                Action::Elytra,
+                [
+                    ("Cape", Action::Elytra(false)),
+                    ("Elytra", Action::Elytra(true)),
+                ],
+                usize::from(self.elytra),
                 cx,
             ));
         if self.elytra {
-            row = row.child(self.slider("spread", "Spread", self.spread, Action::Spread, cx));
+            row = row.child(self.slider(Parameter::Spread, cx));
         }
         row.into_any_element()
     }
 
-    pub(super) fn menu_bar(&self, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn menu_bar(&self, narrow: bool, cx: &Context<Self>) -> AnyElement {
         let mut bar = div()
+            .id("menu-bar")
             .flex()
             .items_center()
-            .h(px(30.))
+            .overflow_x_scroll()
+            .h(ui_size(30.))
             .px_1()
             .flex_shrink_0()
             .border_b_1()
             .border_color(cx.theme().border);
         for &m in super::navigation::TOP_MENUS {
             let (text, _) = m.navigation().expect("top-level menu");
-            bar = bar.child(self.control(
-                text,
-                text,
-                None,
-                self.menu == Some(m),
-                Action::Menu(m),
-                cx,
-            ));
+            bar = bar.child(
+                self.control(text, text, None, None, Action::Menu(m), cx)
+                    .when(narrow, |button| button.px_1()),
+            );
         }
         bar.into_any_element()
     }
@@ -1120,17 +953,9 @@ impl EditorWindow {
                     .collect();
             }
             super::Menu::Model => {
-                let selected = self.app.skin().map(|skin| &skin.model);
                 return model_picker::entries(&self.app.model_ids(), &self.model_folder, "")
                     .into_iter()
-                    .map(|(label, target)| {
-                        let label = if matches!(&target, model_picker::Target::Model(id) if Some(id) == selected) {
-                            format!("✓  {label}")
-                        } else {
-                            label
-                        };
-                        (label, Model(target))
-                    })
+                    .map(|(label, target)| (label, Model(target)))
                     .collect();
             }
             super::Menu::SkinFiles | super::Menu::CapeFiles => {
@@ -1177,7 +1002,7 @@ impl EditorWindow {
             .left(self.menu_anchor.x)
             .track_scroll(&self.menu_scroll)
             .bg(cx.theme().background)
-            .w(px(245.))
+            .w(ui_size(245.))
             .max_h(relative(0.7))
             .overflow_y_scroll()
             .border_1()
@@ -1189,6 +1014,7 @@ impl EditorWindow {
         for (group_index, group) in groups.into_iter().enumerate() {
             for (item_index, entry) in group.into_iter().enumerate() {
                 let selected = self.menu_index == Some(index);
+                let current_model = m == Menu::Model && entry.checked;
                 let action = entry.action;
                 let color = if entry.enabled {
                     cx.theme().foreground
@@ -1199,6 +1025,17 @@ impl EditorWindow {
                     .id(("menu-command", index))
                     .role(Role::MenuItem)
                     .aria_label(entry.label.clone())
+                    .when(
+                        matches!(&action, Action::Model(model_picker::Target::Model(_))),
+                        |row| {
+                            row.role(Role::MenuItemRadio)
+                                .aria_toggled(if entry.checked {
+                                    gpui::Toggled::True
+                                } else {
+                                    gpui::Toggled::False
+                                })
+                        },
+                    )
                     .when(group_index > 0 && item_index == 0, |row| {
                         row.border_t_1().border_color(cx.theme().border)
                     })
@@ -1208,11 +1045,24 @@ impl EditorWindow {
                     .py_1()
                     .px_2()
                     .text_color(color)
-                    .when(selected, |s| s.bg(cx.theme().muted))
+                    .when(current_model, |row| {
+                        row.bg(cx.theme().accent)
+                            .text_color(cx.theme().accent_foreground)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(selected, |row| {
+                        row.bg(cx.theme().accent)
+                            .text_color(cx.theme().accent_foreground)
+                    })
                     .child(icon(entry.icon, self.app.settings.icons, color, 15.))
-                    .child(div().flex_1().child(entry.label))
+                    .child(div().flex_1().min_w_0().truncate().child(entry.label))
                     .when(entry.checked, |row| {
-                        row.child(icon("check", self.app.settings.icons, color, 12.))
+                        row.child(icon(
+                            "check",
+                            self.app.settings.icons,
+                            cx.theme().primary,
+                            12.,
+                        ))
                     })
                     .when(!entry.shortcut.is_empty(), |row| {
                         row.child(
@@ -1225,7 +1075,7 @@ impl EditorWindow {
                 if entry.enabled {
                     row = row
                         .cursor_pointer()
-                        .hover(|s| s.bg(cx.theme().muted))
+                        .when(!current_model, |row| row.hover(|s| s.bg(cx.theme().muted)))
                         .on_click(
                             cx.listener(move |this, _, w, cx| this.act(action.clone(), w, cx)),
                         );
@@ -1293,7 +1143,6 @@ impl EditorWindow {
                     let letter = key.to_lowercase();
                     self.menu_index = items.iter().position(|(label, _)| {
                         label
-                            .trim_start_matches("✓  ")
                             .rsplit('/')
                             .next()
                             .unwrap_or(label)

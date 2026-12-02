@@ -8,7 +8,10 @@ mod settings;
 mod thumbnails;
 use thumbnails::Thumbnail;
 
-use crate::{assets::icon, ui::EditorWindow};
+use crate::{
+    assets::icon,
+    ui::{EditorWindow, ui_size},
+};
 use gpui_kit::component::{
     ActiveTheme, Disableable, Sizable,
     button::{Button, ButtonVariants},
@@ -284,10 +287,9 @@ impl EditorWindow {
         handle: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Button {
         Button::new(id)
-            .ghost()
             .small()
-            .w(px(26.))
-            .h(px(26.))
+            .w(ui_size(26.))
+            .h(ui_size(26.))
             .p_0()
             .tooltip(self.app.tr(title))
             .accessibility_label(self.app.tr(title))
@@ -342,9 +344,11 @@ impl EditorWindow {
             .items_center()
             .justify_between()
             .px_2()
-            .h(px(33.))
+            .h(ui_size(33.))
             .child(
                 div()
+                    .min_w_0()
+                    .truncate()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(self.app.tr("Skin explorer")),
             )
@@ -380,6 +384,9 @@ impl EditorWindow {
                     )),
             );
         let mut actions = div()
+            .id("explorer-actions")
+            .overflow_x_scroll()
+            .flex_shrink_0()
             .flex()
             .items_center()
             .px_1()
@@ -461,10 +468,9 @@ impl EditorWindow {
             let directory = path.is_dir();
             actions = actions.child(
                 Button::new("tree-actions")
-                    .ghost()
                     .small()
-                    .w(px(26.))
-                    .h(px(26.))
+                    .w(ui_size(26.))
+                    .h(ui_size(26.))
                     .p_0()
                     .tooltip("Library actions")
                     .accessibility_label("Library actions")
@@ -542,7 +548,7 @@ impl EditorWindow {
             .flex()
             .flex_col()
             .size_full()
-            .min_h_0()
+            .min_h(ui_size(150.))
             .child(title)
             .child(
                 div().px_2().child(
@@ -564,7 +570,11 @@ impl EditorWindow {
             self.panels.expanded.contains(p) || !self.panels.search.read(cx).value().is_empty();
         let selected = self.panels.selected.as_ref() == Some(p)
             || self.panels.selected.is_none() && self.app.skin().is_some_and(|s| s.path == *p);
-        let fg = cx.theme().foreground;
+        let fg = if selected {
+            cx.theme().accent_foreground
+        } else {
+            cx.theme().foreground
+        };
         let hover = cx.theme().muted;
         let active = cx.theme().accent;
         let activate = p.clone();
@@ -576,15 +586,16 @@ impl EditorWindow {
             .role(Role::TreeItem)
             .aria_label(label.clone())
             .w_full()
-            .h(px(self.app.settings.explorer_row_height.into()))
+            .h(ui_size(self.app.settings.explorer_row_height.into()))
             .flex()
             .items_center()
             .gap_1()
-            .pl(px(5. + 12. * entry.depth as f32))
+            .pl(ui_size(5. + 12. * entry.depth as f32))
             .pr_2()
             .cursor_pointer()
-            .when(selected, |s| s.bg(active))
-            .hover(move |s| s.bg(hover))
+            .aria_selected(selected)
+            .when(selected, |s| s.bg(active).text_color(fg))
+            .when(!selected, |s| s.hover(move |s| s.bg(hover)))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, _, _, cx| {
@@ -621,11 +632,11 @@ impl EditorWindow {
                 .flatten();
             let size = f32::from(self.app.settings.explorer_row_height.saturating_sub(4)).min(256.);
             let image = if let Some(thumb) = thumb {
-                img(thumb).size(px(size)).into_any_element()
+                img(thumb).size(ui_size(size)).into_any_element()
             } else {
                 self.explorer_icon("image", cx.theme().muted_foreground, size)
             };
-            row = row.child(div().w(px(12.))).child(image);
+            row = row.child(div().w(ui_size(12.))).child(image);
         }
         let target = if is_dir {
             p.clone()

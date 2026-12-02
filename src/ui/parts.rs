@@ -24,6 +24,9 @@ impl EditorWindow {
             return div().into_any_element();
         };
         let mut row = div()
+            .id("visible-parts")
+            .overflow_x_scroll()
+            .flex_shrink_0()
             .px_2()
             .py_1()
             .flex()
@@ -50,7 +53,7 @@ impl EditorWindow {
                 .flex_wrap()
                 .gap_1()
                 .w_full()
-                .max_h(px(105.))
+                .max_h(ui_size(105.))
                 .overflow_y_scroll();
             for (index, part) in model.parts.iter().enumerate() {
                 if names.insert(&part.name) {
@@ -58,7 +61,7 @@ impl EditorWindow {
                         ("part", index),
                         &part.name,
                         None,
-                        part.visible ^ self.hidden.contains(&part.name),
+                        Some(part.visible ^ self.hidden.contains(&part.name)),
                         Action::Part(part.name.clone()),
                         cx,
                     ));
@@ -83,13 +86,17 @@ impl EditorWindow {
                             icon,
                             label,
                             Some(icon),
-                            visible,
+                            Some(visible),
                             Action::PartGroup(kind),
                             cx,
                         )
-                        .w(px(23.))
-                        .h(px(19.))
-                        .disabled(part.is_none());
+                        .min_w_0()
+                        .p_0()
+                        .w(ui_size(23.))
+                        .h(ui_size(19.))
+                        .when(part.is_none(), |button| {
+                            button.disabled(true).cursor_default().opacity(0.45)
+                        });
                     band = band.child(button);
                 }
                 grid = grid.child(band);

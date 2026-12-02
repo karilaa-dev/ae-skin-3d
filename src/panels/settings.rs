@@ -1,20 +1,32 @@
 use super::*;
+use gpui_kit::component::color_picker::{
+    ColorPicker, ColorPickerEvent, ColorPickerState, ColorSelect,
+};
 use gpui_kit::component::input::NumberInput;
 use gpui_kit::component::switch::Switch;
 use mcskin_storage::{IconSet, Settings, Theme, Transparency};
 
-const ICON_CHOICES: [(IconSet, &str); 3] = [
-    (IconSet::Lucide, "Lucide"),
-    (IconSet::Original, "Original"),
-    (IconSet::SkinStudio, "Skin Studio"),
-];
+fn rgba_bytes(color: Hsla) -> [u8; 4] {
+    let rgb = color.to_rgb();
+    [rgb.r, rgb.g, rgb.b, rgb.a].map(|c| (c * 255.).round() as u8)
+}
+
+const ACCENT_LABEL: &str = "Accent color";
+
+const ICON_CHOICES: [(IconSet, &str); 2] =
+    [(IconSet::Lucid, "Lucid"), (IconSet::Classic, "Classic")];
 
 impl EditorWindow {
     pub(crate) fn settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if self.panels.page == Page::Layers {
             self.prepare_scale_inputs(window, cx);
         }
-        let mut nav = div().flex().flex_col().gap_1().w(px(133.)).flex_shrink_0();
+        let mut nav = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w(ui_size(133.))
+            .flex_shrink_0();
         for (page, key, label) in [
             (Page::Appearance, "settings", "Appearance"),
             (Page::Canvas, "grid", "Canvas"),
@@ -23,11 +35,17 @@ impl EditorWindow {
             (Page::Library, "library", "Library"),
         ] {
             nav = nav.child(
-                Button::new(format!("settings-{key}"))
-                    .ghost()
-                    .when(self.panels.page == page, |s| s.secondary())
+                crate::ui::choice_button(format!("settings-{key}"), self.panels.page == page)
                     .justify_start()
-                    .child(self.explorer_icon(key, cx.theme().foreground, 15.))
+                    .child(self.explorer_icon(
+                        key,
+                        if self.panels.page == page {
+                            cx.theme().primary_foreground
+                        } else {
+                            cx.theme().foreground
+                        },
+                        15.,
+                    ))
                     .label(self.app.tr(label))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.panels.page = page;
@@ -50,6 +68,8 @@ impl EditorWindow {
         let s = &self.app.settings;
         match self.panels.page {
             Page::Appearance => {
+                let accent_row = self.accent_color_row(window, cx);
+                let s = &self.app.settings;
                 body = body
                     .child(self.choice(
                         "Theme",
@@ -58,6 +78,7 @@ impl EditorWindow {
                         cx,
                         |s, i| s.theme = if i == 0 { Theme::Light } else { Theme::Dark },
                     ))
+                    .child(accent_row)
                     .child(
                         self.choice(
                             "Icons",
@@ -73,10 +94,8 @@ impl EditorWindow {
                 let mut languages = div().flex().flex_wrap().gap_1();
                 for lang in self.app.languages.names() {
                     languages = languages.child(
-                        Button::new(format!("lang-{lang}"))
+                        crate::ui::choice_button(format!("lang-{lang}"), s.language == lang)
                             .small()
-                            .ghost()
-                            .when(s.language == lang, |b| b.secondary())
                             .label(lang.clone())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let r = this.app.language(&lang);
@@ -120,15 +139,11 @@ impl EditorWindow {
                         .get(name)
                         .map(|state| (*name, state))
                 }) {
-                    body = body.child(
-                        self.preference_row(
-                            name,
-                            gpui_kit::component::color_picker::ColorPicker::new(state)
-                                .small()
-                                .accessibility_label(name),
-                            cx,
-                        ),
-                    );
+                    body = body.child(self.preference_row(
+                        name,
+                        ColorPicker::new(state).small().accessibility_label(name),
+                        cx,
+                    ));
                 }
                 body = body
                     .child(self.stepper(
@@ -190,16 +205,21 @@ impl EditorWindow {
                         cx,
                         |s, v| s.light_level = v as u8,
                     ))
-                    .child(self.stepper(
-                        "Lighting angle",
-                        s.light_angle.into(),
-                        -90,
-                        90,
-                        5,
-                        "°",
-                        cx,
-                        |s, v| s.light_angle = v as i16,
-                    ))
+                    .when(
+                        s.view_mode == mcskin_storage::ViewMode::FirstPerson,
+                        |body| {
+                            body.child(self.stepper(
+                                "Lighting angle",
+                                s.light_angle.into(),
+                                -90,
+                                90,
+                                5,
+                                "°",
+                                cx,
+                                |s, v| s.light_angle = v as i16,
+                            ))
+                        },
+                    )
                     .child(
                         self.flag("Light surroundings", s.light_surroundings, cx, |s, v| {
                             s.light_surroundings = v
@@ -260,7 +280,7 @@ impl EditorWindow {
                 for scale in SCALES {
                     let input = NumberInput::new(&self.panels.scale_inputs[scale.label])
                         .small()
-                        .w(px(116.))
+                        .w(ui_size(116.))
                         .accessibility_label(scale.label);
                     body = body.child(self.preference_row(scale.label, input, cx));
                 }
@@ -336,7 +356,6 @@ impl EditorWindow {
                         .child(div().min_w_0().flex_1().child(name.clone()))
                         .child(
                             Button::new(format!("remove-{name}"))
-                                .ghost()
                                 .small()
                                 .tooltip("Remove this folder from the explorer")
                                 .label("Remove")
@@ -368,7 +387,7 @@ impl EditorWindow {
             .flex()
             .gap_3()
             .min_h_0()
-            .h(px(356.))
+            .h(ui_size(356.))
             .max_h(relative(0.8))
             .child(nav)
             .child(body)
@@ -444,30 +463,89 @@ impl EditorWindow {
         self.changed(cx);
     }
 
-    fn prepare_canvas_colors(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
+    fn accent_color_row(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let accent = self
+            .app
+            .settings
+            .accent_color
+            .map(|color| Hsla::from(rgba(u32::from_be_bytes(color))));
+        let picker =
+            self.setting_color_input(ACCENT_LABEL, accent, window, cx, |settings, color| {
+                settings.accent_color = color.map(rgba_bytes);
+            });
+        let controls = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .justify_end()
+            .gap_1()
+            .child(
+                crate::ui::choice_button("neutral-accent", accent.is_none())
+                    .small()
+                    .label(self.app.tr("Neutral"))
+                    .accessibility_label(self.app.tr("Use neutral accent"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.app.settings.accent_color = None;
+                        this.save_preferences(cx);
+                    })),
+            )
+            .child(
+                div().w(ui_size(166.)).max_w_full().child(
+                    ColorSelect::new(&picker)
+                        .small()
+                        .placeholder(self.app.tr("Choose color…"))
+                        .accessibility_label(self.app.tr("Choose accent color")),
+                ),
+            );
+        self.preference_row(ACCENT_LABEL, controls, cx)
+    }
+
+    fn prepare_canvas_colors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for &(name, field) in CANVAS_COLORS {
-            let rgba8 = *field(&mut self.app.settings);
-            let value = Hsla::from(rgba(u32::from_be_bytes(rgba8)));
-            if let Some(picker) = self.panels.color_inputs.get(name) {
-                if picker.read(cx).value() != Some(value) {
-                    picker.update(cx, |picker, cx| picker.set_value(value, w, cx));
+            let value = Hsla::from(rgba(u32::from_be_bytes(*field(&mut self.app.settings))));
+            self.setting_color_input(name, Some(value), window, cx, move |settings, color| {
+                if let Some(color) = color {
+                    *field(settings) = rgba_bytes(color);
                 }
-            } else {
-                let picker = cx.new(|cx| ColorPickerState::new(w, cx).default_value(value));
-                self.panels._subscriptions.push(cx.subscribe(
-                    &picker,
-                    move |this, _, event: &ColorPickerEvent, cx| {
-                        if let ColorPickerEvent::Change(Some(color)) = event {
-                            *field(&mut this.app.settings) =
-                                u32::from(color.to_rgb()).to_be_bytes();
-                            this.save_preferences(cx);
-                        }
-                    },
-                ));
-                self.panels.color_inputs.insert(name, picker);
-            }
+            });
         }
+    }
+
+    fn setting_color_input(
+        &mut self,
+        name: &'static str,
+        value: Option<Hsla>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        change: impl Fn(&mut Settings, Option<Hsla>) + 'static,
+    ) -> Entity<ColorPickerState> {
+        if let Some(picker) = self.panels.color_inputs.get(name) {
+            // Keep the picker's precise hue and saturation while its stored bytes agree.
+            if picker.read(cx).value().map(rgba_bytes) != value.map(rgba_bytes) {
+                picker.update(cx, |picker, cx| match value {
+                    Some(value) => picker.set_value(value, window, cx),
+                    None => picker.clear_value(window, cx),
+                });
+            }
+            return picker.clone();
+        }
+        let picker = cx.new(|cx| {
+            let picker = ColorPickerState::new(window, cx);
+            match value {
+                Some(color) => picker.default_value(color),
+                None => picker,
+            }
+        });
+        self.panels._subscriptions.push(cx.subscribe(
+            &picker,
+            move |this, _, event: &ColorPickerEvent, cx| {
+                let ColorPickerEvent::Change(color) = event;
+                change(&mut this.app.settings, *color);
+                this.save_preferences(cx);
+            },
+        ));
+        self.panels.color_inputs.insert(name, picker.clone());
+        picker
     }
 
     fn preference_row(
@@ -481,7 +559,7 @@ impl EditorWindow {
             .items_center()
             .justify_between()
             .gap_2()
-            .min_h(px(36.))
+            .min_h(ui_size(36.))
             .border_b_1()
             .border_color(cx.theme().border)
             .child(div().flex_1().min_w_0().child(self.app.tr(label)))
@@ -500,9 +578,8 @@ impl EditorWindow {
         let mut buttons = div().flex().flex_wrap().justify_end().min_w_0().gap_1();
         for (i, &text) in options.iter().enumerate() {
             buttons = buttons.child(
-                Button::new(format!("{label}-{text}"))
+                crate::ui::choice_button(format!("{label}-{text}"), i == current)
                     .small()
-                    .when(i == current, |s| s.primary())
                     .label(self.app.tr(text))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         change(&mut this.app.settings, i);
@@ -548,7 +625,6 @@ impl EditorWindow {
             let name = if add { "Increase" } else { "Decrease" };
             Button::new(format!("{name}-{label}"))
                 .small()
-                .ghost()
                 .label(if add { "+" } else { "−" })
                 .tooltip(format!("{name} {label}"))
                 .disabled((add && value >= max) || (!add && value <= min))
@@ -566,7 +642,7 @@ impl EditorWindow {
                 .child(button(false))
                 .child(
                     div()
-                        .min_w(px(44.))
+                        .min_w(ui_size(44.))
                         .text_center()
                         .child(format!("{value}{unit}")),
                 )

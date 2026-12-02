@@ -178,7 +178,8 @@ fn settings_defaults_atomic_roundtrip_and_invalid_input() -> Result<()> {
     let path = tmp.path().join("nested").join("prefs.json");
     let defaults = Settings::load(&path)?;
     assert_eq!(defaults.theme, Theme::Light);
-    assert_eq!(defaults.icons, IconSet::Lucide);
+    assert_eq!(defaults.accent_color, None);
+    assert_eq!(defaults.icons, IconSet::Lucid);
     defaults.save(&path)?;
     fs::write(
         &path,
@@ -186,20 +187,35 @@ fn settings_defaults_atomic_roundtrip_and_invalid_input() -> Result<()> {
     )?;
     let mut loaded = Settings::load(&path)?;
     assert_eq!(loaded.theme, Theme::Dark);
+    assert_eq!(loaded.accent_color, None);
+    loaded.accent_color = Some([66, 88, 111, 192]);
+    loaded.save(&path)?;
+    assert_eq!(Settings::load(&path)?.accent_color, loaded.accent_color);
     assert_eq!(loaded.preview_resolution, 50);
     assert_eq!(loaded.light_angle, -60);
-    assert_eq!(loaded.icons, IconSet::Lucide);
-    for (set, key) in [
-        (IconSet::Lucide, "lucide"),
-        (IconSet::Original, "original"),
-        (IconSet::SkinStudio, "skin_studio"),
-    ] {
+    assert_eq!(loaded.icons, IconSet::Lucid);
+    for (set, key) in [(IconSet::Lucid, "lucid"), (IconSet::Classic, "classic")] {
         loaded.icons = set;
         loaded.save(&path)?;
         let json: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
         assert_eq!(json["future"], 42);
         assert_eq!(json["icons"], key);
         assert_eq!(Settings::load(&path)?.icons, set);
+    }
+    for (old, set, canonical) in [
+        ("original", IconSet::Classic, "classic"),
+        ("lucide", IconSet::Lucid, "lucid"),
+        ("skin_studio", IconSet::Lucid, "lucid"),
+    ] {
+        fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({"icons": old}))?,
+        )?;
+        let migrated = Settings::load(&path)?;
+        assert_eq!(migrated.icons, set);
+        migrated.save(&path)?;
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(saved["icons"], canonical);
     }
     fs::write(&path, "{")?;
     assert!(Settings::load(&path).is_err());

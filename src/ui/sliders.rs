@@ -1,0 +1,245 @@
+use super::*;
+use gpui_kit::component::{
+    Sizable,
+    input::{Input, InputEvent, InputState},
+    slider::{Slider, SliderEvent, SliderState},
+    tooltip::Tooltip,
+};
+use mcskin_editor::Tool;
+use mcskin_storage::Settings;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Parameter {
+    Brightness,
+    Angle,
+    Spread,
+    Strength,
+    Threshold,
+}
+
+use Parameter::*;
+const PARAMETERS: [Parameter; 5] = [Brightness, Angle, Spread, Strength, Threshold];
+pub(super) const DEFAULT_SPREAD: f32 = 0.;
+
+impl Parameter {
+    fn label(self) -> &'static str {
+        match self {
+            Brightness => "Brightness",
+            Angle => "Angle",
+            Spread => "Spread",
+            Strength => "Strength",
+            Threshold => "Threshold",
+        }
+    }
+
+    fn range(self) -> (i16, i16) {
+        match self {
+            Brightness => (0, 15),
+            Angle => (-90, 90),
+            _ => (0, 100),
+        }
+    }
+
+    fn unit(self) -> &'static str {
+        match self {
+            Brightness => "",
+            Angle => "°",
+            _ => "%",
+        }
+    }
+
+    fn value(self, settings: &Settings, tool: Tool, spread: f32) -> i16 {
+        let fraction = match self {
+            Brightness => return settings.light_level.into(),
+            Angle => return settings.light_angle,
+            Spread => spread,
+            Strength => match tool {
+                Tool::Noise => settings.noise_saturation,
+                Tool::DarkenLighten => settings.darken_lighten_exposure,
+                _ => settings.dodge_burn_exposure,
+            },
+            Threshold => settings.flood_fill_threshold,
+        };
+        (fraction * 100.).round() as i16
+    }
+}
+
+struct ParameterControl {
+    slider: Entity<SliderState>,
+    input: Entity<InputState>,
+    track_focus: FocusHandle,
+}
+
+pub(super) struct ParameterControls([ParameterControl; PARAMETERS.len()]);
+
+impl ParameterControls {
+    pub(super) fn new(w: &mut Window, cx: &mut Context<EditorWindow>) -> Self {
+        let sliders = PARAMETERS.map(|parameter| {
+            let (min, max) = parameter.range();
+            let slider = cx.new(|_| SliderState::new().min(min.into()).max(max.into()));
+            cx.subscribe(&slider, move |editor, _, event, cx| match event {
+                SliderEvent::Change(value) => {
+                    editor.set_parameter(parameter, value.end() as i16);
+                    editor.changed(cx);
+                }
+                SliderEvent::Release(_) if parameter != Spread => editor.persist(cx),
+                _ => {}
+            })
+            .detach();
+            let input = cx.new(|cx| InputState::new(w, cx));
+            cx.subscribe_in(
+                &input,
+                w,
+                move |editor, input, event: &InputEvent, w, cx| match event {
+                    InputEvent::Blur => cx.notify(),
+                    InputEvent::PressEnter { .. } => {
+                        let raw = input.read(cx).value();
+                        match raw
+                            .trim()
+                            .trim_end_matches(['%', '°'])
+                            .trim()
+                            .parse::<i32>()
+                        {
+                            Ok(value) => editor.commit_parameter(
+                                parameter,
+                                value.clamp(i32::from(min), i32::from(max)) as i16,
+                                cx,
+                            ),
+                            Err(_) => editor.app.status = "Enter a whole number".into(),
+                        }
+                        editor.focus.focus(w, cx);
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            )
+            .detach();
+            ParameterControl {
+                slider,
+                input,
+                track_focus: cx.focus_handle(),
+            }
+        });
+        Self(sliders)
+    }
+
+    pub(super) fn track_focused(&self, w: &Window, cx: &App) -> bool {
+        self.0
+            .iter()
+            .any(|control| control.track_focus.contains_focused(w, cx))
+    }
+}
+
+impl EditorWindow {
+    pub(super) fn sync_parameters(&self, w: &mut Window, cx: &mut Context<Self>) {
+        for (parameter, control) in PARAMETERS.iter().zip(&self.parameter_controls.0) {
+            let ParameterControl { slider, input, .. } = control;
+            let value = parameter.value(&self.app.settings, self.options.tool, self.spread);
+            if slider.read(cx).value().end() != f32::from(value) {
+                slider.update(cx, |s, cx| s.set_value(f32::from(value), w, cx));
+            }
+            if !input.read(cx).focus_handle(cx).is_focused(w) {
+                let text = value.to_string();
+                if input.read(cx).value().as_str() != text {
+                    input.update(cx, |s, cx| s.set_value(text, w, cx));
+                }
+            }
+        }
+    }
+
+    fn set_parameter(&mut self, parameter: Parameter, value: i16) {
+        let fraction = f32::from(value) / 100.;
+        let s = &mut self.app.settings;
+        match parameter {
+            Spread => self.spread = fraction,
+            Brightness => s.light_level = value as u8,
+            Angle => s.light_angle = value,
+            Threshold => {
+                self.options.threshold = fraction;
+                s.flood_fill_threshold = fraction;
+            }
+            Strength => match self.options.tool {
+                Tool::Noise => {
+                    self.options.noise = fraction;
+                    s.noise_saturation = fraction;
+                }
+                Tool::DarkenLighten => {
+                    self.options.exposure = fraction;
+                    s.darken_lighten_exposure = fraction;
+                }
+                _ => {
+                    self.options.exposure = fraction;
+                    s.dodge_burn_exposure = fraction;
+                }
+            },
+        }
+    }
+
+    fn commit_parameter(&mut self, parameter: Parameter, value: i16, cx: &mut Context<Self>) {
+        self.set_parameter(parameter, value);
+        if parameter == Spread {
+            self.changed(cx);
+        } else {
+            self.persist(cx);
+        }
+    }
+
+    pub(super) fn slider(&self, parameter: Parameter, cx: &Context<Self>) -> AnyElement {
+        let control = &self.parameter_controls.0[parameter as usize];
+        let label = self.app.tr(parameter.label());
+        let unit = parameter.unit();
+        let disabled =
+            matches!(parameter, Angle | Brightness) && !self.app.settings.minecraft_lighting;
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1p5()
+            .px_1()
+            .when(disabled, |row| row.opacity(0.5))
+            .child(label.clone())
+            .child(
+                div()
+                    .id(parameter.label())
+                    .track_focus(&control.track_focus)
+                    .mx(ui_size(6.))
+                    .w(ui_size(64.))
+                    .when(!disabled, |track| {
+                        track
+                            .tooltip(|w, cx| Tooltip::new("Double-click to reset").build(w, cx))
+                            .capture_any_mouse_down(cx.listener(
+                                move |this, e: &MouseDownEvent, w, cx| {
+                                    if e.button == MouseButton::Left && e.click_count == 2 {
+                                        let default = parameter.value(
+                                            &Settings::default(),
+                                            this.options.tool,
+                                            DEFAULT_SPREAD,
+                                        );
+                                        this.focus.focus(w, cx);
+                                        this.commit_parameter(parameter, default, cx);
+                                        w.prevent_default();
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
+                    })
+                    .child(
+                        Slider::new(&control.slider)
+                            .disabled(disabled)
+                            .accessibility_label(label.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .w(ui_size(if unit.is_empty() { 36. } else { 54. }))
+                    .child(
+                        Input::new(&control.input)
+                            .xsmall()
+                            .disabled(disabled)
+                            .aria_label(label)
+                            .when(!unit.is_empty(), |n| n.suffix(unit)),
+                    ),
+            )
+            .into_any_element()
+    }
+}

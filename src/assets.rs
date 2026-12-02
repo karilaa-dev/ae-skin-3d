@@ -27,35 +27,27 @@ macro_rules! originals {
 
 // A semantic action key doubles as the SVG filename. Keeping the lookup and the
 // embedded asset list together makes every override available in portable builds.
-macro_rules! skin_studio {
+macro_rules! lucid_icons {
     ($($key:literal),* $(,)?) => {
-        const SKIN_STUDIO: &[(&str, &[u8])] = &[$((
-            concat!("skin-studio/", $key, ".svg"),
-            include_bytes!(concat!("../assets/icons/skin-studio/", $key, ".svg")),
+        const LUCID_OVERRIDES: &[(&str, &[u8])] = &[$((
+            concat!("lucid/", $key, ".svg"),
+            include_bytes!(concat!("../assets/icons/lucid/", $key, ".svg")),
         )),*];
 
-        fn studio_path(key: &str) -> Option<&'static str> {
+        fn lucid_override(key: &str) -> Option<&'static str> {
             match key {
-                $($key => Some(concat!("skin-studio/", $key, ".svg")),)*
+                $($key => Some(concat!("lucid/", $key, ".svg")),)*
                 _ => None,
             }
         }
     };
 }
 
-skin_studio!(
-    "new",
-    "download",
-    "camera",
-    "dodge-burn",
+lucid_icons!(
     "darken-lighten",
-    "noise",
-    "stamp",
-    "view-3d",
     "view-2d",
     "hybrid",
     "first-person",
-    "reset",
     "skin-layers",
     "lighting",
     "skin-cape",
@@ -66,19 +58,13 @@ skin_studio!(
     "left-arm",
     "right-leg",
     "left-leg",
-    "hat",
-    "jacket",
-    "right-sleeve",
-    "left-sleeve",
-    "right-trouser",
-    "left-trouser",
 );
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
         if let Some((_, bytes)) = ORIGINALS
             .iter()
-            .chain(SKIN_STUDIO)
+            .chain(LUCID_OVERRIDES)
             .find(|(name, _)| *name == path)
         {
             return Ok(Some(Cow::Borrowed(bytes)));
@@ -91,7 +77,7 @@ impl AssetSource for Assets {
         paths.extend(
             ORIGINALS
                 .iter()
-                .chain(SKIN_STUDIO)
+                .chain(LUCID_OVERRIDES)
                 .filter(|(name, _)| name.starts_with(prefix))
                 .map(|(name, _)| (*name).into()),
         );
@@ -100,8 +86,8 @@ impl AssetSource for Assets {
 }
 
 pub(crate) fn icon_path(key: &str, set: IconSet) -> &'static str {
-    if set == IconSet::SkinStudio
-        && let Some(path) = studio_path(key)
+    if set == IconSet::Lucid
+        && let Some(path) = lucid_override(key)
     {
         return path;
     }
@@ -228,56 +214,73 @@ pub(crate) fn icon_path(key: &str, set: IconSet) -> &'static str {
         _ => ("icons/circle.svg", None),
     };
     match set {
-        IconSet::Original => classic.unwrap_or(vector),
-        IconSet::Lucide | IconSet::SkinStudio => vector,
+        IconSet::Classic => classic.unwrap_or(vector),
+        IconSet::Lucid => vector,
     }
 }
 
 pub(crate) fn icon(key: &'static str, set: IconSet, color: Hsla, size: f32) -> AnyElement {
     let path = icon_path(key, set);
     if path.ends_with(".png") {
-        return img(path).flex_shrink_0().size(px(size)).into_any_element();
+        return img(path)
+            .flex_shrink_0()
+            .size(crate::ui::ui_size(size))
+            .into_any_element();
     }
     svg()
         .path(path)
         .text_color(color)
         .flex_shrink_0()
-        .size(px(size))
+        .size(crate::ui::ui_size(size))
         .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Assets, SKIN_STUDIO, icon_path};
+    use super::{Assets, LUCID_OVERRIDES, icon_path};
     use gpui::AssetSource;
     use mcskin_storage::IconSet;
 
     #[test]
-    fn studio_embeds_every_override_and_shares_standard_lucide_actions() {
-        let files = Assets.list("skin-studio/").unwrap();
-        assert_eq!(files.len(), SKIN_STUDIO.len());
-        for (path, bytes) in SKIN_STUDIO {
+    fn lucid_embeds_custom_icons_and_uses_stock_icons_for_standard_actions() {
+        let files = Assets.list("lucid/").unwrap();
+        assert_eq!(files.len(), LUCID_OVERRIDES.len());
+        for (path, bytes) in LUCID_OVERRIDES {
             let key = path
-                .strip_prefix("skin-studio/")
+                .strip_prefix("lucid/")
                 .unwrap()
                 .strip_suffix(".svg")
                 .unwrap();
-            assert_eq!(icon_path(key, IconSet::SkinStudio), *path);
+            assert_eq!(icon_path(key, IconSet::Lucid), *path);
             assert_eq!(Assets.load(path).unwrap().unwrap().as_ref(), *bytes);
-            for other in [IconSet::Lucide, IconSet::Original] {
-                let original_path = icon_path(key, other);
-                assert_ne!(original_path, *path);
-                assert!(
-                    Assets.load(original_path).unwrap().is_some(),
-                    "{original_path}"
-                );
-            }
+            let classic = icon_path(key, IconSet::Classic);
+            assert!(classic.starts_with("original/"));
+            assert!(Assets.load(classic).unwrap().is_some(), "{classic}");
         }
-        for key in ["save", "undo", "pencil", "folder-plus", "reset-angle"] {
-            assert_eq!(
-                icon_path(key, IconSet::SkinStudio),
-                icon_path(key, IconSet::Lucide)
-            );
+        for key in [
+            "camera",
+            "dodge-burn",
+            "noise",
+            "stamp",
+            "view-3d",
+            "reset",
+            "new",
+            "download",
+            "hat",
+            "jacket",
+            "right-sleeve",
+            "left-sleeve",
+            "right-trouser",
+            "left-trouser",
+            "save",
+            "undo",
+            "pencil",
+            "folder-plus",
+            "reset-angle",
+        ] {
+            let stock = icon_path(key, IconSet::Lucid);
+            assert!(stock.starts_with("icons/"), "{key} resolved to {stock}");
+            assert!(Assets.load(stock).unwrap().is_some(), "{stock}");
         }
     }
 }

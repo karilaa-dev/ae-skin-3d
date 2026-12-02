@@ -20,6 +20,36 @@ impl ShortcutEditor {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Zoom {
+    In,
+    Out,
+    Reset,
+}
+
+impl Zoom {
+    fn percent(self, current: u16) -> u16 {
+        const LEVELS: &[u16] = &[75, 90, 100, 110, 125, 150, 175, 200];
+        match self {
+            Self::In => LEVELS.iter().copied().find(|&n| n > current).unwrap_or(200),
+            Self::Out => LEVELS
+                .iter()
+                .copied()
+                .rev()
+                .find(|&n| n < current)
+                .unwrap_or(75),
+            Self::Reset => 100,
+        }
+    }
+}
+
+pub(super) fn apply_interface_zoom(percent: u16, cx: &mut App) {
+    let rem = px(16. * f32::from(percent) / 100.);
+    if cx.theme().font_size != rem {
+        KitTheme::update(cx, |theme| theme.font_size = rem);
+    }
+}
+
 #[derive(Clone)]
 enum Command {
     Run(Action),
@@ -73,6 +103,21 @@ fn default_commands() -> Vec<Shortcut> {
         ("Hybrid view", "mod-h", Run(A::Mode(ViewMode::Hybrid))),
         ("First-person view", "", Run(A::Mode(ViewMode::FirstPerson))),
         ("Cycle view", "mod-v", CycleView),
+        (
+            "Zoom interface in",
+            "mod-=",
+            Run(A::InterfaceZoom(Zoom::In)),
+        ),
+        (
+            "Zoom interface out",
+            "mod--",
+            Run(A::InterfaceZoom(Zoom::Out)),
+        ),
+        (
+            "Reset interface zoom",
+            "mod-0",
+            Run(A::InterfaceZoom(Zoom::Reset)),
+        ),
         ("Reset camera", "mod-shift-r", Run(A::Reset)),
         ("Grass", "mod-g", Run(A::Grass)),
         ("Ghost hidden parts", "mod-shift-g", Run(A::Ghost)),
@@ -139,9 +184,9 @@ fn default_commands() -> Vec<Shortcut> {
         ("Hat", "mod-7", "Helmet"),
         ("Jacket", "mod-8", "ChestArmor"),
         ("Left sleeve", "mod-9", "LeftArmArmor"),
-        ("Right sleeve", "mod-0", "RightArmArmor"),
-        ("Left trouser layer", "mod--", "LeftLegArmor"),
-        ("Right trouser layer", "mod-=", "RightLegArmor"),
+        ("Right sleeve", "mod-alt-0", "RightArmArmor"),
+        ("Left trouser layer", "mod-alt--", "LeftLegArmor"),
+        ("Right trouser layer", "mod-alt-=", "RightLegArmor"),
     ] {
         bindings.push((label, key, PartKind(kind)));
     }
@@ -149,6 +194,28 @@ fn default_commands() -> Vec<Shortcut> {
         .into_iter()
         .map(|(name, key, command)| Shortcut { name, key, command })
         .collect()
+}
+
+fn interface_zoom_shortcut(key: &str, custom: &BTreeMap<String, String>) -> Option<Zoom> {
+    // Layouts and backends deliver the plus key either as "+" or as shifted "=".
+    // An explicit assignment to one of those keys takes precedence over the alias.
+    let key = if custom.values().any(|binding| binding == key) {
+        key
+    } else {
+        match key {
+            "mod-+" | "mod-shift-+" | "mod-shift-=" | "mod-add" => "mod-=",
+            "mod-subtract" => "mod--",
+            _ => key,
+        }
+    };
+    commands()
+        .iter()
+        .find_map(|shortcut| match shortcut.command {
+            Command::Run(Action::InterfaceZoom(zoom)) if shortcut.binding(custom) == key => {
+                Some(zoom)
+            }
+            _ => None,
+        })
 }
 
 fn chord(k: &Keystroke) -> String {
@@ -196,6 +263,40 @@ pub(super) fn display(key: &str) -> String {
 }
 
 impl EditorWindow {
+    // Kit dialogs and the language editor have their own focus roots.
+    pub(super) fn interface_zoom_key(
+        &mut self,
+        event: &KeystrokeEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = event.keystroke.modifiers;
+        if self.shortcuts.is_recording()
+            || !(modifiers.control || modifiers.platform || modifiers.alt)
+            || event.input_preference == InputPreference::CharacterInput
+        {
+            return;
+        }
+        if let Some(zoom) =
+            interface_zoom_shortcut(&chord(&event.keystroke), &self.app.settings.shortcuts)
+        {
+            self.zoom_interface(zoom, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn zoom_interface(&mut self, zoom: Zoom, cx: &mut Context<Self>) {
+        let percent = zoom.percent(self.app.settings.interface_zoom);
+        if percent != self.app.settings.interface_zoom {
+            self.app.settings.interface_zoom = percent;
+            apply_interface_zoom(percent, cx);
+            self.app.status = format!("Interface zoom {percent}%");
+            let result = self.app.persist_settings();
+            self.report(result);
+        }
+        cx.notify();
+    }
+
     pub(super) fn shortcut_for(&self, action: &Action) -> &str {
         commands()
             .iter()
@@ -281,6 +382,7 @@ impl EditorWindow {
             return;
         }
         if !(self.focus.is_focused(w)
+            || self.parameter_controls.track_focused(w, cx)
             || self.panels.explorer_focused(w)
             || self.swatches_focused(w))
             || self.panels.modal_open()
@@ -396,7 +498,7 @@ impl EditorWindow {
             .aria_label("Keyboard shortcuts")
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .w(px(525.))
+            .w(ui_size(525.))
             .max_w(relative(0.9))
             .h(relative(0.8))
             .rounded_lg()
@@ -451,7 +553,34 @@ impl EditorWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{BTreeMap, commands};
+    use super::{BTreeMap, Zoom, commands, interface_zoom_shortcut};
+
+    #[test]
+    fn zoom_keys_are_unambiguous_and_preserve_custom_bindings() {
+        let defaults = BTreeMap::new();
+        for (key, direction) in [
+            ("mod-=", Zoom::In),
+            ("mod-+", Zoom::In),
+            ("mod-shift-=", Zoom::In),
+            ("mod-shift-+", Zoom::In),
+            ("mod--", Zoom::Out),
+            ("mod-add", Zoom::In),
+            ("mod-subtract", Zoom::Out),
+            ("mod-0", Zoom::Reset),
+        ] {
+            assert!(interface_zoom_shortcut(key, &defaults) == Some(direction));
+        }
+        let custom = BTreeMap::from([
+            ("Right sleeve".into(), "mod-0".into()),
+            ("Head".into(), "mod-shift-=".into()),
+        ]);
+        assert!(interface_zoom_shortcut("mod-0", &custom).is_none());
+        assert!(interface_zoom_shortcut("mod-shift-=", &custom).is_none());
+        assert!(interface_zoom_shortcut("=", &defaults).is_none());
+        assert_eq!(Zoom::In.percent(200), 200);
+        assert_eq!(Zoom::Out.percent(75), 75);
+        assert_eq!(Zoom::Reset.percent(175), 100);
+    }
 
     #[test]
     fn window_shortcuts_respect_existing_assignments() {

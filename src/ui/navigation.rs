@@ -76,7 +76,9 @@ impl Action {
             Mode(ViewMode::Texture) => "view-2d",
             Mode(ViewMode::Hybrid) => "hybrid",
             Mode(ViewMode::FirstPerson) => "first-person",
-            Reset => "reset",
+            InterfaceZoom(shortcuts::Zoom::In) => "zoom-in",
+            InterfaceZoom(shortcuts::Zoom::Out) => "zoom-out",
+            Reset | InterfaceZoom(shortcuts::Zoom::Reset) => "reset",
             PartPanel => "eye",
             Grid => "grid",
             Checker => "checker",
@@ -112,6 +114,7 @@ impl EditorWindow {
         let checked = match &action {
             Mode(mode) => s.view_mode == *mode,
             Tool(tool) => *tool == (!self.camera_tool).then_some(self.options.tool),
+            Model(target) => target.is_selected(self.app.skin().map(|skin| skin.model.as_str())),
             AutoUpdate => s.auto_update,
             PartPanel => self.layers_open,
             Grid => s.grid,
@@ -131,7 +134,8 @@ impl EditorWindow {
             label,
             checked,
             icon: action.menu_icon(),
-            enabled: !self.action_disabled(&action) && (!modal || matches!(action, Close | Quit)),
+            enabled: !self.action_disabled(&action)
+                && (!modal || matches!(action, Close | Quit | InterfaceZoom(_))),
             shortcut: if self.shortcuts.is_recording() {
                 String::new()
             } else {
@@ -208,6 +212,14 @@ impl EditorWindow {
                 ],
             ],
             super::Menu::View => vec![
+                vec![
+                    ("Zoom interface in", InterfaceZoom(shortcuts::Zoom::In)),
+                    ("Zoom interface out", InterfaceZoom(shortcuts::Zoom::Out)),
+                    (
+                        "Reset interface zoom",
+                        InterfaceZoom(shortcuts::Zoom::Reset),
+                    ),
+                ],
                 vec![
                     ("3D", Mode(ViewMode::Perspective)),
                     ("2D", Mode(ViewMode::Texture)),

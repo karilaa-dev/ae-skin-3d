@@ -363,7 +363,10 @@ impl Render for CatalogWindow {
                     .px_2()
                     .py_1()
                     .cursor_pointer()
-                    .when(selected, |s| s.bg(cx.theme().muted))
+                    .when(selected, |s| {
+                        s.bg(cx.theme().accent)
+                            .text_color(cx.theme().accent_foreground)
+                    })
                     .child(div().w(relative(0.44)).truncate().child(key.clone()))
                     .child(div().flex_1().truncate().child(value.to_owned()))
                     .on_click(cx.listener(move |this, _, w, cx| {

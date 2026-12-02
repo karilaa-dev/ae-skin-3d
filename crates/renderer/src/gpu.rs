@@ -508,7 +508,11 @@ impl Renderer {
         } else {
             1.
         };
-        let angle = Mat4::from_rotation_y(opts.angle.to_radians());
+        let angle = if scene.hand().is_some() {
+            Mat4::from_rotation_y(opts.angle.to_radians())
+        } else {
+            Mat4::IDENTITY
+        };
         let lights = [Vec3::new(0.2, 1., -0.7), Vec3::new(-0.2, 1., 0.7)]
             .map(|v| angle.transform_vector3(v.normalize()).extend(0.).to_array());
         let uniforms = Uniforms {
