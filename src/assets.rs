@@ -4,7 +4,8 @@ use std::borrow::Cow;
 
 pub(crate) struct Assets;
 
-pub(crate) const APP_ICON: &[u8] = include_bytes!("../packaging/ae-skin-3d.png");
+#[cfg(target_os = "linux")]
+const APP_ICON: &[u8] = include_bytes!("../packaging/ae-skin-3d.png");
 
 pub(crate) fn window_options() -> WindowOptions {
     WindowOptions {
@@ -25,18 +26,18 @@ macro_rules! originals {
     }
 }
 
-// A semantic action key doubles as the SVG filename. Keeping the lookup and the
+// A semantic action key doubles as the filename stem. Keeping the lookup and the
 // embedded asset list together makes every override available in portable builds.
 macro_rules! lucid_icons {
-    ($($key:literal),* $(,)?) => {
+    ($($key:literal => $format:literal),* $(,)?) => {
         const LUCID_OVERRIDES: &[(&str, &[u8])] = &[$((
-            concat!("lucid/", $key, ".svg"),
-            include_bytes!(concat!("../assets/icons/lucid/", $key, ".svg")),
+            concat!("lucid/", $key, ".", $format),
+            include_bytes!(concat!("../assets/icons/lucid/", $key, ".", $format)),
         )),*];
 
         fn lucid_override(key: &str) -> Option<&'static str> {
             match key {
-                $($key => Some(concat!("lucid/", $key, ".svg")),)*
+                $($key => Some(concat!("lucid/", $key, ".", $format)),)*
                 _ => None,
             }
         }
@@ -44,20 +45,22 @@ macro_rules! lucid_icons {
 }
 
 lucid_icons!(
-    "darken-lighten",
-    "view-2d",
-    "hybrid",
-    "first-person",
-    "skin-layers",
-    "lighting",
-    "skin-cape",
-    "capes",
-    "head",
-    "body",
-    "right-arm",
-    "left-arm",
-    "right-leg",
-    "left-leg",
+    "alex" => "png",
+    "steve" => "svg",
+    "parts" => "svg",
+    "view-2d" => "svg",
+    "hybrid" => "svg",
+    "first-person" => "svg",
+    "skin-layers" => "svg",
+    "lighting" => "svg",
+    "skin-cape" => "svg",
+    "capes" => "svg",
+    "head" => "svg",
+    "body" => "svg",
+    "right-arm" => "svg",
+    "left-arm" => "svg",
+    "right-leg" => "svg",
+    "left-leg" => "svg",
 );
 
 impl AssetSource for Assets {
@@ -86,6 +89,11 @@ impl AssetSource for Assets {
 }
 
 pub(crate) fn icon_path(key: &str, set: IconSet) -> &'static str {
+    let (key, set) = match key {
+        "model-cape" => ("capes", IconSet::Lucid),
+        "alex" | "steve" => (key, IconSet::Lucid),
+        _ => (key, set),
+    };
     if set == IconSet::Lucid
         && let Some(path) = lucid_override(key)
     {
@@ -189,6 +197,7 @@ pub(crate) fn icon_path(key: &str, set: IconSet) -> &'static str {
         "library" => ("icons/library-big.svg", Some("original/Folder_32x32.png")),
         "controls" => ("icons/sliders-horizontal.svg", None),
         "eye" => ("icons/eye.svg", Some("original/eye (1).png")),
+        "parts" => ("icons/person-standing.svg", None),
         "arrow-left" => ("icons/arrow-left.svg", None),
         "head" => ("icons/square.svg", Some("original/show_head.png")),
         "body" => (
@@ -249,17 +258,30 @@ mod tests {
             let key = path
                 .strip_prefix("lucid/")
                 .unwrap()
-                .strip_suffix(".svg")
-                .unwrap();
+                .rsplit_once('.')
+                .unwrap()
+                .0;
             assert_eq!(icon_path(key, IconSet::Lucid), *path);
             assert_eq!(Assets.load(path).unwrap().unwrap().as_ref(), *bytes);
             let classic = icon_path(key, IconSet::Classic);
-            assert!(classic.starts_with("original/"));
+            match key {
+                "alex" | "steve" => assert_eq!(classic, *path),
+                "parts" => assert_eq!(classic, "icons/person-standing.svg"),
+                _ => assert!(classic.starts_with("original/")),
+            }
             assert!(Assets.load(classic).unwrap().is_some(), "{classic}");
         }
+        for set in [IconSet::Classic, IconSet::Lucid] {
+            assert_eq!(icon_path("model-cape", set), "lucid/capes.svg");
+        }
+        assert_eq!(
+            icon_path("darken-lighten", IconSet::Lucid),
+            "icons/contrast.svg"
+        );
         for key in [
             "camera",
             "dodge-burn",
+            "darken-lighten",
             "noise",
             "stamp",
             "view-3d",

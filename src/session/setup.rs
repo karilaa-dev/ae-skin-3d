@@ -76,7 +76,7 @@ mod tests {
         let paths = paths(directory.path());
         let setup = SessionSetup::read(paths.clone())?;
         assert!(setup.needs_library());
-        assert!(Session::from_setup(setup, |_| {}).is_err());
+        assert!(Session::from_setup(setup).is_err());
         let folder = directory.path().join("My skin library");
         let other = directory.path().join("another");
         fs::create_dir(&folder)?;
@@ -88,7 +88,7 @@ mod tests {
             paths.clone(),
             &[folder.clone(), other.clone(), folder.join(".")],
         )?;
-        let session = Session::from_setup(chosen, |_| {})?;
+        let session = Session::from_setup(chosen)?;
         assert!(session.skin().is_none());
         assert_eq!(
             session.library,
@@ -115,7 +115,7 @@ mod tests {
         let skin = folder.join("Existing skin.png");
         fs::write(&skin, mcskin_library::STARTER_SKIN)?;
         let chosen = SessionSetup::choose(paths.clone(), &[folder])?;
-        let session = Session::from_setup(chosen, |_| {})?;
+        let session = Session::from_setup(chosen)?;
         assert_eq!(session.skin().unwrap().path, dunce::canonicalize(skin)?);
         fs::create_dir_all(&paths.skins)?;
         assert_eq!(

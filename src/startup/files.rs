@@ -62,7 +62,7 @@ pub(super) fn listen(
                 .background_executor()
                 .spawn(async move {
                     errors::guard(|| {
-                        let mut session = Session::load(|_| {})?;
+                        let mut session = Session::load()?;
                         for path in paths {
                             session.load_path(&path)?;
                         }

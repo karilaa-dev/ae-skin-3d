@@ -1,4 +1,4 @@
-use super::{errors, splash::Splash};
+use super::{dialog_options, errors};
 use crate::session::SessionSetup;
 use anyhow::Result;
 use gpui_kit::component::{
@@ -10,32 +10,33 @@ use mcskin_storage::AppPaths;
 use std::path::PathBuf;
 
 pub(super) async fn configure(
-    splash: &Entity<Splash>,
-    window: AnyWindowHandle,
     cx: &mut AsyncApp,
-) -> Result<SessionSetup> {
+) -> Result<(SessionSetup, Option<AnyWindowHandle>)> {
     let setup = cx
         .background_spawn(async { errors::guard(|| SessionSetup::read(AppPaths::discover()?)) })
         .await?;
     if !setup.needs_library() {
-        return Ok(setup);
+        return Ok((setup, None));
     }
 
     let (chosen, selections) = async_channel::bounded(1);
-    cx.update_window(window, |_, w, cx| {
-        w.set_window_title("Choose skin folders");
-        splash.update(cx, |s, cx| {
-            let focus = cx.focus_handle();
-            focus.focus(w, cx);
-            s.folder = Some(FolderPrompt {
-                chosen,
-                focus,
-                folders: Vec::new(),
-                busy: false,
-                error: None,
-            });
-            cx.notify();
-        });
+    let (window, form) = cx.update(|cx| {
+        let opened = gpui_kit::open_window(dialog_options(cx), cx, |w, cx| {
+            w.set_window_title("Choose skin folders");
+            cx.new(|cx| {
+                let focus = cx.focus_handle();
+                focus.focus(w, cx);
+                FolderPrompt {
+                    chosen,
+                    focus,
+                    folders: Vec::new(),
+                    busy: false,
+                    error: None,
+                }
+            })
+        })?;
+        cx.activate(true);
+        anyhow::Ok(opened)
     })?;
     loop {
         let folders = selections.recv().await?;
@@ -46,25 +47,17 @@ pub(super) async fn configure(
             )
             .await
         {
-            Ok(ready) => {
-                splash.update(cx, |s, cx| {
-                    s.folder = None;
-                    cx.notify();
-                });
-                return Ok(ready);
-            }
-            Err(error) => splash.update(cx, |s, cx| {
-                if let Some(prompt) = &mut s.folder {
-                    prompt.error = Some(format!("{error:#}"));
-                    prompt.busy = false;
-                    cx.notify();
-                }
+            Ok(ready) => return Ok((ready, Some(window))),
+            Err(error) => form.update(cx, |form, cx| {
+                form.error = Some(format!("{error:#}"));
+                form.busy = false;
+                cx.notify();
             }),
         }
     }
 }
 
-pub(super) struct FolderPrompt {
+struct FolderPrompt {
     chosen: async_channel::Sender<Vec<PathBuf>>,
     focus: FocusHandle,
     folders: Vec<PathBuf>,
@@ -72,14 +65,13 @@ pub(super) struct FolderPrompt {
     error: Option<String>,
 }
 
-impl Splash {
+impl FolderPrompt {
     fn pick_folders(&mut self, cx: &mut Context<Self>) {
-        let Some(form) = &mut self.folder else { return };
-        if form.busy {
+        if self.busy {
             return;
         }
-        form.busy = true;
-        form.error = None;
+        self.busy = true;
+        self.error = None;
         cx.notify();
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -89,8 +81,7 @@ impl Splash {
         });
         cx.spawn(async move |this, cx| {
             let result: Result<Option<Vec<PathBuf>>> = async { Ok(picked.await??) }.await;
-            let _ = this.update(cx, |s, cx| {
-                let Some(form) = &mut s.folder else { return };
+            let _ = this.update(cx, |form, cx| {
                 match result {
                     Ok(paths) => {
                         for path in paths.into_iter().flatten() {
@@ -111,18 +102,17 @@ impl Splash {
     }
 
     fn open_library(&mut self, cx: &mut Context<Self>) {
-        let Some(form) = &mut self.folder else { return };
-        if !form.busy && !form.folders.is_empty() {
-            form.busy = true;
-            form.error = None;
-            let _ = form.chosen.try_send(form.folders.clone());
+        if !self.busy && !self.folders.is_empty() {
+            self.busy = true;
+            self.error = None;
+            let _ = self.chosen.try_send(self.folders.clone());
             cx.notify();
         }
     }
 }
 
-impl FolderPrompt {
-    pub(super) fn render(&self, cx: &Context<Splash>) -> AnyElement {
+impl Render for FolderPrompt {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = div()
             .id("selected-library-folders")
             .flex_1()
@@ -140,12 +130,10 @@ impl FolderPrompt {
                             .ghost()
                             .label("Remove")
                             .disabled(self.busy)
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                if let Some(form) = &mut s.folder {
-                                    form.folders.retain(|path| path != &folder);
-                                    form.error = None;
-                                    cx.notify();
-                                }
+                            .on_click(cx.listener(move |form, _, _, cx| {
+                                form.folders.retain(|path| path != &folder);
+                                form.error = None;
+                                cx.notify();
                             })),
                     )
             }));

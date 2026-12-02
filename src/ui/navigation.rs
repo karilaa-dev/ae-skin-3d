@@ -53,7 +53,7 @@ pub(super) struct MenuEntry {
 }
 
 impl Action {
-    pub(super) fn menu_icon(&self) -> &'static str {
+    pub(super) fn menu_icon(&self, active_model: Option<&str>) -> &'static str {
         use Action::*;
         match self {
             New | QuickNew => "new",
@@ -72,14 +72,15 @@ impl Action {
             SwatchRemove | Resize(false) => "minus",
             SwatchEdit | Wheel => "palette",
             ResizeExact => "resize",
-            Mode(ViewMode::Perspective) | Menu(super::Menu::Model) => "view-3d",
+            Mode(ViewMode::Perspective) => "view-3d",
+            Menu(super::Menu::Model) => active_model.map_or("view-3d", model_picker::model_icon),
             Mode(ViewMode::Texture) => "view-2d",
             Mode(ViewMode::Hybrid) => "hybrid",
             Mode(ViewMode::FirstPerson) => "first-person",
             InterfaceZoom(shortcuts::Zoom::In) => "zoom-in",
             InterfaceZoom(shortcuts::Zoom::Out) => "zoom-out",
             Reset | InterfaceZoom(shortcuts::Zoom::Reset) => "reset",
-            PartPanel => "eye",
+            PartPanel => "parts",
             Grid => "grid",
             Checker => "checker",
             Guide | Overlay(_) | Menu(super::Menu::Overlays) => "image",
@@ -111,10 +112,11 @@ impl EditorWindow {
     pub(super) fn menu_entry(&self, label: String, action: Action) -> MenuEntry {
         use Action::*;
         let s = &self.app.settings;
+        let active_model = self.app.skin().map(|skin| skin.model.as_str());
         let checked = match &action {
             Mode(mode) => s.view_mode == *mode,
             Tool(tool) => *tool == (!self.camera_tool).then_some(self.options.tool),
-            Model(target) => target.is_selected(self.app.skin().map(|skin| skin.model.as_str())),
+            Model(target) => target.is_selected(active_model),
             AutoUpdate => s.auto_update,
             PartPanel => self.layers_open,
             Grid => s.grid,
@@ -133,7 +135,7 @@ impl EditorWindow {
         MenuEntry {
             label,
             checked,
-            icon: action.menu_icon(),
+            icon: action.menu_icon(active_model),
             enabled: !self.action_disabled(&action)
                 && (!modal || matches!(action, Close | Quit | InterfaceZoom(_))),
             shortcut: if self.shortcuts.is_recording() {

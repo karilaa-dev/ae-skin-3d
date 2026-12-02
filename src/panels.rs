@@ -28,8 +28,8 @@ use std::{
 enum Page {
     Appearance,
     Canvas,
-    Preview,
     Layers,
+    Lighting,
     Library,
 }
 

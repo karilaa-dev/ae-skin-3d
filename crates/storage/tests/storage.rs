@@ -1,6 +1,6 @@
 use anyhow::Result;
 use image::{Rgba, RgbaImage};
-use mcskin_storage::{IconSet, MetadataDb, Settings, Theme};
+use mcskin_storage::{IconSet, MetadataDb, Settings, Theme, UpdateChannel};
 use sha2::{Digest, Sha256};
 use std::{ffi::OsStr, fs, path::Path, time::UNIX_EPOCH};
 use tempfile::tempdir;
@@ -178,15 +178,34 @@ fn settings_defaults_atomic_roundtrip_and_invalid_input() -> Result<()> {
     let path = tmp.path().join("nested").join("prefs.json");
     let defaults = Settings::load(&path)?;
     assert_eq!(defaults.theme, Theme::Light);
+    assert_eq!(defaults.update_channel(), UpdateChannel::installed());
     assert_eq!(defaults.accent_color, None);
     assert_eq!(defaults.icons, IconSet::Lucid);
     defaults.save(&path)?;
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    assert!(saved.get("update_channel").is_none());
+    assert_eq!(Settings::load(&path)?.update_channel, None);
     fs::write(
         &path,
-        br#"{"theme":"dark","future":42,"light_angle":120,"preview_resolution":10}"#,
+        br#"{"theme":"dark","future":42,"layer_distance":5,"multisamples":8,"light_angle":120,"preview_resolution":10}"#,
     )?;
     let mut loaded = Settings::load(&path)?;
     assert_eq!(loaded.theme, Theme::Dark);
+    assert_eq!(loaded.update_channel, None);
+    assert_eq!(loaded.update_channel(), UpdateChannel::installed());
+    for (channel, name) in [
+        (UpdateChannel::Stable, "stable"),
+        (UpdateChannel::PreRelease, "prerelease"),
+        (UpdateChannel::Nightly, "nightly"),
+    ] {
+        loaded.update_channel = Some(channel);
+        loaded.save(&path)?;
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(saved["update_channel"], name);
+        let persisted = Settings::load(&path)?;
+        assert_eq!(persisted.update_channel, Some(channel));
+        assert_eq!(persisted.update_channel(), channel);
+    }
     assert_eq!(loaded.accent_color, None);
     loaded.accent_color = Some([66, 88, 111, 192]);
     loaded.save(&path)?;
@@ -199,6 +218,8 @@ fn settings_defaults_atomic_roundtrip_and_invalid_input() -> Result<()> {
         loaded.save(&path)?;
         let json: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
         assert_eq!(json["future"], 42);
+        assert!(json.get("layer_distance").is_none());
+        assert!(json.get("multisamples").is_none());
         assert_eq!(json["icons"], key);
         assert_eq!(Settings::load(&path)?.icons, set);
     }

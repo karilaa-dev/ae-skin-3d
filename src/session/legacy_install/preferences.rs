@@ -45,12 +45,10 @@ impl<'a> Legacy<'a> {
                         | "SkinLayerPixelSize"
                         | "SkinLayerHeadSize"
                         | "SkinLayerBodyWidth"
-                        | "SkinLayerDistance"
                         | "SkinLayerParts"
                         | "PreviewResolution"
                         | "PreviewLightLevel"
                         | "PreviewLightAngle"
-                        | "Multisamples"
                         | "BackgroundColor"
                         | "DynamicOverlayLineColor"
                         | "DynamicOverlayTextColor"
@@ -126,11 +124,6 @@ impl<'a> Legacy<'a> {
         merge!(head_scale, scale("SkinLayerHeadSize", 1.25));
         merge!(body_width, scale("SkinLayerBodyWidth", 1.4));
         merge!(
-            layer_distance,
-            self.number("SkinLayerDistance")
-                .map(|x| x.clamp(5, 40) as u8)
-        );
-        merge!(
             layer_parts,
             self.number("SkinLayerParts").map(|x| (x & 63) as u8)
         );
@@ -151,15 +144,6 @@ impl<'a> Legacy<'a> {
                 n if n < -90 => n + 180,
                 n => n,
             } as i16)
-        );
-        merge!(
-            multisamples,
-            self.number("Multisamples").map(|x| match x {
-                2..4 => 2,
-                4..8 => 4,
-                8.. => 8,
-                _ => 0,
-            })
         );
         merge!(
             transparency,

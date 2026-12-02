@@ -1,4 +1,9 @@
 use anyhow::{Result, anyhow};
+use gpui_kit::component::{
+    ActiveTheme,
+    button::{Button, ButtonVariants},
+};
+use gpui_kit::{prelude::*, *};
 use mcskin_storage::AppPaths;
 use std::{
     fs,
@@ -25,7 +30,7 @@ fn write_log(directory: &Path, detail: &str) -> Result<PathBuf> {
     writeln!(
         temporary,
         "AE Skin 3D {}\n{detail}",
-        env!("CARGO_PKG_VERSION")
+        crate::updates::installed_build_name()
     )?;
     temporary.as_file().sync_all()?;
     temporary.persist(&path)?;
@@ -44,8 +49,67 @@ pub(super) fn report(error: &anyhow::Error) -> String {
     detail
 }
 
-// Only needed if opening a GPUI window itself fails. Normal startup failures appear in
-// the splash window and retain selectable/copyable diagnostic details until dismissed.
+pub(super) fn present(error: &anyhow::Error, cx: &mut App) {
+    let detail = report(error);
+    if mcskin_library::report_update_startup_failure(&detail) {
+        cx.quit();
+        return;
+    }
+    match gpui_kit::open_window(super::dialog_options(cx), cx, |w, cx| {
+        w.set_window_title("AE Skin 3D could not start");
+        cx.new(|_| StartupError(detail.clone()))
+    }) {
+        Ok(_) => cx.activate(true),
+        Err(_) => {
+            native_alert(&detail);
+            cx.quit();
+        }
+    }
+}
+
+struct StartupError(String);
+
+impl Render for StartupError {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let copied = self.0.clone();
+        div()
+            .size_full()
+            .p_5()
+            .gap_3()
+            .flex()
+            .flex_col()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(div().text_xl().child("AE Skin 3D could not start"))
+            .child(
+                div()
+                    .id("startup-error")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .child(self.0.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(
+                        Button::new("copy-startup-error")
+                            .label("Copy details")
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()))
+                            }),
+                    )
+                    .child(
+                        Button::new("close-startup-error")
+                            .primary()
+                            .label("Close")
+                            .on_click(|_, window, _| window.remove_window()),
+                    ),
+            )
+    }
+}
+
 #[cfg(windows)]
 pub(super) fn native_alert(detail: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
@@ -100,7 +164,9 @@ pub(super) fn native_alert(detail: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::write_log;
+    use anyhow::Result;
+    use std::fs;
     #[test]
     fn latest_failure_replaces_previous_log() -> Result<()> {
         let tmp = tempfile::tempdir()?;

@@ -259,7 +259,6 @@ impl EditorWindow {
             surroundings: s.light_surroundings,
             layers: s.skin_layers_3d,
             resolution_percent: s.preview_resolution,
-            samples: u32::from(s.multisamples).max(1),
             background: s.background_color.map(|v| v as f32 / 255.),
             first_person: (s.view_mode == ViewMode::FirstPerson).then_some(
                 if s.first_person_left_hand {
@@ -272,7 +271,6 @@ impl EditorWindow {
             pixel_scale: s.pixel_scale,
             head_scale: s.head_scale,
             body_width: s.body_width,
-            layer_distance: s.layer_distance,
             layer_parts: s.layer_parts,
             transparency: match s.transparency {
                 mcskin_storage::Transparency::Off => mcskin_renderer::Transparency::Off,

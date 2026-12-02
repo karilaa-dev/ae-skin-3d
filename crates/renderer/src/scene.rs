@@ -26,14 +26,12 @@ pub struct Options {
     pub first_person: Option<Hand>,
     pub background: [f32; 4],
     pub resolution_percent: u16,
-    pub samples: u32,
     pub grass: bool,
     pub ghost: bool,
     pub transparency: Transparency,
     pub pixel_scale: f32,
     pub head_scale: f32,
     pub body_width: f32,
-    pub layer_distance: u8,
     pub layer_parts: u8,
 }
 
@@ -49,14 +47,12 @@ impl Default for Options {
             first_person: None,
             background: [135. / 255., 206. / 255., 235. / 255., 1.],
             resolution_percent: 100,
-            samples: 1,
             grass: true,
             ghost: false,
             transparency: Transparency::Helmet,
             pixel_scale: 1.15,
             head_scale: 1.18,
             body_width: 1.05,
-            layer_distance: 14,
             layer_parts: 63,
         }
     }
@@ -348,8 +344,6 @@ impl<'a> Scene<'a> {
     pub(crate) fn faces(&self) -> Vec<Face> {
         let mut faces = Vec::new();
         let hand = self.hand();
-        let eye = self.view().inverse().transform_point3(Vec3::ZERO);
-        let layer_distance = eye.distance(Vec3::new(0., 24., 0.));
         if hand.is_none() && self.options.grass {
             let y = self.bounds().1 + 0.25;
             faces.push(Face {
@@ -417,7 +411,6 @@ impl<'a> Scene<'a> {
                     && aspect_matches
                     && self.options.layers
                     && hand.is_none()
-                    && layer_distance <= 16. * self.options.layer_distance.clamp(5, 40) as f32
                     && layers::enabled(part, self.options)
                     && image.width() != 0
                     && image.height() != 0;
@@ -696,6 +689,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn raised_skin_pixels_keep_their_geometry_at_maximum_zoom_out() {
+        let model = Model::builtin("Players/Steve").unwrap();
+        let mut image = RgbaImage::new(64, 64);
+        image.put_pixel(44, 12, Rgba([255; 4]));
+        let options = Options {
+            layers: true,
+            ..Options::default()
+        };
+        let mut camera = Camera::default();
+        let raised_faces = |camera: &Camera| {
+            Scene::new(&model, &image, camera, &options)
+                .faces()
+                .into_iter()
+                .filter(|f| f.masked)
+                .count()
+        };
+        let initial = raised_faces(&camera);
+        assert!(initial > 0);
+        camera.zoom(-1000.);
+        assert_eq!(raised_faces(&camera), initial);
     }
 
     #[test]

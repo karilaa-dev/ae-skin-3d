@@ -25,10 +25,19 @@ impl Target {
 
     pub(super) fn icon(&self) -> &'static str {
         match self {
-            Self::Model(_) => "view-3d",
+            Self::Model(id) => model_icon(id),
             Self::Folder(_) => "folder",
             Self::Back => "arrow-left",
         }
+    }
+}
+
+pub(super) fn model_icon(id: &str) -> &'static str {
+    match id {
+        "Players/Alex" | "Players/Alex (Minimal)" => "alex",
+        "Players/Steve" | "Players/Steve (Minimal)" => "steve",
+        "Players/Cape" => "model-cape",
+        _ => "view-3d",
     }
 }
 
@@ -132,6 +141,23 @@ mod tests {
             entries(&ids, "Custom", "")[1],
             ("Bird".into(), Target::Model(ids[0].clone()))
         );
+    }
+
+    #[test]
+    fn icons_use_builtin_model_ids_including_minimal_variants() {
+        for (id, icon) in [
+            ("Players/Alex", "alex"),
+            ("Players/Alex (Minimal)", "alex"),
+            ("Players/Steve", "steve"),
+            ("Players/Steve (Minimal)", "steve"),
+            ("Players/Cape", "model-cape"),
+            ("Custom/Steve", "view-3d"),
+            ("Items/Elytra", "view-3d"),
+        ] {
+            assert_eq!(Target::Model(id.to_owned()).icon(), icon);
+        }
+        assert_eq!(Target::Folder("Minimal".into()).icon(), "folder");
+        assert_eq!(Target::Back.icon(), "arrow-left");
     }
 
     #[test]

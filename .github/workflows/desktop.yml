@@ -25,46 +25,87 @@ env:
   SCCACHE_GHA_ENABLED: 'false'
 
 jobs:
+  identify:
+    name: Identify release channel and build date
+    runs-on: avrea-ubuntu-24.04-1-vcpu
+    outputs:
+      channel: ${{ steps.identity.outputs.channel }}
+      utc: ${{ steps.identity.outputs.utc }}
+      nightly_date: ${{ steps.identity.outputs.date }}
+      nightly_suffix: ${{ steps.identity.outputs.date && format('-{0}', steps.identity.outputs.date) || '' }}
+    steps:
+      - id: identity
+        run: |
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            channel=nightly
+          elif [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag ]]; then
+            # A hyphen in SemVer build metadata alone does not denote a prerelease.
+            if [[ "${GITHUB_REF_NAME%%+*}" == *-* ]]; then
+              channel=prerelease
+            else
+              channel=stable
+            fi
+          else
+            exit 0
+          fi
+          utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          echo "utc=$utc" >> "$GITHUB_OUTPUT"
+          if [[ "$channel" == nightly ]]; then
+            echo "date=${utc%T*}" >> "$GITHUB_OUTPUT"
+          fi
+
   build-windows:
     name: Build and test Windows x64
+    needs: identify
     runs-on: avrea-windows-2025-8-vcpu
     env:
       # Keep rustc and sccache command lines below the native Windows length limit.
       CARGO_TARGET_DIR: C:/t
       RUST_HOST_TARGET: x86_64-pc-windows-msvc
-      ASSET: ae-skin-3d-windows-x86_64.exe
+      ASSET: ae-skin-3d-windows-x86_64${{ needs.identify.outputs.nightly_suffix }}.exe
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/build-desktop
+        env: &build_identity
+          AE_SKIN_BUILD_RUN: ${{ needs.identify.outputs.channel && github.run_number || '' }}
+          AE_SKIN_BUILD_CHANNEL: ${{ needs.identify.outputs.channel }}
+          AE_SKIN_BUILD_UTC: ${{ needs.identify.outputs.utc }}
+          AE_SKIN_BUILD_TAG: ${{ github.ref_type == 'tag' && needs.identify.outputs.channel && github.ref_name || '' }}
+          AE_SKIN_NIGHTLY_DATE: ${{ needs.identify.outputs.nightly_date }}
 
   build-linux:
     name: Build and test Linux x64
+    needs: identify
     runs-on: avrea-ubuntu-24.04-8-vcpu
     env:
       RUST_HOST_TARGET: x86_64-unknown-linux-gnu
-      ASSET: ae-skin-3d-linux-x86_64
+      ASSET: ae-skin-3d-linux-x86_64${{ needs.identify.outputs.nightly_suffix }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/build-desktop
+        env: *build_identity
 
   build-macos:
     name: Build and test macOS ARM64
+    needs: identify
     runs-on: avrea-macos-26-8-vcpu
     env:
       RUST_HOST_TARGET: aarch64-apple-darwin
-      ASSET: ae-skin-3d-macos-aarch64.dmg
+      ASSET: ae-skin-3d-macos-aarch64${{ needs.identify.outputs.nightly_suffix }}.dmg
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/build-desktop
+        env: *build_identity
 
   sign-macos:
     name: Sign and notarize the macOS download
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    needs: build-macos
+    needs: [identify, build-macos]
     runs-on: avrea-macos-26-8-vcpu
     environment: macos-signing
     env:
-      ASSET: ae-skin-3d-macos-aarch64.dmg
+      ASSET: ae-skin-3d-macos-aarch64${{ needs.identify.outputs.nightly_suffix }}.dmg
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -94,7 +135,7 @@ jobs:
   publish:
     name: Publish GitHub release
     if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')))
-    needs: [build-windows, build-linux, sign-macos]
+    needs: [identify, build-windows, build-linux, sign-macos]
     concurrency:
       group: desktop-publish-${{ github.ref }}
       cancel-in-progress: false
@@ -114,4 +155,6 @@ jobs:
       - name: Publish tested packages and SHA-256 checksums
         env:
           GH_TOKEN: ${{ github.token }}
+          AE_SKIN_BUILD_CHANNEL: ${{ needs.identify.outputs.channel }}
+          AE_SKIN_NIGHTLY_DATE: ${{ needs.identify.outputs.nightly_date }}
         run: bash packaging/publish-release.sh dist

@@ -80,13 +80,12 @@ fn wgsl_frame_and_picker_agree_with_native_png_colors() {
         lighting: false,
         ..Options::default()
     };
-    for (samples, percent) in [(1, 100), (4, 150)] {
-        options.samples = samples;
+    for percent in [100, 150] {
         options.resolution_percent = percent;
         let scene = Scene::new(&model, &texture, &camera, &options);
         let image = renderer.render(&scene, [312, 351]).unwrap();
         assert_eq!(image.dimensions(), (312, 351));
-        // Find a pixel surrounded by the same texel to avoid sampling an MSAA edge.
+        // Find a pixel surrounded by the same texel to avoid sampling a rescaled texel boundary.
         let mut checked = 0;
         for y in (90..250).step_by(6) {
             for x in (100..215).step_by(6) {
