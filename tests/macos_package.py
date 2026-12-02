@@ -1,10 +1,10 @@
 """Mount the DMG, copy the app as Finder would, and open it on a clean CI account."""
+import argparse
 import json
 import os
 import plistlib
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import time
 
@@ -35,7 +35,11 @@ def launch_editor(binary, directory):
                         app.kill()
 
 
-def verify(dmg):
+def verify(dmg, signed):
+    if signed:
+        subprocess.run(["xcrun", "stapler", "validate", dmg], check=True)
+        subprocess.run(["/usr/sbin/spctl", "--assess", "--type", "open", "--context",
+                        "context:primary-signature", dmg], check=True)
     with tempfile.TemporaryDirectory() as scratch:
         directory = Path(scratch).resolve()
         volume = directory / "volume"
@@ -57,6 +61,7 @@ def verify(dmg):
         resources = app / "Contents/Resources"
         assert {p.name for p in resources.iterdir()} == {"MCSkin3D.icns", "en.lproj"}
         metadata = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+        assert metadata["CFBundleIdentifier"] == "org.furryllc.aeskin3d"
         assert metadata["CFBundleName"] == "AE Skin 3D"
         assert metadata["CFBundleDisplayName"] == app.stem
         assert (resources / metadata["CFBundleIconFile"]).stat().st_size > 0
@@ -70,6 +75,9 @@ def verify(dmg):
         ], text=True).strip()
         assert finder_name.removesuffix(".app") == "AE Skin 3D", finder_name
         subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "--verbose=2", app], check=True)
+        if signed:
+            subprocess.run(["xcrun", "stapler", "validate", app], check=True)
+            subprocess.run(["/usr/sbin/spctl", "--assess", "--type", "execute", app], check=True)
         subprocess.run(["/usr/bin/lipo", binary, "-verify_arch", "arm64"], check=True)
 
         # Linux CI exercises the first-run chooser. Here we launch the installed app
@@ -91,4 +99,8 @@ def verify(dmg):
 
 
 if __name__ == "__main__":
-    verify(Path(sys.argv[1]).resolve())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("dmg", type=Path)
+    parser.add_argument("--signed", action="store_true", help="require a notarized distribution")
+    args = parser.parse_args()
+    verify(args.dmg.resolve(), args.signed)

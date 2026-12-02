@@ -26,7 +26,7 @@ jobs:
             target: x86_64-pc-windows-msvc
             platform: windows
             asset: ae-skin-3d-windows-x86_64.exe
-          - name: macOS ARM64 (unsigned)
+          - name: macOS ARM64
             runner: avrea-macos-26-16-vcpu
             target: aarch64-apple-darwin
             platform: macos
@@ -96,23 +96,66 @@ jobs:
           python tests/macos_package.py "dist/$ASSET"
           export MCSKIN3D_TEST_MAC_DMG="$PWD/dist/$ASSET"
           cargo test --locked --release -p mcskin-library --lib packaged_dmg_stages_verified_app -- --ignored
+      - name: Upload tested binary for macOS signing
+        if: matrix.platform == 'macos' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-signing-input
+          path: target/release/ae-skin-3d
+          if-no-files-found: error
       - name: Upload native download
+        if: matrix.platform != 'macos' || github.event_name == 'pull_request'
         uses: actions/upload-artifact@v7
         with:
           path: dist/${{ matrix.asset }}
           archive: false
           if-no-files-found: error
 
+  sign-macos:
+    name: Sign and notarize the macOS download
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: avrea-macos-26-16-vcpu
+    environment: macos-signing
+    env:
+      ASSET: ae-skin-3d-macos-aarch64.dmg
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos-signing-input
+          path: input
+      - name: Sign and notarize the app and disk image
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: bash packaging/sign-macos.sh input/ae-skin-3d "dist/$ASSET"
+      - name: Verify the notarized download and installed app
+        run: python tests/macos_package.py --signed "dist/$ASSET"
+      - name: Upload signed macOS download
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/${{ env.ASSET }}
+          archive: false
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, sign-macos]
     runs-on: avrea-ubuntu-24.04-2-vcpu
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:
+          pattern: ae-skin-3d-*
           path: dist
           merge-multiple: true
           skip-decompress: true
