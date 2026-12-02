@@ -29,7 +29,24 @@ if ! security find-certificate -a -Z "$keychain" | grep -Fi "$g2_sha256" >/dev/n
     (cd "$scratch" && echo "$g2_sha256  g2.cer" | shasum -a 256 -c -)
     security import "$scratch/g2.cer" -k "$keychain"
 fi
+# codesign uses the user search list to complete the certificate chain.
+# Each Avrea job runs in its own ephemeral VM.
+search_list=()
+while IFS= read -r item; do
+    search_list+=("$item")
+done < <(security list-keychains -d user | sed -E 's/^ *"//; s/"$//')
+security list-keychains -d user -s "$keychain" "${search_list[@]}"
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain"
+
+# The certificate's common name is assigned by Apple. Use the identity from
+# this export even when its spelling differs from the organization name.
+identities=$(security find-identity -v -p codesigning "$keychain")
+identity=$(awk '/"Developer ID Application: / {print $2}' <<< "$identities")
+if ! [[ "$identity" =~ ^[[:xdigit:]]{40}$ ]]; then
+    echo "Expected one valid Developer ID Application signing identity in the imported keychain." >&2
+    printf '%s\n' "$identities" >&2
+    exit 1
+fi
 
 printf '%s\n' "$APPLE_API_KEY" > "$scratch/AuthKey.p8"
 xcrun notarytool store-credentials ae-skin-3d --keychain "$keychain" \
@@ -39,4 +56,4 @@ unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY APPLE_API_KEY_I
 
 # Ship a bundle that every user can read from /Applications.
 umask 022
-python3 packaging/package.py "$@" --signing-keychain "$keychain"
+python3 packaging/package.py "$@" --signing-keychain "$keychain" --signing-identity "$identity"

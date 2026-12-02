@@ -11,111 +11,57 @@ permissions:
   contents: read
 
 concurrency:
-  group: desktop-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  # Let a main build finish publishing even when another commit arrives.
+  group: desktop-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TARGET_DIR: target
+  RUSTC_WRAPPER: sccache
+  SCCACHE_GHA_ENABLED: 'false'
+
 jobs:
-  build:
-    name: Build and test ${{ matrix.name }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Windows x64
-            runner: avrea-windows-2025-16-vcpu
-            target: x86_64-pc-windows-msvc
-            platform: windows
-            asset: ae-skin-3d-windows-x86_64.exe
-          - name: macOS ARM64
-            runner: avrea-macos-26-16-vcpu
-            target: aarch64-apple-darwin
-            platform: macos
-            asset: ae-skin-3d-macos-aarch64.dmg
-          - name: Linux x64
-            runner: avrea-ubuntu-24.04-16-vcpu
-            target: x86_64-unknown-linux-gnu
-            platform: linux
-            asset: ae-skin-3d-linux-x86_64
-    runs-on: ${{ matrix.runner }}
-    defaults:
-      run:
-        shell: bash
+  build-windows:
+    name: Build and test Windows x64
+    runs-on: avrea-windows-2025-8-vcpu
     env:
-      RUST_HOST_TARGET: ${{ matrix.target }}
       # Keep rustc and sccache command lines below the native Windows length limit.
-      CARGO_TARGET_DIR: ${{ matrix.platform == 'windows' && 'C:/t' || 'target' }}
-      PLATFORM: ${{ matrix.platform }}
-      ASSET: ${{ matrix.asset }}
-      RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: 'false'
+      CARGO_TARGET_DIR: C:/t
+      RUST_HOST_TARGET: x86_64-pc-windows-msvc
+      ASSET: ae-skin-3d-windows-x86_64.exe
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.13'
-      - name: Enable Avrea's compiler cache
-        uses: mozilla-actions/sccache-action@v0.0.11
-        with:
-          version: v0.18.0
-      - name: Verify native toolchain and release tag
-        run: |
-          rustc -vV | grep -Fx "host: $RUST_HOST_TARGET"
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            python -c "import os,tomllib; v=tomllib.load(open('Cargo.toml','rb'))['package']['version']; assert os.environ['GITHUB_REF_NAME'] == 'v'+v, 'Tag must match Cargo.toml version'"
-          fi
-      - name: Install Linux build and desktop test dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang cmake pkg-config libfontconfig1-dev libfreetype6-dev libx11-dev libx11-xcb-dev libxi-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev libwayland-dev libssl-dev libasound2-dev libvulkan-dev mesa-vulkan-drivers libxdo-dev xdotool xvfb xauth dbus-daemon python3-pil xdg-desktop-portal xdg-desktop-portal-gtk
-      - name: Build release
-        run: cargo build --workspace --locked --release
-      - name: Test workspace
-        run: cargo test --workspace --locked --release
-      - name: Test Linux rendering and editing
-        if: runner.os == 'Linux'
-        run: |
-          export XDG_RUNTIME_DIR="$(mktemp -d)"
-          cargo test --workspace --locked --release --test viewport -- --ignored
-          XDG_CURRENT_DESKTOP=GNOME xvfb-run -a -s "-screen 0 1280x850x24" dbus-run-session -- /usr/bin/python3 tests/linux_desktop.py "$CARGO_TARGET_DIR/release/ae-skin-3d"
-      - name: Prepare desktop download
-        run: |
-          mkdir -p dist
-          binary="$CARGO_TARGET_DIR/release/ae-skin-3d"
-          case "$PLATFORM" in
-            macos)   python packaging/package.py "$binary" "dist/$ASSET" ;;
-            windows) cp "$binary.exe" "dist/$ASSET" ;;
-            linux)   cp "$binary" "dist/$ASSET" ;;
-          esac
-      - name: Verify the Apple Silicon disk image and installed app
-        if: runner.os == 'macOS'
-        run: |
-          python tests/macos_package.py "dist/$ASSET"
-          export MCSKIN3D_TEST_MAC_DMG="$PWD/dist/$ASSET"
-          cargo test --locked --release -p mcskin-library --lib packaged_dmg_stages_verified_app -- --ignored
-      - name: Upload tested binary for macOS signing
-        if: matrix.platform == 'macos' && github.event_name != 'pull_request'
-        uses: actions/upload-artifact@v7
-        with:
-          name: macos-signing-input
-          path: target/release/ae-skin-3d
-          if-no-files-found: error
-      - name: Upload native download
-        if: matrix.platform != 'macos' || github.event_name == 'pull_request'
-        uses: actions/upload-artifact@v7
-        with:
-          path: dist/${{ matrix.asset }}
-          archive: false
-          if-no-files-found: error
+      - uses: ./.github/actions/build-desktop
+
+  build-linux:
+    name: Build and test Linux x64
+    runs-on: avrea-ubuntu-24.04-8-vcpu
+    env:
+      RUST_HOST_TARGET: x86_64-unknown-linux-gnu
+      ASSET: ae-skin-3d-linux-x86_64
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/build-desktop
+
+  build-macos:
+    name: Build and test macOS ARM64
+    runs-on: avrea-macos-26-8-vcpu
+    env:
+      RUST_HOST_TARGET: aarch64-apple-darwin
+      ASSET: ae-skin-3d-macos-aarch64.dmg
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/build-desktop
 
   sign-macos:
     name: Sign and notarize the macOS download
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    needs: build
-    runs-on: avrea-macos-26-16-vcpu
+    needs: build-macos
+    runs-on: avrea-macos-26-8-vcpu
     environment: macos-signing
     env:
       ASSET: ae-skin-3d-macos-aarch64.dmg
@@ -147,12 +93,18 @@ jobs:
 
   publish:
     name: Publish GitHub release
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [build, sign-macos]
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')))
+    needs: [build-windows, build-linux, sign-macos]
+    concurrency:
+      group: desktop-publish-${{ github.ref }}
+      cancel-in-progress: false
+    runs-on: avrea-ubuntu-24.04-1-vcpu
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           pattern: ae-skin-3d-*
@@ -162,8 +114,4 @@ jobs:
       - name: Publish tested packages and SHA-256 checksums
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          cd dist
-          downloads=(ae-skin-3d-windows-x86_64.exe ae-skin-3d-macos-aarch64.dmg ae-skin-3d-linux-x86_64)
-          sha256sum "${downloads[@]}" > SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${downloads[@]}" SHA256SUMS.txt
+        run: bash packaging/publish-release.sh dist

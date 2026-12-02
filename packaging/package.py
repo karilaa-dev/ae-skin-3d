@@ -51,11 +51,10 @@ def build_app(app, executable, version):
         }, info)
 
 
-def sign(target, keychain):
+def sign(target, keychain, identity):
     options = ["--force"]
     if keychain:
-        options += ["--keychain", keychain, "--sign", "Developer ID Application: Furry LLC (",
-                    "--timestamp"]
+        options += ["--keychain", keychain, "--sign", identity, "--timestamp"]
         if target.suffix == ".app":
             options += ["--options", "runtime"]
         else:
@@ -85,7 +84,10 @@ def main():
     parser.add_argument("output", type=Path, help="destination .dmg file")
     parser.add_argument("--signing-keychain", type=Path,
                         help="keychain containing the Developer ID identity and notarytool profile")
+    parser.add_argument("--signing-identity", help="Developer ID Application certificate fingerprint")
     args = parser.parse_args()
+    if bool(args.signing_keychain) != bool(args.signing_identity):
+        parser.error("--signing-keychain and --signing-identity must be supplied together")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with (ROOT / "Cargo.toml").open("rb") as manifest:
         version = tomllib.load(manifest)["package"]["version"]
@@ -94,7 +96,7 @@ def main():
         stage = Path(scratch) / "volume"
         app = stage / "MCSkin3D.app"
         build_app(app, args.binary, version)
-        sign(app, args.signing_keychain)
+        sign(app, args.signing_keychain, args.signing_identity)
         if args.signing_keychain:
             archive = Path(scratch) / "app.zip"
             subprocess.run(["/usr/bin/ditto", "-c", "-k", "--keepParent", app, archive], check=True)
@@ -106,7 +108,7 @@ def main():
             "-fs", "HFS+", "-format", "UDZO", image,
         ], check=True)
         if args.signing_keychain:
-            sign(image, args.signing_keychain)
+            sign(image, args.signing_keychain, args.signing_identity)
             notarize(image, image, args.signing_keychain)
         image.replace(args.output)
 
