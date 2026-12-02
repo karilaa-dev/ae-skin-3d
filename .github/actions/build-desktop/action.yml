@@ -1,0 +1,72 @@
+name: Build and test the native desktop download
+description: Build, test and package the native Rust target on its platform runner.
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: ${{ env.RUST_HOST_TARGET }}
+    - uses: actions/setup-python@v7
+      with:
+        python-version: '3.13'
+    - name: Enable Avrea's compiler cache
+      uses: mozilla-actions/sccache-action@v0.0.11
+      with:
+        version: v0.18.0
+    - name: Verify native toolchain and release tag
+      shell: bash
+      run: |
+        rustc -vV | grep -Fx "host: $RUST_HOST_TARGET"
+        if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+          python -c "import os,tomllib; v=tomllib.load(open('Cargo.toml','rb'))['package']['version']; assert os.environ['GITHUB_REF_NAME'] == 'v'+v, 'Tag must match Cargo.toml version'"
+        fi
+    - name: Install Linux build and desktop test dependencies
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y clang cmake pkg-config libfontconfig1-dev libfreetype6-dev libx11-dev libx11-xcb-dev libxi-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev libwayland-dev libssl-dev libasound2-dev libvulkan-dev mesa-vulkan-drivers libxdo-dev xdotool xvfb xauth dbus-daemon python3-pil xdg-desktop-portal xdg-desktop-portal-gtk
+    - name: Build release
+      shell: bash
+      run: cargo build --workspace --locked --release
+    - name: Test workspace
+      shell: bash
+      run: cargo test --workspace --locked --release
+    - name: Test Linux rendering and editing
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        export XDG_RUNTIME_DIR="$(mktemp -d)"
+        cargo test --workspace --locked --release --test viewport -- --ignored
+        XDG_CURRENT_DESKTOP=GNOME xvfb-run -a -s "-screen 0 1280x850x24" dbus-run-session -- /usr/bin/python3 tests/linux_desktop.py "$CARGO_TARGET_DIR/release/ae-skin-3d"
+    - name: Prepare desktop download
+      shell: bash
+      run: |
+        mkdir -p dist
+        binary="$CARGO_TARGET_DIR/release/ae-skin-3d"
+        case "$RUNNER_OS" in
+          macOS)   python packaging/package.py "$binary" "dist/$ASSET" ;;
+          Windows) cp "$binary.exe" "dist/$ASSET" ;;
+          Linux)   cp "$binary" "dist/$ASSET" ;;
+        esac
+    - name: Verify the Apple Silicon disk image and installed app
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        python tests/macos_package.py "dist/$ASSET"
+        export MCSKIN3D_TEST_MAC_DMG="$PWD/dist/$ASSET"
+        cargo test --locked --release -p mcskin-library --lib packaged_dmg_stages_verified_app -- --ignored
+    - name: Upload tested binary for macOS signing
+      if: runner.os == 'macOS' && github.event_name != 'pull_request'
+      uses: actions/upload-artifact@v7
+      with:
+        name: macos-signing-input
+        path: target/release/ae-skin-3d
+        if-no-files-found: error
+    - name: Upload native download
+      if: runner.os != 'macOS' || github.event_name == 'pull_request'
+      uses: actions/upload-artifact@v7
+      with:
+        path: dist/${{ env.ASSET }}
+        archive: false
+        if-no-files-found: error
