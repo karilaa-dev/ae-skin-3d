@@ -224,8 +224,8 @@ impl EditorWindow {
         self.with_model(name, Clone::clone)
     }
     pub(super) fn view_is_player(&self) -> Option<bool> {
-        let document = self.app.documents.get(&self.main_id()?)?;
-        self.with_model(&document.model, Model::is_player).ok()
+        self.with_model(self.view_model_id()?, Model::is_player)
+            .ok()
     }
     fn main_id(&self) -> Option<DocId> {
         if self.app.combined {
@@ -234,9 +234,11 @@ impl EditorWindow {
             self.app.active
         }
     }
+    pub(super) fn view_model_id(&self) -> Option<&str> {
+        Some(self.app.documents.get(&self.main_id()?)?.model.as_str())
+    }
     fn pane_model(&self) -> Result<Model> {
-        let id = self.main_id().context("Select a skin to preview")?;
-        self.model(&self.app.documents[&id].model)
+        self.model(self.view_model_id().context("Select a skin to preview")?)
     }
     pub(super) fn view_model(&self) -> Option<Model> {
         self.pane_model().ok()

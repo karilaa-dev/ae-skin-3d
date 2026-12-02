@@ -96,12 +96,15 @@ impl Session {
             id
         } else {
             let pixels = decode_png(cape.png)?;
+            let disk_dimensions = pixels.dimensions();
             let id = self.editor.insert(pixels, true);
             self.documents.insert(
                 id,
                 SkinFile {
                     path,
                     model: "Players/Cape".into(),
+                    disk_model: "Players/Cape".into(),
+                    disk_dimensions,
                     read_only: true,
                     database_id: None,
                     disk_digest: [0; 32],

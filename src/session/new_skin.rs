@@ -70,20 +70,17 @@ impl Session {
             &path,
             staged,
             &file.disk_digest,
+            &file.disk_model,
             &choice,
         )?;
         let file = self.documents.get_mut(&id).unwrap();
-        file.disk_digest = digest;
-        file.model = choice.clone();
-        self.editor.commit_resize(id, image)?;
+        self.editor
+            .commit_resize_with_model(id, image, Some((&file.model, &choice)))?;
         self.editor.mark_saved(id);
-        if self.skin_slot == Some(id) && !workspace::is_player(&choice) {
-            self.skin_slot = None;
-        }
-        if self.cape_slot == Some(id) && !workspace::is_cape(&choice) {
-            self.cape_slot = None;
-        }
-        self.library_version += 1;
+        file.disk_digest = digest;
+        file.disk_dimensions = (w, h);
+        file.disk_model.clone_from(&choice);
+        self.restore_model(id, choice);
         self.activate(id)
     }
 }
@@ -141,6 +138,8 @@ mod tests {
             },
         );
         app.editor.end();
+        let painted = app.image().unwrap().clone();
+        let original_model = app.skin().unwrap().model.clone();
         assert!(app.editor.can_undo());
         app.apply_resize(id, 64, 32, ResizeMode::Canvas, Some("Players/Cape"))?;
         let saved = decode_png(&fs::read(&path)?)?;
@@ -148,8 +147,69 @@ mod tests {
         assert_eq!(saved.get_pixel(4, 4).0, [15, 41, 201, 255]);
         assert_eq!(saved.get_pixel(23, 11), original.get_pixel(23, 11));
         assert_eq!(app.db.resolve(&path)?, "Players/Cape");
-        assert!(!app.editor.can_undo());
+        assert!(!app.has_dirty());
+        app.undo()?;
+        assert_eq!(app.image(), Some(&painted));
+        assert_eq!(app.skin().unwrap().model, original_model);
+        assert!(app.has_dirty());
+        assert_eq!(app.db.resolve(&path)?, "Players/Cape");
+        assert_eq!(decode_png(&fs::read(&path)?)?, saved);
+        app.undo()?;
+        assert_eq!(app.image(), Some(&original));
+        app.redo()?;
+        app.redo()?;
+        assert_eq!(app.image(), Some(&saved));
+        assert_eq!(app.skin().unwrap().model, "Players/Cape");
+        assert!(!app.has_dirty());
+
+        app.undo()?;
+        app.save_all()?;
+        assert_eq!(decode_png(&fs::read(&path)?)?, painted);
+        assert_eq!(app.db.resolve(&path)?, original_model);
+        app.redo()?;
+        assert!(app.has_dirty());
+        assert_eq!(app.image(), Some(&saved));
+        assert_eq!(app.skin().unwrap().model, "Players/Cape");
+        app.save()?;
+        assert!(!app.has_dirty());
+        assert_eq!(app.db.resolve(&path)?, "Players/Cape");
+        Ok(())
+    }
+
+    #[test]
+    fn model_history_is_chronological_with_resize_and_uses_the_matching_png() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = session(dir.path())?;
+        let id = app.active.unwrap();
+        let path = app.skin().unwrap().path.clone();
+        let first = app.skin().unwrap().model.clone();
+        let other_player = if first == "Players/Alex" {
+            "Players/Steve"
+        } else {
+            "Players/Alex"
+        };
+        app.set_model(other_player)?;
+        assert_eq!(app.db.resolve(&path)?, other_player);
+        assert!(!app.has_dirty());
+        app.apply_resize(id, 64, 32, ResizeMode::Canvas, Some("Players/Cape"))?;
+        app.undo()?;
+        assert_eq!(app.skin().unwrap().model, other_player);
+        app.undo()?;
+        assert_eq!(app.skin().unwrap().model, first);
+        assert_eq!(app.db.resolve(&path)?, "Players/Cape");
+        app.set_model(other_player)?;
+        assert!(!app.editor.can_redo());
+        assert_eq!(app.db.resolve(&path)?, "Players/Cape");
+        app.save_all()?;
+        assert_eq!(app.db.resolve(&path)?, other_player);
+        assert_eq!(decode_png(&fs::read(&path)?)?.dimensions(), (64, 64));
+
+        app.undo()?;
+        assert_eq!(app.skin().unwrap().model, first);
+        assert!(app.dirty(id)); // Only the model assignment differs from disk.
         assert!(!app.editor.document(id).unwrap().is_dirty());
+        app.redo()?;
+        assert!(!app.dirty(id));
         Ok(())
     }
 

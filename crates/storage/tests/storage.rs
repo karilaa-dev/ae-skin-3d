@@ -358,7 +358,7 @@ fn published_replacement_recovers_identity_across_restart_and_rejects_stale_writ
     skin(&path, 64, 64)?;
     let original: [u8; 32] = Sha256::digest(fs::read(&path)?).into();
     let mut db = MetadataDb::open(&database)?;
-    let (id, _) = db.identify(&path)?;
+    let (id, initial_model) = db.identify(&path)?;
     let source = tmp.path().join("edit.png");
     skin(&source, 128, 128)?;
     let updated = fs::read(&source)?;
@@ -368,7 +368,7 @@ fn published_replacement_recovers_identity_across_restart_and_rejects_stale_writ
         file.as_file().sync_all()?;
         Ok(file)
     };
-    db.publish_save(id, &path, stage()?, &original, "Custom/New")?;
+    db.publish_save(id, &path, stage()?, &original, &initial_model, "Custom/New")?;
     drop(db);
     let moved = tmp.path().join("outside rename.png");
     fs::copy(&path, &moved)?;
@@ -377,7 +377,7 @@ fn published_replacement_recovers_identity_across_restart_and_rejects_stale_writ
     assert_eq!(reopened.identify(&moved)?, (id, "Custom/New".into()));
     assert!(
         reopened
-            .publish_save(id, &moved, stage()?, &original, "Outdated")
+            .publish_save(id, &moved, stage()?, &original, "Custom/New", "Outdated")
             .is_err()
     );
     assert_eq!(fs::read(&moved)?, updated);

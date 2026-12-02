@@ -159,6 +159,16 @@ def verify(binary, profile):
                 assert models == [("Players/Alex",)], models
             xdotool("key", "ctrl+z", "key", "ctrl+s")
             wait_for(lambda: pixels() == before, "undo to restore the original RGBA pixels")
+
+            def dimensions():
+                with Image.open(moved) as image:
+                    return image.size
+
+            for shortcut, size in [("ctrl+shift+i", (128, 128)), ("ctrl+shift+d", (32, 32))]:
+                xdotool("key", shortcut)
+                wait_for(lambda: dimensions() == size, f"{shortcut} to save the {size} skin")
+                xdotool("key", "ctrl+z", "key", "ctrl+s")
+                wait_for(lambda: pixels() == before, "undo and save to restore every texel")
         finally:
             app.terminate()
             app.wait(timeout=15)

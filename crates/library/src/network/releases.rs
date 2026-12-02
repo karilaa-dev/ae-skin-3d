@@ -193,7 +193,7 @@ impl GitHubRelease {
             (
                 Some(nightly.run),
                 version,
-                native.map(|n| nightly.filename(n)),
+                native.map(|n| nightly.filenames(n)).unwrap_or_default(),
             )
         } else {
             let run = body.lines().find_map(build_marker);
@@ -211,15 +211,19 @@ impl GitHubRelease {
             } else {
                 &tag
             };
-            (run, display.to_owned(), native.map(str::to_owned))
+            (
+                run,
+                display.to_owned(),
+                native.into_iter().map(str::to_owned).collect(),
+            )
         };
-        let asset = expected.and_then(|expected| {
-            let asset = self.assets.into_iter().find(|a| a.name == expected)?;
+        let asset = expected.into_iter().find_map(|expected| {
+            let asset = self.assets.iter().find(|a| a.name == expected)?;
             UpdateAsset::from_github(
                 &tag,
                 &expected,
                 &asset.name,
-                asset.browser_download_url,
+                asset.browser_download_url.clone(),
                 asset.size,
                 asset.digest.as_deref(),
             )
@@ -261,13 +265,16 @@ struct Nightly {
 }
 
 impl Nightly {
-    fn filename(&self, native: &str) -> String {
+    fn filenames(&self, native: &str) -> Vec<String> {
         let prefix = format!("nightly-{}-{}-", self.run, self.attempt);
         if let Some(date) = self.date {
             let (stem, ext) = native.split_at(native.rfind('.').unwrap_or(native.len()));
-            format!("{prefix}{stem}-{date}{ext}")
+            vec![
+                format!("{stem}-nightly-{}.{}-{date}{ext}", self.run, self.attempt),
+                format!("{prefix}{stem}-{date}{ext}"),
+            ]
         } else {
-            format!("{prefix}{native}")
+            vec![format!("{prefix}{native}")]
         }
     }
 }
@@ -521,20 +528,41 @@ mod tests {
         gh.name = Some("Nightly 83.2 · 2026-01-22".into());
         let build = nightly_build(gh.name.as_deref().unwrap(), "").unwrap();
         assert_eq!(
-            build.filename("ae-skin-3d-macos-aarch64.dmg"),
-            "nightly-83-2-ae-skin-3d-macos-aarch64-2026-01-22.dmg"
+            build.filenames("ae-skin-3d-macos-aarch64.dmg"),
+            [
+                "ae-skin-3d-macos-aarch64-nightly-83.2-2026-01-22.dmg",
+                "nightly-83-2-ae-skin-3d-macos-aarch64-2026-01-22.dmg",
+            ]
         );
         assert_eq!(
-            build.filename("ae-skin-3d-windows-x86_64.exe"),
-            "nightly-83-2-ae-skin-3d-windows-x86_64-2026-01-22.exe"
+            build.filenames("ae-skin-3d-windows-x86_64.exe"),
+            [
+                "ae-skin-3d-windows-x86_64-nightly-83.2-2026-01-22.exe",
+                "nightly-83-2-ae-skin-3d-windows-x86_64-2026-01-22.exe",
+            ]
         );
-        let filename = build.filename(native);
+        let names = build.filenames(native);
+        let filename = &names[0];
+        let legacy_name = &names[1];
+        let mut migrated = release("nightly", true, 22);
+        migrated.name = gh.name.clone();
+        migrated.assets = vec![asset("nightly", legacy_name)];
+        assert_eq!(
+            migrated
+                .release(Channel::Nightly)
+                .unwrap()
+                .asset
+                .unwrap()
+                .name,
+            *legacy_name
+        );
         gh.assets = vec![
-            asset("nightly", &filename.replace("83-2-", "84-1-")),
-            asset("nightly", &filename),
+            asset("nightly", &filename.replace("83.2-", "84.1-")),
+            asset("nightly", legacy_name),
+            asset("nightly", filename),
         ];
         let release = gh.release(Channel::Nightly).unwrap();
-        assert_eq!(release.asset.as_ref().unwrap().name, filename);
+        assert_eq!(&release.asset.as_ref().unwrap().name, filename);
         assert_eq!(release.version, "Nightly 83 · 2026-01-22");
         assert!(release.was_skipped(Some("nightly:83")));
         assert!(!release.was_skipped(Some("nightly:82")));

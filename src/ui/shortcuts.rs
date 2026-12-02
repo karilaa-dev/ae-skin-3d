@@ -385,11 +385,13 @@ impl EditorWindow {
             || self.parameter_controls.track_focused(w, cx)
             || self.panels.explorer_focused(w)
             || self.swatches_focused(w);
-        if !(editor_focused || self.layers_open) || self.panels.modal_open() {
+        if !(editor_focused || self.parts_focus.contains_focused(w, cx)) || self.panels.modal_open()
+        {
             return;
         }
         if k.key == "escape" {
             self.menu = None;
+            self.layers_open = false;
             cx.notify();
             return;
         }

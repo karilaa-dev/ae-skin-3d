@@ -13,6 +13,8 @@ struct Region {
     inset: [u8; 4], // left, top, right, bottom
 }
 
+const LOCK_TARGET: f32 = 24.;
+
 const REGIONS: [Region; 6] = [
     Region {
         base: ("Head", "Head"),
@@ -53,9 +55,9 @@ const REGIONS: [Region; 6] = [
 ];
 
 impl EditorWindow {
-    pub(super) fn parts_picker(&self, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn parts_picker(&self, modal_open: bool, cx: &Context<Self>) -> AnyElement {
         let disabled = self.action_disabled(&Action::PartPanel);
-        let open = self.layers_open && !disabled;
+        let open = self.layers_open && !disabled && !modal_open;
         let label = self.app.tr("Visible parts");
         let trigger = choice_button("part-vis", open)
             .small()
@@ -82,6 +84,8 @@ impl EditorWindow {
         }
         Popover::new("visible-parts-popover")
             .open(open)
+            .overlay_closable(!self.parts_locked)
+            .track_focus(&self.parts_focus)
             .p_2()
             .trigger(trigger)
             .on_open_change(cx.listener(|this, open, _, cx| {
@@ -92,8 +96,64 @@ impl EditorWindow {
                 }
                 cx.notify();
             }))
-            .when(open, |popover| popover.child(self.layer_controls(cx)))
+            .when(open, |popover| {
+                popover.child(
+                    div()
+                        .track_focus(&self.parts_focus)
+                        .child(self.layer_controls(cx)),
+                )
+            })
             .into_any_element()
+    }
+
+    fn parts_lock(&self, cx: &Context<Self>) -> HitRegion {
+        let locked = self.parts_locked;
+        let label = self.app.tr(if locked {
+            "Unlock Parts menu"
+        } else {
+            "Lock Parts menu open"
+        });
+        let theme = cx.theme();
+        HitRegion::new("lock-parts-menu")
+            .absolute()
+            .size(ui_size(LOCK_TARGET))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .rounded_sm()
+            .hover(|button| button.bg(theme.accent))
+            .focus_visible(|button| button.border_1().border_color(theme.ring))
+            .aria_toggled(if locked {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+            .accessibility_label(label.clone())
+            .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
+            .child(
+                div()
+                    .size(ui_size(16.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(ui_size(3.))
+                    .when(locked, |badge| badge.bg(theme.primary))
+                    .child(crate::assets::icon(
+                        if locked { "lock" } else { "lock-open" },
+                        self.app.settings.icons,
+                        if locked {
+                            theme.primary_foreground
+                        } else {
+                            theme.foreground
+                        },
+                        12.,
+                    )),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.parts_locked = !this.parts_locked;
+                cx.notify();
+            }))
     }
 
     fn layer_controls(&self, cx: &Context<Self>) -> AnyElement {
@@ -110,11 +170,18 @@ impl EditorWindow {
             });
         if player_layout {
             return div()
+                .relative()
                 .flex()
                 .items_start()
                 .gap_1()
                 .child(self.player_layer(&model, false, cx))
                 .child(self.player_layer(&model, true, cx))
+                .child(
+                    self.parts_lock(cx)
+                        .left(relative(0.5))
+                        .ml(ui_size(-LOCK_TARGET / 2.))
+                        .top(ui_size(-3.)),
+                )
                 .into_any_element();
         }
 
@@ -122,6 +189,7 @@ impl EditorWindow {
         let mut parts = div()
             .id("model-parts")
             .w(ui_size(168.))
+            .pr(ui_size(20.))
             .flex()
             .flex_col()
             .gap_1()
@@ -147,7 +215,11 @@ impl EditorWindow {
                 );
             }
         }
-        parts.into_any_element()
+        div()
+            .relative()
+            .child(parts)
+            .child(self.parts_lock(cx).right(ui_size(-5.)).top(ui_size(-5.)))
+            .into_any_element()
     }
 
     fn player_layer(
@@ -258,6 +330,8 @@ impl EditorWindow {
             .gap_1()
             .child(
                 div()
+                    .max_w(ui_size(48.))
+                    .truncate()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title),

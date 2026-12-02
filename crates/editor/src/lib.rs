@@ -53,12 +53,36 @@ pub enum ResizeMode {
     Canvas,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryAction<'a> {
+    Paint { tool: Tool, pixels: usize },
+    Resize { from: (u32, u32), to: (u32, u32) },
+    Model { from: &'a str, to: &'a str },
+}
+
+enum Edit {
+    Paint {
+        tool: Tool,
+        points: Vec<((u32, u32), Color, Color)>,
+    },
+    Resize {
+        from: (u32, u32),
+        to: (u32, u32),
+        // The other state stays in history, including texels lost to cropping or scaling.
+        other: RgbaImage,
+        model: Option<(String, String)>,
+    },
+    Model {
+        from: String,
+        to: String,
+    },
+}
+
 struct Change {
-    tool: Tool,
     id: DocId,
     before_revision: u64,
     after_revision: u64,
-    points: Vec<((u32, u32), Color, Color)>,
+    edit: Edit,
 }
 
 #[derive(Default)]
@@ -235,44 +259,79 @@ impl Editor {
         }
         self.redo.clear();
         self.undo.push(Change {
-            tool: stroke.tool,
             id: stroke.id,
             before_revision: stroke.before_revision,
             after_revision: stroke.after_revision,
-            points,
+            edit: Edit::Paint {
+                tool: stroke.tool,
+                points,
+            },
         });
     }
 
     pub fn undo(&mut self) -> Option<DocId> {
-        self.end();
-        let change = self.undo.pop()?;
-        let doc = self.docs.get_mut(&change.id)?;
-        for &((x, y), before, _) in &change.points {
-            doc.pixels.put_pixel(x, y, Rgba(before));
-        }
-        doc.revision = change.before_revision;
-        let id = change.id;
-        self.redo.push(change);
-        Some(id)
+        self.replay(false).map(|(id, _)| id)
     }
 
     pub fn redo(&mut self) -> Option<DocId> {
-        self.end();
-        let change = self.redo.pop()?;
-        let doc = self.docs.get_mut(&change.id)?;
-        for &((x, y), _, after) in &change.points {
-            doc.pixels.put_pixel(x, y, Rgba(after));
-        }
-        doc.revision = change.after_revision;
-        let id = change.id;
-        self.undo.push(change);
-        Some(id)
+        self.replay(true).map(|(id, _)| id)
     }
 
-    /// Completed strokes, starting with the next action the command would replay.
-    pub fn history(&self, redo: bool) -> impl Iterator<Item = (DocId, Tool, usize)> + '_ {
+    /// Returns the affected document and any model assignment to restore with its pixels.
+    pub fn replay(&mut self, redo: bool) -> Option<(DocId, Option<String>)> {
+        self.end();
+        let (source, destination) = if redo {
+            (&mut self.redo, &mut self.undo)
+        } else {
+            (&mut self.undo, &mut self.redo)
+        };
+        let mut change = source.pop()?;
+        let id = change.id;
+        let doc = self.docs.get_mut(&id).expect("history document is open");
+        match &mut change.edit {
+            Edit::Paint { points, .. } => {
+                for &((x, y), before, after) in points.iter() {
+                    doc.pixels
+                        .put_pixel(x, y, Rgba(if redo { after } else { before }));
+                }
+            }
+            Edit::Resize { other, .. } => std::mem::swap(&mut doc.pixels, other),
+            Edit::Model { .. } => {}
+        }
+        doc.revision = if redo {
+            change.after_revision
+        } else {
+            change.before_revision
+        };
+        let model = match &change.edit {
+            Edit::Resize {
+                model: Some((from, to)),
+                ..
+            }
+            | Edit::Model { from, to } => Some(if redo { to.clone() } else { from.clone() }),
+            _ => None,
+        };
+        destination.push(change);
+        Some((id, model))
+    }
+
+    /// Completed edits, starting with the next action the command would replay.
+    pub fn history(&self, redo: bool) -> impl Iterator<Item = (DocId, HistoryAction<'_>)> + '_ {
         let stack = if redo { &self.redo } else { &self.undo };
-        stack.iter().rev().map(|c| (c.id, c.tool, c.points.len()))
+        stack.iter().rev().map(|change| {
+            let action = match &change.edit {
+                Edit::Paint { tool, points } => HistoryAction::Paint {
+                    tool: *tool,
+                    pixels: points.len(),
+                },
+                Edit::Resize { from, to, .. } => HistoryAction::Resize {
+                    from: *from,
+                    to: *to,
+                },
+                Edit::Model { from, to } => HistoryAction::Model { from, to },
+            };
+            (change.id, action)
+        })
     }
 
     pub fn can_undo(&self) -> bool {
@@ -314,7 +373,7 @@ impl Editor {
         Ok(())
     }
 
-    /// Prepare pixels before an irreversible resize is committed to storage.
+    /// Prepare pixels so a caller can publish the resized PNG before changing history.
     pub fn prepare_resize(
         &self,
         id: DocId,
@@ -349,15 +408,60 @@ impl Editor {
     }
 
     pub fn commit_resize(&mut self, id: DocId, image: RgbaImage) -> io::Result<()> {
+        self.commit_resize_with_model(id, image, None)
+    }
+
+    pub fn commit_resize_with_model(
+        &mut self,
+        id: DocId,
+        image: RgbaImage,
+        model: Option<(&str, &str)>,
+    ) -> io::Result<()> {
         self.end();
         let doc = self.docs.get_mut(&id).ok_or(io::ErrorKind::NotFound)?;
         if doc.read_only {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        doc.pixels = image;
+        let from = doc.pixels.dimensions();
+        let to = image.dimensions();
+        let other = std::mem::replace(&mut doc.pixels, image);
         self.next_revision += 1;
+        self.redo.clear();
+        self.undo.push(Change {
+            id,
+            before_revision: doc.revision,
+            after_revision: self.next_revision,
+            edit: Edit::Resize {
+                from,
+                to,
+                other,
+                model: model
+                    .filter(|(from, to)| from != to)
+                    .map(|(from, to)| (from.to_owned(), to.to_owned())),
+            },
+        });
         doc.revision = self.next_revision;
-        self.forget_history(id);
+        Ok(())
+    }
+
+    pub fn record_model_change(&mut self, id: DocId, from: &str, to: &str) -> io::Result<()> {
+        self.end();
+        let doc = self.docs.get(&id).ok_or(io::ErrorKind::NotFound)?;
+        if doc.read_only {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if from != to {
+            self.redo.clear();
+            self.undo.push(Change {
+                id,
+                before_revision: doc.revision,
+                after_revision: doc.revision,
+                edit: Edit::Model {
+                    from: from.to_owned(),
+                    to: to.to_owned(),
+                },
+            });
+        }
         Ok(())
     }
 }

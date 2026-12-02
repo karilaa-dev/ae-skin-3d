@@ -245,15 +245,10 @@ impl EditorWindow {
                         cx,
                         |s, enabled| s.infinite_mouse = enabled,
                     ))
-                    .child(self.stepper(
+                    .child(self.preference_row(
                         "3D render resolution",
-                        s.preview_resolution.into(),
-                        50,
-                        200,
-                        10,
-                        "%",
+                        self.render_resolution_control(cx),
                         cx,
-                        |s, percent| s.preview_resolution = percent as u16,
                     ))
                     .child(self.flag(
                         "Show render statistics",

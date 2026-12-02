@@ -90,10 +90,15 @@ pub(super) const TOOLS: &[(&str, &str, Option<Tool>)] = &[
 impl EditorWindow {
     pub(super) fn act(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
-        if !matches!(
-            action,
-            Action::PartPanel | Action::Part(_) | Action::PartGroup(_) | Action::InterfaceZoom(_)
-        ) {
+        if !self.parts_locked
+            && !matches!(
+                action,
+                Action::PartPanel
+                    | Action::Part(_)
+                    | Action::PartGroup(_)
+                    | Action::InterfaceZoom(_)
+            )
+        {
             self.layers_open = false;
         }
         if !matches!(action, Action::InterfaceZoom(_)) {
@@ -115,17 +120,9 @@ impl EditorWindow {
                 Save => self.app.save()?,
                 SaveAll => self.app.save_all()?,
                 SaveAs => self.save_as(cx),
-                History { redo, count } => {
-                    for _ in 0..count {
-                        if redo {
-                            self.app.redo()?
-                        } else {
-                            self.app.undo()?
-                        };
-                    }
-                }
-                Undo => self.app.undo()?,
-                Redo => self.app.redo()?,
+                History { redo, count } => self.replay_history(redo, count)?,
+                Undo => self.replay_history(false, 1)?,
+                Redo => self.replay_history(true, 1)?,
                 Close => {
                     if self.confirm_close(w, cx) {
                         w.remove_window()
@@ -368,6 +365,21 @@ impl EditorWindow {
         } else {
             self.changed(cx)
         }
+    }
+
+    fn replay_history(&mut self, redo: bool, count: usize) -> Result<()> {
+        let previous_model = self.view_model_id().map(str::to_owned);
+        for _ in 0..count {
+            if redo {
+                self.app.redo()?;
+            } else {
+                self.app.undo()?;
+            }
+        }
+        if previous_model.as_deref() != self.view_model_id() {
+            self.hidden.clear();
+        }
+        Ok(())
     }
 
     fn select_tool(&mut self, tool: Option<Tool>) {
@@ -674,7 +686,12 @@ impl EditorWindow {
         row.into_any_element()
     }
 
-    pub(super) fn parameters(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn parameters(
+        &self,
+        compact: bool,
+        modal_open: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let s = &self.app.settings;
         let mut row = div()
             .id("tool-parameters")
@@ -708,7 +725,7 @@ impl EditorWindow {
                 Action::Menu(Menu::Model),
                 cx,
             ))
-            .child(self.parts_picker(cx));
+            .child(self.parts_picker(modal_open, cx));
         if !self.camera_tool && !matches!(self.options.tool, Tool::Dropper | Tool::Fill) {
             row = row
                 .child(self.paired_controls(
@@ -915,7 +932,7 @@ impl EditorWindow {
                     .editor
                     .history(redo)
                     .enumerate()
-                    .map(|(i, (id, tool, count))| {
+                    .map(|(i, (id, action))| {
                         let name = self
                             .app
                             .documents
@@ -923,13 +940,27 @@ impl EditorWindow {
                             .and_then(|f| f.path.file_name())
                             .unwrap_or_default()
                             .to_string_lossy();
-                        let tool = TOOLS
-                            .iter()
-                            .find(|(_, _, t)| *t == Some(tool))
-                            .map(|(_, s, _)| s.split(" (").next().unwrap_or(s))
-                            .unwrap_or("Brush");
+                        let description = match action {
+                            mcskin_editor::HistoryAction::Paint { tool, pixels } => {
+                                let tool = TOOLS
+                                    .iter()
+                                    .find(|(_, _, t)| *t == Some(tool))
+                                    .map(|(_, s, _)| s.split(" (").next().unwrap_or(s))
+                                    .unwrap_or("Brush");
+                                format!("{tool} ({pixels} px)")
+                            }
+                            mcskin_editor::HistoryAction::Resize {
+                                from: (old_width, old_height),
+                                to: (new_width, new_height),
+                            } => format!(
+                                "Resize {old_width} × {old_height} → {new_width} × {new_height}"
+                            ),
+                            mcskin_editor::HistoryAction::Model { from, to } => {
+                                format!("Model {from} → {to}")
+                            }
+                        };
                         (
-                            format!("{name} · {tool} ({count} px)"),
+                            format!("{name} · {description}"),
                             History { redo, count: i + 1 },
                         )
                     })
