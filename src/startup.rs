@@ -43,6 +43,8 @@ fn run(paths: Vec<PathBuf>) -> Result<ExitCode> {
     let pending = files::subscribe(&app);
     app.run(move |cx| {
         gpui_kit::init(cx);
+        #[cfg(target_os = "macos")]
+        ui::startup_menu(cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
@@ -52,10 +54,10 @@ fn run(paths: Vec<PathBuf>) -> Result<ExitCode> {
             is_resizable: false,
             is_minimizable: false,
             titlebar: None,
-            ..Default::default()
+            ..crate::assets::window_options()
         };
         let (window, splash) = match gpui_kit::open_window(options, cx, |w, cx| {
-            w.set_window_title("MCSkin3D");
+            w.set_window_title("AE Skin 3D");
             cx.new(|_| Splash::new())
         }) {
             Ok(open) => open,

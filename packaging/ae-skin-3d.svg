@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="256" height="256">
+  <title>AE Skin 3D</title>
+  <rect x="1" y="1" width="62" height="62" rx="13" fill="#103b2b"/>
+  <g fill="none" stroke="#c6f6c9" stroke-width="3">
+    <path d="M20 10h24v25H20zM12 35h40v18H12zM22 35v18m20-18v18"/>
+    <path d="M20 21h8v-4h8v4h8"/>
+  </g>
+  <path d="M25 25h4v4h-4zm10 0h4v4h-4z" fill="#c6f6c9"/>
+</svg>

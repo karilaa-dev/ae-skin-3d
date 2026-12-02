@@ -4,6 +4,21 @@ use std::borrow::Cow;
 
 pub(crate) struct Assets;
 
+pub(crate) const APP_ICON: &[u8] = include_bytes!("../packaging/ae-skin-3d.png");
+
+pub(crate) fn window_options() -> WindowOptions {
+    WindowOptions {
+        #[cfg(target_os = "linux")]
+        icon: Some(std::sync::Arc::new(
+            image::load_from_memory(APP_ICON)
+                .expect("embedded application icon")
+                .into_rgba8(),
+        )),
+        app_id: Some("org.mcskin3d.editor".into()),
+        ..Default::default()
+    }
+}
+
 macro_rules! originals {
     ($($file:literal),* $(,)?) => {
         const ORIGINALS: &[(&str, &[u8])] = &[$((concat!("original/", $file), include_bytes!(concat!("../assets/icons/original/", $file)))),*];
@@ -84,7 +99,7 @@ impl AssetSource for Assets {
     }
 }
 
-fn icon_path(key: &str, set: IconSet) -> &'static str {
+pub(crate) fn icon_path(key: &str, set: IconSet) -> &'static str {
     if set == IconSet::SkinStudio
         && let Some(path) = studio_path(key)
     {
@@ -148,6 +163,19 @@ fn icon_path(key: &str, set: IconSet) -> &'static str {
             "icons/gallery-horizontal-end.svg",
             Some("original/model_pack_update.png"),
         ),
+        "save-as" => ("icons/save-pen.svg", None),
+        "resize" => ("icons/scaling.svg", None),
+        "swap" => ("icons/arrow-right-left.svg", None),
+        "checker" => ("icons/grid-2x2-check.svg", None),
+        "grass" => ("icons/sprout.svg", None),
+        "ghost" => ("icons/ghost.svg", None),
+        "keyboard" => ("icons/keyboard.svg", None),
+        "languages" => ("icons/languages.svg", None),
+        "credits" => ("icons/book-open.svg", None),
+        "help" => ("icons/circle-question-mark.svg", None),
+        "external" => ("icons/external-link.svg", None),
+        "brush" => ("icons/paintbrush.svg", None),
+        "quit" => ("icons/log-out.svg", None),
         "settings" => ("icons/settings.svg", None),
         "grid" => ("icons/grid-2x2.svg", None),
         "reset" | "reset-angle" => ("icons/rotate-ccw.svg", Some("original/samesize.png")),

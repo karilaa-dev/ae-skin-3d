@@ -206,18 +206,26 @@ impl Viewport {
 }
 
 impl EditorWindow {
-    fn model(&self, name: &str) -> Result<Model> {
+    fn with_model<T>(&self, name: &str, read: impl FnOnce(&Model) -> T) -> Result<T> {
         let mut cache = self.viewport.models.borrow_mut();
         if cache.0 != self.app.library_version {
             cache.0 = self.app.library_version;
             cache.1.clear();
         }
         if let Some(model) = cache.1.get(name) {
-            return Ok(model.clone());
+            return Ok(read(model));
         }
         let model = self.app.model(name)?;
-        cache.1.insert(name.into(), model.clone());
-        Ok(model)
+        let result = read(&model);
+        cache.1.insert(name.into(), model);
+        Ok(result)
+    }
+    fn model(&self, name: &str) -> Result<Model> {
+        self.with_model(name, Clone::clone)
+    }
+    pub(super) fn view_is_player(&self) -> Option<bool> {
+        let document = self.app.documents.get(&self.main_id()?)?;
+        self.with_model(&document.model, Model::is_player).ok()
     }
     fn main_id(&self) -> Option<DocId> {
         if self.app.combined {

@@ -60,7 +60,7 @@ impl Network {
         let client = Client::builder()
             .redirect(Policy::none())
             .https_only(true)
-            .user_agent(concat!("MCSkin3D-Rust/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("ae-skin-3d/", env!("CARGO_PKG_VERSION")))
             .timeout(REQUEST_TIMEOUT)
             .build()?;
         Ok(Self { client })
