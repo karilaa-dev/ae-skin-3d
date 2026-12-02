@@ -1,7 +1,7 @@
 use super::{controls::Action, *};
 use gpui_kit::component::{
     Sizable,
-    button::{Button, ButtonVariants},
+    button::Button,
     input::{Input, InputEvent, InputState},
 };
 use mcskin_editor::{
@@ -27,11 +27,12 @@ pub(super) struct ColorPanel {
     focus: Option<FocusHandle>,
     fields: Vec<Entity<InputState>>,
     subscriptions: Vec<Subscription>,
-    // Cached bitmap for the square, or for the wheel at the current value.
+    // The square depends only on hue, and the wheel only on value.
     background: Option<((bool, u16), Arc<RenderImage>)>,
     displayed_fields: Vec<String>,
     editing_field: Option<usize>,
     palette_focus: Option<FocusHandle>,
+    palette_columns: usize,
     edit_swatches: bool,
     pub(super) secondary_swatch: Option<usize>,
     previous_ink: Option<[Color; 2]>,
@@ -57,6 +58,66 @@ fn wheel_xy(hue: f32, saturation: f32) -> (f32, f32) {
         (1.0 + angle.cos() * saturation) / 2.0,
         (1.0 - angle.sin() * saturation) / 2.0,
     )
+}
+
+fn paint_color_ramp(
+    bounds: Bounds<Pixels>,
+    vertical: bool,
+    color_at: impl Fn(f32) -> Color,
+    w: &mut Window,
+) {
+    // Interpolate between samples from the same RGB/HSV model used for picking.
+    // A multiple of six includes every primary and secondary stop of the hue ramp.
+    const SEGMENTS: usize = 24;
+    let mut from = swatch_color(color_at(0.));
+    for i in 0..SEGMENTS {
+        let start = i as f32 / SEGMENTS as f32;
+        let end = (i + 1) as f32 / SEGMENTS as f32;
+        let mut segment = bounds;
+        if vertical {
+            segment.origin.y += bounds.size.height * start;
+            segment.size.height = bounds.size.height * (end - start);
+        } else {
+            segment.origin.x += bounds.size.width * start;
+            segment.size.width = bounds.size.width * (end - start);
+        }
+        let to = swatch_color(color_at(end));
+        w.paint_quad(fill(
+            segment,
+            linear_gradient(
+                if vertical { 180. } else { 90. },
+                linear_color_stop(from, 0.),
+                linear_color_stop(to, 1.),
+            ),
+        ));
+        from = to;
+    }
+}
+
+fn paint_transparency(bounds: Bounds<Pixels>, w: &mut Window) {
+    w.paint_quad(fill(bounds, rgb(0xf6f6f6)));
+    w.paint_quad(fill(bounds, checkerboard(rgb(0xb4b4b4), 5.)));
+}
+
+fn ink_chip(color: Color, cx: &App) -> Div {
+    div()
+        .size(ui_size(22.))
+        .flex_shrink_0()
+        .rounded_sm()
+        .bg(cx.theme().background)
+        .border_1()
+        .border_color(cx.theme().muted_foreground)
+        .p(px(1.))
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, w, _| {
+                    paint_transparency(bounds, w);
+                    w.paint_quad(fill(bounds, swatch_color(color)));
+                },
+            )
+            .size_full(),
+        )
 }
 
 impl EditorWindow {
@@ -123,15 +184,40 @@ impl EditorWindow {
         cx.notify();
     }
 
+    fn reset_color_slider(&mut self, surface: Surface) {
+        let default = PaintOptions::default().color;
+        let hsv = to_hsv(default);
+        match surface {
+            Surface::Strip => self.pick(
+                surface,
+                0.,
+                if self.app.settings.square_color_picker {
+                    hsv[0] / 360.
+                } else {
+                    1. - hsv[2]
+                },
+            ),
+            Surface::Channel(i) => {
+                let value = if self.color.hsv_channels && i < 3 {
+                    if i == 0 { hsv[0] / 360. } else { hsv[i] }
+                } else {
+                    f32::from(default[i]) / 255.
+                };
+                self.pick(surface, value, 0.);
+            }
+            Surface::Field => {}
+        }
+    }
+
     fn picker_image(&mut self, w: &mut Window) -> Arc<RenderImage> {
         let square = self.app.settings.square_color_picker;
         let [h, _, v] = self.color.hsv;
         let key = (
             square,
             if square {
-                (h * 4.0).round() as u16
+                (h * 4.).round() as u16
             } else {
-                (v * 255.0).round() as u16
+                (v * 255.).round() as u16
             },
         );
         if let Some((cached, image)) = &self.color.background
@@ -142,19 +228,19 @@ impl EditorWindow {
         if let Some((_, image)) = self.color.background.take() {
             let _ = w.drop_image(image);
         }
-        let pixels = image::RgbaImage::from_fn(128, 128, |x, y| {
-            let (x, y) = (x as f32 / 127.0, y as f32 / 127.0);
-            let hsv = if square {
-                [h, x, 1.0 - y]
+        const SIDE: u32 = 256;
+        let scale = (SIDE - 1) as f32;
+        let pixels = image::RgbaImage::from_fn(SIDE, SIDE, |x, y| {
+            let (x, y) = (x as f32 / scale, y as f32 / scale);
+            let (hsv, coverage) = if square {
+                ([h, x, 1. - y], 1.)
             } else {
                 let (h, s) = wheel(x, y);
-                if s > 1.0 {
-                    return image::Rgba([0; 4]);
-                }
-                [h, s, v]
+                // A one-pixel transition smooths the transparent edge.
+                ([h, s, v], ((1. - s) * scale / 2. + 0.5).clamp(0., 1.))
             };
-            let [r, g, b, a] = from_hsv(hsv, 255);
-            image::Rgba([b, g, r, a]) // GPUI RenderImage accepts premultiplied BGRA.
+            let [r, g, b, _] = from_hsv(hsv, 255);
+            image::Rgba([b, g, r, 255].map(|v| (f32::from(v) * coverage).round() as u8))
         });
         let image = Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]));
         self.color.background = Some((key, image.clone()));
@@ -188,83 +274,101 @@ impl EditorWindow {
                         bounds.origin.y + bounds.size.height * y,
                     )
                 };
-                if let Some(image) = bitmap {
-                    let _ = w.paint_image(bounds, bounds, Default::default(), image, 0, false);
-                }
                 let cursor = match surface {
                     Surface::Field => {
-                        let (x, y) = if square { (s, 1.0 - v) } else { wheel_xy(h, s) };
+                        if let Some(image) = bitmap {
+                            let _ =
+                                w.paint_image(bounds, bounds, Default::default(), image, 0, false);
+                        }
+                        let (x, y) = if square { (s, 1. - v) } else { wheel_xy(h, s) };
+                        // Keep the entire selection ring visible even at white or black.
+                        let inset = px(6.5).min(bounds.size.width.min(bounds.size.height) / 2.);
+                        let ring_area = bounds.inset(inset);
                         let p = at(x, y);
-                        let box_at = |n: f32| {
-                            Bounds::new(
-                                point(p.x - px(n / 2.0), p.y - px(n / 2.0)),
-                                size(px(n), px(n)),
-                            )
-                        };
-                        w.paint_quad(outline(box_at(8.0), black(), BorderStyle::Solid));
-                        w.paint_quad(outline(box_at(6.0), white(), BorderStyle::Solid));
+                        let p = point(
+                            p.x.clamp(ring_area.left(), ring_area.right()),
+                            p.y.clamp(ring_area.top(), ring_area.bottom()),
+                        );
+                        for (diameter, color) in [(13., black()), (11., white())] {
+                            let diameter = px(diameter);
+                            let ring = Bounds::new(
+                                point(p.x - diameter / 2., p.y - diameter / 2.),
+                                size(diameter, diameter),
+                            );
+                            w.paint_quad(
+                                outline(ring, color, BorderStyle::Solid)
+                                    .corner_radii(diameter / 2.),
+                            );
+                        }
                         return;
                     }
                     Surface::Strip => {
-                        for i in 0..64 {
-                            let t = i as f32 / 63.0;
-                            let color = if square {
-                                from_hsv([t * 360.0, 1.0, 1.0], 255)
-                            } else {
-                                from_hsv([h, s, 1.0 - t], 255)
-                            };
-                            w.paint_quad(fill(
-                                Bounds::new(
-                                    at(0.0, i as f32 / 64.0),
-                                    size(bounds.size.width, bounds.size.height / 64.0 + px(1.0)),
-                                ),
-                                swatch_color(color),
-                            ));
-                        }
+                        paint_color_ramp(
+                            bounds,
+                            true,
+                            |t| {
+                                if square {
+                                    from_hsv([t * 360., 1., 1.], 255)
+                                } else {
+                                    from_hsv([h, s, 1. - t], 255)
+                                }
+                            },
+                            w,
+                        );
+                        let f = if square { h / 360. } else { 1. - v };
                         Bounds::new(
-                            at(0.0, if square { h / 360.0 } else { 1.0 - v }),
-                            size(bounds.size.width, px(2.0)),
+                            point(
+                                bounds.origin.x,
+                                bounds.origin.y + (bounds.size.height - px(4.)) * f,
+                            ),
+                            size(bounds.size.width, px(4.)),
                         )
                     }
                     Surface::Channel(i) => {
-                        for step in 0..32 {
-                            let t = step as f32 / 31.0;
-                            let mut color = selected;
-                            if i == 3 {
-                                let shade = if step % 2 == 0 { 190.0 } else { 230.0 };
-                                for c in &mut color[..3] {
-                                    *c = (*c as f32 * t + shade * (1.0 - t)).round() as u8;
-                                }
-                            } else if hsv_channels {
-                                let mut hsv = [h, s, v];
-                                hsv[i] = if i == 0 { t * 360.0 } else { t };
-                                if i == 0 {
-                                    hsv[1] = 1.0;
-                                    hsv[2] = 1.0;
-                                }
-                                color = from_hsv(hsv, 255);
-                            } else {
-                                color[i] = (t * 255.0).round() as u8;
-                            }
-                            color[3] = 255;
-                            w.paint_quad(fill(
-                                Bounds::new(
-                                    at(step as f32 / 32.0, 0.0),
-                                    size(bounds.size.width / 32.0 + px(1.0), bounds.size.height),
-                                ),
-                                swatch_color(color),
-                            ));
+                        if i == 3 {
+                            paint_transparency(bounds, w);
                         }
+                        paint_color_ramp(
+                            bounds,
+                            false,
+                            |t| {
+                                if hsv_channels && i < 3 {
+                                    let mut hsv = [h, s, v];
+                                    if i == 0 {
+                                        hsv = [t * 360., 1., 1.];
+                                    } else {
+                                        hsv[i] = t;
+                                    }
+                                    from_hsv(hsv, 255)
+                                } else {
+                                    let mut color = selected;
+                                    color[3] = 255;
+                                    color[i] = (t * 255.).round() as u8;
+                                    color
+                                }
+                            },
+                            w,
+                        );
                         let f = if i < 3 && hsv_channels {
-                            [h / 360.0, s, v][i]
+                            [h / 360., s, v][i]
                         } else {
-                            selected[i] as f32 / 255.0
+                            selected[i] as f32 / 255.
                         };
-                        Bounds::new(at(f, 0.0), size(px(2.0), bounds.size.height))
+                        Bounds::new(
+                            point(
+                                bounds.origin.x + (bounds.size.width - px(4.)) * f,
+                                bounds.origin.y,
+                            ),
+                            size(px(4.), bounds.size.height),
+                        )
                     }
                 };
-                w.paint_quad(fill(cursor, white()));
-                w.paint_quad(outline(cursor, black(), BorderStyle::Solid));
+                w.paint_quad(
+                    fill(cursor, white())
+                        .corner_radii(px(1.))
+                        .border_widths(px(1.))
+                        .border_color(black()),
+                );
             },
         )
         .size_full();
@@ -278,16 +382,26 @@ impl EditorWindow {
                 },
             ))
             .cursor_crosshair()
+            .rounded_sm()
+            .when(surface != Surface::Field || square, |el| {
+                el.border_1()
+                    .border_color(cx.theme().muted_foreground.opacity(0.65))
+            })
             .overflow_hidden()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, w, cx| {
-                    this.color.drag = Some(surface);
                     if let Some(focus) = &this.color.focus {
                         focus.focus(w, cx);
                     }
-                    let (x, y) = pos(e.position, down.get());
-                    this.pick(surface, x, y);
+                    if e.click_count == 2 && surface != Surface::Field {
+                        this.color.drag = None;
+                        this.reset_color_slider(surface);
+                    } else {
+                        this.color.drag = Some(surface);
+                        let (x, y) = pos(e.position, down.get());
+                        this.pick(surface, x, y);
+                    }
                     cx.notify();
                 }),
             )
@@ -302,11 +416,19 @@ impl EditorWindow {
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| this.color.drag = None),
             )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, _| {
+                    if this.color.drag == Some(surface) {
+                        this.color.drag = None;
+                    }
+                }),
+            )
             .child(canvas);
         elem = match surface {
-            Surface::Field => elem.size(px(110.0)),
-            Surface::Strip => elem.h(px(110.0)).w(px(17.0)),
-            Surface::Channel(_) => elem.h(px(12.)).flex_1(),
+            Surface::Field => elem.flex_1().min_w_0().aspect_ratio(1.),
+            Surface::Strip => elem.w(ui_size(18.)).flex_shrink_0(),
+            Surface::Channel(_) => elem.h(ui_size(14.)).flex_1(),
         };
         elem.into_any_element()
     }
@@ -402,89 +524,56 @@ impl EditorWindow {
         self.sync_color();
         self.sync_selected_swatches(cx);
         self.setup_fields(w, cx);
-        let mut panel = div()
+        let panel = div()
             .id("color-panel")
             .flex()
             .flex_col()
-            .gap_1()
-            .px_2()
-            .py_1()
+            .gap_2()
+            .p_2()
             .flex_shrink_0()
             .overflow_y_scroll()
-            .max_h(relative(0.58))
+            .max_h(relative(0.67))
             .border_t_1()
             .border_color(cx.theme().border);
-        let mut tabs = div().flex().items_center().gap_1();
-        for (i, label) in ["RGBA", "HSVA", "Swatches"].iter().enumerate() {
+        let mut tabs = div().flex().flex_wrap().gap_1().flex_shrink_0();
+        for (i, label) in ["RGBA", "HSVA", "Swatches"].into_iter().enumerate() {
             let active = if i == 2 {
                 self.color.swatches
             } else {
                 !self.color.swatches && (i == 1) == self.color.hsv_channels
             };
             tabs = tabs.child(
-                div()
-                    .id(("color-tab", i))
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .when(active, |s| s.bg(cx.theme().muted))
-                    .child(*label)
+                choice_button(("color-tab", i), active)
+                    .compact()
+                    .xsmall()
+                    .flex_1()
+                    .label(label)
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.color.swatches = i == 2;
                         if i == 2 {
                             this.focus_swatches(w, cx);
                         } else {
-                            this.focus.focus(w, cx);
-                        }
-                        if i < 2 {
                             this.color.hsv_channels = i == 1;
+                            this.focus.focus(w, cx);
                         }
                         cx.notify();
                     })),
             );
         }
-        panel = panel.child(tabs);
+        let panel = panel.child(tabs);
         if self.color.swatches {
             return panel.child(self.swatches_panel(cx)).into_any_element();
         }
-        let image = self.picker_image(w);
+
         let square = self.app.settings.square_color_picker;
-        let chips = div()
-            .flex()
-            .flex_col()
-            .items_start()
-            .gap_1()
-            .child(
-                div()
-                    .size(px(26.))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(swatch_color(self.options.color)),
-            )
-            .child(
-                div()
-                    .id("swap-colors")
-                    .ml_2()
-                    .size(px(26.))
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(swatch_color(self.options.secondary))
-                    .on_click(cx.listener(|this, _, w, cx| this.act(Action::Swap, w, cx))),
-            )
-            .child(self.control("color-swap", "Swap colors", None, false, Action::Swap, cx))
-            .child(self.control(
-                "picker-shape",
-                if square { "Square" } else { "Wheel" },
-                None,
-                square,
-                Action::Wheel,
-                cx,
-            ));
+        let image = self.picker_image(w);
         let picker = div()
             .flex()
-            .items_center()
+            .w_full()
+            .max_w((w.viewport_size().height * 0.34).min(ui_size(320.).to_pixels(w.rem_size())))
+            .self_center()
+            .items_stretch()
+            .flex_shrink_0()
             .gap_2()
             .track_focus(self.color.focus.as_ref().unwrap())
             .on_key_down(cx.listener(|this, e, w, cx| {
@@ -493,37 +582,125 @@ impl EditorWindow {
                 }
             }))
             .child(self.picker_surface(Surface::Field, Some(image), cx))
-            .child(self.picker_surface(Surface::Strip, None, cx))
-            .child(chips);
-        panel = panel.child(picker);
+            .child(self.picker_surface(Surface::Strip, None, cx));
+
+        let foreground = ink_chip(self.options.color, cx)
+            .id("primary-color-preview")
+            .absolute()
+            .top_0()
+            .left_0()
+            .aria_label(format!("Primary color #{}", hex(self.options.color)));
+        let background = ink_chip(self.options.secondary, cx)
+            .id("swap-colors")
+            .role(Role::Button)
+            .aria_label(format!(
+                "Swap with secondary color #{}",
+                hex(self.options.secondary)
+            ))
+            .absolute()
+            .bottom_0()
+            .right_0()
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, w, cx| this.act(Action::Swap, w, cx)));
+        let inks = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .relative()
+                    .w(ui_size(36.))
+                    .h(ui_size(28.))
+                    .child(background)
+                    .child(foreground),
+            )
+            .child(self.control(
+                "color-swap",
+                "Swap colors",
+                Some("swap"),
+                None,
+                Action::Swap,
+                cx,
+            ));
+        let mut shapes = div().flex().gap_1();
+        for (shape, label) in [(true, "Square"), (false, "Wheel")] {
+            shapes = shapes.child(
+                choice_button(("picker-shape", shape as usize), shape == square)
+                    .compact()
+                    .xsmall()
+                    .label(self.app.tr(label))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        if this.app.settings.square_color_picker != shape {
+                            this.act(Action::Wheel, w, cx);
+                        }
+                    })),
+            );
+        }
+        let tools = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .flex_shrink_0()
+            .gap_1()
+            .child(inks)
+            .child(shapes);
         let names = if self.color.hsv_channels {
-            ["H", "S", "V", "A"]
+            [
+                ("H", "Hue (degrees)"),
+                ("S", "Saturation (percent)"),
+                ("V", "Value (percent)"),
+                ("A", "Alpha"),
+            ]
         } else {
-            ["R", "G", "B", "A"]
+            [("R", "Red"), ("G", "Green"), ("B", "Blue"), ("A", "Alpha")]
         };
-        for (i, name) in names.iter().enumerate() {
-            panel = panel.child(
+        let mut channels = div().flex().flex_col().gap_1().flex_shrink_0();
+        for (i, (label, name)) in names.into_iter().enumerate() {
+            channels = channels.child(
                 div()
                     .flex()
-                    .gap_1()
+                    .gap_2()
                     .items_center()
-                    .child(div().w(px(15.)).child(*name))
+                    .child(
+                        div()
+                            .w(ui_size(27.))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .child(label),
+                    )
                     .child(self.picker_surface(Surface::Channel(i), None, cx))
                     .child(
                         div()
-                            .w(px(49.))
-                            .child(Input::new(&self.color.fields[i]).xsmall().aria_label(*name)),
+                            .w(ui_size(48.))
+                            .child(Input::new(&self.color.fields[i]).xsmall().aria_label(name)),
                     ),
             );
         }
-        panel
-            .child(
-                div().flex().items_center().gap_2().child("Hex").child(
-                    Input::new(&self.color.fields[4])
-                        .xsmall()
-                        .aria_label("Hex RGBA"),
+        channels = channels.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .w(ui_size(27.))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .child("Hex"),
+                )
+                .child(
+                    div().min_w_0().flex_1().child(
+                        Input::new(&self.color.fields[4])
+                            .xsmall()
+                            .aria_label("Hex RGBA"),
+                    ),
                 ),
-            )
+        );
+        panel
+            .child(picker)
+            .child(tools)
+            .child(channels)
             .into_any_element()
     }
 
@@ -716,31 +893,48 @@ impl EditorWindow {
 
     fn swatches_panel(&self, cx: &Context<Self>) -> AnyElement {
         let n = self.app.settings.swatches.len();
-        let width = f32::from(self.app.settings.swatch_size);
-        let columns = (229.0 / width).floor().max(1.0) as usize;
+        let width = ui_size(f32::from(self.app.settings.swatch_size));
+        let columns = self.color.palette_columns.max(1);
         let cells = uniform_list(
             "palette-grid",
             n.div_ceil(columns),
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                 range
                     .map(|row| {
-                        let mut cells = div().flex().h(px(width));
+                        let mut cells = div().flex().h(width);
                         for i in row * columns
                             ..((row + 1) * columns).min(this.app.settings.swatches.len())
                         {
                             let color = this.app.settings.swatches[i];
+                            let primary = this.selected_swatch == Some(i);
+                            let secondary = this.color.secondary_swatch == Some(i);
                             cells = cells.child(
                                 div()
                                     .id(("swatch", i))
-                                    .size(px(width))
+                                    .size(width)
+                                    .role(Role::Button)
+                                    .aria_label(format!(
+                                        "{} #{}",
+                                        this.app
+                                            .settings
+                                            .swatch_names
+                                            .get(i)
+                                            .map(String::as_str)
+                                            .unwrap_or("Swatch"),
+                                        hex(color)
+                                    ))
                                     .bg(swatch_color(color))
                                     .border_1()
-                                    .border_color(if this.selected_swatch == Some(i) {
-                                        rgb(0xf5c400).into()
-                                    } else if this.color.secondary_swatch == Some(i) {
-                                        rgb(0xe94137).into()
-                                    } else {
-                                        cx.theme().border
+                                    .border_color(cx.theme().border)
+                                    .when(primary || secondary, |cell| {
+                                        // The two rings stay visible on both light and dark swatches.
+                                        cell.border_color(black()).child(
+                                            div()
+                                                .size_full()
+                                                .border_1()
+                                                .border_color(white())
+                                                .when(secondary, |mark| mark.border_dashed()),
+                                        )
                                     })
                                     .cursor_pointer()
                                     .on_mouse_down(
@@ -768,8 +962,23 @@ impl EditorWindow {
                     .collect::<Vec<_>>()
             }),
         )
-        .h(px(140.))
+        .h(ui_size(140.))
         .w_full();
+        let cells = div()
+            .w_full()
+            .child(cells)
+            .on_children_prepainted(cx.processor(
+                move |this, bounds: Vec<Bounds<Pixels>>, w, _| {
+                    let Some(grid) = bounds.first() else { return };
+                    let columns = (grid.size.width / width.to_pixels(w.rem_size()))
+                        .floor()
+                        .max(1.) as usize;
+                    if this.color.palette_columns != columns {
+                        this.color.palette_columns = columns;
+                        w.request_animation_frame();
+                    }
+                },
+            ));
         let mut panel = div()
             .flex()
             .flex_col()
@@ -779,10 +988,10 @@ impl EditorWindow {
             panel = panel.child(Input::new(field).xsmall().aria_label("Palette name"));
         } else {
             panel = panel.child(
-                div()
-                    .id("palette-list-toggle")
-                    .cursor_pointer()
-                    .child(format!("{} ▾", self.app.settings.swatch_palette))
+                choice_button("palette-list-toggle", self.color.show_palette_list)
+                    .compact()
+                    .xsmall()
+                    .label(format!("{} ▾", self.app.settings.swatch_palette))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.color.show_palette_list ^= true;
                         cx.notify();
@@ -792,15 +1001,18 @@ impl EditorWindow {
         if self.color.show_palette_list {
             let mut list = div()
                 .id("palette-selector")
-                .max_h(px(75.))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .max_h(ui_size(75.))
                 .overflow_y_scroll();
             for (i, name) in self.app.settings.saved_palettes.keys().enumerate() {
                 let choice = name.clone();
                 list = list.child(
-                    div()
-                        .id(("saved-palette", i))
-                        .cursor_pointer()
-                        .child(name.clone())
+                    Button::new(("saved-palette", i))
+                        .compact()
+                        .xsmall()
+                        .label(name.clone())
                         .on_click(
                             cx.listener(move |this, _, _, cx| this.switch_palette(&choice, cx)),
                         ),
@@ -811,11 +1023,11 @@ impl EditorWindow {
             }
             panel = panel.child(list);
         }
-        let button = |id: &'static str, label: &'static str| {
-            Button::new(id).ghost().compact().xsmall().label(label)
-        };
+        let button =
+            |id: &'static str, label: &'static str| Button::new(id).compact().xsmall().label(label);
         let manage = div()
             .flex()
+            .flex_wrap()
             .gap_1()
             .child(
                 button("palette-new", "New").on_click(cx.listener(|this, _, _, cx| {
@@ -850,21 +1062,22 @@ impl EditorWindow {
             );
         let edit = div()
             .flex()
+            .flex_wrap()
             .gap_1()
             .child(self.control(
                 "swatch-edit-mode",
                 "Edit",
                 None,
-                self.color.edit_swatches,
+                Some(self.color.edit_swatches),
                 Action::SwatchEdit,
                 cx,
             ))
-            .child(self.control("swatch-add", "Add", None, false, Action::SwatchAdd, cx))
+            .child(self.control("swatch-add", "Add", None, None, Action::SwatchAdd, cx))
             .child(self.control(
                 "swatch-remove",
                 "Remove",
                 None,
-                false,
+                None,
                 Action::SwatchRemove,
                 cx,
             ))
@@ -887,7 +1100,7 @@ impl EditorWindow {
                 "swatch-import",
                 "Import",
                 None,
-                false,
+                None,
                 Action::PaletteFile(false),
                 cx,
             ))
@@ -895,7 +1108,7 @@ impl EditorWindow {
                 "swatch-export",
                 "Export",
                 None,
-                false,
+                None,
                 Action::PaletteFile(true),
                 cx,
             ))

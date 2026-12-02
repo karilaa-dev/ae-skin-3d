@@ -11,11 +11,14 @@ mod navigation;
 mod parts;
 mod sheet;
 mod shortcuts;
+mod sliders;
+mod theme;
+pub(crate) use theme::choice_button;
 mod viewport;
 
 use crate::{panels::PanelState, session::Session};
 use anyhow::Result;
-use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_kit::component::{ActiveTheme, Theme as KitTheme, ThemeMode};
 use gpui_kit::{prelude::*, *};
 use mcskin_editor::{Brush, PaintOptions};
@@ -23,11 +26,16 @@ use mcskin_storage::{Theme, ViewMode};
 use std::{collections::BTreeSet, path::PathBuf};
 use viewport::Viewport;
 
+/// A layout dimension expressed in pixels at the default 16-pixel rem.
+pub(crate) const fn ui_size(value: f32) -> Rems {
+    rems(value / 16.)
+}
+
 pub(crate) fn open_editor(
     session: Session,
     cx: &mut App,
 ) -> Result<(AnyWindowHandle, WeakEntity<EditorWindow>)> {
-    KitTheme::change(theme_mode(session.settings.theme), None, cx);
+    theme::apply_theme(&session.settings, None, cx);
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
@@ -47,13 +55,6 @@ pub(crate) fn open_editor(
     crate::updates::startup_ready();
     cx.activate(true);
     Ok((window, editor.downgrade()))
-}
-
-fn theme_mode(theme: Theme) -> ThemeMode {
-    match theme {
-        Theme::Light => ThemeMode::Light,
-        Theme::Dark => ThemeMode::Dark,
-    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -86,7 +87,7 @@ pub(crate) struct EditorWindow {
     viewport: Viewport,
     camera_tool: bool,
     circle: bool,
-    lighting_inputs: [Entity<gpui_kit::component::input::InputState>; 2],
+    parameter_controls: sliders::ParameterControls,
     hidden: BTreeSet<String>,
     #[cfg(target_os = "macos")]
     native_menu: navigation::NativeMenu,
@@ -95,13 +96,15 @@ pub(crate) struct EditorWindow {
     menu_anchor: Point<Pixels>,
     menu_index: Option<usize>,
     menu_scroll: ScrollHandle,
+    sidebar_width: Rems,
+    _zoom_subscription: Subscription,
     closing: bool,
     pub(crate) updates: crate::updates::Updates,
     color: color::ColorPanel,
     elytra: bool,
     spread: f32,
     selected_swatch: Option<usize>,
-    theme: Theme,
+    applied_appearance: (Theme, Option<[u8; 4]>),
     shortcuts: shortcuts::ShortcutEditor,
     model_dialog: Option<model_dialog::ModelDialog>,
 }
@@ -111,12 +114,14 @@ impl EditorWindow {
         let watch = crate::watch::LibraryWatch::start(&app, cx);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        let zoom_listener = cx.listener(Self::interface_zoom_key);
+        let zoom_subscription = cx.intercept_keystrokes(zoom_listener);
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             weak.update(cx, |this, cx| this.confirm_close(window, cx))
                 .unwrap_or(true)
         });
-        let theme = app.settings.theme;
+        let applied_appearance = (app.settings.theme, app.settings.accent_color);
         let circle = app.settings.brush_circle;
         let brush = if circle {
             Brush::circle(app.settings.brush_size)
@@ -130,7 +135,7 @@ impl EditorWindow {
             noise: app.settings.noise_saturation,
             ..Default::default()
         };
-        let lighting_inputs = Self::lighting_fields(window, cx);
+        let parameter_controls = sliders::ParameterControls::new(window, cx);
         let panels = PanelState::new(window, cx);
         crate::updates::check(false, window, cx);
         Self {
@@ -144,7 +149,7 @@ impl EditorWindow {
             viewport: Viewport::new(cx),
             camera_tool: true,
             circle,
-            lighting_inputs,
+            parameter_controls,
             hidden: BTreeSet::new(),
             #[cfg(target_os = "macos")]
             native_menu: Default::default(),
@@ -153,13 +158,15 @@ impl EditorWindow {
             menu_anchor: point(px(4.), px(29.)),
             menu_index: None,
             menu_scroll: Default::default(),
+            sidebar_width: ui_size(259.),
+            _zoom_subscription: zoom_subscription,
             closing: false,
             updates: Default::default(),
             color: Default::default(),
             elytra: false,
-            spread: 0.,
+            spread: sliders::DEFAULT_SPREAD,
             selected_swatch: None,
-            theme,
+            applied_appearance,
             model_dialog: None,
             shortcuts: Default::default(),
         }
@@ -262,7 +269,8 @@ impl EditorWindow {
                     .px_3()
                     .py_1()
                     .when(selected, |s| {
-                        s.bg(cx.theme().muted)
+                        s.bg(cx.theme().accent)
+                            .text_color(cx.theme().accent_foreground)
                             .border_b_2()
                             .border_color(cx.theme().primary)
                     })
@@ -371,7 +379,7 @@ impl Render for EditorWindow {
             self.report(r);
             self.viewport.invalidate();
         }
-        self.sync_lighting_fields(window, cx);
+        self.sync_parameters(window, cx);
         if let Some((id, _)) = &self.app.model_notice
             && self.observed_model_notice != Some(*id)
         {
@@ -397,9 +405,10 @@ impl Render for EditorWindow {
             .detach();
         }
         self.watch.update_roots(&self.app.library);
-        if self.theme != self.app.settings.theme {
-            self.theme = self.app.settings.theme;
-            KitTheme::change(theme_mode(self.theme), Some(window), cx);
+        let appearance = (self.app.settings.theme, self.app.settings.accent_color);
+        if self.applied_appearance != appearance {
+            self.applied_appearance = appearance;
+            theme::apply_theme(&self.app.settings, Some(window), cx);
         }
         let dirty = self
             .app
@@ -446,21 +455,35 @@ impl Render for EditorWindow {
         if mode == ViewMode::Texture || mode == ViewMode::Hybrid {
             workspace = workspace.child(self.pane(viewport::Pane::Sheet, cx));
         }
-        let mut main = div()
+        let rem = window.rem_size();
+        let view = window.viewport_size();
+        let compact = view.height < ui_size(560.).to_pixels(rem);
+        let mut tools = div()
+            .id("editor-tool-rows")
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .min_w_0()
+            .when(compact, |tools| {
+                tools.max_h(relative(0.73)).overflow_y_scroll()
+            })
+            .child(self.tab_bar(cx))
+            .child(self.toolbar(cx))
+            .child(self.parameters(compact, cx));
+        if self.layers_open {
+            tools = tools.child(self.layer_controls(cx));
+        }
+        if self.app.combined {
+            tools = tools.child(self.accessories(compact, cx));
+        }
+        let main = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_w_0()
-            .child(self.tab_bar(cx))
-            .child(self.toolbar(cx))
-            .child(self.parameters(cx));
-        if self.layers_open {
-            main = main.child(self.layer_controls(cx));
-        }
-        if self.app.combined {
-            main = main.child(self.accessories(cx));
-        }
-        main = main.child(workspace);
+            .overflow_hidden()
+            .child(tools)
+            .child(workspace);
         let explorer = self.explorer(window, cx);
         let colors = self.colors(window, cx);
         let sidebar = div()
@@ -471,16 +494,25 @@ impl Render for EditorWindow {
             .overflow_hidden()
             .child(
                 div()
+                    .id("explorer-panel")
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .overflow_hidden()
+                    .overflow_y_scroll()
                     .child(explorer),
             )
             .child(colors);
+        // Reserve working room for the canvas on small screens and at high zoom.
+        let sidebar_max = ui_size(520.)
+            .to_pixels(rem)
+            .min((view.width - ui_size(400.).to_pixels(rem)).max(view.width * 0.43));
+        let sidebar_min = ui_size(201.).to_pixels(rem).min(view.width * 0.30);
         let status = div()
-            .h(px(25.))
+            .flex_shrink_0()
+            .min_w_0()
+            .overflow_hidden()
+            .h(ui_size(25.))
             .px_3()
             .gap_3()
             .flex()
@@ -509,24 +541,36 @@ impl Render for EditorWindow {
             .flex_col()
             .bg(bg)
             .text_color(fg)
-            .text_size(px(13.))
+            .text_size(ui_size(13.))
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::application_shortcut))
             .on_key_down(cx.listener(Self::key_down))
             .when(cfg!(not(target_os = "macos")), |root| {
-                root.child(self.menu_bar(cx))
+                root.child(self.menu_bar(view.width < ui_size(420.).to_pixels(rem), cx))
             })
             .child(
-                div().flex().flex_1().min_h_0().child(
-                    h_resizable("editor-columns")
-                        .child(
-                            resizable_panel()
-                                .size(px(259.))
-                                .size_range(px(201.)..px(520.))
-                                .fixed()
-                                .child(sidebar),
-                        )
-                        .child(resizable_panel().child(main.h_full())),
+                div().flex().flex_1().min_h_0().overflow_hidden().child(
+                    h_resizable((
+                        "editor-columns",
+                        usize::from(self.app.settings.interface_zoom),
+                    ))
+                    .on_resize(cx.listener(|this, state: &Entity<ResizableState>, w, cx| {
+                        if let Some(width) = state.read(cx).sizes().first() {
+                            this.sidebar_width = Rems::from_pixels(*width, w);
+                        }
+                    }))
+                    .child(
+                        resizable_panel()
+                            .size(
+                                self.sidebar_width
+                                    .to_pixels(rem)
+                                    .clamp(sidebar_min, sidebar_max),
+                            )
+                            .size_range(sidebar_min..sidebar_max)
+                            .fixed()
+                            .child(sidebar),
+                    )
+                    .child(resizable_panel().child(main.h_full())),
                 ),
             )
             .child(status);

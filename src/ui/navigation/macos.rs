@@ -157,14 +157,8 @@ impl NativeMenu {
                         });
                     }
                     if rebuild || selected != self.selected_model.as_deref() {
-                        row.item.setState(
-                            if matches!(target, Target::Model(id) if Some(id.as_str()) == selected)
-                            {
-                                1
-                            } else {
-                                0
-                            },
-                        );
+                        row.item
+                            .setState(if target.is_selected(selected) { 1 } else { 0 });
                     }
                     if rebuild
                         || old.is_none_or(|old| old.enabled != entry.enabled)
@@ -254,7 +248,7 @@ pub(in crate::ui) fn decorate_startup_menu() {
             .and_then(|item| item.submenu())
             .and_then(|menu| menu.itemAtIndex(0))
         {
-            item.setImage(menu_icon(key, IconSet::Lucide).as_deref());
+            item.setImage(menu_icon(key, IconSet::Lucid).as_deref());
         }
     }
 }
@@ -288,7 +282,7 @@ fn set_shortcut(item: &NSMenuItem, entry: &MenuEntry) {
     // editor. System-wide equivalents belong to the window and app commands.
     if !matches!(
         entry.action,
-        Action::Settings | Action::Quit | Action::Close
+        Action::Settings | Action::Quit | Action::Close | Action::InterfaceZoom(_)
     ) {
         return;
     }

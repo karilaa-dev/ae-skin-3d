@@ -195,6 +195,21 @@ fn first_person_layers_lighting_and_elytra_use_their_own_transforms() {
         }
     }
 
+    // A saved hand-light angle must never rotate the vanilla lighting on a full skin.
+    for hand in [None, Some(Hand::Right)] {
+        opts.first_person = hand;
+        opts.angle = 0.;
+        let normal = renderer
+            .render(&Scene::new(&model, &white, &camera, &opts), size)
+            .unwrap();
+        opts.angle = 65.;
+        let rotated = renderer
+            .render(&Scene::new(&model, &white, &camera, &opts), size)
+            .unwrap();
+        assert_eq!(normal == rotated, hand.is_none());
+    }
+    opts.first_person = None;
+
     let mut back = Camera::default();
     back.snap("Back");
     let elytra = Model::builtin("Items/Elytra").unwrap();

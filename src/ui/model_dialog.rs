@@ -1,7 +1,7 @@
 use super::*;
 use anyhow::{Context as _, ensure};
 use gpui_kit::component::{
-    Selectable, Sizable,
+    Sizable,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
 };
@@ -284,7 +284,7 @@ impl EditorWindow {
                         .aria_label("Models")
                         .flex()
                         .flex_col()
-                        .h(px(154.))
+                        .h(ui_size(154.))
                         .overflow_y_scroll()
                         .border_1()
                         .rounded_sm()
@@ -294,8 +294,7 @@ impl EditorWindow {
                             .into_iter()
                             .enumerate()
                     {
-                        let selected =
-                            matches!(&target, model_picker::Target::Model(id) if id == model);
+                        let selected = target.is_selected(Some(model));
                         rows = rows.child(
                             div()
                                 .id(("new-model", index))
@@ -309,9 +308,11 @@ impl EditorWindow {
                                 .px_2()
                                 .py_1()
                                 .when(selected, |r| {
-                                    r.bg(cx.theme().muted).font_weight(FontWeight::SEMIBOLD)
+                                    r.bg(cx.theme().accent)
+                                        .text_color(cx.theme().accent_foreground)
+                                        .font_weight(FontWeight::SEMIBOLD)
                                 })
-                                .hover(|r| r.bg(cx.theme().muted))
+                                .when(!selected, |r| r.hover(|r| r.bg(cx.theme().muted)))
                                 .flex()
                                 .items_center()
                                 .gap_2()
@@ -321,7 +322,15 @@ impl EditorWindow {
                                     cx.theme().foreground,
                                     15.,
                                 ))
-                                .child(label)
+                                .child(div().flex_1().min_w_0().truncate().child(label))
+                                .when(selected, |row| {
+                                    row.child(crate::assets::icon(
+                                        "check",
+                                        self.app.settings.icons,
+                                        cx.theme().primary,
+                                        12.,
+                                    ))
+                                })
                                 .on_click(cx.listener(move |this, _, w, cx| {
                                     this.browse_new_model(target.clone(), w, cx)
                                 })),
@@ -352,19 +361,17 @@ impl EditorWindow {
                                 .flex()
                                 .gap_1()
                                 .child(
-                                    Button::new("template-base")
+                                    choice_button("template-base", *use_base)
                                         .small()
                                         .label("Model texture")
-                                        .selected(*use_base)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.set_texture_base(true, cx)
                                         })),
                                 )
                                 .child(
-                                    Button::new("template-guide")
+                                    choice_button("template-guide", !*use_base)
                                         .small()
                                         .label("UV face guide")
-                                        .selected(!*use_base)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.set_texture_base(false, cx)
                                         })),
@@ -402,19 +409,17 @@ impl EditorWindow {
                                 .flex()
                                 .gap_1()
                                 .child(
-                                    Button::new("resize-scale")
+                                    choice_button("resize-scale", *mode == ResizeMode::Scale)
                                         .small()
                                         .label("Scale pixels")
-                                        .selected(*mode == ResizeMode::Scale)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.set_resize_mode(ResizeMode::Scale, cx)
                                         })),
                                 )
                                 .child(
-                                    Button::new("resize-canvas")
+                                    choice_button("resize-canvas", *mode == ResizeMode::Canvas)
                                         .small()
                                         .label("Crop or pad canvas")
-                                        .selected(*mode == ResizeMode::Canvas)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.set_resize_mode(ResizeMode::Canvas, cx)
                                         })),
@@ -439,7 +444,7 @@ impl EditorWindow {
             .gap_3()
             .p_4()
             .max_h(relative(0.96))
-            .w(px(400.))
+            .w(ui_size(400.))
             .max_w(relative(0.96))
             .rounded_md()
             .shadow_lg()

@@ -9,6 +9,10 @@ pub(super) enum Target {
 }
 
 impl Target {
+    pub(super) fn is_selected(&self, model: Option<&str>) -> bool {
+        matches!(self, Self::Model(id) if Some(id.as_str()) == model)
+    }
+
     /// Enter a folder, go up one level, or return the selected document model ID.
     pub(super) fn open(self, folder: &mut String) -> Option<String> {
         match self {
@@ -82,10 +86,11 @@ pub(super) fn entries(ids: &[String], folder: &str, query: &str) -> Vec<(String,
     let priority = |target: &Target| match target {
         Target::Model(id) if id == "Players/Alex" => 0,
         Target::Model(id) if id == "Players/Steve" => 1,
-        Target::Folder(path) if path == "Minimal" => 2,
-        Target::Folder(path) if path == "Mobs" => 3,
-        Target::Folder(path) if path == "Blocks" => 4,
-        _ => 5,
+        Target::Model(id) if id == "Players/Cape" => 2,
+        Target::Folder(path) if path == "Minimal" => 3,
+        Target::Folder(path) if path == "Mobs" => 4,
+        Target::Folder(path) if path == "Blocks" => 5,
+        _ => 6,
     };
     rows.sort_by(|(a, x), (b, y)| priority(x).cmp(&priority(y)).then_with(|| a.cmp(b)));
     if !folder.is_empty() {
@@ -135,7 +140,7 @@ mod tests {
         assert_eq!(
             labels,
             [
-                "Alex", "Steve", "Minimal", "Mobs", "Blocks", "Cape", "Custom", "Items"
+                "Alex", "Steve", "Cape", "Minimal", "Mobs", "Blocks", "Custom", "Items"
             ]
         );
         assert_eq!(

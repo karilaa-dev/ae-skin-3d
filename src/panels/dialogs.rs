@@ -224,7 +224,7 @@ impl EditorWindow {
             .flex()
             .flex_col()
             .gap_3()
-            .w(px(width))
+            .w(ui_size(width))
             .max_w(relative(0.93))
             .max_h(relative(0.89))
             .child(header)
@@ -308,7 +308,7 @@ impl EditorWindow {
                     .track_focus(&self.panels.move_focus)
                     .on_key_down(cx.listener(Self::move_keys))
                     .overflow_y_scroll()
-                    .max_h(px(190.))
+                    .max_h(ui_size(190.))
                     .flex()
                     .flex_col();
                 for e in self.destination_rows(&source) {
@@ -320,7 +320,7 @@ impl EditorWindow {
                         .ghost()
                         .small()
                         .p_0()
-                        .w(px(21.))
+                        .w(ui_size(21.))
                         .accessibility_label(format!(
                             "{} {}",
                             if expanded { "Collapse" } else { "Expand" },
@@ -342,19 +342,19 @@ impl EditorWindow {
                             this.panels.move_focus.focus(w, cx);
                             cx.notify();
                         }));
-                    let select = Button::new(format!("dest:{}", p.display()))
-                        .ghost()
-                        .small()
-                        .justify_start()
-                        .flex_1()
-                        .when(p == parent, |s| s.secondary())
-                        .label(e.name.clone())
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            this.select_destination(src.clone(), p.clone(), w, cx)
-                        }));
+                    let select =
+                        crate::ui::choice_button(format!("dest:{}", p.display()), p == parent)
+                            .when(p != parent, |b| b.ghost())
+                            .small()
+                            .justify_start()
+                            .flex_1()
+                            .label(e.name.clone())
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.select_destination(src.clone(), p.clone(), w, cx)
+                            }));
                     destinations = destinations.child(
                         div()
-                            .pl(px(10. * e.depth as f32))
+                            .pl(ui_size(10. * e.depth as f32))
                             .flex()
                             .items_center()
                             .child(toggle_button)
@@ -507,7 +507,8 @@ impl EditorWindow {
             .items_start()
             .gap_2()
             .overflow_y_scroll()
-            .h((window.viewport_size().height * 0.5).min(px(380.)))
+            .h((window.viewport_size().height * 0.5)
+                .min(ui_size(380.).to_pixels(window.rem_size())))
             .min_h_0()
             .content_start();
         let mut count = 0;
@@ -532,9 +533,13 @@ impl EditorWindow {
                     } else {
                         cx.theme().border
                     })
-                    .bg(cx.theme().muted)
-                    .w(px(108.))
-                    .h(px(112.))
+                    .bg(if active {
+                        cx.theme().accent
+                    } else {
+                        cx.theme().muted
+                    })
+                    .w(ui_size(108.))
+                    .h(ui_size(112.))
                     .p_1()
                     .flex()
                     .flex_col()
@@ -543,11 +548,11 @@ impl EditorWindow {
                     .gap_1()
                     .child(
                         div()
-                            .w(px(36.))
-                            .h(px(57.))
+                            .w(ui_size(36.))
+                            .h(ui_size(57.))
                             .when_some(thumb, |s, thumb| s.child(img(thumb).size_full())),
                     )
-                    .child(div().text_size(px(12.)).text_center().child(cape.name))
+                    .child(div().text_size(ui_size(12.)).text_center().child(cape.name))
                     .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                         this.panels.selected_cape = Some(index);
                         if event.click_count() == 2 {

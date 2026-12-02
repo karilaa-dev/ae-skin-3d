@@ -37,9 +37,10 @@ pub enum Theme {
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IconSet {
-    Lucide,
-    Original,
-    SkinStudio,
+    #[serde(alias = "lucide", alias = "skin_studio")]
+    Lucid,
+    #[serde(alias = "original")]
+    Classic,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
@@ -63,6 +64,8 @@ pub enum Transparency {
 #[serde(default)]
 pub struct Settings {
     pub theme: Theme,
+    pub accent_color: Option<[u8; 4]>,
+    pub interface_zoom: u16,
     pub render_benchmark: bool,
     pub infinite_mouse: bool,
     pub overlay: Option<String>,
@@ -130,6 +133,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: Theme::Light,
+            accent_color: None,
+            interface_zoom: 100,
             render_benchmark: false,
             infinite_mouse: true,
             overlay: None,
@@ -139,7 +144,7 @@ impl Default for Settings {
             auto_update: true,
             skipped_update_version: None,
             language: "English".into(),
-            icons: IconSet::Lucide,
+            icons: IconSet::Lucid,
             view_mode: ViewMode::Perspective,
             skin_directories: Vec::new(),
             last_skin: None,
@@ -199,6 +204,7 @@ impl Settings {
         };
         let mut settings: Self = serde_json::from_reader(file)
             .with_context(|| format!("Invalid settings in {}", path.display()))?;
+        settings.interface_zoom = settings.interface_zoom.clamp(75, 200);
         settings.layer_parts &= 63;
         settings.pixel_scale = settings.pixel_scale.clamp(1.001, 1.4);
         settings.head_scale = settings.head_scale.clamp(1.001, 1.25);

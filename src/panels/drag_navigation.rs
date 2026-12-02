@@ -50,7 +50,8 @@ impl EditorWindow {
         }
         let scroll = self.panels.scroll.0.borrow().base_handle.clone();
         let offset = scroll.offset();
-        let row = px(f32::from(self.app.settings.explorer_row_height));
+        let row =
+            ui_size(self.app.settings.explorer_row_height.into()).to_pixels(cx.theme().font_size);
         let delta = if point.y - bounds.top() < px(16.) {
             row
         } else if bounds.bottom() - point.y < px(16.) {
