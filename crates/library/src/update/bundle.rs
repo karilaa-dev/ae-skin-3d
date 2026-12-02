@@ -50,7 +50,7 @@ fn validate_app(app: &Path) -> Result<()> {
     let info = plist.as_dictionary().context("Invalid bundle Info.plist")?;
     for (key, value) in [
         ("CFBundleExecutable", "ae-skin-3d"),
-        ("CFBundleIdentifier", "org.mcskin3d.editor"),
+        ("CFBundleIdentifier", "org.furryllc.aeskin3d"),
         ("CFBundlePackageType", "APPL"),
     ] {
         ensure!(
@@ -220,7 +220,7 @@ mod tests {
     use crate::update::{Builder, CLEANUP, PREFIX, READY};
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    const PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.mcskin3d.editor</string><key>CFBundleExecutable</key><string>ae-skin-3d</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>"#;
+    const PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.furryllc.aeskin3d</string><key>CFBundleExecutable</key><string>ae-skin-3d</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>"#;
     const HEALTHY: &[u8] = b"#!/bin/sh\ntouch \"$MCSKIN3D_UPDATE_JOB/started\"\n";
 
     fn stage_fixture(payload: &Path, dest: &Path) -> Result<()> {
@@ -255,7 +255,7 @@ mod tests {
         fs::remove_file(link)?;
         fs::write(
             app.join(INFO),
-            PLIST.replace("org.mcskin3d.editor", "org.example.other"),
+            PLIST.replace("org.furryllc.aeskin3d", "org.example.other"),
         )?;
         assert!(validate_app(&app).is_err());
         fs::write(app.join(INFO), PLIST)?;

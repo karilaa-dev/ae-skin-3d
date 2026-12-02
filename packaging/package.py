@@ -1,5 +1,6 @@
 """Build a drag-to-Applications macOS disk image from the native executable."""
 import argparse
+import json
 import plistlib
 import shutil
 import subprocess
@@ -9,6 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 APP_NAME = "AE Skin 3D"
+BUNDLE_ID = "org.furryllc.aeskin3d"
 
 
 def build_app(app, executable, version):
@@ -33,7 +35,7 @@ def build_app(app, executable, version):
             "CFBundleName": APP_NAME,
             "CFBundleDisplayName": "MCSkin3D",
             "CFBundleDevelopmentRegion": "en",
-            "CFBundleIdentifier": "org.mcskin3d.editor",
+            "CFBundleIdentifier": BUNDLE_ID,
             "CFBundleExecutable": binary.name,
             "CFBundlePackageType": "APPL",
             "CFBundleIconFile": "MCSkin3D.icns",
@@ -48,13 +50,41 @@ def build_app(app, executable, version):
             }],
         }, info)
 
-    subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", app], check=True)
+
+def sign(target, keychain):
+    options = ["--force"]
+    if keychain:
+        options += ["--keychain", keychain, "--sign", "Developer ID Application: Furry LLC (",
+                    "--timestamp"]
+        if target.suffix == ".app":
+            options += ["--options", "runtime"]
+        else:
+            options += ["--identifier", BUNDLE_ID + ".dmg"]
+    else:
+        options += ["--sign", "-"]
+    subprocess.run(["/usr/bin/codesign", *options, target], check=True)
+    subprocess.run(["/usr/bin/codesign", "--verify", "--strict", target], check=True)
+
+
+def notarize(archive, staple_target, keychain):
+    auth = ["--keychain", keychain, "--keychain-profile", "ae-skin-3d"]
+    result = subprocess.check_output([
+        "xcrun", "notarytool", "submit", archive, *auth, "--wait", "--output-format", "json",
+    ], text=True)
+    submission = json.loads(result)
+    if submission["status"] != "Accepted":
+        subprocess.run(["xcrun", "notarytool", "log", submission["id"], *auth], check=False)
+        raise RuntimeError(f"Apple notarization {submission['id']}: {submission['status']}")
+    subprocess.run(["xcrun", "stapler", "staple", staple_target], check=True)
+    subprocess.run(["xcrun", "stapler", "validate", staple_target], check=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, help="native macOS executable")
     parser.add_argument("output", type=Path, help="destination .dmg file")
+    parser.add_argument("--signing-keychain", type=Path,
+                        help="keychain containing the Developer ID identity and notarytool profile")
     args = parser.parse_args()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with (ROOT / "Cargo.toml").open("rb") as manifest:
@@ -62,13 +92,22 @@ def main():
 
     with tempfile.TemporaryDirectory(dir=args.output.parent) as scratch:
         stage = Path(scratch) / "volume"
-        build_app(stage / "MCSkin3D.app", args.binary, version)
+        app = stage / "MCSkin3D.app"
+        build_app(app, args.binary, version)
+        sign(app, args.signing_keychain)
+        if args.signing_keychain:
+            archive = Path(scratch) / "app.zip"
+            subprocess.run(["/usr/bin/ditto", "-c", "-k", "--keepParent", app, archive], check=True)
+            notarize(archive, app, args.signing_keychain)
         (stage / "Applications").symlink_to("/Applications", target_is_directory=True)
         image = Path(scratch) / "AE Skin 3D.dmg"
         subprocess.run([
             "/usr/bin/hdiutil", "create", "-srcfolder", stage, "-volname", APP_NAME,
             "-fs", "HFS+", "-format", "UDZO", image,
         ], check=True)
+        if args.signing_keychain:
+            sign(image, args.signing_keychain)
+            notarize(image, image, args.signing_keychain)
         image.replace(args.output)
 
 
