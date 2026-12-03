@@ -587,6 +587,13 @@ impl EditorWindow {
 
     pub(super) fn pane(&self, pane: Pane, cx: &Context<Self>) -> AnyElement {
         let weak = cx.weak_entity();
+        let floating = self.app.settings.layout == EditorLayout::Floating;
+        // The floating layout rounds the canvas card. Hybrid splits the rounding
+        // between the model above and the texture below.
+        let hybrid = self.app.settings.view_mode == ViewMode::Hybrid;
+        let round_top = floating && (pane == Pane::Model || !hybrid);
+        let round_bottom = floating && (pane == Pane::Sheet || !hybrid);
+        let radius = ui_size(9.);
         let mut panel = div()
             .relative()
             .id(("viewport", pane.index()))
@@ -601,6 +608,8 @@ impl EditorWindow {
                 CursorStyle::Crosshair
             })
             .bg(rgba(u32::from_be_bytes(self.app.settings.background_color)))
+            .when(round_top, |panel| panel.rounded_t(radius))
+            .when(round_bottom, |panel| panel.rounded_b(radius))
             .child(
                 canvas(
                     move |b, w, cx| {
@@ -608,9 +617,20 @@ impl EditorWindow {
                             .ok()
                             .flatten()
                     },
-                    |b, frame, w, _| {
+                    move |b, frame, w, _| {
                         if let Some(frame) = frame {
-                            let _ = w.paint_image(b, b, Default::default(), frame, 0, false);
+                            let r = radius.to_pixels(w.rem_size());
+                            let (top, bottom) = (
+                                if round_top { r } else { px(0.) },
+                                if round_bottom { r } else { px(0.) },
+                            );
+                            let corners = Corners {
+                                top_left: top,
+                                top_right: top,
+                                bottom_left: bottom,
+                                bottom_right: bottom,
+                            };
+                            let _ = w.paint_image(b, b, corners, frame, 0, false);
                         }
                     },
                 )
@@ -627,7 +647,8 @@ impl EditorWindow {
             panel = panel.child(
                 div()
                     .absolute()
-                    .top_3()
+                    // Clear the floating model pill.
+                    .top(ui_size(if floating { 56. } else { 12. }))
                     .left_3()
                     .bg(cx.theme().background)
                     .px_2()
@@ -635,6 +656,9 @@ impl EditorWindow {
                     .rounded_sm()
                     .child(msg),
             );
+        }
+        if pane == Pane::Model && !floating {
+            panel = panel.child(self.viewport_actions(cx));
         }
         for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
             panel = panel
@@ -673,6 +697,23 @@ impl EditorWindow {
                 this.changed(cx);
                 cx.stop_propagation();
             }))
+            .into_any_element()
+    }
+
+    /// Camera reset and screenshot, in the corner of the 3D view they act on.
+    fn viewport_actions(&self, cx: &Context<Self>) -> AnyElement {
+        super::chrome::pill("viewport-actions", cx)
+            .absolute()
+            .right(ui_size(10.))
+            .bottom(ui_size(10.))
+            .child(self.bar_control("reset", "Reset camera", None, controls::Action::Reset, cx))
+            .child(self.bar_control(
+                "screenshot",
+                "Copy screenshot",
+                None,
+                controls::Action::Capture(false),
+                cx,
+            ))
             .into_any_element()
     }
 

@@ -1,9 +1,9 @@
-use super::{controls::Action, *};
-use gpui_kit::component::{
-    Sizable,
-    button::Button,
-    input::{Input, InputEvent, InputState},
+use super::{
+    chrome::{self, Look},
+    controls::Action,
+    *,
 };
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use mcskin_editor::{
     Color, Palette, Swatch,
     color::{from_hsv, parse_hex, to_hsv},
@@ -99,15 +99,17 @@ fn paint_transparency(bounds: Bounds<Pixels>, w: &mut Window) {
     w.paint_quad(fill(bounds, checkerboard(rgb(0xb4b4b4), 5.)));
 }
 
+/// A color sample framed so it stands out from both the panel and its neighbor.
 fn ink_chip(color: Color, cx: &App) -> Div {
     div()
-        .size(ui_size(22.))
+        .size(ui_size(24.))
         .flex_shrink_0()
-        .rounded_sm()
+        .rounded(ui_size(5.))
         .bg(cx.theme().background)
         .border_1()
-        .border_color(cx.theme().muted_foreground)
-        .p(px(1.))
+        .border_color(cx.theme().border)
+        .shadow_xs()
+        .p(px(2.))
         .child(
             canvas(
                 |_, _, _| {},
@@ -121,6 +123,42 @@ fn ink_chip(color: Color, cx: &App) -> Div {
 }
 
 impl EditorWindow {
+    /// The primary color over the secondary one. Clicking the pair swaps them.
+    pub(super) fn color_pair(&self, cx: &Context<Self>) -> AnyElement {
+        let label = format!(
+            "Primary color #{}, secondary #{}. Click to swap.",
+            hex(self.options.color),
+            hex(self.options.secondary)
+        );
+        div()
+            .id("tool-dock-colors")
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .tooltip(move |w, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(w, cx)
+            })
+            .relative()
+            .size(ui_size(30.))
+            .flex_shrink_0()
+            .cursor_pointer()
+            .child(
+                ink_chip(self.options.secondary, cx)
+                    .size(ui_size(19.))
+                    .absolute()
+                    .bottom(ui_size(2.))
+                    .right(ui_size(2.)),
+            )
+            .child(
+                ink_chip(self.options.color, cx)
+                    .size(ui_size(19.))
+                    .absolute()
+                    .top(ui_size(2.))
+                    .left(ui_size(2.)),
+            )
+            .on_click(cx.listener(|this, _, w, cx| this.act(Action::Swap, w, cx)))
+            .into_any_element()
+    }
+
     fn write_hsv(&mut self, hsv: [f32; 3]) {
         self.color.hsv = hsv;
         self.options.color = from_hsv(hsv, self.options.color[3]);
@@ -282,22 +320,30 @@ impl EditorWindow {
                         }
                         let (x, y) = if square { (s, 1. - v) } else { wheel_xy(h, s) };
                         // Keep the entire selection ring visible even at white or black.
-                        let inset = px(6.5).min(bounds.size.width.min(bounds.size.height) / 2.);
+                        let inset = px(7.).min(bounds.size.width.min(bounds.size.height) / 2.);
                         let ring_area = bounds.inset(inset);
                         let p = at(x, y);
                         let p = point(
                             p.x.clamp(ring_area.left(), ring_area.right()),
                             p.y.clamp(ring_area.top(), ring_area.bottom()),
                         );
-                        for (diameter, color) in [(13., black()), (11., white())] {
-                            let diameter = px(diameter);
+                        // A white ring with a soft dark edge, filled with the color itself.
+                        for (diameter, width, color) in [
+                            (px(14.), px(1.), black().opacity(0.4)),
+                            (px(12.), px(2.), white()),
+                        ] {
                             let ring = Bounds::new(
                                 point(p.x - diameter / 2., p.y - diameter / 2.),
                                 size(diameter, diameter),
                             );
                             w.paint_quad(
-                                outline(ring, color, BorderStyle::Solid)
-                                    .corner_radii(diameter / 2.),
+                                fill(
+                                    ring,
+                                    swatch_color([selected[0], selected[1], selected[2], 255]),
+                                )
+                                .corner_radii(diameter / 2.)
+                                .border_widths(width)
+                                .border_color(color),
                             );
                         }
                         return;
@@ -365,9 +411,9 @@ impl EditorWindow {
                 };
                 w.paint_quad(
                     fill(cursor, white())
-                        .corner_radii(px(1.))
+                        .corner_radii(px(2.))
                         .border_widths(px(1.))
-                        .border_color(black()),
+                        .border_color(black().opacity(0.45)),
                 );
             },
         )
@@ -382,10 +428,12 @@ impl EditorWindow {
                 },
             ))
             .cursor_crosshair()
-            .rounded_sm()
+            .rounded(ui_size(match surface {
+                Surface::Channel(_) => 4.,
+                _ => chrome::RADIUS,
+            }))
             .when(surface != Surface::Field || square, |el| {
-                el.border_1()
-                    .border_color(cx.theme().muted_foreground.opacity(0.65))
+                el.border_1().border_color(cx.theme().border)
             })
             .overflow_hidden()
             .on_mouse_down(
@@ -427,8 +475,8 @@ impl EditorWindow {
             .child(canvas);
         elem = match surface {
             Surface::Field => elem.flex_1().min_w_0().aspect_ratio(1.),
-            Surface::Strip => elem.w(ui_size(18.)).flex_shrink_0(),
-            Surface::Channel(_) => elem.h(ui_size(14.)).flex_1(),
+            Surface::Strip => elem.w(ui_size(14.)).flex_shrink_0(),
+            Surface::Channel(_) => elem.h(ui_size(12.)).flex_1(),
         };
         elem.into_any_element()
     }
@@ -524,30 +572,51 @@ impl EditorWindow {
         self.sync_color();
         self.sync_selected_swatches(cx);
         self.setup_fields(w, cx);
+        let theme = cx.theme();
         let panel = div()
             .id("color-panel")
             .flex()
             .flex_col()
-            .gap_2()
-            .p_2()
+            .gap(ui_size(10.))
+            .px(ui_size(12.))
+            .pb(ui_size(12.))
             .flex_shrink_0()
             .overflow_y_scroll()
             .max_h(relative(0.67))
             .border_t_1()
-            .border_color(cx.theme().border);
-        let mut tabs = div().flex().flex_wrap().gap_1().flex_shrink_0();
-        for (i, label) in ["RGBA", "HSVA", "Swatches"].into_iter().enumerate() {
+            .border_color(theme.border);
+        // The header: the panel's name, the channel model or swatches, and the
+        // picker shape.
+        let mut modes = chrome::segmented(true, cx);
+        for (i, (label, key)) in [("RGB", None), ("HSV", None), ("Swatches", Some("palette"))]
+            .into_iter()
+            .enumerate()
+        {
             let active = if i == 2 {
                 self.color.swatches
             } else {
                 !self.color.swatches && (i == 1) == self.color.hsv_channels
             };
-            tabs = tabs.child(
-                choice_button(("color-tab", i), active)
-                    .compact()
-                    .xsmall()
-                    .flex_1()
-                    .label(label)
+            let name = SharedString::from(self.app.tr(label));
+            modes = modes.child(
+                chrome::segment(("color-tab", i), active, false, true, cx)
+                    .accessibility_label(name.clone())
+                    .map(|segment| match key {
+                        Some(key) => segment
+                            .w(ui_size(30.))
+                            .px_0()
+                            .tooltip(chrome::tip(name))
+                            .child(self.glyph(
+                                key,
+                                if active {
+                                    theme.foreground
+                                } else {
+                                    theme.muted_foreground
+                                },
+                                chrome::LABEL_ICON,
+                            )),
+                        None => segment.child(name),
+                    })
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.color.swatches = i == 2;
                         if i == 2 {
@@ -560,12 +629,40 @@ impl EditorWindow {
                     })),
             );
         }
-        let panel = panel.child(tabs);
+        let square = self.app.settings.square_color_picker;
+        let header = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(ui_size(6.))
+            .h(ui_size(36.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(self.app.tr("Color")),
+            )
+            .child(modes)
+            .when(!self.color.swatches, |header| {
+                let label = SharedString::from(self.app.tr("Color wheel"));
+                header.child(
+                    chrome::button("color-wheel", Look::Ghost, !square, false, cx)
+                        .size(ui_size(chrome::CONTROL))
+                        .px_0()
+                        .aria_toggled(chrome::toggled(!square))
+                        .accessibility_label(label.clone())
+                        .tooltip(chrome::tip(label))
+                        .child(self.glyph("circle", theme.foreground, chrome::LABEL_ICON))
+                        .on_click(cx.listener(|this, _, w, cx| this.act(Action::Wheel, w, cx))),
+                )
+            });
+        let panel = panel.child(header);
         if self.color.swatches {
             return panel.child(self.swatches_panel(cx)).into_any_element();
         }
 
-        let square = self.app.settings.square_color_picker;
         let image = self.picker_image(w);
         let picker = div()
             .flex()
@@ -584,6 +681,7 @@ impl EditorWindow {
             .child(self.picker_surface(Surface::Field, Some(image), cx))
             .child(self.picker_surface(Surface::Strip, None, cx));
 
+        // The primary color over the secondary one, the hex value and the swap.
         let foreground = ink_chip(self.options.color, cx)
             .id("primary-color-preview")
             .absolute()
@@ -602,49 +700,37 @@ impl EditorWindow {
             .right_0()
             .cursor_pointer()
             .on_click(cx.listener(|this, _, w, cx| this.act(Action::Swap, w, cx)));
+        let swap = SharedString::from(self.app.tr("Swap colors"));
         let inks = div()
             .flex()
+            .flex_shrink_0()
             .items_center()
-            .gap_1()
+            .gap(ui_size(10.))
             .child(
                 div()
                     .relative()
-                    .w(ui_size(36.))
-                    .h(ui_size(28.))
+                    .flex_shrink_0()
+                    .w(ui_size(38.))
+                    .h(ui_size(32.))
                     .child(background)
                     .child(foreground),
             )
-            .child(self.control(
-                "color-swap",
-                "Swap colors",
-                Some("swap"),
-                None,
-                Action::Swap,
-                cx,
-            ));
-        let mut shapes = div().flex().gap_1();
-        for (shape, label) in [(true, "Square"), (false, "Wheel")] {
-            shapes = shapes.child(
-                choice_button(("picker-shape", shape as usize), shape == square)
-                    .compact()
-                    .xsmall()
-                    .label(self.app.tr(label))
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        if this.app.settings.square_color_picker != shape {
-                            this.act(Action::Wheel, w, cx);
-                        }
-                    })),
+            .child(
+                div().flex_1().min_w_0().child(
+                    chrome::field(Input::new(&self.color.fields[4]))
+                        .prefix(div().text_color(theme.muted_foreground).child("#"))
+                        .aria_label("Hex RGBA"),
+                ),
+            )
+            .child(
+                chrome::button("color-swap", Look::Ghost, false, false, cx)
+                    .size(ui_size(chrome::CONTROL))
+                    .px_0()
+                    .accessibility_label(swap.clone())
+                    .tooltip(chrome::tip(swap))
+                    .child(self.glyph("swap", theme.foreground, chrome::LABEL_ICON))
+                    .on_click(cx.listener(|this, _, w, cx| this.act(Action::Swap, w, cx))),
             );
-        }
-        let tools = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .flex_shrink_0()
-            .gap_1()
-            .child(inks)
-            .child(shapes);
         let names = if self.color.hsv_channels {
             [
                 ("H", "Hue (degrees)"),
@@ -655,7 +741,7 @@ impl EditorWindow {
         } else {
             [("R", "Red"), ("G", "Green"), ("B", "Blue"), ("A", "Alpha")]
         };
-        let mut channels = div().flex().flex_col().gap_1().flex_shrink_0();
+        let mut channels = div().flex().flex_col().gap(ui_size(6.)).flex_shrink_0();
         for (i, (label, name)) in names.into_iter().enumerate() {
             channels = channels.child(
                 div()
@@ -664,42 +750,20 @@ impl EditorWindow {
                     .items_center()
                     .child(
                         div()
-                            .w(ui_size(27.))
+                            .w(ui_size(12.))
                             .flex_shrink_0()
-                            .whitespace_nowrap()
+                            .text_color(theme.muted_foreground)
                             .child(label),
                     )
                     .child(self.picker_surface(Surface::Channel(i), None, cx))
-                    .child(
-                        div()
-                            .w(ui_size(48.))
-                            .child(Input::new(&self.color.fields[i]).xsmall().aria_label(name)),
-                    ),
+                    .child(div().w(ui_size(48.)).child(
+                        chrome::dense_field(Input::new(&self.color.fields[i])).aria_label(name),
+                    )),
             );
         }
-        channels = channels.child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .w(ui_size(27.))
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .child("Hex"),
-                )
-                .child(
-                    div().min_w_0().flex_1().child(
-                        Input::new(&self.color.fields[4])
-                            .xsmall()
-                            .aria_label("Hex RGBA"),
-                    ),
-                ),
-        );
         panel
             .child(picker)
-            .child(tools)
+            .child(inks)
             .child(channels)
             .into_any_element()
     }
@@ -985,17 +1049,22 @@ impl EditorWindow {
             .gap_1()
             .track_focus(self.color.palette_focus.as_ref().unwrap());
         if let Some(field) = &self.color.rename {
-            panel = panel.child(Input::new(field).xsmall().aria_label("Palette name"));
+            panel = panel.child(chrome::field(Input::new(field)).aria_label("Palette name"));
         } else {
             panel = panel.child(
-                choice_button("palette-list-toggle", self.color.show_palette_list)
-                    .compact()
-                    .xsmall()
-                    .label(format!("{} ▾", self.app.settings.swatch_palette))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.color.show_palette_list ^= true;
-                        cx.notify();
-                    })),
+                self.menu_button(
+                    "palette-list-toggle",
+                    Look::Outline,
+                    Some("palette"),
+                    self.app.settings.swatch_palette.clone(),
+                    self.color.show_palette_list,
+                    cx,
+                )
+                .justify_start()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.color.show_palette_list ^= true;
+                    cx.notify();
+                })),
             );
         }
         if self.color.show_palette_list {
@@ -1009,10 +1078,10 @@ impl EditorWindow {
             for (i, name) in self.app.settings.saved_palettes.keys().enumerate() {
                 let choice = name.clone();
                 list = list.child(
-                    Button::new(("saved-palette", i))
-                        .compact()
-                        .xsmall()
-                        .label(name.clone())
+                    chrome::button(("saved-palette", i), Look::Ghost, false, false, cx)
+                        .justify_start()
+                        .px(ui_size(8.))
+                        .child(div().min_w_0().truncate().child(name.clone()))
                         .on_click(
                             cx.listener(move |this, _, _, cx| this.switch_palette(&choice, cx)),
                         ),
@@ -1023,8 +1092,22 @@ impl EditorWindow {
             }
             panel = panel.child(list);
         }
-        let button =
-            |id: &'static str, label: &'static str| Button::new(id).compact().xsmall().label(label);
+        let button = |id: &'static str, label: &'static str| {
+            let label = SharedString::from(self.app.tr(label));
+            chrome::button(id, Look::Outline, false, false, cx)
+                .px(ui_size(8.))
+                .accessibility_label(label.clone())
+                .child(label)
+        };
+        let zoom = |id: &'static str, key: &'static str, label: &'static str| {
+            let label = SharedString::from(self.app.tr(label));
+            chrome::button(id, Look::Ghost, false, false, cx)
+                .size(ui_size(chrome::CONTROL))
+                .px_0()
+                .accessibility_label(label.clone())
+                .tooltip(chrome::tip(label))
+                .child(self.glyph(key, cx.theme().foreground, 14.))
+        };
         let manage = div()
             .flex()
             .flex_wrap()
@@ -1045,42 +1128,55 @@ impl EditorWindow {
                     .on_click(cx.listener(|this, _, w, cx| this.confirm_delete_palette(w, cx))),
             )
             .child(
-                button("palette-in", "＋")
-                    .tooltip("Increase swatch size")
-                    .on_click(cx.listener(|this, _, w, cx| {
-                        this.focus_swatches(w, cx);
-                        this.zoom_swatches(true, cx);
-                    })),
-            )
-            .child(
-                button("palette-out", "−")
-                    .tooltip("Decrease swatch size")
-                    .on_click(cx.listener(|this, _, w, cx| {
-                        this.focus_swatches(w, cx);
-                        this.zoom_swatches(false, cx);
-                    })),
+                div()
+                    .flex()
+                    .flex_grow(1.)
+                    .justify_end()
+                    .child(
+                        zoom("palette-out", "minus", "Decrease swatch size").on_click(cx.listener(
+                            |this, _, w, cx| {
+                                this.focus_swatches(w, cx);
+                                this.zoom_swatches(false, cx);
+                            },
+                        )),
+                    )
+                    .child(zoom("palette-in", "plus", "Increase swatch size").on_click(
+                        cx.listener(|this, _, w, cx| {
+                            this.focus_swatches(w, cx);
+                            this.zoom_swatches(true, cx);
+                        }),
+                    )),
             );
         let edit = div()
             .flex()
             .flex_wrap()
             .gap_1()
-            .child(self.control(
-                "swatch-edit-mode",
-                "Edit",
-                None,
-                Some(self.color.edit_swatches),
-                Action::SwatchEdit,
-                cx,
-            ))
-            .child(self.control("swatch-add", "Add", None, None, Action::SwatchAdd, cx))
-            .child(self.control(
-                "swatch-remove",
-                "Remove",
-                None,
-                None,
-                Action::SwatchRemove,
-                cx,
-            ))
+            .child(
+                self.control(
+                    "swatch-edit-mode",
+                    "Edit",
+                    None,
+                    Some(self.color.edit_swatches),
+                    Action::SwatchEdit,
+                    cx,
+                )
+                .px(ui_size(8.)),
+            )
+            .child(
+                self.control("swatch-add", "Add", None, None, Action::SwatchAdd, cx)
+                    .px(ui_size(8.)),
+            )
+            .child(
+                self.control(
+                    "swatch-remove",
+                    "Remove",
+                    None,
+                    None,
+                    Action::SwatchRemove,
+                    cx,
+                )
+                .px(ui_size(8.)),
+            )
             .child(
                 button("swatch-replace", "Replace").on_click(cx.listener(|this, _, _, cx| {
                     if let Some(entry) = this
@@ -1096,22 +1192,28 @@ impl EditorWindow {
             .flex()
             .gap_1()
             .items_center()
-            .child(self.control(
-                "swatch-import",
-                "Import",
-                None,
-                None,
-                Action::PaletteFile(false),
-                cx,
-            ))
-            .child(self.control(
-                "swatch-export",
-                "Export",
-                None,
-                None,
-                Action::PaletteFile(true),
-                cx,
-            ))
+            .child(
+                self.control(
+                    "swatch-import",
+                    "Import",
+                    None,
+                    None,
+                    Action::PaletteFile(false),
+                    cx,
+                )
+                .px(ui_size(8.)),
+            )
+            .child(
+                self.control(
+                    "swatch-export",
+                    "Export",
+                    None,
+                    None,
+                    Action::PaletteFile(true),
+                    cx,
+                )
+                .px(ui_size(8.)),
+            )
             .child(
                 div().flex_1().truncate().child(
                     self.selected_swatch

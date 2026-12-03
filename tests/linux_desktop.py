@@ -78,17 +78,20 @@ def choose_library(binary, env, folders, settings):
                 wait_for(lambda: not visible("^Open Folder$"), "the selected folder")
                 assert not settings.exists()
 
-            # Activate Open editor after both selections have returned to the setup window.
+            # After both selections return to the setup window, press Next and then
+            # Open editor on the layout page. Both buttons share the same position.
             def editor_open():
                 if opened := visible("^AE Skin 3D$", app.pid):
                     return opened[0]
-                if visible("^Choose skin folders$", app.pid):
+                if visible("^Choose (skin folders|a layout)$", app.pid):
                     xdotool("windowfocus", setup, "mousemove", "--window", setup,
                             str(int(geometry["WIDTH"]) * 6 // 7),
                             str(int(geometry["HEIGHT"]) * 9 // 10), "click", "1")
 
             wait_for(editor_open, "the empty editor")
-            assert json.loads(settings.read_text())["skin_directories"] == [str(p) for p in folders]
+            chosen = json.loads(settings.read_text())
+            assert chosen["skin_directories"] == [str(p) for p in folders]
+            assert chosen["layout"] == "toolbars"
             assert all(not list(folder.iterdir()) for folder in folders)
         finally:
             app.terminate()

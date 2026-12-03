@@ -4,4 +4,6 @@ mod legacy;
 mod settings;
 
 pub use database::MetadataDb;
-pub use settings::{AppPaths, IconSet, Settings, Theme, Transparency, UpdateChannel, ViewMode};
+pub use settings::{
+    AppPaths, EditorLayout, IconSet, Settings, Theme, Transparency, UpdateChannel, ViewMode,
+};
