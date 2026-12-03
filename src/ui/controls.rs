@@ -1,8 +1,11 @@
-use super::{sliders::Parameter, *};
-use crate::assets::icon;
-use gpui_kit::component::{
-    Disableable, Selectable, Sizable, WindowExt as _,
-    button::{Button, ButtonGroup, ButtonVariants},
+use super::{
+    chrome::{self, ICON, ICON_BUTTON, LABEL_ICON, Look},
+    sliders::Parameter,
+    *,
+};
+use gpui_kit::{
+    base::{A11yDisabledExt as _, Button as HitRegion},
+    component::{WindowExt as _, popover::Popover},
 };
 use mcskin_editor::{ResizeMode, Tool};
 
@@ -69,6 +72,34 @@ pub(super) enum Action {
     BrushFile,
     PaletteFile(bool),
     Wheel,
+}
+
+pub(super) const VIEW_MODES: [(&str, &str, ViewMode); 4] = [
+    ("view-3d", "3D", ViewMode::Perspective),
+    ("view-2d", "2D", ViewMode::Texture),
+    ("hybrid", "Hybrid", ViewMode::Hybrid),
+    ("first-person", "First person", ViewMode::FirstPerson),
+];
+
+/// Display toggles that sit beside the view modes, in the order they fold away.
+pub(super) const DISPLAY_TOGGLES: [(&str, &str, Action); 4] = [
+    ("skin-layers", "Raised outer layer", Action::Layers),
+    ("lighting", "Minecraft lighting", Action::Lighting),
+    ("skin-cape", "Skin + Cape", Action::Combine),
+    ("capes", "Official capes", Action::Capes),
+];
+
+/// Tools that use a hint in place of settings.
+fn tool_hint(tool: Option<Tool>, mode: ViewMode) -> Option<&'static str> {
+    match tool {
+        None if mode == ViewMode::Texture => Some("Drag to pan, scroll to zoom"),
+        None if mode == ViewMode::FirstPerson => Some("The camera is fixed in first person"),
+        None => Some("Drag to orbit, middle-drag to pan, scroll to zoom"),
+        Some(Tool::Dropper) => {
+            Some("Click to pick the primary color, right-click for the secondary")
+        }
+        _ => None,
+    }
 }
 
 pub(super) const TOOLS: &[(&str, &str, Option<Tool>)] = &[
@@ -479,6 +510,7 @@ impl EditorWindow {
             Action::Undo | Action::Menu(Menu::Undo) => !self.app.editor.can_undo(),
             Action::Redo | Action::Menu(Menu::Redo) => !self.app.editor.can_redo(),
             Action::PartPanel => self.view_is_player().is_none(),
+            Action::Reset => self.app.settings.view_mode == ViewMode::FirstPerson,
             Action::Surroundings => !self.app.settings.minecraft_lighting,
             Action::Save => self.app.skin().is_none_or(|f| f.read_only),
             Action::SaveAll => !self.app.has_dirty(),
@@ -492,51 +524,13 @@ impl EditorWindow {
         }
     }
 
-    pub(super) fn control(
+    /// Runs an action from a button. A menu opens below the pointer.
+    fn on_action(
         &self,
-        id: impl Into<ElementId>,
-        label: &str,
-        key: Option<&'static str>,
-        pressed: Option<bool>,
         action: Action,
         cx: &Context<Self>,
-    ) -> Button {
-        let disabled = self.action_disabled(&action);
-        let menu = match action {
-            Action::Menu(m) => Some(m),
-            _ => None,
-        };
-        let navigation_icon = menu.and_then(|m| m.navigation()).map(|(_, icon)| icon);
-        let label_icon = if menu == Some(Menu::Model) {
-            Some(action.menu_icon(self.app.skin().map(|skin| skin.model.as_str())))
-        } else {
-            navigation_icon
-        };
-        let selected = pressed.unwrap_or_else(|| menu.is_some_and(|m| self.menu == Some(m)));
-        let fg = if disabled {
-            cx.theme().muted_foreground
-        } else if selected {
-            cx.theme().primary_foreground
-        } else {
-            cx.theme().foreground
-        };
-        let label = self.app.tr(label);
-        let mut button = if let Some(pressed) = pressed {
-            choice_button(id, pressed)
-        } else {
-            Button::new(id)
-                .when(navigation_icon.is_some(), |b| b.ghost())
-                .when(selected, |b| b.primary().selected(true))
-        }
-        .when_some(menu, |b, _| b.aria_expanded(selected))
-        .dropdown_caret(menu.is_some() && key.is_none() && navigation_icon.is_none())
-        .small()
-        .compact()
-        .disabled(disabled)
-        .when(!disabled, |b| b.cursor_pointer())
-        .accessibility_label(label.clone())
-        .tooltip(label.clone())
-        .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        cx.listener(move |this, event: &ClickEvent, w, cx| {
             if matches!(action, Action::Menu(_)) {
                 let pos = event.position();
                 let view = w.viewport_size();
@@ -549,277 +543,705 @@ impl EditorWindow {
                 );
             }
             this.act(action.clone(), w, cx)
-        }));
-        if let Some(key) = key.or(label_icon) {
-            button = button.child(
-                div()
-                    .flex()
-                    .when(disabled, |el| el.opacity(0.5))
-                    .child(icon(key, self.app.settings.icons, fg, 16.)),
-            );
-        }
-        if label_icon.is_some() {
-            button = button.px_2().child(label);
-        } else if key.is_none() {
-            button = button.label(label);
-        }
-        button
+        })
     }
 
-    fn paired_controls(
+    /// A button for an action. With an icon key it is a square icon button that
+    /// names itself in a tooltip; otherwise it is a framed text button, or a menu
+    /// with a chevron. `pressed` makes it a toggle.
+    pub(super) fn control(
+        &self,
+        id: impl Into<ElementId>,
+        label: &str,
+        key: Option<&'static str>,
+        pressed: Option<bool>,
+        action: Action,
+        cx: &Context<Self>,
+    ) -> HitRegion {
+        let disabled = self.action_disabled(&action);
+        let menu = match action {
+            Action::Menu(m) => Some(m),
+            _ => None,
+        };
+        let open = menu.is_some_and(|m| self.menu == Some(m));
+        let text = SharedString::from(self.app.tr(label));
+        let button = if let Some(key) = key {
+            chrome::button(id, Look::Ghost, pressed == Some(true) || open, disabled, cx)
+                .size(ui_size(ICON_BUTTON))
+                .px_0()
+                .accessibility_label(text.clone())
+                .tooltip(chrome::tip(text))
+                .child(self.glyph(key, cx.theme().foreground, ICON))
+        } else if menu.is_some() {
+            self.menu_button(id, Look::Outline, None, text, open, cx)
+                .disabled(disabled)
+        } else {
+            chrome::button(id, Look::Outline, pressed == Some(true), disabled, cx)
+                .accessibility_label(text.clone())
+                .child(text)
+        };
+        button
+            .when_some(pressed, |button, on| {
+                button.aria_toggled(chrome::toggled(on))
+            })
+            .when(menu.is_some(), |button| button.aria_expanded(open))
+            .on_click(self.on_action(action, cx))
+    }
+
+    /// Mutually exclusive actions as a segmented control. Without labels each
+    /// segment is an icon that names itself in a tooltip.
+    fn choice_group(
         &self,
         id: &'static str,
-        choices: [(&'static str, Action); 2],
+        choices: &[(&'static str, Option<&'static str>, Action)],
         selected: usize,
+        track: bool,
+        labels: bool,
         cx: &Context<Self>,
-    ) -> ButtonGroup {
-        ButtonGroup::new(id).children(choices.into_iter().enumerate().map(
-            |(i, (label, action))| {
-                self.control((id, i), label, None, Some(i == selected), action, cx)
+    ) -> Div {
+        let theme = cx.theme();
+        chrome::segmented(track, cx).children(choices.iter().enumerate().map(
+            |(i, (label, key, action))| {
+                let on = i == selected;
+                let text = SharedString::from(self.app.tr(label));
+                let color = if on || !track {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                };
+                chrome::segment((id, i), on, self.action_disabled(action), track, cx)
+                    .accessibility_label(text.clone())
+                    .when_some(*key, |segment, key| {
+                        segment.child(self.glyph(
+                            key,
+                            color,
+                            if labels { LABEL_ICON } else { ICON },
+                        ))
+                    })
+                    .map(|segment| {
+                        if labels || key.is_none() {
+                            segment.child(text)
+                        } else {
+                            segment
+                                .w(ui_size(if track { 30. } else { ICON_BUTTON }))
+                                .px_0()
+                                .tooltip(chrome::tip(text))
+                        }
+                    })
+                    .on_click(self.on_action(action.clone(), cx))
             },
         ))
     }
 
-    pub(super) fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut row = div()
+    /// A square toolbar button.
+    pub(super) fn bar_control(
+        &self,
+        key: &'static str,
+        label: &str,
+        pressed: Option<bool>,
+        action: Action,
+        cx: &Context<Self>,
+    ) -> HitRegion {
+        self.control(key, label, Some(key), pressed, action, cx)
+    }
+
+    pub(super) fn bar_divider(&self, cx: &Context<Self>) -> Div {
+        chrome::divider(cx).mx(ui_size(8.))
+    }
+
+    fn history_control(&self, redo: bool, cx: &Context<Self>) -> Div {
+        let (key, label, menu, id, name) = if redo {
+            ("redo", "Redo", Menu::Redo, "redo-history", "Redo history")
+        } else {
+            ("undo", "Undo", Menu::Undo, "undo-history", "Undo history")
+        };
+        let action = if redo { Action::Redo } else { Action::Undo };
+        let open = self.menu == Some(menu);
+        let name = SharedString::from(self.app.tr(name));
+        div()
+            .flex()
+            .items_center()
+            .child(self.bar_control(key, label, None, action, cx))
+            .child(
+                chrome::button(
+                    id,
+                    Look::Ghost,
+                    open,
+                    self.action_disabled(&Action::Menu(menu)),
+                    cx,
+                )
+                .w(ui_size(16.))
+                .h(ui_size(ICON_BUTTON))
+                .px_0()
+                .aria_expanded(open)
+                .accessibility_label(name.clone())
+                .tooltip(chrome::tip(name))
+                .child(self.glyph("chevron-down", cx.theme().muted_foreground, 12.))
+                .on_click(self.on_action(Action::Menu(menu), cx)),
+            )
+    }
+
+    /// Save and history, shared by the toolbar and the floating layout's tab row.
+    pub(super) fn document_actions(&self, cx: &Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(2.))
+            .child(self.bar_control("save", "Save", None, Action::Save, cx))
+            .child(self.bar_control("save-all", "Save all", None, Action::SaveAll, cx))
+            .child(self.bar_divider(cx))
+            .child(self.history_control(false, cx))
+            .child(self.history_control(true, cx))
+    }
+
+    pub(super) fn tool_buttons(&self, cx: &Context<Self>) -> Div {
+        let active = (!self.camera_tool).then_some(self.options.tool);
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(2.))
+            .children(TOOLS.iter().map(|&(key, label, tool)| {
+                self.bar_control(key, label, Some(tool == active), Action::Tool(tool), cx)
+            }))
+    }
+
+    /// The view modes as one segmented control, with or without their names.
+    /// Inside a pill the track is dropped.
+    pub(super) fn view_mode_group(&self, labels: bool, track: bool, cx: &Context<Self>) -> Div {
+        let mode = self.app.settings.view_mode;
+        let choices = VIEW_MODES.map(|(key, label, m)| (label, Some(key), Action::Mode(m)));
+        let selected = VIEW_MODES
+            .iter()
+            .position(|&(_, _, m)| m == mode)
+            .unwrap_or(0);
+        self.choice_group("view-modes", &choices, selected, track, labels, cx)
+    }
+
+    pub(super) fn display_toggle(
+        &self,
+        key: &'static str,
+        label: &str,
+        action: Action,
+        cx: &Context<Self>,
+    ) -> HitRegion {
+        let s = &self.app.settings;
+        let pressed = match action {
+            Action::Layers => Some(s.skin_layers_3d),
+            Action::Lighting => Some(s.minecraft_lighting),
+            Action::Combine => Some(self.app.combined),
+            _ => None,
+        };
+        self.bar_control(key, label, pressed, action, cx)
+    }
+
+    pub(super) fn toolbar(&self, room: f32, cx: &mut Context<Self>) -> AnyElement {
+        // Widths in unzoomed pixels: padding, save, divider, history, divider, tools.
+        const TOOLS_END: f32 = 10. + 62. + 17. + 94. + 17. + 286.;
+        const MODES: f32 = 4. * 30. + 3. * 2. + 4.;
+        const TOGGLES: f32 = 4. * ICON_BUTTON + 3. * 2.;
+        const END: f32 = 8. + 17. + 10.;
+        // Display toggles fold into a menu first, then the view modes into a dropdown.
+        let fold_toggles = room < TOOLS_END + MODES + END + TOGGLES;
+        let fold_modes = fold_toggles && room < TOOLS_END + MODES + END + ICON_BUTTON;
+        // At the narrowest windows the bar wraps rather than scroll the menus away.
+        let wrap = fold_modes && room < TOOLS_END + 45. + END + ICON_BUTTON;
+        let mode = self.app.settings.view_mode;
+        let theme = cx.theme();
+        let modes = if fold_modes {
+            let (key, label, _) = VIEW_MODES
+                .iter()
+                .find(|(_, _, m)| *m == mode)
+                .copied()
+                .unwrap_or(VIEW_MODES[0]);
+            let open = self.menu == Some(Menu::ViewModes);
+            let name = SharedString::from(format!(
+                "{} ({})",
+                self.app.tr("View mode"),
+                self.app.tr(label)
+            ));
+            chrome::button("view-mode-menu", Look::Outline, open, false, cx)
+                .pl(ui_size(7.))
+                .pr(ui_size(5.))
+                .gap(ui_size(4.))
+                .aria_expanded(open)
+                .accessibility_label(name.clone())
+                .tooltip(chrome::tip(name))
+                .child(self.glyph(key, theme.foreground, LABEL_ICON))
+                .child(self.glyph("chevron-down", theme.muted_foreground, 12.))
+                .on_click(self.on_action(Action::Menu(Menu::ViewModes), cx))
+                .into_any_element()
+        } else {
+            self.view_mode_group(false, true, cx).into_any_element()
+        };
+        let toggles = if fold_toggles {
+            self.bar_control(
+                "more",
+                "More view options",
+                None,
+                Action::Menu(Menu::Display),
+                cx,
+            )
+            .into_any_element()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .children(DISPLAY_TOGGLES.iter().map(|(key, label, action)| {
+                    self.display_toggle(key, label, action.clone(), cx)
+                }))
+                .into_any_element()
+        };
+        div()
             .id("tools")
             .flex()
             .items_center()
-            .gap_0p5()
-            .px_2()
-            .py_1()
+            .px(ui_size(10.))
             .flex_shrink_0()
-            .overflow_x_scroll()
+            .map(|bar| {
+                // A group wider than its row, at high zoom, still scrolls into view.
+                if wrap {
+                    bar.flex_wrap().min_h(ui_size(44.)).py(ui_size(6.))
+                } else {
+                    bar.h(ui_size(44.))
+                }
+                .overflow_x_scroll()
+            })
             .border_b_1()
-            .border_color(cx.theme().border);
-        for (key, label, cmd) in [
-            ("save", "Save", Action::Save),
-            ("save-all", "Save all", Action::SaveAll),
-            ("undo", "Undo", Action::Undo),
-            ("redo", "Redo", Action::Redo),
-        ] {
-            row = row.child(self.control(key, label, Some(key), None, cmd, cx));
-            if matches!(key, "undo" | "redo") {
-                let redo = key == "redo";
-                let name = if redo { "Redo history" } else { "Undo history" };
-                row = row.child(
-                    self.control(
-                        name,
-                        name,
-                        Some("chevron-down"),
-                        None,
-                        Action::Menu(if redo { Menu::Redo } else { Menu::Undo }),
-                        cx,
-                    )
-                    .w_5()
-                    .min_w_0()
-                    .p_0(),
-                );
-            }
-        }
-        let divider = || {
-            div()
-                .w(px(1.))
-                .h(ui_size(16.))
-                .mx_1()
-                .bg(cx.theme().border)
-                .flex_shrink_0()
-        };
-        row = row.child(divider());
-        for &(key, label, tool) in TOOLS {
-            row = row.child(self.control(
-                key,
-                label,
-                Some(key),
-                Some(tool == (!self.camera_tool).then_some(self.options.tool)),
-                Action::Tool(tool),
-                cx,
-            ));
-        }
-        row = row.child(divider());
-        for (key, label, mode) in [
-            ("view-3d", "3D", ViewMode::Perspective),
-            ("view-2d", "2D", ViewMode::Texture),
-            ("hybrid", "Hybrid", ViewMode::Hybrid),
-            ("first-person", "First person", ViewMode::FirstPerson),
-        ] {
-            row = row.child(self.control(
-                key,
-                label,
-                Some(key),
-                Some(self.app.settings.view_mode == mode),
-                Action::Mode(mode),
-                cx,
-            ));
-        }
-        row = row.child(divider());
-        for (key, label, sel, cmd) in [
-            ("reset", "Reset camera", None, Action::Reset),
-            (
-                "screenshot",
-                "Copy screenshot",
-                None,
-                Action::Capture(false),
-            ),
-            (
-                "skin-layers",
-                "Raised outer layer",
-                Some(self.app.settings.skin_layers_3d),
-                Action::Layers,
-            ),
-            (
-                "lighting",
-                "Minecraft lighting",
-                Some(self.app.settings.minecraft_lighting),
-                Action::Lighting,
-            ),
-            (
-                "skin-cape",
-                "Skin + Cape",
-                Some(self.app.combined),
-                Action::Combine,
-            ),
-            ("capes", "Official capes", None, Action::Capes),
-        ] {
-            row = row.child(self.control(key, label, Some(key), sel, cmd, cx));
-        }
-        row.into_any_element()
+            .border_color(cx.theme().border)
+            .child(self.document_actions(cx))
+            .child(self.bar_divider(cx))
+            .child(self.tool_buttons(cx))
+            // Holds the view controls to the right, also when they wrap.
+            .child(
+                div()
+                    .flex_grow(1.)
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .pl(ui_size(8.))
+                    .child(modes)
+                    .child(self.bar_divider(cx))
+                    .child(toggles),
+            )
+            .into_any_element()
     }
 
-    pub(super) fn parameters(
-        &self,
-        compact: bool,
-        modal_open: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let s = &self.app.settings;
-        let mut row = div()
-            .id("tool-parameters")
-            .flex()
-            .flex_shrink_0()
-            .map(|row| {
-                if compact {
-                    row.overflow_x_scroll()
-                } else {
-                    row.flex_wrap()
-                }
-            })
-            .items_center()
-            .gap_x_1()
-            .gap_y_1()
-            .px_2()
-            .py_1()
-            .border_b_1()
-            .border_color(cx.theme().border);
-        let model = self
-            .app
-            .skin()
-            .map(|s| s.model.rsplit('/').next().unwrap_or(&s.model))
-            .unwrap_or("Model");
-        row = row
-            .child(self.control(
-                "select-model",
-                model,
-                None,
-                None,
-                Action::Menu(Menu::Model),
-                cx,
-            ))
-            .child(self.parts_picker(modal_open, cx));
-        if !self.camera_tool && !matches!(self.options.tool, Tool::Dropper | Tool::Fill) {
-            row = row
-                .child(self.paired_controls(
+    /// The brush size as a framed − size + control.
+    fn brush_stepper(&self, cx: &Context<Self>) -> Div {
+        let color = cx.theme().foreground;
+        let step = |key: &'static str, label: &str, delta: i32| {
+            let label = SharedString::from(self.app.tr(label));
+            chrome::step_button(key, false, cx)
+                .accessibility_label(label.clone())
+                .tooltip(chrome::tip(label))
+                .child(self.glyph(key, color, 14.))
+                .on_click(self.on_action(Action::Brush(delta), cx))
+        };
+        chrome::stepper(cx)
+            .child(step("minus", "Smaller brush", -1))
+            .child(chrome::step_value(format!(
+                "{} px",
+                self.options.brush.width()
+            )))
+            .child(step("plus", "Larger brush", 1))
+    }
+
+    /// The selected tool's name and settings, or a hint for tools without settings.
+    /// `compact` drops the brush shape and slider labels, which stay in tooltips.
+    pub(super) fn tool_settings(&self, compact: bool, cx: &Context<Self>) -> Vec<AnyElement> {
+        let tool = (!self.camera_tool).then_some(self.options.tool);
+        let (key, label, _) = TOOLS
+            .iter()
+            .find(|(_, _, t)| *t == tool)
+            .copied()
+            .unwrap_or(TOOLS[0]);
+        let name = self.app.tr(label.split(" (").next().unwrap_or(label));
+        let theme = cx.theme();
+        let mut items = vec![
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(ui_size(6.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(self.glyph(key, theme.foreground, LABEL_ICON))
+                .child(name)
+                .into_any_element(),
+            div()
+                .w(px(1.))
+                .h(ui_size(18.))
+                .flex_shrink_0()
+                .bg(theme.border)
+                .into_any_element(),
+        ];
+        if let Some(hint) = tool_hint(tool, self.app.settings.view_mode) {
+            items.push(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme.muted_foreground)
+                    .child(self.app.tr(hint))
+                    .into_any_element(),
+            );
+            return items;
+        }
+        let tool = self.options.tool;
+        if tool != Tool::Fill {
+            items.push(
+                self.choice_group(
                     "brush-shape",
-                    [
-                        ("Square", Action::CircleBrush(false)),
-                        ("Circle", Action::CircleBrush(true)),
+                    &[
+                        ("Square", Some("square"), Action::CircleBrush(false)),
+                        ("Circle", Some("circle"), Action::CircleBrush(true)),
                     ],
                     usize::from(self.circle),
+                    true,
+                    !compact,
                     cx,
-                ))
-                .child(self.control(
-                    "brush-minus",
-                    "Smaller brush",
-                    Some("minus"),
-                    None,
-                    Action::Brush(-1),
-                    cx,
-                ))
-                .child(format!("{} px", self.options.brush.width()))
-                .child(self.control(
-                    "brush-plus",
-                    "Larger brush",
-                    Some("plus"),
-                    None,
-                    Action::Brush(1),
-                    cx,
-                ))
-                .when(
-                    matches!(
-                        self.options.tool,
-                        Tool::Pencil | Tool::Stamp | Tool::DodgeBurn | Tool::DarkenLighten
-                    ),
-                    |row| {
-                        row.child(self.control(
-                            "incremental",
-                            "Incremental",
-                            None,
-                            Some(self.options.incremental),
-                            Action::Incremental,
-                            cx,
-                        ))
-                    },
-                );
+                )
+                .into_any_element(),
+            );
+            items.push(self.brush_stepper(cx).into_any_element());
         }
-        if !self.camera_tool {
-            match self.options.tool {
-                Tool::DodgeBurn | Tool::DarkenLighten | Tool::Noise => {
-                    row = row.child(self.slider(Parameter::Strength, cx));
-                    if self.options.tool != Tool::Noise {
-                        row = row.child(self.control(
+        if matches!(
+            tool,
+            Tool::Pencil | Tool::Stamp | Tool::DodgeBurn | Tool::DarkenLighten
+        ) {
+            items.push(
+                self.control(
+                    "incremental",
+                    "Incremental",
+                    None,
+                    Some(self.options.incremental),
+                    Action::Incremental,
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+        match tool {
+            Tool::DodgeBurn | Tool::DarkenLighten | Tool::Noise => {
+                items.push(self.labelled_slider(Parameter::Strength, !compact, cx));
+                if tool != Tool::Noise {
+                    items.push(
+                        self.control(
                             "invert-effect",
                             "Invert",
                             None,
                             Some(self.options.inverted),
                             Action::Invert,
                             cx,
-                        ));
-                    }
+                        )
+                        .into_any_element(),
+                    );
                 }
-                Tool::Fill => row = row.child(self.slider(Parameter::Threshold, cx)),
-                _ => {}
             }
+            Tool::Fill => items.push(self.labelled_slider(Parameter::Threshold, !compact, cx)),
+            _ => {}
         }
-        if s.view_mode == ViewMode::FirstPerson {
-            use mcskin_renderer::Hand;
-            row = row.child(self.paired_controls(
-                "first-person-hand",
-                [
-                    ("Left hand", Action::SetHand(Hand::Left)),
-                    ("Right hand", Action::SetHand(Hand::Right)),
-                ],
-                usize::from(!s.first_person_left_hand),
-                cx,
-            ));
+        items
+    }
+
+    /// Estimated width of `tool_settings` with the gaps between its items, in
+    /// unzoomed pixels.
+    pub(super) fn tool_settings_width(&self, compact: bool) -> f32 {
+        let slider = 8. + if compact { 168. } else { 228. };
+        let tool = (!self.camera_tool).then_some(self.options.tool);
+        let name = TOOLS
+            .iter()
+            .find(|(_, _, t)| *t == tool)
+            .map_or(8, |(_, label, _)| {
+                label.split(" (").next().unwrap_or(label).len()
+            });
+        let mut width = LABEL_ICON + 6. + name as f32 * 7.5 + 8. + 1.;
+        if tool_hint(tool, self.app.settings.view_mode).is_some() {
+            return width + 8. + 120.;
         }
-        if s.view_mode != ViewMode::Texture
+        let tool = self.options.tool;
+        if tool != Tool::Fill {
+            width += 8. + if compact { 66. } else { 172. } + 8. + 96.;
+        }
+        if matches!(
+            tool,
+            Tool::Pencil | Tool::Stamp | Tool::DodgeBurn | Tool::DarkenLighten
+        ) {
+            width += 8. + 98.;
+        }
+        match tool {
+            Tool::DodgeBurn | Tool::DarkenLighten => width + slider + 8. + 60.,
+            Tool::Noise | Tool::Fill => width + slider,
+            _ => width,
+        }
+    }
+
+    pub(super) fn lighting_visible(&self) -> bool {
+        let s = &self.app.settings;
+        s.view_mode != ViewMode::Texture
             && (s.minecraft_lighting || s.view_mode == ViewMode::FirstPerson)
-        {
-            row = row
-                .child(self.slider(Parameter::Brightness, cx))
-                .when(s.view_mode == ViewMode::FirstPerson, |row| {
-                    row.child(self.slider(Parameter::Angle, cx))
-                })
-                .child(self.control(
-                    "surround",
-                    "Surroundings",
-                    None,
-                    Some(s.light_surroundings),
-                    Action::Surroundings,
+    }
+
+    /// Which hand the first-person view shows. Inside a pill the track is dropped.
+    pub(super) fn first_person_hand(&self, track: bool, cx: &Context<Self>) -> Div {
+        use mcskin_renderer::Hand;
+        self.choice_group(
+            "first-person-hand",
+            &[
+                ("Left hand", None, Action::SetHand(Hand::Left)),
+                ("Right hand", None, Action::SetHand(Hand::Right)),
+            ],
+            usize::from(!self.app.settings.first_person_left_hand),
+            track,
+            true,
+            cx,
+        )
+    }
+
+    fn model_name(&self) -> &str {
+        self.app
+            .skin()
+            .map_or("Model", |s| s.model.rsplit('/').next().unwrap_or(&s.model))
+    }
+
+    /// Estimated width of `model_button`, in unzoomed pixels.
+    pub(super) fn model_button_width(&self, named: bool) -> f32 {
+        // Padding, icon, chevron, gaps and border around the name.
+        if named {
+            55. + self.model_name().chars().count() as f32 * 7.5
+        } else {
+            49.
+        }
+    }
+
+    /// The model menu, framed in a bar and borderless inside a pill. Without its
+    /// name it shows the model's icon, and the name moves to the tooltip.
+    pub(super) fn model_button(&self, look: Look, named: bool, cx: &Context<Self>) -> HitRegion {
+        let action = Action::Menu(Menu::Model);
+        let key = action.menu_icon(self.app.skin().map(|skin| skin.model.as_str()));
+        let name = self.model_name().to_owned();
+        let open = self.menu == Some(Menu::Model);
+        let tooltip = format!("{}: {name}", self.app.tr("Model"));
+        let button = if named {
+            self.menu_button("select-model", look, Some(key), name, open, cx)
+        } else {
+            let theme = cx.theme();
+            chrome::button("select-model", look, open, false, cx)
+                .pl(ui_size(8.))
+                .pr(ui_size(6.))
+                .aria_expanded(open)
+                .accessibility_label(tooltip.clone())
+                .child(self.glyph(key, theme.foreground, LABEL_ICON))
+                .child(self.glyph("chevron-down", theme.muted_foreground, 12.))
+        };
+        button
+            .tooltip(chrome::tip(tooltip.into()))
+            .on_click(self.on_action(action, cx))
+    }
+
+    /// Lighting settings in one row: brightness, the first-person angle and surroundings.
+    fn lighting_row(&self, cx: &Context<Self>) -> Div {
+        let s = &self.app.settings;
+        let first_person = s.view_mode == ViewMode::FirstPerson;
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .child(self.parameter_with_icon(Parameter::Brightness, "brightness", cx))
+            .when(first_person, |row| {
+                row.child(self.slider(Parameter::Angle, cx))
+            })
+            .child(self.control(
+                "surround",
+                "Surroundings",
+                None,
+                Some(s.light_surroundings),
+                Action::Surroundings,
+                cx,
+            ))
+    }
+
+    /// A compact brightness button that opens the lighting settings in a popover.
+    /// As a `chip` it floats over the canvas in a frame of its own, and the hand
+    /// choice stays beside the view modes.
+    pub(super) fn lighting_popover(
+        &self,
+        id: &'static str,
+        anchor: Anchor,
+        chip: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let s = &self.app.settings;
+        let theme = cx.theme();
+        let open = self.lighting_open;
+        let label = SharedString::from(self.app.tr("Lighting settings"));
+        let trigger = chrome::button(
+            id,
+            if chip { Look::Ghost } else { Look::Outline },
+            open,
+            false,
+            cx,
+        )
+        .pl(ui_size(8.))
+        .pr(ui_size(if chip { 10. } else { 6. }))
+        .aria_expanded(open)
+        .accessibility_label(label.clone())
+        .tooltip(chrome::tip(label))
+        .when(chip, |chip| {
+            chip.h(ui_size(32.))
+                .rounded(ui_size(8.))
+                .border_1()
+                .border_color(theme.border)
+                .shadow_md()
+                .when(!open, |chip| chip.bg(theme.background.opacity(0.94)))
+        })
+        .child(self.glyph("brightness", theme.foreground, 14.))
+        .child(s.light_level.to_string())
+        .when(!chip, |button| {
+            button.child(self.glyph("chevron-down", theme.muted_foreground, 12.))
+        });
+        let first_person = s.view_mode == ViewMode::FirstPerson;
+        Popover::new(id)
+            .anchor(anchor)
+            .open(open)
+            .trigger(trigger)
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                this.lighting_open = *open;
+                cx.notify();
+            }))
+            .when(open, |popover| {
+                popover.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_1()
+                        .text_size(ui_size(chrome::TEXT))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(self.app.tr("Lighting")),
+                        )
+                        .child(self.aligned_slider(Parameter::Brightness, 76., cx))
+                        .when(first_person, |col| {
+                            col.child(self.aligned_slider(Parameter::Angle, 76., cx))
+                        })
+                        .child(div().flex().child(self.control(
+                            "surround",
+                            "Surroundings",
+                            None,
+                            Some(s.light_surroundings),
+                            Action::Surroundings,
+                            cx,
+                        )))
+                        .when(first_person && !chip, |col| {
+                            col.child(div().flex().child(self.first_person_hand(true, cx)))
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The options bar of the toolbar layout: the selected tool's settings on the
+    /// left and the model, parts and lighting on the right, where they stay put.
+    pub(super) fn parameters(
+        &self,
+        room: f32,
+        modal_open: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // Widths in unzoomed pixels, each with the gap in front of it.
+        const DIVIDER: f32 = 8. + 9.;
+        const LIGHTING: f32 = 8. + 163. + 8. + 107.;
+        const ANGLE: f32 = 8. + 196.;
+        const CHIP: f32 = 8. + 68.;
+        const HAND: f32 = 8. + 166.;
+        let s = &self.app.settings;
+        let first_person = s.view_mode == ViewMode::FirstPerson;
+        let lighting = self.lighting_visible();
+        let model_width = self.model_button_width(true) + 8. + ICON_BUTTON;
+        let full_scene = model_width
+            + if lighting {
+                DIVIDER + LIGHTING + if first_person { ANGLE } else { 0. }
+            } else {
+                0.
+            }
+            + if first_person { HAND } else { 0. };
+        let compact_scene = model_width + if lighting { DIVIDER + CHIP } else { 0. };
+        // Padding, and the gap between the tool settings and the scene.
+        let available = room - 20. - 8.;
+        // Fold lighting into a popover first, then drop the brush shape labels.
+        let fold_lighting = self.tool_settings_width(false) + full_scene > available;
+        let compact_tool =
+            fold_lighting && self.tool_settings_width(false) + compact_scene > available;
+        // Then the model menu drops its name. When even that does not fit, the
+        // scene controls wrap onto a second row rather than scroll out of sight.
+        let named = !compact_tool || self.tool_settings_width(true) + compact_scene <= available;
+        let wrap = !named
+            && self.tool_settings_width(true) + compact_scene - self.model_button_width(true)
+                + self.model_button_width(false)
+                > available;
+        let mut scene = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .child(self.model_button(Look::Outline, named || wrap, cx))
+            .child(self.parts_picker(modal_open, cx));
+        if lighting || first_person {
+            scene = scene.child(chrome::divider(cx).mx_1());
+        }
+        if fold_lighting {
+            if lighting {
+                scene = scene.child(self.lighting_popover(
+                    "lighting-settings",
+                    Anchor::TopRight,
+                    false,
                     cx,
                 ));
+            } else if first_person {
+                scene = scene.child(self.first_person_hand(true, cx));
+            }
+        } else {
+            if first_person {
+                scene = scene.child(self.first_person_hand(true, cx));
+            }
+            if lighting {
+                scene = scene.child(self.lighting_row(cx));
+            }
         }
-        row.into_any_element()
+        div()
+            .id("tool-parameters")
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .px(ui_size(10.))
+            .map(|bar| {
+                // A group wider than its row, at high zoom, still scrolls into view.
+                if wrap {
+                    bar.flex_wrap().min_h(ui_size(40.)).py(ui_size(6.))
+                } else {
+                    bar.h(ui_size(40.))
+                }
+                .overflow_x_scroll()
+            })
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .children(self.tool_settings(compact_tool, cx))
+            // Holds the scene controls to the right, also when they wrap.
+            .child(
+                div()
+                    .flex_grow(1.)
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_end()
+                    .child(scene),
+            )
+            .into_any_element()
     }
 
     pub(super) fn accessories(&self, compact: bool, cx: &Context<Self>) -> AnyElement {
@@ -834,7 +1256,7 @@ impl EditorWindow {
             .flex()
             .flex_shrink_0()
             .items_center()
-            .gap_1()
+            .gap_2()
             .map(|row| {
                 if compact {
                     row.overflow_x_scroll()
@@ -842,10 +1264,12 @@ impl EditorWindow {
                     row.flex_wrap()
                 }
             })
-            .px_2()
-            .py_1()
+            .min_h(ui_size(40.))
+            .px(ui_size(10.))
+            .py(ui_size(6.))
             .border_b_1()
             .border_color(cx.theme().border)
+            .bg(cx.theme().background)
             .child(self.control(
                 "skin-slot",
                 &slot_name(self.app.skin_slot, "Choose skin"),
@@ -878,13 +1302,15 @@ impl EditorWindow {
                 Action::Slot(true),
                 cx,
             ))
-            .child(self.paired_controls(
+            .child(self.choice_group(
                 "cape-mode",
-                [
-                    ("Cape", Action::Elytra(false)),
-                    ("Elytra", Action::Elytra(true)),
+                &[
+                    ("Cape", None, Action::Elytra(false)),
+                    ("Elytra", None, Action::Elytra(true)),
                 ],
                 usize::from(self.elytra),
+                true,
+                true,
                 cx,
             ));
         if self.elytra {
@@ -898,17 +1324,25 @@ impl EditorWindow {
             .id("menu-bar")
             .flex()
             .items_center()
+            .gap(px(2.))
             .overflow_x_scroll()
-            .h(ui_size(30.))
-            .px_1()
+            .h(ui_size(32.))
+            .px(ui_size(6.))
             .flex_shrink_0()
             .border_b_1()
             .border_color(cx.theme().border);
         for &m in super::navigation::TOP_MENUS {
-            let (text, _) = m.navigation().expect("top-level menu");
+            let (id, _) = m.navigation().expect("top-level menu");
+            let open = self.menu == Some(m);
+            let text = SharedString::from(self.app.tr(id));
             bar = bar.child(
-                self.control(text, text, None, None, Action::Menu(m), cx)
-                    .when(narrow, |button| button.px_1()),
+                chrome::button(id, Look::Ghost, open, false, cx)
+                    .h(ui_size(26.))
+                    .px(ui_size(if narrow { 6. } else { 9. }))
+                    .aria_expanded(open)
+                    .accessibility_label(text.clone())
+                    .child(text)
+                    .on_click(self.on_action(Action::Menu(m), cx)),
             );
         }
         bar.into_any_element()
@@ -964,6 +1398,18 @@ impl EditorWindow {
                             History { redo, count: i + 1 },
                         )
                     })
+                    .collect();
+            }
+            super::Menu::ViewModes => {
+                return VIEW_MODES
+                    .iter()
+                    .map(|&(_, label, mode)| (self.app.tr(label), Mode(mode)))
+                    .collect();
+            }
+            super::Menu::Display => {
+                return DISPLAY_TOGGLES
+                    .iter()
+                    .map(|(_, label, action)| (self.app.tr(label), action.clone()))
                     .collect();
             }
             super::Menu::Brushes => {
@@ -1046,9 +1492,14 @@ impl EditorWindow {
             .overflow_y_scroll()
             .border_1()
             .border_color(cx.theme().border)
-            .rounded_md()
+            .rounded(ui_size(8.))
             .shadow_lg()
-            .p_1();
+            .p(ui_size(4.))
+            .text_size(ui_size(chrome::TEXT));
+        let (hover, current) = (
+            chrome::hover_fill(cx.theme()),
+            chrome::pressed_fill(cx.theme()),
+        );
         let mut index = 0;
         for (group_index, group) in groups.into_iter().enumerate() {
             for (item_index, entry) in group.into_iter().enumerate() {
@@ -1064,62 +1515,71 @@ impl EditorWindow {
                     .id(("menu-command", index))
                     .role(Role::MenuItem)
                     .aria_label(entry.label.clone())
-                    .when(
-                        matches!(&action, Action::Model(model_picker::Target::Model(_))),
-                        |row| {
-                            row.role(Role::MenuItemRadio)
-                                .aria_toggled(if entry.checked {
-                                    gpui::Toggled::True
-                                } else {
-                                    gpui::Toggled::False
-                                })
+                    .when_some(
+                        match &action {
+                            Action::Model(model_picker::Target::Model(_)) | Action::Mode(_) => {
+                                Some(Role::MenuItemRadio)
+                            }
+                            Action::Layers
+                            | Action::Lighting
+                            | Action::Combine
+                            | Action::Grid
+                            | Action::Checker
+                            | Action::Guide
+                            | Action::Ghost
+                            | Action::Grass
+                            | Action::AutoUpdate
+                            | Action::PartPanel
+                            | Action::Wheel
+                            | Action::Overlay(_) => Some(Role::MenuItemCheckBox),
+                            _ => None,
                         },
+                        |row, role| row.role(role).aria_toggled(chrome::toggled(entry.checked)),
                     )
-                    .when(group_index > 0 && item_index == 0, |row| {
-                        row.border_t_1().border_color(cx.theme().border)
-                    })
                     .flex()
+                    .flex_shrink_0()
                     .items_center()
                     .gap_2()
-                    .py_1()
+                    .h(ui_size(chrome::CONTROL))
                     .px_2()
+                    .rounded(ui_size(5.))
                     .text_color(color)
                     .when(current_model, |row| {
-                        row.bg(cx.theme().accent)
-                            .text_color(cx.theme().accent_foreground)
-                            .font_weight(FontWeight::SEMIBOLD)
+                        row.bg(current).font_weight(FontWeight::SEMIBOLD)
                     })
-                    .when(selected, |row| {
-                        row.bg(cx.theme().accent)
-                            .text_color(cx.theme().accent_foreground)
-                    })
-                    .child(icon(entry.icon, self.app.settings.icons, color, 15.))
+                    .when(selected, |row| row.bg(hover))
+                    .child(self.glyph(entry.icon, color, chrome::LABEL_ICON))
                     .child(div().flex_1().min_w_0().truncate().child(entry.label))
                     .when(entry.checked, |row| {
-                        row.child(icon(
-                            "check",
-                            self.app.settings.icons,
-                            cx.theme().primary,
-                            12.,
-                        ))
+                        row.child(self.glyph("check", cx.theme().foreground, 13.))
                     })
                     .when(!entry.shortcut.is_empty(), |row| {
                         row.child(
                             div()
-                                .text_xs()
+                                .text_size(ui_size(chrome::SMALL_TEXT))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(shortcuts::display(&entry.shortcut)),
                         )
                     });
+                if group_index > 0 && item_index == 0 {
+                    list = list.child(
+                        div()
+                            .flex_shrink_0()
+                            .h(px(1.))
+                            .mx(ui_size(-4.))
+                            .my(ui_size(4.))
+                            .bg(cx.theme().border),
+                    );
+                }
                 if entry.enabled {
                     row = row
                         .cursor_pointer()
-                        .when(!current_model, |row| row.hover(|s| s.bg(cx.theme().muted)))
+                        .when(!current_model, |row| row.hover(|s| s.bg(hover)))
                         .on_click(
                             cx.listener(move |this, _, w, cx| this.act(action.clone(), w, cx)),
                         );
                 }
-                list = list.child(row);
+                list = list.child(row.a11y_disabled(!entry.enabled));
                 index += 1;
             }
         }

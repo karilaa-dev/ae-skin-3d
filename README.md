@@ -17,7 +17,7 @@ cargo run --locked --release
 cargo run --locked --release -- "/path/to/skin.png"
 ```
 
-On first launch, click **Add folders…** and select one or more skin folders. Click it again to add folders from another location, then click **Open editor**. Empty folders work too. On subsequent launches the app opens directly in the editor with your saved folders. **Settings → Library** lets you manage them later. **Import MCSkin3D installation** imports compatible preferences, models, palettes and libraries from a portable C# installation.
+On first launch, click **Add folders…** and select one or more skin folders. Click it again to add folders from another location, then click **Next**. Empty folders work too. On the second page, choose an editor layout and click **Open editor**. On subsequent launches the app opens directly in the editor with your saved folders. **Settings → Library** lets you manage them later. **Import MCSkin3D installation** imports compatible preferences, models, palettes and libraries from a portable C# installation.
 
 **Installing on Apple Silicon.** Open `ae-skin-3d-macos-aarch64.dmg`, drag **AE Skin 3D** onto **Applications** in the disk image, then eject it. Launch AE Skin 3D from Applications. Release builds use Furry LLC’s Developer ID signature and include Apple notarization tickets for the app and disk image. If you installed a version with the former bundle ID (`org.mcskin3d.editor`), install the first signed release from the DMG in Finder. Its updater recognizes the new bundle ID (`org.furryllc.aeskin3d`).
 
@@ -27,6 +27,7 @@ On first launch, click **Add folders…** and select one or more skin folders. C
 
 ## Editing
 
+- The editor has two layouts. **Settings → Appearance → Editor layout** switches between them. **Toolbars**, the default, has a toolbar and an options bar above the canvas. In a narrow window, the toolbar folds its display toggles into a **⋯** menu and then the view modes into a dropdown. The paint tools stay visible. The options bar shows the selected tool's settings on the left. The model, parts and lighting stay on the right, and lighting folds into a popover when space runs out. Reset camera and Copy screenshot are in the corner of the 3D view. **Floating canvas** insets the canvas and puts its controls over it. The model and parts are top left, the view modes top center, and the display toggles on the right edge. The tools and the selected tool's settings sit at the bottom. Save and history move to the tab row.
 - Choose **Pencil** or press **P** to paint on the 3D model or texture sheet. The editor shares pixels, brush settings and history between the views. **C** selects the camera. The orientation cube snaps the camera to a face.
 - Use the RGB/HSV controls, square or wheel picker, hex field, or palette to select colors. **S** swaps the primary and secondary colors. The palette importer reads MCSkin3D, GIMP, ACT and ACO files.
 - **Skin + Cape** has separate document and edit-target selectors. Custom capes and elytra support editing. The **Official capes** gallery contains the 51 read-only reference textures from the fork. Undo and redo follow the order of strokes, resizes, and model changes across documents. Undoing a resize restores the original pixels. Save to write the restored texture to disk.

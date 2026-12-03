@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use mcskin_storage::{AppPaths, Settings};
+use mcskin_storage::{AppPaths, EditorLayout, Settings};
 use std::{fs, path::PathBuf};
 
 pub(crate) struct SessionSetup {
@@ -23,7 +23,11 @@ impl SessionSetup {
         self.settings.skin_directories.is_empty()
     }
 
-    pub(crate) fn choose(paths: AppPaths, folders: &[PathBuf]) -> Result<Self> {
+    pub(crate) fn choose(
+        paths: AppPaths,
+        folders: &[PathBuf],
+        layout: EditorLayout,
+    ) -> Result<Self> {
         ensure!(!folders.is_empty(), "Choose at least one skin folder");
         let mut roots = Vec::new();
         for path in folders {
@@ -50,6 +54,7 @@ impl SessionSetup {
         let mut settings = Settings::load(&paths.settings)?;
         if settings.skin_directories.is_empty() {
             settings.skin_directories = roots;
+            settings.layout = layout;
             settings.save(&paths.settings)?;
         }
         Ok(Self { paths, settings })
@@ -80,14 +85,23 @@ mod tests {
         let folder = directory.path().join("My skin library");
         let other = directory.path().join("another");
         fs::create_dir(&folder)?;
-        assert!(SessionSetup::choose(paths.clone(), &[]).is_err());
-        assert!(SessionSetup::choose(paths.clone(), &[folder.clone(), other.clone()]).is_err());
+        assert!(SessionSetup::choose(paths.clone(), &[], EditorLayout::Toolbars).is_err());
+        assert!(
+            SessionSetup::choose(
+                paths.clone(),
+                &[folder.clone(), other.clone()],
+                EditorLayout::Toolbars
+            )
+            .is_err()
+        );
         assert!(!paths.settings.exists() && !paths.skins.exists() && !paths.database.exists());
         fs::create_dir(&other)?;
         let chosen = SessionSetup::choose(
             paths.clone(),
             &[folder.clone(), other.clone(), folder.join(".")],
+            EditorLayout::Floating,
         )?;
+        assert_eq!(chosen.settings.layout, EditorLayout::Floating);
         let session = Session::from_setup(chosen)?;
         assert!(session.skin().is_none());
         assert_eq!(
@@ -97,8 +111,10 @@ mod tests {
         assert_eq!(session.primary_library(), dunce::canonicalize(&folder)?);
         assert_eq!(fs::read_dir(&folder)?.count(), 0);
         assert!(!paths.skins.exists());
-        let second = SessionSetup::choose(paths.clone(), &[other])?;
+        let second = SessionSetup::choose(paths.clone(), &[other], EditorLayout::Toolbars)?;
         assert_eq!(second.settings.skin_directories, session.library);
+        // A second setup window keeps the first saved layout along with its folders.
+        assert_eq!(second.settings.layout, EditorLayout::Floating);
         assert_eq!(
             SessionSetup::read(paths)?.settings.skin_directories,
             session.library
@@ -114,7 +130,7 @@ mod tests {
         fs::create_dir(&folder)?;
         let skin = folder.join("Existing skin.png");
         fs::write(&skin, mcskin_library::STARTER_SKIN)?;
-        let chosen = SessionSetup::choose(paths.clone(), &[folder])?;
+        let chosen = SessionSetup::choose(paths.clone(), &[folder], EditorLayout::Toolbars)?;
         let session = Session::from_setup(chosen)?;
         assert_eq!(session.skin().unwrap().path, dunce::canonicalize(skin)?);
         fs::create_dir_all(&paths.skins)?;

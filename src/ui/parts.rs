@@ -2,7 +2,7 @@
 use super::{controls::Action, *};
 use gpui_kit::{
     base::Button as HitRegion,
-    component::{Disableable, Sizable, checkbox::Checkbox, popover::Popover, tooltip::Tooltip},
+    component::{Sizable, checkbox::Checkbox, popover::Popover, tooltip::Tooltip},
 };
 
 struct Region {
@@ -58,27 +58,15 @@ impl EditorWindow {
     pub(super) fn parts_picker(&self, modal_open: bool, cx: &Context<Self>) -> AnyElement {
         let disabled = self.action_disabled(&Action::PartPanel);
         let open = self.layers_open && !disabled && !modal_open;
-        let label = self.app.tr("Visible parts");
-        let trigger = choice_button("part-vis", open)
-            .small()
-            .compact()
-            .disabled(disabled)
-            .when(!disabled, |button| button.cursor_pointer())
-            .aria_expanded(open)
-            .accessibility_label(label.clone())
-            .tooltip(label)
-            .child(crate::assets::icon(
-                "parts",
-                self.app.settings.icons,
-                if disabled {
-                    cx.theme().muted_foreground
-                } else if open {
-                    cx.theme().primary_foreground
-                } else {
-                    cx.theme().foreground
-                },
-                16.,
-            ));
+        let label = SharedString::from(self.app.tr("Visible parts"));
+        let trigger =
+            super::chrome::button("part-vis", super::chrome::Look::Ghost, open, disabled, cx)
+                .size(ui_size(super::chrome::ICON_BUTTON))
+                .px_0()
+                .aria_expanded(open)
+                .accessibility_label(label.clone())
+                .tooltip(super::chrome::tip(label))
+                .child(self.glyph("parts", cx.theme().foreground, super::chrome::ICON));
         if disabled {
             return trigger.into_any_element();
         }

@@ -1,6 +1,8 @@
+pub(crate) mod chrome;
 mod color;
 mod controls;
 mod cube;
+mod floating;
 mod lifecycle;
 pub(crate) use lifecycle::request_quit;
 #[cfg(target_os = "macos")]
@@ -22,7 +24,7 @@ use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_pane
 use gpui_kit::component::{ActiveTheme, Theme as KitTheme, ThemeMode, WindowExt as _};
 use gpui_kit::{prelude::*, *};
 use mcskin_editor::{Brush, PaintOptions};
-use mcskin_storage::{Theme, ViewMode};
+use mcskin_storage::{EditorLayout, Theme, ViewMode};
 use std::{collections::BTreeSet, path::PathBuf};
 use viewport::Viewport;
 
@@ -74,6 +76,8 @@ enum Menu {
     Brushes,
     Undo,
     Redo,
+    ViewModes,
+    Display,
 }
 
 pub(crate) struct EditorWindow {
@@ -82,6 +86,7 @@ pub(crate) struct EditorWindow {
     pub(crate) options: PaintOptions,
     pub(crate) focus: FocusHandle,
     layers_open: bool,
+    lighting_open: bool,
     parts_locked: bool,
     parts_focus: FocusHandle,
     watch: crate::watch::LibraryWatch,
@@ -146,6 +151,7 @@ impl EditorWindow {
             options,
             focus,
             layers_open: false,
+            lighting_open: false,
             parts_locked: false,
             parts_focus: cx.focus_handle(),
             watch,
@@ -246,15 +252,15 @@ impl EditorWindow {
             .unwrap_or_else(|| "AE Skin 3D".into())
     }
 
-    fn tab_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut row = div()
+    fn tab_bar(&self, floating: bool, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let mut tabs = div()
             .id("document-tabs")
             .flex()
-            .w_full()
-            .flex_shrink_0()
-            .overflow_x_scroll()
-            .border_b_1()
-            .border_color(cx.theme().border);
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_x_scroll();
         for (&id, doc) in &self.app.documents {
             if doc.read_only {
                 continue;
@@ -262,40 +268,94 @@ impl EditorWindow {
             let selected = self.app.active == Some(id);
             let dirty = self.app.dirty(id);
             let name = doc.path.file_name().unwrap_or_default().to_string_lossy();
-            row = row.child(
+            let group = SharedString::from(format!("document-tab-{id}"));
+            // An unsaved tab shows a dot that turns into its close button on hover.
+            let close = div()
+                .id(("close-tab", id))
+                .relative()
+                .size(ui_size(18.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_sm()
+                .cursor_pointer()
+                .aria_label(self.app.tr("Close tab"))
+                .hover(|button| button.bg(theme.muted))
+                .child(
+                    div()
+                        .flex()
+                        .when(dirty, |icon| {
+                            icon.invisible()
+                                .group_hover(group.clone(), |icon| icon.visible())
+                        })
+                        .child(crate::assets::icon(
+                            "x",
+                            self.app.settings.icons,
+                            theme.muted_foreground,
+                            12.,
+                        )),
+                )
+                .when(dirty, |close| {
+                    close.child(
+                        div()
+                            .absolute()
+                            .size(ui_size(7.))
+                            .rounded_full()
+                            .bg(if selected {
+                                theme.foreground
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .group_hover(group.clone(), |dot| dot.invisible()),
+                    )
+                })
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    cx.stop_propagation();
+                    this.close_tab(id, w, cx);
+                }));
+            tabs = tabs.child(
                 div()
                     .id(("tab", id))
+                    .group(group)
+                    .relative()
                     .flex()
                     .items_center()
                     .gap_2()
                     .flex_shrink_0()
+                    .h_full()
                     .cursor_pointer()
-                    .px_3()
-                    .py_1()
-                    .when(selected, |s| {
-                        s.bg(cx.theme().accent)
-                            .text_color(cx.theme().accent_foreground)
-                            .border_b_2()
-                            .border_color(cx.theme().primary)
+                    .pl_3()
+                    .pr_2()
+                    .border_r_1()
+                    .border_color(theme.border)
+                    .text_color(if selected {
+                        theme.foreground
+                    } else {
+                        theme.muted_foreground
                     })
-                    .child(format!("{name}{}", if dirty { " •" } else { "" }))
-                    .child(
-                        div()
-                            .id(("close-tab", id))
-                            .aria_label("Close tab")
-                            .cursor_pointer()
-                            .rounded_sm()
-                            .child(crate::assets::icon(
-                                "x",
-                                self.app.settings.icons,
-                                cx.theme().muted_foreground,
-                                12.,
-                            ))
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                cx.stop_propagation();
-                                this.close_tab(id, w, cx);
-                            })),
-                    )
+                    .when(selected, |tab| {
+                        tab.bg(theme.background)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .h(px(2.))
+                                    .bg(theme.primary),
+                            )
+                    })
+                    .when(!selected, |tab| {
+                        tab.hover(|tab| tab.bg(chrome::hover_fill(theme)))
+                    })
+                    .aria_label(if dirty {
+                        format!("{name} ({})", self.app.tr("unsaved changes"))
+                    } else {
+                        name.to_string()
+                    })
+                    .child(name.into_owned())
+                    .child(close)
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.app.editor.end();
                         let r = this.app.activate(id);
@@ -305,7 +365,25 @@ impl EditorWindow {
                     })),
             );
         }
-        row.into_any_element()
+        div()
+            .flex()
+            .items_center()
+            .w_full()
+            .flex_shrink_0()
+            .h(ui_size(36.))
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .child(tabs)
+            .when(floating, |bar| {
+                bar.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_2()
+                        .child(self.document_actions(cx)),
+                )
+            })
+            .into_any_element()
     }
 
     fn close_tab(&mut self, id: mcskin_editor::DocId, w: &mut Window, cx: &mut Context<Self>) {
@@ -384,6 +462,10 @@ impl Render for EditorWindow {
             self.viewport.invalidate();
         }
         self.sync_parameters(window, cx);
+        // A lighting popover hidden with its button must not reopen when the button returns.
+        if !self.lighting_visible() {
+            self.lighting_open = false;
+        }
         if let Some((id, _)) = &self.app.model_notice
             && self.observed_model_notice != Some(*id)
         {
@@ -439,19 +521,6 @@ impl Render for EditorWindow {
             .image()
             .map(|i| format!("{} × {}", i.width(), i.height()))
             .unwrap_or_default();
-        let mut workspace = div()
-            .relative()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .overflow_hidden();
-        if mode != ViewMode::Texture {
-            workspace = workspace.child(self.pane(viewport::Pane::Model, cx));
-        }
-        if mode == ViewMode::Texture || mode == ViewMode::Hybrid {
-            workspace = workspace.child(self.pane(viewport::Pane::Sheet, cx));
-        }
         let rem = window.rem_size();
         let view = window.viewport_size();
         let compact = view.height < ui_size(560.).to_pixels(rem);
@@ -459,6 +528,46 @@ impl Render for EditorWindow {
             || self.shortcuts.open
             || self.model_dialog.is_some()
             || window.has_active_dialog(cx);
+        // A dialog opened by a shortcut closes the lighting popover, which would draw above it.
+        if modal_open {
+            self.lighting_open = false;
+        }
+        let floating = self.app.settings.layout == EditorLayout::Floating;
+        // Reserve working room for the canvas on small screens and at high zoom.
+        let sidebar_max = ui_size(520.)
+            .to_pixels(rem)
+            .min((view.width - ui_size(400.).to_pixels(rem)).max(view.width * 0.43));
+        let sidebar_min = ui_size(201.).to_pixels(rem).min(view.width * 0.30);
+        let sidebar_px = self
+            .sidebar_width
+            .to_pixels(rem)
+            .clamp(sidebar_min, sidebar_max);
+        // The toolbars fold their groups by the room they have, measured in
+        // unzoomed interface pixels so the same groups fold at every zoom level.
+        let room = f32::from(view.width - sidebar_px) / f32::from(rem) * 16.;
+        let mut workspace = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .when(floating, |canvas| {
+                canvas
+                    .m_2()
+                    .rounded(ui_size(10.))
+                    .border_1()
+                    .border_color(border)
+            });
+        if mode != ViewMode::Texture {
+            workspace = workspace.child(self.pane(viewport::Pane::Model, cx));
+        }
+        if mode == ViewMode::Texture || mode == ViewMode::Hybrid {
+            workspace = workspace.child(self.pane(viewport::Pane::Sheet, cx));
+        }
+        if floating {
+            workspace = workspace.children(self.floating_controls(room, rem, modal_open, cx));
+        }
         let mut tools = div()
             .id("editor-tool-rows")
             .flex()
@@ -468,9 +577,12 @@ impl Render for EditorWindow {
             .when(compact, |tools| {
                 tools.max_h(relative(0.73)).overflow_y_scroll()
             })
-            .child(self.tab_bar(cx))
-            .child(self.toolbar(cx))
-            .child(self.parameters(compact, modal_open, cx));
+            .child(self.tab_bar(floating, cx));
+        if !floating {
+            tools = tools
+                .child(self.toolbar(room, cx))
+                .child(self.parameters(room, modal_open, cx));
+        }
         if self.app.combined {
             tools = tools.child(self.accessories(compact, cx));
         }
@@ -480,6 +592,7 @@ impl Render for EditorWindow {
             .flex_1()
             .min_w_0()
             .overflow_hidden()
+            .when(floating, |main| main.bg(cx.theme().muted))
             .child(tools)
             .child(workspace);
         let explorer = self.explorer(window, cx);
@@ -501,16 +614,11 @@ impl Render for EditorWindow {
                     .child(explorer),
             )
             .child(colors);
-        // Reserve working room for the canvas on small screens and at high zoom.
-        let sidebar_max = ui_size(520.)
-            .to_pixels(rem)
-            .min((view.width - ui_size(400.).to_pixels(rem)).max(view.width * 0.43));
-        let sidebar_min = ui_size(201.).to_pixels(rem).min(view.width * 0.30);
         let status = div()
             .flex_shrink_0()
             .min_w_0()
             .overflow_hidden()
-            .h(ui_size(25.))
+            .h(ui_size(26.))
             .px_3()
             .gap_3()
             .flex()
@@ -518,6 +626,7 @@ impl Render for EditorWindow {
             .border_t_1()
             .border_color(border)
             .text_color(muted)
+            .text_size(ui_size(chrome::SMALL_TEXT))
             .when_some(self.app.model_notice.as_ref(), |bar, (_, message)| {
                 bar.child(
                     div()
@@ -560,11 +669,7 @@ impl Render for EditorWindow {
                     }))
                     .child(
                         resizable_panel()
-                            .size(
-                                self.sidebar_width
-                                    .to_pixels(rem)
-                                    .clamp(sidebar_min, sidebar_max),
-                            )
+                            .size(sidebar_px)
                             .size_range(sidebar_min..sidebar_max)
                             .fixed()
                             .child(sidebar),
