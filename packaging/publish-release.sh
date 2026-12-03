@@ -4,7 +4,11 @@ cd "$1"
 export GH_REPO="$GITHUB_REPOSITORY"
 
 suffix=${AE_SKIN_NIGHTLY_DATE:+-$AE_SKIN_NIGHTLY_DATE}
-downloads=("ae-skin-3d-windows-x86_64${suffix}.exe" "ae-skin-3d-macos-aarch64${suffix}.dmg")
+downloads=(
+    "ae-skin-3d-windows-x86_64${suffix}.exe"
+    "ae-skin-3d-macos-aarch64${suffix}.dmg"
+    "ae-skin-3d-linux-x86_64${suffix}.AppImage"
+)
 if [[ "$GITHUB_REF" != refs/heads/main ]]; then
     sha256sum "${downloads[@]}" > SHA256SUMS.txt
     flags=()
@@ -76,7 +80,7 @@ old_names=$(gh release view nightly --json assets --jq '.assets[].name')
 date_pattern='[0-9]{4}-[0-9]{2}-[0-9]{2}'
 while IFS= read -r name; do
     [[ " ${assets[*]} " != *" $name "* ]] || continue
-    # Previous nightlies also shipped a Linux executable.
+    # Older Linux nightlies shipped a standalone executable.
     for file in "${downloads[@]}" "ae-skin-3d-linux-x86_64${suffix}" "SHA256SUMS${suffix}.txt"; do
         stem=${file%"$suffix"*}
         ext=${file#*"$suffix"}

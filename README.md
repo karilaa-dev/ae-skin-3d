@@ -21,7 +21,9 @@ On first launch, click **Add folders…** and select one or more skin folders. C
 
 **Installing on Apple Silicon.** Open `ae-skin-3d-macos-aarch64.dmg`, drag **AE Skin 3D** onto **Applications** in the disk image, then eject it. Launch AE Skin 3D from Applications. Release builds use Furry LLC’s Developer ID signature and include Apple notarization tickets for the app and disk image. If you installed a version with the former bundle ID (`org.mcskin3d.editor`), install the first signed release from the DMG in Finder. Its updater recognizes the new bundle ID (`org.furryllc.aeskin3d`).
 
-**Installing on Windows.** Download and open the Windows x64 executable. Linux release builds are paused. To run the editor on Linux, use the build instructions above.
+**Installing on Windows.** Download and open the Windows x64 executable.
+
+**Installing on Linux x64.** Download `ae-skin-3d-linux-x86_64.AppImage`, run `chmod +x ae-skin-3d-linux-x86_64.AppImage`, then launch it with `./ae-skin-3d-linux-x86_64.AppImage`. For a nightly, use its full downloaded filename in both commands. If you use the older standalone executable, download the first AppImage from the release page. Keep it in a writable directory for future in-app updates.
 
 ## Editing
 
@@ -62,9 +64,40 @@ The fork’s Windows v2.1.0.0 release (OpenTK under Wine) and the Rust renderer 
 
 - GPUI Kit 0.12 uses its default Zed GPUI engine, the pinned `gpui-pre` snapshot. Kit supplies themed controls, inputs and assets.
 - The viewport uses wgpu/WGSL, glam and nearest-neighbor atlas sampling. Image processing uses the Rust image and PNG libraries. Networking uses reqwest on a Tokio runtime off the event loop.
-- GitHub Actions builds and tests Windows x64 and macOS ARM64 in parallel on 8-vCPU Avrea runners. Each platform uploads one download. Windows ships a standalone executable. The macOS disk image contains the app and an Applications shortcut. On pushes and manual runs, signing and notarization start as soon as the macOS job passes. Pull requests produce an ad-hoc-signed test build. CI mounts the image, copies the app off the disk, verifies its signature and opens its editor window.
+- GitHub Actions builds the Linux x64 AppImage on GitHub's standard Ubuntu 24.04 runner and runs the desktop editing tests against the packaged app. Windows x64 and macOS ARM64 build on 8-vCPU Avrea runners. Azure Artifact Signing signs the tested Windows executable for nightlies and version-tag releases. CI verifies its Authenticode signature and timestamp before publishing. Other Windows builds produce an unsigned executable.
+- The macOS disk image contains the app and an Applications shortcut. On pushes and manual runs, signing and notarization start as soon as the macOS build passes. Pull requests produce an ad-hoc-signed test build. CI mounts the image, copies the app off the disk, verifies its signature and opens its editor window.
 - Each successful build of `main` updates the rolling nightly release. A download such as `ae-skin-3d-windows-x86_64-nightly-83.2-2026-12-01.exe` identifies the platform, build and attempt, and ends with the UTC build date. Older installations that show **Open release page** can use that link to install the current nightly once and resume in-app updates. [Download the nightly build](https://github.com/karilaa-dev/ae-skin-3d/releases/tag/nightly).
 - A release tag that matches the version in `Cargo.toml` publishes the tested downloads and SHA-256 checksums to GitHub Releases. For example, `v0.2.0-beta.1` publishes a pre-release and `v0.2.0` publishes a stable release.
 - **Settings → Appearance → Update channel** controls startup and manual update checks. **Stable** checks for stable releases, **Pre-release** checks for non-nightly pre-releases, and **Nightly** checks for newer nightly builds. The channel follows the installed build until you explicitly choose one. **Update and restart** verifies the download and replaces the executable or writable macOS app. An early startup failure restores the previous installation. On macOS, read-only installations can save the DMG for installation in Finder.
+
+### Release environment setup
+
+The workflow uses three environments under **Settings → Environments**. [Repository environments](https://github.com/karilaa-dev/ae-skin-3d/settings/environments)
+
+| Environment | Configuration |
+| --- | --- |
+| `windows` | Set `AZURE_CLIENT_ID` (Entra application's client ID), `AZURE_TENANT_ID` (directory ID) and `AZURE_SUBSCRIPTION_ID` (subscription containing the signing account). Each ID can be an environment variable or secret. Variables take precedence. Under **Deployment branches and tags**, select branch `main` and tag pattern `v[0-9]*`. |
+| `macos-signing` | The macOS signing job uses the existing environment and its Apple credentials. |
+| `linux` | Leave this environment open to pull requests and branches so the native build and desktop tests can run. It requires no credentials. |
+
+For Windows, create or select a Microsoft Entra app registration. Under **Certificates & secrets → Federated credentials**, add a credential with the following values. Choose **Other issuer** to enter the exact subject for this repository. [GitHub OIDC subject formats](https://docs.github.com/en/actions/reference/security/oidc#immutable-subject-claims)
+
+| Field | Value |
+| --- | --- |
+| Issuer | `https://token.actions.githubusercontent.com` |
+| Subject | `repo:karilaa-dev@27882744/ae-skin-3d@1478838641:environment:windows` |
+| Audience | `api://AzureADTokenExchange` |
+
+Grant the app's service principal signing access to `furryllc-production` with the Azure CLI. Use the **Object ID** from **Enterprise applications** for the role assignment. [Profile role assignment](https://learn.microsoft.com/en-us/azure/artifact-signing/tutorial-assign-roles)
+
+```sh
+az role assignment create \
+  --assignee-object-id '<service-principal-object-id>' \
+  --assignee-principal-type ServicePrincipal \
+  --role 'Artifact Signing Certificate Profile Signer' \
+  --scope '/subscriptions/<subscription-id>/resourceGroups/<resource-group>/providers/Microsoft.CodeSigning/codeSigningAccounts/furryllc-signing/certificateProfiles/furryllc-production'
+```
+
+GitHub exchanges its OIDC token for a short-lived Azure credential. The signing key stays in Azure.
 
 AE Skin 3D is distributed under GPL-3.0-or-later. **Help → Licenses and credits** includes the license text, icon notices and artwork credits. [License](LICENSE) · [Credits](assets/CREDITS.txt)

@@ -9,7 +9,7 @@ runs:
     - uses: actions/setup-python@v7
       with:
         python-version: '3.13'
-    - name: Enable Avrea's compiler cache
+    - name: Enable the compiler cache
       uses: mozilla-actions/sccache-action@v0.0.11
       with:
         version: v0.18.0
@@ -32,13 +32,6 @@ runs:
     - name: Test workspace
       shell: bash
       run: cargo test --workspace --locked --release
-    - name: Test Linux rendering and editing
-      if: runner.os == 'Linux'
-      shell: bash
-      run: |
-        export XDG_RUNTIME_DIR="$(mktemp -d)"
-        cargo test --workspace --locked --release --test viewport -- --ignored
-        XDG_CURRENT_DESKTOP=GNOME xvfb-run -a -s "-screen 0 1280x850x24" dbus-run-session -- /usr/bin/python3 tests/linux_desktop.py "$CARGO_TARGET_DIR/release/ae-skin-3d"
     - name: Prepare desktop download
       shell: bash
       run: |
@@ -47,8 +40,18 @@ runs:
         case "$RUNNER_OS" in
           macOS)   python packaging/package.py "$binary" "dist/$ASSET" ;;
           Windows) cp "$binary.exe" "dist/$ASSET" ;;
-          Linux)   cp "$binary" "dist/$ASSET" ;;
+          Linux)   bash packaging/package-appimage.sh "$binary" "dist/$ASSET" ;;
         esac
+    - name: Test Linux rendering and editing from the AppImage
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        export XDG_RUNTIME_DIR="$(mktemp -d)"
+        cargo test --workspace --locked --release --test viewport -- --ignored
+        image="$PWD/dist/$ASSET"
+        unpacked=$(mktemp -d)
+        (cd "$unpacked" && "$image" --appimage-extract > /dev/null)
+        XDG_CURRENT_DESKTOP=GNOME xvfb-run -a -s "-screen 0 1280x850x24" dbus-run-session -- /usr/bin/python3 tests/linux_desktop.py "$unpacked/squashfs-root/AppRun"
     - name: Verify the Apple Silicon disk image and installed app
       if: runner.os == 'macOS'
       shell: bash
@@ -56,6 +59,13 @@ runs:
         python tests/macos_package.py "dist/$ASSET"
         export MCSKIN3D_TEST_MAC_DMG="$PWD/dist/$ASSET"
         cargo test --locked --release -p mcskin-library --lib packaged_dmg_stages_verified_app -- --ignored
+    - name: Upload tested executable for Windows signing
+      if: runner.os == 'Windows' && env.AE_SKIN_BUILD_CHANNEL != ''
+      uses: actions/upload-artifact@v7
+      with:
+        name: windows-signing-input
+        path: dist/${{ env.ASSET }}
+        if-no-files-found: error
     - name: Upload tested binary for macOS signing
       if: runner.os == 'macOS' && github.event_name != 'pull_request'
       uses: actions/upload-artifact@v7
@@ -64,7 +74,10 @@ runs:
         path: target/release/ae-skin-3d
         if-no-files-found: error
     - name: Upload native download
-      if: runner.os != 'macOS' || github.event_name == 'pull_request'
+      if: >-
+        runner.os == 'Linux' ||
+        (runner.os == 'Windows' && env.AE_SKIN_BUILD_CHANNEL == '') ||
+        (runner.os == 'macOS' && github.event_name == 'pull_request')
       uses: actions/upload-artifact@v7
       with:
         path: dist/${{ env.ASSET }}
