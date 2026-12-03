@@ -10,7 +10,7 @@ use thumbnails::Thumbnail;
 
 use crate::{
     assets::icon,
-    ui::{EditorWindow, ui_size},
+    ui::{EditorWindow, chrome, ui_size},
 };
 use gpui_kit::component::{
     ActiveTheme, Disableable, Sizable,
@@ -285,15 +285,9 @@ impl EditorWindow {
         key: &'static str,
         cx: &Context<Self>,
         handle: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> Button {
-        Button::new(id)
-            .small()
-            .w(ui_size(26.))
-            .h(ui_size(26.))
-            .p_0()
-            .tooltip(self.app.tr(title))
-            .accessibility_label(self.app.tr(title))
-            .child(self.explorer_icon(key, cx.theme().foreground, 15.))
+    ) -> gpui_kit::base::Button {
+        self.icon_button(id, key, title, None, false, cx)
+            .size(ui_size(chrome::CONTROL))
             .on_click(cx.listener(move |this, _, w, cx| handle(this, w, cx)))
     }
 
@@ -343,8 +337,10 @@ impl EditorWindow {
             .flex()
             .items_center()
             .justify_between()
-            .px_2()
-            .h(ui_size(33.))
+            .pl(ui_size(12.))
+            .pr(ui_size(6.))
+            // Matches the document tab row so their rules line up.
+            .h(ui_size(36.))
             .child(
                 div()
                     .min_w_0()
@@ -355,6 +351,7 @@ impl EditorWindow {
             .child(
                 div()
                     .flex()
+                    .gap(px(2.))
                     .child(self.explore_button(
                         "refresh-library",
                         "Refresh library",
@@ -389,8 +386,9 @@ impl EditorWindow {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .px_1()
-            .py_1()
+            .gap(px(2.))
+            .px(ui_size(8.))
+            .pb(ui_size(6.))
             .child(
                 self.explore_button("new-skin", "New skin", "new", cx, |this, w, cx| {
                     if let Some(p) = this.library_parent() {
@@ -468,13 +466,14 @@ impl EditorWindow {
             let directory = path.is_dir();
             actions = actions.child(
                 Button::new("tree-actions")
+                    .ghost()
                     .small()
-                    .w(ui_size(26.))
-                    .h(ui_size(26.))
+                    .w(ui_size(chrome::CONTROL))
+                    .h(ui_size(chrome::CONTROL))
                     .p_0()
                     .tooltip("Library actions")
                     .accessibility_label("Library actions")
-                    .child(self.explorer_icon("more", cx.theme().foreground, 15.))
+                    .child(self.explorer_icon("more", cx.theme().foreground, chrome::ICON))
                     .dropdown_menu(self.entry_menu(path, directory, cx)),
             );
         }
@@ -500,6 +499,7 @@ impl EditorWindow {
             .flex_col()
             .flex_1()
             .min_h_0()
+            .px(ui_size(6.))
             .overflow_hidden()
             .track_focus(&self.panels.focus)
             .on_drag_move(cx.listener(Self::track_tree_drag::<DraggedPath>))
@@ -551,13 +551,16 @@ impl EditorWindow {
             .min_h(ui_size(150.))
             .child(title)
             .child(
-                div().px_2().child(
-                    Input::new(&self.panels.search)
-                        .small()
-                        .cleanable(true)
-                        .aria_label("Filter skins")
-                        .prefix(self.explorer_icon("search", cx.theme().muted_foreground, 14.)),
-                ),
+                div()
+                    .px(ui_size(12.))
+                    .pt(ui_size(2.))
+                    .pb(ui_size(6.))
+                    .child(
+                        chrome::field(Input::new(&self.panels.search))
+                            .cleanable(true)
+                            .aria_label("Filter skins")
+                            .prefix(self.explorer_icon("search", cx.theme().muted_foreground, 14.)),
+                    ),
             )
             .child(actions)
             .child(content)
@@ -570,12 +573,9 @@ impl EditorWindow {
             self.panels.expanded.contains(p) || !self.panels.search.read(cx).value().is_empty();
         let selected = self.panels.selected.as_ref() == Some(p)
             || self.panels.selected.is_none() && self.app.skin().is_some_and(|s| s.path == *p);
-        let fg = if selected {
-            cx.theme().accent_foreground
-        } else {
-            cx.theme().foreground
-        };
-        let hover = cx.theme().muted;
+        let fg = cx.theme().foreground;
+        let hover = chrome::hover_fill(cx.theme());
+        let current = chrome::pressed_fill(cx.theme());
         let active = cx.theme().accent;
         let activate = p.clone();
         let menu = p.clone();
@@ -592,9 +592,12 @@ impl EditorWindow {
             .gap_1()
             .pl(ui_size(5. + 12. * entry.depth as f32))
             .pr_2()
+            .rounded(ui_size(chrome::RADIUS))
             .cursor_pointer()
             .aria_selected(selected)
-            .when(selected, |s| s.bg(active).text_color(fg))
+            .when(selected, |s| {
+                s.bg(current).text_color(fg).font_weight(FontWeight::MEDIUM)
+            })
             .when(!selected, |s| s.hover(move |s| s.bg(hover)))
             .on_mouse_down(
                 MouseButton::Right,

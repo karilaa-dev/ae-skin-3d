@@ -1,6 +1,6 @@
 use anyhow::Result;
 use image::{Rgba, RgbaImage};
-use mcskin_storage::{IconSet, MetadataDb, Settings, Theme, UpdateChannel};
+use mcskin_storage::{EditorLayout, IconSet, MetadataDb, Settings, Theme, UpdateChannel};
 use sha2::{Digest, Sha256};
 use std::{ffi::OsStr, fs, path::Path, time::UNIX_EPOCH};
 use tempfile::tempdir;
@@ -181,6 +181,7 @@ fn settings_defaults_atomic_roundtrip_and_invalid_input() -> Result<()> {
     assert_eq!(defaults.update_channel(), UpdateChannel::installed());
     assert_eq!(defaults.accent_color, None);
     assert_eq!(defaults.icons, IconSet::Lucid);
+    assert_eq!(defaults.layout, EditorLayout::Toolbars);
     defaults.save(&path)?;
     let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
     assert!(saved.get("update_channel").is_none());
@@ -222,6 +223,18 @@ fn settings_defaults_atomic_roundtrip_and_invalid_input() -> Result<()> {
         assert!(json.get("multisamples").is_none());
         assert_eq!(json["icons"], key);
         assert_eq!(Settings::load(&path)?.icons, set);
+    }
+    // Preferences written before the layout choice open with the toolbar layout.
+    assert_eq!(loaded.layout, EditorLayout::Toolbars);
+    for (layout, key) in [
+        (EditorLayout::Floating, "floating"),
+        (EditorLayout::Toolbars, "toolbars"),
+    ] {
+        loaded.layout = layout;
+        loaded.save(&path)?;
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(json["layout"], key);
+        assert_eq!(Settings::load(&path)?.layout, layout);
     }
     for (old, set, canonical) in [
         ("original", IconSet::Classic, "classic"),

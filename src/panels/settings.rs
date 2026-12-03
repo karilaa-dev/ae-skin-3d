@@ -4,7 +4,7 @@ use gpui_kit::component::color_picker::{
 };
 use gpui_kit::component::input::NumberInput;
 use gpui_kit::component::switch::Switch;
-use mcskin_storage::{IconSet, Settings, Theme, Transparency, UpdateChannel};
+use mcskin_storage::{EditorLayout, IconSet, Settings, Theme, Transparency, UpdateChannel};
 
 fn rgba_bytes(color: Hsla) -> [u8; 4] {
     let rgb = color.to_rgb();
@@ -15,6 +15,11 @@ const ACCENT_LABEL: &str = "Accent color";
 
 const ICON_CHOICES: [(IconSet, &str); 2] =
     [(IconSet::Lucid, "Lucid"), (IconSet::Classic, "Classic")];
+
+const LAYOUT_CHOICES: [(EditorLayout, &str); 2] = [
+    (EditorLayout::Toolbars, "Toolbars"),
+    (EditorLayout::Floating, "Floating canvas"),
+];
 
 const UPDATE_CHANNELS: [UpdateChannel; 3] = [
     UpdateChannel::Stable,
@@ -86,6 +91,18 @@ impl EditorWindow {
                         |s, i| s.theme = if i == 0 { Theme::Light } else { Theme::Dark },
                     ))
                     .child(accent_row)
+                    .child(
+                        self.choice(
+                            "Editor layout",
+                            &LAYOUT_CHOICES.map(|(_, label)| label),
+                            LAYOUT_CHOICES
+                                .iter()
+                                .position(|(layout, _)| *layout == s.layout)
+                                .unwrap_or_default(),
+                            cx,
+                            |s, i| s.layout = LAYOUT_CHOICES[i].0,
+                        ),
+                    )
                     .child(
                         self.choice(
                             "Icons",

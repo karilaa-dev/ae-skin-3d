@@ -70,6 +70,17 @@ pub enum IconSet {
     Classic,
 }
 
+/// How the editor arranges its tools around the canvas.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditorLayout {
+    /// A toolbar and an options bar above the canvas.
+    #[default]
+    Toolbars,
+    /// Tools and view controls float over an inset canvas.
+    Floating,
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ViewMode {
@@ -106,6 +117,7 @@ pub struct Settings {
     pub skipped_update_version: Option<String>,
     pub language: String,
     pub icons: IconSet,
+    pub layout: EditorLayout,
     pub view_mode: ViewMode,
     #[serde(with = "native_paths::list")]
     pub skin_directories: Vec<PathBuf>,
@@ -173,6 +185,7 @@ impl Default for Settings {
             skipped_update_version: None,
             language: "English".into(),
             icons: IconSet::Lucid,
+            layout: EditorLayout::Toolbars,
             view_mode: ViewMode::Perspective,
             skin_directories: Vec::new(),
             last_skin: None,

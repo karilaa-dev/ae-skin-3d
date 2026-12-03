@@ -1,6 +1,5 @@
 use super::*;
 use gpui_kit::component::{
-    Sizable,
     input::{Input, InputEvent, InputState},
     slider::{Slider, SliderEvent, SliderState},
     tooltip::Tooltip,
@@ -197,7 +196,60 @@ impl EditorWindow {
     }
 
     pub(super) fn slider(&self, parameter: Parameter, cx: &Context<Self>) -> AnyElement {
-        let row = div().px_1().child(self.app.tr(parameter.label()));
+        self.labelled_slider(parameter, true, cx)
+    }
+
+    /// A slider whose name takes a fixed width, so a column of them lines up.
+    pub(super) fn aligned_slider(
+        &self,
+        parameter: Parameter,
+        label_width: f32,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let row = div().child(
+            div()
+                .flex_shrink_0()
+                .w(ui_size(label_width))
+                .whitespace_nowrap()
+                .child(self.app.tr(parameter.label())),
+        );
+        self.slider_fields(parameter, row, cx)
+    }
+
+    /// A slider with or without its name in front. Without it, the name stays in
+    /// the slider's and the field's accessibility labels.
+    pub(super) fn labelled_slider(
+        &self,
+        parameter: Parameter,
+        label: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let row = div().when(label, |row| {
+            row.child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .child(self.app.tr(parameter.label())),
+            )
+        });
+        self.slider_fields(parameter, row, cx)
+    }
+
+    /// A parameter labelled by an icon, with its name in the tooltip.
+    pub(super) fn parameter_with_icon(
+        &self,
+        parameter: Parameter,
+        key: &'static str,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let label = self.app.tr(parameter.label());
+        let row = div().child(
+            div()
+                .id((parameter.label(), 1usize))
+                .flex()
+                .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
+                .child(self.glyph(key, cx.theme().foreground, super::chrome::LABEL_ICON)),
+        );
         self.slider_fields(parameter, row, cx)
     }
 
@@ -221,7 +273,7 @@ impl EditorWindow {
                     .id(parameter.label())
                     .track_focus(&control.track_focus)
                     .mx(ui_size(6.))
-                    .w(ui_size(64.))
+                    .w(ui_size(80.))
                     .when(!disabled, |track| {
                         track
                             .tooltip(|w, cx| Tooltip::new("Double-click to reset").build(w, cx))
@@ -249,10 +301,9 @@ impl EditorWindow {
             )
             .child(
                 div()
-                    .w(ui_size(if unit.is_empty() { 36. } else { 54. }))
+                    .w(ui_size(if unit.is_empty() { 44. } else { 52. }))
                     .child(
-                        Input::new(&control.input)
-                            .xsmall()
+                        super::chrome::field(Input::new(&control.input))
                             .disabled(disabled)
                             .aria_label(label)
                             .when(!unit.is_empty(), |n| n.suffix(unit)),
