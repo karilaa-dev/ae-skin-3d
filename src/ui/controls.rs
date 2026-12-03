@@ -18,16 +18,23 @@ pub(super) enum Action {
     Save,
     SaveAll,
     SaveAs,
+    #[cfg(target_family = "wasm")]
+    DownloadSkin,
     Undo,
     Redo,
-    History { redo: bool, count: usize },
+    History {
+        redo: bool,
+        count: usize,
+    },
     Close,
     Quit,
     InterfaceZoom(shortcuts::Zoom),
     Settings,
     Download,
     Capes,
+    #[cfg(not(target_family = "wasm"))]
     Update,
+    #[cfg(not(target_family = "wasm"))]
     AutoUpdate,
     Licenses,
     HelpLink(&'static str),
@@ -65,7 +72,9 @@ pub(super) enum Action {
     ResizeExact,
     Capture(bool),
     Overlay(Option<String>),
+    #[cfg(not(target_family = "wasm"))]
     SavedBrush(PathBuf),
+    #[cfg(not(target_family = "wasm"))]
     LanguageEditor,
     Shortcuts,
     CustomModel,
@@ -151,22 +160,31 @@ impl EditorWindow {
                 Save => self.app.save()?,
                 SaveAll => self.app.save_all()?,
                 SaveAs => self.save_as(cx),
+                #[cfg(target_family = "wasm")]
+                DownloadSkin => self.download_skin()?,
                 History { redo, count } => self.replay_history(redo, count)?,
                 Undo => self.replay_history(false, 1)?,
                 Redo => self.replay_history(true, 1)?,
+                #[cfg(target_family = "wasm")]
+                Quit | Close => return Ok(()),
+                #[cfg(not(target_family = "wasm"))]
                 Close => {
                     if self.confirm_close(w, cx) {
                         w.remove_window()
                     }
                 }
+                #[cfg(not(target_family = "wasm"))]
                 Quit => super::request_quit(cx),
                 InterfaceZoom(zoom) => self.zoom_interface(zoom, cx),
+                #[cfg(not(target_family = "wasm"))]
                 LanguageEditor => crate::language_editor::open(cx)?,
                 Shortcuts => self.shortcuts.open = true,
                 Settings => self.panels.show_settings = true,
                 Download => self.panels.show_download = true,
                 Capes => self.panels.show_capes = true,
+                #[cfg(not(target_family = "wasm"))]
                 Update => crate::updates::check(true, w, cx),
+                #[cfg(not(target_family = "wasm"))]
                 AutoUpdate => {
                     self.app.settings.auto_update ^= true;
                     settings = true;
@@ -237,6 +255,7 @@ impl EditorWindow {
                     self.app.settings.overlay = name;
                     settings = true;
                 }
+                #[cfg(not(target_family = "wasm"))]
                 SavedBrush(path) => {
                     self.options.brush = mcskin_editor::Brush::from_png(&std::fs::read(path)?)?;
                 }
@@ -445,6 +464,51 @@ impl EditorWindow {
         };
     }
 
+    #[cfg(target_family = "wasm")]
+    fn save_as(&mut self, cx: &mut Context<Self>) {
+        let Some(doc) = self.app.skin() else { return };
+        let stem = doc.path.file_stem().unwrap_or_default().to_string_lossy();
+        let suggested = format!("{stem} copy.png");
+        let result: Result<()> = (|| {
+            let window =
+                web_sys::window().ok_or_else(|| anyhow::anyhow!("Browser window unavailable"))?;
+            if let Some(name) = window
+                .prompt_with_message_and_default("Save skin as", &suggested)
+                .map_err(|_| anyhow::anyhow!("Could not open name prompt"))?
+            {
+                self.app.save_as(name.trim())?;
+            }
+            Ok(())
+        })();
+        self.report(result);
+        self.changed(cx);
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn extra_file(&self, brush: bool, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let files =
+                crate::browser::pick_files(if brush { ".png" } else { ".xml,.tcn" }, false).await;
+            let _ = this.update_in(cx, |this, w, cx| {
+                let result = files.and_then(|files| {
+                    if let Some((name, bytes)) = files.into_iter().next() {
+                        if brush {
+                            this.options.brush = Brush::from_png(&bytes)?;
+                        } else {
+                            let id = this.app.import_model_bytes(&name, &bytes)?;
+                            this.choose_model(&id, w, cx)?;
+                        }
+                    }
+                    Ok(())
+                });
+                this.report(result);
+                this.changed(cx);
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     fn save_as(&self, cx: &mut Context<Self>) {
         let Some(doc) = self.app.skin() else { return };
         let dir = doc
@@ -469,6 +533,7 @@ impl EditorWindow {
         .detach();
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn extra_file(&self, brush: bool, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -512,6 +577,8 @@ impl EditorWindow {
             Action::PartPanel => self.view_is_player().is_none(),
             Action::Reset => self.app.settings.view_mode == ViewMode::FirstPerson,
             Action::Surroundings => !self.app.settings.minecraft_lighting,
+            #[cfg(target_family = "wasm")]
+            Action::DownloadSkin => self.app.image().is_none(),
             Action::Save => self.app.skin().is_none_or(|f| f.read_only),
             Action::SaveAll => !self.app.has_dirty(),
             Action::Mode(ViewMode::FirstPerson) => self.view_is_player() != Some(true),
@@ -683,13 +750,22 @@ impl EditorWindow {
 
     /// Save and history, shared by the toolbar and the floating layout's tab row.
     pub(super) fn document_actions(&self, cx: &Context<Self>) -> Div {
-        div()
+        let actions = div()
             .flex()
             .flex_shrink_0()
             .items_center()
             .gap(px(2.))
             .child(self.bar_control("save", "Save", None, Action::Save, cx))
-            .child(self.bar_control("save-all", "Save all", None, Action::SaveAll, cx))
+            .child(self.bar_control("save-all", "Save all", None, Action::SaveAll, cx));
+        #[cfg(target_family = "wasm")]
+        let actions = actions.child(self.bar_control(
+            "export-skin",
+            "Download skin",
+            None,
+            Action::DownloadSkin,
+            cx,
+        ));
+        actions
             .child(self.bar_divider(cx))
             .child(self.history_control(false, cx))
             .child(self.history_control(true, cx))
@@ -737,8 +813,10 @@ impl EditorWindow {
     }
 
     pub(super) fn toolbar(&self, room: f32, cx: &mut Context<Self>) -> AnyElement {
-        // Widths in unzoomed pixels: padding, save, divider, history, divider, tools.
-        const TOOLS_END: f32 = 10. + 62. + 17. + 94. + 17. + 286.;
+        // The browser adds PNG export beside Save and Save all.
+        const FILE_ACTIONS: f32 = if cfg!(target_family = "wasm") { 3. } else { 2. };
+        const TOOLS_END: f32 =
+            10. + FILE_ACTIONS * (ICON_BUTTON + 2.) - 2. + 17. + 94. + 17. + 286.;
         const MODES: f32 = 4. * 30. + 3. * 2. + 4.;
         const TOGGLES: f32 = 4. * ICON_BUTTON + 3. * 2.;
         const END: f32 = 8. + 17. + 10.;
@@ -1413,14 +1491,15 @@ impl EditorWindow {
                     .collect();
             }
             super::Menu::Brushes => {
-                let mut list = vec![("Load brush PNG…".into(), BrushFile)];
-                list.extend(
+                let brushes = std::iter::once(("Load brush PNG…".into(), BrushFile));
+                #[cfg(not(target_family = "wasm"))]
+                let brushes = brushes.chain(
                     self.app
                         .asset_files("Brushes")
                         .into_iter()
                         .map(|(name, path)| (name, SavedBrush(path))),
                 );
-                return list;
+                return brushes.collect();
             }
             super::Menu::Overlays => {
                 let mut names: std::collections::BTreeSet<String> = super::sheet::OVERLAYS
@@ -1528,10 +1607,11 @@ impl EditorWindow {
                             | Action::Guide
                             | Action::Ghost
                             | Action::Grass
-                            | Action::AutoUpdate
                             | Action::PartPanel
                             | Action::Wheel
                             | Action::Overlay(_) => Some(Role::MenuItemCheckBox),
+                            #[cfg(not(target_family = "wasm"))]
+                            Action::AutoUpdate => Some(Role::MenuItemCheckBox),
                             _ => None,
                         },
                         |row, role| row.role(role).aria_toggled(chrome::toggled(entry.checked)),

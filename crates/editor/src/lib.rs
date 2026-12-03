@@ -349,6 +349,19 @@ impl Editor {
         }
     }
 
+    /// Replace a clean document after an external save. Other documents keep
+    /// their history and references to this document keep their identity.
+    pub fn reload_saved(&mut self, id: DocId, pixels: RgbaImage) -> io::Result<()> {
+        self.end();
+        let doc = self.docs.get_mut(&id).ok_or(io::ErrorKind::NotFound)?;
+        if doc.is_dirty() || doc.is_read_only() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        doc.pixels = pixels;
+        self.forget_history(id);
+        Ok(())
+    }
+
     pub fn remove(&mut self, id: DocId) {
         self.end();
         self.docs.remove(&id);

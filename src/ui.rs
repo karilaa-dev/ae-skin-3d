@@ -3,7 +3,9 @@ mod color;
 mod controls;
 mod cube;
 mod floating;
+#[cfg(not(target_family = "wasm"))]
 mod lifecycle;
+#[cfg(not(target_family = "wasm"))]
 pub(crate) use lifecycle::request_quit;
 #[cfg(target_os = "macos")]
 pub(crate) use lifecycle::{CloseWindow, OpenSettings, QuitApplication, startup_menu};
@@ -54,6 +56,7 @@ pub(crate) fn open_editor(
     let (window, editor) = gpui_kit::open_window(opts, cx, move |window, cx| {
         cx.new(|cx| EditorWindow::new(session, window, cx))
     })?;
+    #[cfg(not(target_family = "wasm"))]
     crate::updates::startup_ready();
     cx.activate(true);
     Ok((window, editor.downgrade()))
@@ -89,6 +92,7 @@ pub(crate) struct EditorWindow {
     lighting_open: bool,
     parts_locked: bool,
     parts_focus: FocusHandle,
+    #[cfg(not(target_family = "wasm"))]
     watch: crate::watch::LibraryWatch,
     observed_model_notice: Option<i64>,
     viewport: Viewport,
@@ -106,6 +110,7 @@ pub(crate) struct EditorWindow {
     sidebar_width: Rems,
     _zoom_subscription: Subscription,
     closing: bool,
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) updates: crate::updates::Updates,
     color: color::ColorPanel,
     elytra: bool,
@@ -118,6 +123,7 @@ pub(crate) struct EditorWindow {
 
 impl EditorWindow {
     fn new(app: Session, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        #[cfg(not(target_family = "wasm"))]
         let watch = crate::watch::LibraryWatch::start(&app, cx);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -144,6 +150,7 @@ impl EditorWindow {
         };
         let parameter_controls = sliders::ParameterControls::new(window, cx);
         let panels = PanelState::new(window, cx);
+        #[cfg(not(target_family = "wasm"))]
         crate::updates::check(false, window, cx);
         Self {
             app,
@@ -154,6 +161,7 @@ impl EditorWindow {
             lighting_open: false,
             parts_locked: false,
             parts_focus: cx.focus_handle(),
+            #[cfg(not(target_family = "wasm"))]
             watch,
             observed_model_notice: None,
             viewport: Viewport::new(cx),
@@ -171,6 +179,7 @@ impl EditorWindow {
             sidebar_width: ui_size(259.),
             _zoom_subscription: zoom_subscription,
             closing: false,
+            #[cfg(not(target_family = "wasm"))]
             updates: Default::default(),
             color: Default::default(),
             elytra: false,
@@ -420,6 +429,25 @@ impl EditorWindow {
         .detach();
     }
 
+    #[cfg(target_family = "wasm")]
+    fn choose_file(&mut self, import: bool, cx: &mut Context<Self>) {
+        if import {
+            match self.app.current_folder() {
+                Ok(parent) => self.pick_library_paths(Some(parent), cx),
+                Err(error) => self.report(Err(error)),
+            }
+        } else {
+            self.open_library_picker(cx);
+        }
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn download_skin(&self) -> Result<()> {
+        let (name, bytes) = self.app.export_png()?;
+        crate::browser::download(&name, "image/png", &bytes)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     fn choose_file(&mut self, import: bool, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -490,6 +518,7 @@ impl Render for EditorWindow {
             })
             .detach();
         }
+        #[cfg(not(target_family = "wasm"))]
         self.watch.update_roots(&self.app.library);
         let appearance = (self.app.settings.theme, self.app.settings.accent_color);
         if self.applied_appearance != appearance {
@@ -497,6 +526,8 @@ impl Render for EditorWindow {
             theme::apply_theme(&self.app.settings, Some(window), cx);
         }
         let dirty = self.app.active.is_some_and(|id| self.app.dirty(id));
+        #[cfg(target_family = "wasm")]
+        crate::browser::set_unsaved(self.app.has_dirty());
         window.set_window_edited(dirty);
         if self.app.skin().is_some() {
             window.set_window_title(&format!("{} — AE Skin 3D", self.title()));

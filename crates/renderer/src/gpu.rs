@@ -1,7 +1,6 @@
-use crate::{Scene, scene::daylight};
+use crate::Scene;
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
 use image::RgbaImage;
 use std::ops::Range;
 use wgpu::*;
@@ -454,55 +453,21 @@ impl Renderer {
             self.targets = Some(Targets::new(self, gpu_size, size));
         }
 
-        let ambient = daylight(opts.level);
-        let background_light = if opts.lighting && opts.surroundings {
-            ambient
-        } else {
-            1.
-        };
-        let angle = if scene.hand().is_some() {
-            Mat4::from_rotation_y(opts.angle.to_radians())
-        } else {
-            Mat4::IDENTITY
-        };
-        let lights = [Vec3::new(0.2, 1., -0.7), Vec3::new(-0.2, 1., 0.7)]
-            .map(|v| angle.transform_vector3(v.normalize()).extend(0.).to_array());
+        let light = scene.lighting();
+        let background_light = light.background;
         let uniforms = Uniforms {
             vp: scene.vp(size).to_cols_array_2d(),
-            lights,
-            environment: [
-                ambient,
-                if scene.hand().is_some() { 1. } else { -1. },
-                background_light,
-                0.,
-            ],
+            lights: light.directions.map(|v| v.extend(0.).to_array()),
+            environment: [light.ambient, light.up, background_light, 0.],
         };
         self.queue
             .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniforms));
 
         let mut faces = scene.faces();
         faces.retain(|f| !f.pick_only);
-        let eye = scene.view().inverse().transform_point3(Vec3::ZERO);
-        let mut meshes: Vec<_> = faces
-            .chunk_by(|a, b| a.texture == b.texture && a.part == b.part)
-            .map(|mesh| {
-                let transparent = scene.transparent_mesh(&mesh[0]);
-                let distance = if transparent {
-                    let center =
-                        mesh.iter().flat_map(|f| f.quad.p).sum::<Vec3>() / (4 * mesh.len()) as f32;
-                    eye.distance_squared(center)
-                } else {
-                    0.
-                };
-                (mesh, transparent, distance)
-            })
-            .collect();
-        // Preserve the part's original submission order, including trimmed voxel
-        // walls. Transparent meshes render back faces and then front faces.
-        meshes.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.total_cmp(&a.2)));
         let mut data = Vec::with_capacity(faces.len() * 6);
         let mut batches: Vec<(usize, Range<u32>, bool)> = Vec::new();
-        for (mesh, transparent, _) in meshes {
+        for (mesh, transparent) in scene.draw_order(&faces) {
             let start = data.len() as u32;
             for face in mesh {
                 let normal = face.quad.normal().to_array();

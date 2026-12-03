@@ -2,12 +2,15 @@ use std::{io::Cursor, time::Duration};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use reqwest::{Client, Url, redirect::Policy};
+use futures_util::StreamExt;
+use reqwest::{Client, Url};
 use serde::Deserialize;
 
 const MAX_RESPONSE: usize = 1 << 20;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(not(target_family = "wasm"))]
 pub(crate) mod releases;
+#[cfg(not(target_family = "wasm"))]
 pub use releases::{CurrentBuild, Release};
 
 #[derive(Debug)]
@@ -17,7 +20,7 @@ pub struct DownloadedSkin {
     pub model_path: String,
 }
 
-/// Cloneable connection pool. Call the async methods on a Tokio runtime.
+/// HTTP client for Mojang profiles and skin textures.
 #[derive(Clone)]
 pub struct Network {
     client: Client,
@@ -25,8 +28,11 @@ pub struct Network {
 
 impl Network {
     pub fn new() -> Result<Self> {
+        #[cfg(target_family = "wasm")]
+        let client = Client::new();
+        #[cfg(not(target_family = "wasm"))]
         let client = Client::builder()
-            .redirect(Policy::none())
+            .redirect(reqwest::redirect::Policy::none())
             .https_only(true)
             .user_agent(concat!("ae-skin-3d/", env!("CARGO_PKG_VERSION")))
             .timeout(REQUEST_TIMEOUT)
@@ -43,12 +49,18 @@ impl Network {
                     .all(|c| c.is_ascii_alphanumeric() || c == b'_'),
             "A Minecraft username must contain 1 to 16 letters, numbers, or underscores"
         );
-        tokio::time::timeout(REQUEST_TIMEOUT, self.fetch_skin(username))
-            .await
-            .context("Minecraft skin download timed out")?
+        #[cfg(not(target_family = "wasm"))]
+        {
+            tokio::time::timeout(REQUEST_TIMEOUT, self.fetch_skin(username))
+                .await
+                .context("Minecraft skin download timed out")?
+        }
+        #[cfg(target_family = "wasm")]
+        self.fetch_skin(username).await
     }
 
-    async fn fetch_skin(&self, username: &str) -> Result<DownloadedSkin> {
+    #[cfg(not(target_family = "wasm"))]
+    async fn profile(&self, username: &str) -> Result<Session> {
         let url = format!("https://api.mojang.com/users/profiles/minecraft/{username}");
         let profile: Profile = serde_json::from_slice(&self.get(&url).await?)?;
         ensure!(
@@ -59,7 +71,43 @@ impl Network {
             "https://sessionserver.mojang.com/session/minecraft/profile/{}",
             profile.id
         );
-        let session: Session = serde_json::from_slice(&self.get(&url).await?)?;
+        Ok(serde_json::from_slice(&self.get(&url).await?)?)
+    }
+
+    #[cfg(target_family = "wasm")]
+    async fn profile(&self, username: &str) -> Result<Session> {
+        // Mojang's profile APIs do not permit cross-origin reads. PlayerDB serves
+        // their original texture properties with CORS; the PNG still comes from Mojang.
+        #[derive(Deserialize)]
+        struct Lookup {
+            data: PlayerData,
+        }
+        #[derive(Deserialize)]
+        struct PlayerData {
+            player: Player,
+        }
+        #[derive(Deserialize)]
+        struct Player {
+            username: String,
+            #[serde(flatten)]
+            session: Session,
+        }
+        let url = format!("https://playerdb.co/api/player/minecraft/{username}");
+        let response = self.request(&url).await?;
+        if matches!(response.status().as_u16(), 400 | 404) {
+            bail!("Minecraft player {username} was not found");
+        }
+        let lookup: Lookup = serde_json::from_slice(&response_bytes(response).await?)
+            .context("Invalid Minecraft profile response")?;
+        ensure!(
+            lookup.data.player.username.eq_ignore_ascii_case(username),
+            "Minecraft profile name does not match the requested player"
+        );
+        Ok(lookup.data.player.session)
+    }
+
+    async fn fetch_skin(&self, username: &str) -> Result<DownloadedSkin> {
+        let session = self.profile(username).await?;
         let skin = skin_property(session)?;
         let url = texture_url(&skin.url)?;
         let png = self.get(url.as_str()).await?;
@@ -76,12 +124,19 @@ impl Network {
         })
     }
 
+    async fn request(&self, url: &str) -> Result<reqwest::Response> {
+        let request = self.client.get(url);
+        #[cfg(target_family = "wasm")]
+        let request = request.fetch_credentials_omit().timeout(REQUEST_TIMEOUT);
+        Ok(request.send().await?)
+    }
+
     async fn get(&self, url: &str) -> Result<Vec<u8>> {
-        response_bytes(self.client.get(url).send().await?).await
+        response_bytes(self.request(url).await?).await
     }
 }
 
-async fn response_bytes(mut response: reqwest::Response) -> Result<Vec<u8>> {
+async fn response_bytes(response: reqwest::Response) -> Result<Vec<u8>> {
     ensure!(
         response.status().is_success(),
         "Service returned HTTP {}",
@@ -91,7 +146,9 @@ async fn response_bytes(mut response: reqwest::Response) -> Result<Vec<u8>> {
         ensure!(size <= MAX_RESPONSE as u64, "Response is too large");
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    let mut chunks = response.bytes_stream();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk?;
         ensure!(
             chunk.len() <= MAX_RESPONSE - bytes.len(),
             "Response is too large"
@@ -143,6 +200,7 @@ fn validate_player_png(png: &[u8]) -> Result<u32> {
     Ok(height)
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[derive(Deserialize)]
 struct Profile {
     id: String,

@@ -1,12 +1,18 @@
+#[cfg(not(target_family = "wasm"))]
 mod native_paths;
 
 use anyhow::{Context, Result};
+#[cfg(not(target_family = "wasm"))]
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+#[cfg(not(target_family = "wasm"))]
 use std::fs;
+#[cfg(not(target_family = "wasm"))]
 use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
+#[cfg(not(target_family = "wasm"))]
+use std::path::Path;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
 pub struct AppPaths {
@@ -15,6 +21,7 @@ pub struct AppPaths {
     pub skins: PathBuf,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl AppPaths {
     pub fn discover() -> Result<Self> {
         let dirs = ProjectDirs::from("org", "MCSkin3D", "MCSkin3D")
@@ -108,7 +115,7 @@ pub struct Settings {
     pub infinite_mouse: bool,
     pub overlay: Option<String>,
     pub use_texture_bases: bool,
-    #[serde(with = "native_paths::list")]
+    #[cfg_attr(not(target_family = "wasm"), serde(with = "native_paths::list"))]
     pub imported_installations: Vec<PathBuf>,
     pub shortcuts: BTreeMap<String, String>,
     pub auto_update: bool,
@@ -119,9 +126,9 @@ pub struct Settings {
     pub icons: IconSet,
     pub layout: EditorLayout,
     pub view_mode: ViewMode,
-    #[serde(with = "native_paths::list")]
+    #[cfg_attr(not(target_family = "wasm"), serde(with = "native_paths::list"))]
     pub skin_directories: Vec<PathBuf>,
-    #[serde(with = "native_paths::optional")]
+    #[cfg_attr(not(target_family = "wasm"), serde(with = "native_paths::optional"))]
     pub last_skin: Option<PathBuf>,
     pub transparency: Transparency,
     pub layer_parts: u8,
@@ -240,14 +247,19 @@ impl Settings {
         self.update_channel.unwrap_or_else(UpdateChannel::installed)
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub fn load(path: &Path) -> Result<Self> {
         let file = match fs::File::open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e).with_context(|| format!("Reading {}", path.display())),
         };
-        let mut settings: Self = serde_json::from_reader(file)
-            .with_context(|| format!("Invalid settings in {}", path.display()))?;
+        Self::from_reader(file).with_context(|| format!("Invalid settings in {}", path.display()))
+    }
+
+    pub fn from_reader(reader: impl std::io::Read) -> Result<Self> {
+        let mut settings: Self =
+            serde_json::from_reader(reader).context("Invalid settings JSON")?;
         settings.interface_zoom = settings.interface_zoom.clamp(75, 200);
         settings.layer_parts &= 63;
         settings.pixel_scale = settings.pixel_scale.clamp(1.001, 1.4);
@@ -277,6 +289,7 @@ impl Settings {
         Ok(settings)
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub fn save(&self, path: &Path) -> Result<()> {
         let directory = path
             .parent()

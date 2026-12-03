@@ -1,19 +1,6 @@
 use super::*;
 
 impl Session {
-    pub fn new_skin(&mut self) -> Result<()> {
-        self.new_in(&self.current_folder()?)
-    }
-
-    pub fn new_in(&mut self, parent: &Path) -> Result<()> {
-        let model = self
-            .skin()
-            .map(|s| s.model.clone())
-            .unwrap_or_else(|| "Players/Steve".into());
-        let name = format!("New Skin {}", model.rsplit('/').next().unwrap_or(&model));
-        self.create_model_skin(parent, &model, &name, self.settings.use_texture_bases)
-    }
-
     pub fn create_model_skin(
         &mut self,
         parent: &Path,
@@ -28,19 +15,6 @@ impl Session {
         self.library_version += 1;
         self.db.remember(&path, id)?;
         self.load_path(&path)
-    }
-
-    /// The original mismatch dialog compares aspect ratios. HD textures that
-    /// already fit the model retain every texel when switching models.
-    pub fn mismatch(&self, id: &str) -> Result<Option<[u32; 2]>> {
-        ensure!(
-            !self.skin().context("Select a skin first")?.read_only,
-            "Official capes are read-only"
-        );
-        let [w, h] = self.model(id)?.texture_size;
-        let size = self.image().context("Missing skin texture")?.dimensions();
-        let aspect = size.0 as f64 / size.1 as f64;
-        Ok(((aspect - w as f64 / h as f64).abs() > 0.01).then_some([w, h]))
     }
 
     pub fn apply_resize(

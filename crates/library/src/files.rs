@@ -1,6 +1,7 @@
 mod transfers;
 pub use transfers::{copy_entry_between, move_entry_between};
 
+use crate::Entry;
 use std::{
     ffi::OsStr,
     fs,
@@ -9,15 +10,6 @@ use std::{
 };
 
 use tempfile::NamedTempFile;
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Entry {
-    pub path: PathBuf,
-    /// The folder name or skin stem as displayed by the original explorer.
-    pub name: String,
-    pub is_dir: bool,
-    pub depth: usize,
-}
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)

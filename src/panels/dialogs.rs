@@ -1,6 +1,14 @@
 use super::*;
 
 impl EditorWindow {
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn open_library_picker(&mut self, cx: &mut Context<Self>) {
+        self.scan_if_needed(cx);
+        self.panels.dialog = Some(FileDialog::Open);
+        self.panels.dialog_error.clear();
+        cx.notify();
+    }
+
     pub(super) fn begin_dialog(
         &mut self,
         dialog: FileDialog,
@@ -8,7 +16,7 @@ impl EditorWindow {
         cx: &mut Context<Self>,
     ) {
         let value = match &dialog {
-            FileDialog::Rename(p) | FileDialog::Move { source: p, .. } => Some(entry_name(p)),
+            FileDialog::Rename(p) | FileDialog::Move { source: p, .. } => Some(self.entry_name(p)),
             FileDialog::Folder(_) => Some(String::new()),
             _ => None,
         };
@@ -56,27 +64,26 @@ impl EditorWindow {
         };
         let name = self.panels.name.read(cx).value().trim().to_owned();
         let r = match dialog {
+            #[cfg(target_family = "wasm")]
+            FileDialog::Open => return, // Clicking a library entry opens it directly.
             FileDialog::Folder(parent) => self.app.create_folder(&parent, &name).map(|_| {
                 self.panels.expanded.insert(parent.clone());
                 self.panels.selected = Some(parent.join(name));
             }),
-            FileDialog::Rename(path) => self.app.rename(&path, &name).map(|_| {
-                let path = if path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("png"))
-                {
-                    path.with_file_name(format!("{name}.png"))
-                } else {
-                    path.with_file_name(name)
-                };
-                self.panels.selected = Some(path);
-            }),
+            FileDialog::Rename(path) => {
+                let folder = self.library_is_dir(&path);
+                self.app.rename(&path, &name).map(|_| {
+                    let renamed =
+                        path.with_file_name(if folder { name } else { format!("{name}.png") });
+                    self.panels.selected = Some(renamed);
+                })
+            }
             FileDialog::Delete(path) => self
                 .app
                 .delete(&path)
                 .map(|_| self.panels.selected = path.parent().map(Path::to_owned)),
             FileDialog::Move { source, parent } => {
-                let folder = source.is_dir();
+                let folder = self.library_is_dir(&source);
                 self.app.move_named(&source, &parent, &name).map(|_| {
                     self.panels.expanded.insert(parent.clone());
                     self.panels.selected =
@@ -264,6 +271,42 @@ impl EditorWindow {
             .primary()
             .on_click(cx.listener(|this, _, w, cx| this.submit_file_dialog(w, cx)));
         match dialog {
+            #[cfg(target_family = "wasm")]
+            FileDialog::Open => {
+                let mut entries = self
+                    .panels
+                    .entries
+                    .iter()
+                    .filter(|entry| !entry.is_dir)
+                    .peekable();
+                let mut list = div()
+                    .id("open-library-skins")
+                    .max_h(ui_size(320.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col();
+                if entries.peek().is_none() {
+                    list = list.child("The skin library is empty.");
+                }
+                for entry in entries {
+                    let path = entry.path.clone();
+                    let label = path
+                        .strip_prefix(self.app.primary_library())
+                        .unwrap_or(&path)
+                        .display()
+                        .to_string();
+                    let button = Button::new(format!("open:{}", path.display()))
+                        .ghost()
+                        .justify_start()
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.close_panels(w, cx);
+                            this.open_entry(path.clone(), false, cx);
+                        }));
+                    list = list.child(button);
+                }
+                ("Open skin".into(), 440., list.into_any_element())
+            }
             FileDialog::Folder(dir) => (
                 "New folder".into(),
                 410.,
@@ -277,21 +320,28 @@ impl EditorWindow {
                 .into_any_element(),
             ),
             FileDialog::Rename(path) => (
-                format!("Rename {}", entry_name(&path)),
+                format!("Rename {}", self.entry_name(&path)),
                 410.,
                 body.child(Input::new(&self.panels.name).aria_label("New name"))
                     .child(confirm.label("Rename"))
                     .into_any_element(),
             ),
             FileDialog::Delete(path) => {
-                confirm = confirm.danger().label("Move to trash");
-                let detail = if path.is_dir() {
-                    "The folder and its contents will be moved to the trash."
+                let to_trash = !cfg!(target_family = "wasm");
+                confirm = confirm
+                    .danger()
+                    .label(if to_trash { "Move to trash" } else { "Delete" });
+                let detail = if self.library_is_dir(&path) {
+                    if to_trash {
+                        "The folder and its contents will be moved to the trash."
+                    } else {
+                        "The folder and its contents will be deleted from this browser."
+                    }
                 } else {
                     "The skin and its unsaved edits will be removed from the library."
                 };
                 (
-                    format!("Delete {}?", entry_name(&path)),
+                    format!("Delete {}?", self.entry_name(&path)),
                     410.,
                     body.child(detail).child(confirm).into_any_element(),
                 )
@@ -407,7 +457,7 @@ impl EditorWindow {
                     )
                     .child(confirm.label("Move here"));
                 (
-                    format!("Move {}", entry_name(&source)),
+                    format!("Move {}", self.entry_name(&source)),
                     460.,
                     body.child(path_row)
                         .child(destinations)
@@ -613,15 +663,15 @@ impl EditorWindow {
         }
         self.changed(cx);
     }
-}
 
-fn entry_name(p: &Path) -> String {
-    (if p.is_dir() {
-        p.file_name()
-    } else {
-        p.file_stem()
-    })
-    .unwrap_or_default()
-    .to_string_lossy()
-    .into_owned()
+    fn entry_name(&self, p: &Path) -> String {
+        (if self.library_is_dir(p) {
+            p.file_name()
+        } else {
+            p.file_stem()
+        })
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+    }
 }

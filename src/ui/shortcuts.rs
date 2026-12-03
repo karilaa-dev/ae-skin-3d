@@ -95,6 +95,8 @@ fn default_commands() -> Vec<Shortcut> {
         ("Import skins", "mod-i", Run(A::Import)),
         ("Save", "mod-s", Run(A::Save)),
         ("Save as", "mod-shift-s", Run(A::SaveAs)),
+        #[cfg(target_family = "wasm")]
+        ("Download skin", "", Run(A::DownloadSkin)),
         ("Save all", "mod-shift-a", Run(A::SaveAll)),
         ("Undo", "mod-z", Run(A::Undo)),
         ("Redo", "mod-y", Run(A::Redo)),
@@ -155,7 +157,9 @@ fn default_commands() -> Vec<Shortcut> {
         ("Remove swatch", "shift-r", Run(A::SwatchRemove)),
         ("Double resolution", "mod-shift-i", Run(A::Resize(true))),
         ("Halve resolution", "mod-shift-d", Run(A::Resize(false))),
+        #[cfg(not(target_family = "wasm"))]
         ("Close window", "mod-w", Run(A::Close)),
+        #[cfg(not(target_family = "wasm"))]
         ("Quit AE Skin 3D", "mod-q", Run(A::Quit)),
         ("Settings", "mod-,", Run(A::Settings)),
         ("Smaller brush", "[", Run(A::Brush(-1))),
@@ -221,13 +225,15 @@ fn interface_zoom_shortcut(key: &str, custom: &BTreeMap<String, String>) -> Opti
 fn chord(k: &Keystroke) -> String {
     let m = k.modifiers;
     let mut text = String::new();
-    if (cfg!(target_os = "macos") && m.platform) || (!cfg!(target_os = "macos") && m.control) {
+    if (cfg!(any(target_os = "macos", target_family = "wasm")) && m.platform)
+        || (!cfg!(target_os = "macos") && m.control)
+    {
         text.push_str("mod-");
     }
     if cfg!(target_os = "macos") && m.control {
         text.push_str("ctrl-");
     }
-    if !cfg!(target_os = "macos") && m.platform {
+    if !cfg!(any(target_os = "macos", target_family = "wasm")) && m.platform {
         text.push_str("super-");
     }
     if m.alt {

@@ -1,11 +1,31 @@
 use gpui_kit::{App, Asset, RenderImage};
 use image::{Frame, RgbaImage, imageops};
-use std::{path::PathBuf, sync::Arc, time::SystemTime};
+#[cfg(target_family = "wasm")]
+use std::hash::{Hash, Hasher};
+#[cfg(not(target_family = "wasm"))]
+use std::time::SystemTime;
+use std::{path::PathBuf, sync::Arc};
 
-#[derive(Clone, Hash)]
+#[derive(Clone)]
+#[cfg_attr(not(target_family = "wasm"), derive(Hash))]
 pub(super) enum Thumbnail {
+    #[cfg(not(target_family = "wasm"))]
     Skin(PathBuf, Option<SystemTime>),
+    #[cfg(target_family = "wasm")]
+    BrowserSkin(PathBuf, u64, Arc<[u8]>),
     Cape(usize),
+}
+
+// A path and its library revision identify the PNG without hashing it on each redraw.
+#[cfg(target_family = "wasm")]
+impl Hash for Thumbnail {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::BrowserSkin(path, revision, _) => (path, revision).hash(state),
+            Self::Cape(index) => index.hash(state),
+        }
+    }
 }
 
 impl Asset for Thumbnail {
@@ -18,6 +38,12 @@ impl Asset for Thumbnail {
     ) -> impl Future<Output = Self::Output> + Send + 'static {
         async move {
             let (pixels, width, height) = match source {
+                #[cfg(target_family = "wasm")]
+                Thumbnail::BrowserSkin(_, _, png) => {
+                    let image = mcskin_editor::decode_png(&png).ok()?;
+                    (head(&image)?, 64, 64)
+                }
+                #[cfg(not(target_family = "wasm"))]
                 Thumbnail::Skin(path, _) => {
                     let image = image::ImageReader::open(path)
                         .ok()?
