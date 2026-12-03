@@ -7,7 +7,12 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use glam::{Mat4, Vec2, Vec3};
 use image::RgbaImage;
 use roxmltree::Node;
-use std::{fs::File, io::Read, path::Path, sync::Arc};
+use std::{
+    fs::File,
+    io::{Read, Seek},
+    path::Path,
+    sync::Arc,
+};
 
 #[derive(Clone, Debug)]
 pub struct Model {
@@ -73,14 +78,17 @@ impl Model {
     }
 
     pub fn load(path: &Path, id: &str) -> Result<Self> {
+        Self::from_reader(File::open(path)?, path, id)
+    }
+
+    pub fn from_reader(reader: impl Read + Seek, path: &Path, id: &str) -> Result<Self> {
         const MAX_XML_BYTES: u64 = 32 * 1024 * 1024;
-        let mut file = File::open(path)?;
         let mut xml = String::new();
         if path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("tcn"))
         {
-            let mut archive = zip::ZipArchive::new(file)?;
+            let mut archive = zip::ZipArchive::new(reader)?;
             let name = archive
                 .file_names()
                 .find(|n| n.to_lowercase().ends_with(".xml"))
@@ -91,9 +99,7 @@ impl Model {
                 .take(MAX_XML_BYTES + 1)
                 .read_to_string(&mut xml)?;
         } else {
-            (&mut file)
-                .take(MAX_XML_BYTES + 1)
-                .read_to_string(&mut xml)?;
+            reader.take(MAX_XML_BYTES + 1).read_to_string(&mut xml)?;
         }
         ensure!(
             xml.len() as u64 <= MAX_XML_BYTES,

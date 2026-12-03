@@ -1,5 +1,5 @@
 use super::*;
-use std::time::{Duration, Instant};
+use web_time::{Duration, Instant};
 
 impl EditorWindow {
     pub(super) fn track_tree_drag<T>(

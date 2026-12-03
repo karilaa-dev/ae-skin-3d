@@ -1,5 +1,7 @@
 use image::{Rgba, RgbaImage};
-use mcskin_renderer::{Camera, Hand, Model, Options, Renderer, Scene};
+#[cfg(feature = "gpu")]
+use mcskin_renderer::Renderer;
+use mcskin_renderer::{Camera, Hand, Model, Options, Scene};
 
 #[test]
 fn all_factory_models_keep_their_geometry_and_textures() {
@@ -65,16 +67,40 @@ fn picking_uses_the_rendered_face_and_editable_document() {
 }
 
 // Run explicitly on a machine with a native or software wgpu adapter.
+#[cfg(feature = "gpu")]
 #[test]
 #[ignore = "requires a graphics adapter"]
 fn wgsl_frame_and_picker_agree_with_native_png_colors() {
     let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+    check_frame_and_picker(&Camera::default(), |scene, size| {
+        renderer.render(scene, size).unwrap()
+    });
+}
+
+#[cfg(feature = "software")]
+#[test]
+fn software_frame_matches_picked_texels_across_camera_angles() {
+    for (dx, dy) in [(0., 0.), (60., -20.)] {
+        let mut camera = Camera::default();
+        camera.orbit(dx, dy);
+        check_frame_and_picker(&camera, |scene, size| {
+            mcskin_renderer::SoftwareRenderer
+                .render(scene, size)
+                .unwrap()
+        });
+    }
+}
+
+#[cfg(any(feature = "gpu", feature = "software"))]
+fn check_frame_and_picker(
+    camera: &Camera,
+    mut render: impl FnMut(&Scene<'_>, [u32; 2]) -> RgbaImage,
+) {
     let mut model = Model::builtin("Players/Steve").unwrap();
     for part in &mut model.parts {
         part.visible = !part.overlay;
     }
     let texture = RgbaImage::from_fn(64, 64, |x, y| Rgba([x as u8 * 3, y as u8 * 3, 190, 255]));
-    let camera = Camera::default();
     let mut options = Options {
         grass: false,
         lighting: false,
@@ -82,8 +108,8 @@ fn wgsl_frame_and_picker_agree_with_native_png_colors() {
     };
     for percent in [100, 150] {
         options.resolution_percent = percent;
-        let scene = Scene::new(&model, &texture, &camera, &options);
-        let image = renderer.render(&scene, [312, 351]).unwrap();
+        let scene = Scene::new(&model, &texture, camera, &options);
+        let image = render(&scene, [312, 351]);
         assert_eq!(image.dimensions(), (312, 351));
         // Find a pixel surrounded by the same texel to avoid sampling a rescaled texel boundary.
         let mut checked = 0;
@@ -111,10 +137,26 @@ fn wgsl_frame_and_picker_agree_with_native_png_colors() {
     }
 }
 
+#[cfg(feature = "gpu")]
 #[test]
 #[ignore = "requires a graphics adapter"]
 fn first_person_layers_lighting_and_elytra_use_their_own_transforms() {
     let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+    check_model_transforms(|scene, size| renderer.render(scene, size).unwrap());
+}
+
+#[cfg(feature = "software")]
+#[test]
+fn software_preview_preserves_first_person_layers_lighting_and_elytra() {
+    check_model_transforms(|scene, size| {
+        mcskin_renderer::SoftwareRenderer
+            .render(scene, size)
+            .unwrap()
+    });
+}
+
+#[cfg(any(feature = "gpu", feature = "software"))]
+fn check_model_transforms(mut render: impl FnMut(&Scene<'_>, [u32; 2]) -> RgbaImage) {
     let mut model = Model::builtin("Players/Alex").unwrap();
     let camera = Camera::default();
     let mut opts = Options {
@@ -129,7 +171,7 @@ fn first_person_layers_lighting_and_elytra_use_their_own_transforms() {
         opts.first_person = Some(hand);
         opts.layers = false;
         let scene = Scene::new(&model, &texture, &camera, &opts);
-        let frame = renderer.render(&scene, size).unwrap();
+        let frame = render(&scene, size);
         let mut visible = 0;
         for y in (0..size[1]).step_by(8) {
             for x in (0..size[0]).step_by(8) {
@@ -147,9 +189,7 @@ fn first_person_layers_lighting_and_elytra_use_their_own_transforms() {
         }
         assert!(visible > 35);
         opts.layers = true;
-        let layer_frame = renderer
-            .render(&Scene::new(&model, &texture, &camera, &opts), size)
-            .unwrap();
+        let layer_frame = render(&Scene::new(&model, &texture, &camera, &opts), size);
         assert_eq!(frame, layer_frame);
         hands.push(frame);
     }
@@ -165,13 +205,9 @@ fn first_person_layers_lighting_and_elytra_use_their_own_transforms() {
         }
     }
     opts.layers = true;
-    let raised = renderer
-        .render(&Scene::new(&model, &isolated, &camera, &opts), size)
-        .unwrap();
+    let raised = render(&Scene::new(&model, &isolated, &camera, &opts), size);
     opts.layers = false;
-    let flat = renderer
-        .render(&Scene::new(&model, &isolated, &camera, &opts), size)
-        .unwrap();
+    let flat = render(&Scene::new(&model, &isolated, &camera, &opts), size);
     let colored = |img: &RgbaImage| img.pixels().filter(|p| p.0 == [240, 25, 96, 255]).count();
     assert!(colored(&raised) > 0 && colored(&flat) > 0 && raised != flat);
 
@@ -182,9 +218,7 @@ fn first_person_layers_lighting_and_elytra_use_their_own_transforms() {
     opts.lighting = true;
     for (level, expected) in [(0, [23u8, 26, 26]), (15, [156, 174, 173])] {
         opts.level = level;
-        let lit = renderer
-            .render(&Scene::new(&model, &white, &camera, &opts), size)
-            .unwrap();
+        let lit = render(&Scene::new(&model, &white, &camera, &opts), size);
         let actual = lit.get_pixel(size[0] / 2, size[1] / 2);
         for channel in 0..3 {
             assert!(
@@ -198,13 +232,9 @@ fn first_person_layers_lighting_and_elytra_use_their_own_transforms() {
     for hand in [None, Some(Hand::Right)] {
         opts.first_person = hand;
         opts.angle = 0.;
-        let normal = renderer
-            .render(&Scene::new(&model, &white, &camera, &opts), size)
-            .unwrap();
+        let normal = render(&Scene::new(&model, &white, &camera, &opts), size);
         opts.angle = 65.;
-        let rotated = renderer
-            .render(&Scene::new(&model, &white, &camera, &opts), size)
-            .unwrap();
+        let rotated = render(&Scene::new(&model, &white, &camera, &opts), size);
         assert_eq!(normal == rotated, hand.is_none());
     }
     opts.first_person = None;
@@ -218,7 +248,7 @@ fn first_person_layers_lighting_and_elytra_use_their_own_transforms() {
     let mut poses = Vec::new();
     for (m, spread) in [(&cape, 0.), (&elytra, 0.), (&elytra, 0.5), (&elytra, 1.)] {
         let scene = Scene::new(&model, &white, &back, &opts).with_accessory(m, &accessory, spread);
-        let frame = renderer.render(&scene, size).unwrap();
+        let frame = render(&scene, size);
         let mut matched = 0;
         for y in (70..145).step_by(5) {
             for x in (75..195).step_by(5) {
@@ -240,6 +270,7 @@ fn first_person_layers_lighting_and_elytra_use_their_own_transforms() {
 
 /// Original OpenTK screenshots include the entire model plus a two-pixel sky
 /// margin, clipped to the viewport edge for the first-person hand crops.
+#[cfg(feature = "gpu")]
 #[test]
 #[ignore = "requires a graphics adapter"]
 fn steve_matches_the_forks_camera_and_first_person_views() {

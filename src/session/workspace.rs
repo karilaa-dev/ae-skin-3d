@@ -106,6 +106,7 @@ impl Session {
                     disk_model: "Players/Cape".into(),
                     disk_dimensions,
                     read_only: true,
+                    #[cfg(not(target_family = "wasm"))]
                     database_id: None,
                     disk_digest: [0; 32],
                 },

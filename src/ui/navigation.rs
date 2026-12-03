@@ -59,6 +59,8 @@ impl Action {
             New | QuickNew => "new",
             Open => "open",
             Import | CustomModel | PaletteFile(false) => "import",
+            #[cfg(target_family = "wasm")]
+            DownloadSkin => "export-skin",
             Download => "download",
             Save => "save",
             SaveAll => "save-all",
@@ -95,10 +97,14 @@ impl Action {
                 .iter()
                 .find(|(_, _, tool)| tool == selected)
                 .map_or("brush", |(icon, _, _)| icon),
-            Menu(super::Menu::Brushes) | BrushFile | SavedBrush(_) => "brush",
+            Menu(super::Menu::Brushes) | BrushFile => "brush",
+            #[cfg(not(target_family = "wasm"))]
+            SavedBrush(_) => "brush",
             Settings => "settings",
             Shortcuts => "keyboard",
+            #[cfg(not(target_family = "wasm"))]
             LanguageEditor => "languages",
+            #[cfg(not(target_family = "wasm"))]
             Update | AutoUpdate => "refresh",
             Licenses => "credits",
             HelpLink(_) => "external",
@@ -117,6 +123,7 @@ impl EditorWindow {
             Mode(mode) => s.view_mode == *mode,
             Tool(tool) => *tool == (!self.camera_tool).then_some(self.options.tool),
             Model(target) => target.is_selected(active_model),
+            #[cfg(not(target_family = "wasm"))]
             AutoUpdate => s.auto_update,
             PartPanel => self.layers_open,
             Grid => s.grid,
@@ -170,11 +177,18 @@ impl EditorWindow {
                     ("Import skins…", Import),
                     ("Import Minecraft player…", Download),
                 ],
-                vec![("Save", Save), ("Save as…", SaveAs), ("Save all", SaveAll)],
+                vec![
+                    ("Save", Save),
+                    ("Save as…", SaveAs),
+                    ("Save all", SaveAll),
+                    #[cfg(target_family = "wasm")]
+                    ("Download skin", DownloadSkin),
+                ],
                 vec![
                     ("Copy screenshot", Capture(false)),
                     ("Save screenshot…", Capture(true)),
                 ],
+                #[cfg(not(target_family = "wasm"))]
                 vec![
                     ("Close window", Close),
                     #[cfg(not(target_os = "macos"))]
@@ -250,9 +264,11 @@ impl EditorWindow {
                     })
                     .collect(),
                 vec![("Brush presets…", Menu(super::Menu::Brushes))],
+                #[cfg(not(target_family = "wasm"))]
                 vec![("Language editor…", LanguageEditor)],
             ],
             super::Menu::Help => vec![
+                #[cfg(not(target_family = "wasm"))]
                 vec![
                     ("Check for updates", Update),
                     ("Check at startup", AutoUpdate),

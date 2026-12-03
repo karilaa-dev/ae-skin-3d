@@ -10,23 +10,36 @@ members = ["crates/editor", "crates/library", "crates/renderer", "crates/storage
 resolver = "3"
 
 [dependencies]
-dunce = "1"
 url = "2"
-arboard = { version = "3.7", features = ["wayland-data-control"] }
-async-channel = "2"
-notify = "8"
-raw-window-handle = "0.6"
 anyhow = "1"
 gpui = { package = "gpui-pre", version = "=0.3.15" }
-gpui-kit = { version = "=0.12.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
+gpui-kit = { version = "=0.12.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 mcskin-editor = { path = "crates/editor" }
 mcskin-library = { path = "crates/library" }
-mcskin-renderer = { path = "crates/renderer" }
 mcskin-storage = { path = "crates/storage" }
+web-time = "1"
 sha2 = "0.10"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+dunce = "1"
+arboard = { version = "3.7", features = ["wayland-data-control"] }
+async-channel = "2"
+notify = "8"
+gpui-kit = { version = "=0.12.0", default-features = false, features = ["x11"] }
+mcskin-renderer = { path = "crates/renderer" }
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+mcskin-renderer = { path = "crates/renderer", default-features = false, features = ["software"] }
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["Window", "Document", "Storage", "Element"] }
 
 [profile.dev]
 debug = 0

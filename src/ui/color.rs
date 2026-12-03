@@ -1252,29 +1252,45 @@ impl EditorWindow {
                     })
                     .collect(),
             };
-            let path = cx.prompt_for_new_path(self.app.primary_library(), Some("Palette.swtch"));
-            cx.spawn(async move |this, cx| {
-                let result: Result<()> = async {
-                    if let Some(path) = path.await?? {
-                        let extension =
-                            path.extension().and_then(|s| s.to_str()).unwrap_or("swtch");
-                        let encoded = palette.encode(extension)?;
-                        let mut file = tempfile::NamedTempFile::new_in(
-                            path.parent().unwrap_or(std::path::Path::new(".")),
-                        )?;
-                        std::io::Write::write_all(&mut file, &encoded)?;
-                        file.persist(path)?;
+            #[cfg(target_family = "wasm")]
+            {
+                let result = palette
+                    .encode("swtch")
+                    .map_err(anyhow::Error::from)
+                    .and_then(|data| {
+                        crate::browser::download("Palette.swtch", "application/octet-stream", &data)
+                    });
+                self.report(result);
+                cx.notify();
+            }
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let path =
+                    cx.prompt_for_new_path(self.app.primary_library(), Some("Palette.swtch"));
+                cx.spawn(async move |this, cx| {
+                    let result: Result<()> = async {
+                        if let Some(path) = path.await?? {
+                            let extension =
+                                path.extension().and_then(|s| s.to_str()).unwrap_or("swtch");
+                            let encoded = palette.encode(extension)?;
+                            let mut file = tempfile::NamedTempFile::new_in(
+                                path.parent().unwrap_or(std::path::Path::new(".")),
+                            )?;
+                            std::io::Write::write_all(&mut file, &encoded)?;
+                            file.persist(path)?;
+                        }
+                        Ok(())
                     }
-                    Ok(())
-                }
-                .await;
-                let _ = this.update(cx, |this, cx| {
-                    this.report(result);
-                    cx.notify();
-                });
-            })
-            .detach();
+                    .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.report(result);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
         } else {
+            #[cfg(not(target_family = "wasm"))]
             let path = cx.prompt_for_paths(PathPromptOptions {
                 files: true,
                 directories: false,
@@ -1283,11 +1299,25 @@ impl EditorWindow {
             });
             cx.spawn(async move |this, cx| {
                 let result: Result<Option<Palette>> = async {
-                    let Some(path) = path.await??.and_then(|p| p.into_iter().next()) else {
-                        return Ok(None);
+                    #[cfg(not(target_family = "wasm"))]
+                    let (path, bytes) = {
+                        let Some(path) = path.await??.and_then(|p| p.into_iter().next()) else {
+                            return Ok(None);
+                        };
+                        let bytes = std::fs::read(&path)?;
+                        (path, bytes)
+                    };
+                    #[cfg(target_family = "wasm")]
+                    let (path, bytes) = {
+                        let files =
+                            crate::browser::pick_files(".swtch,.gpl,.aco,.act", false).await?;
+                        let Some((name, bytes)) = files.into_iter().next() else {
+                            return Ok(None);
+                        };
+                        (PathBuf::from(name), bytes)
                     };
                     let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-                    let mut palette = Palette::decode(extension, &std::fs::read(&path)?)?;
+                    let mut palette = Palette::decode(extension, &bytes)?;
                     if palette.name.is_empty() {
                         palette.name = path
                             .file_stem()

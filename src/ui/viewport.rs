@@ -6,8 +6,13 @@ use super::{
 use anyhow::{Context as _, ensure};
 use image::{Frame, RgbaImage};
 use mcskin_editor::{DocId, encode_png};
-use mcskin_renderer::{Camera, Hand, Model, Options, Renderer, Scene};
+#[cfg(not(target_family = "wasm"))]
+use mcskin_renderer::Renderer;
+#[cfg(target_family = "wasm")]
+use mcskin_renderer::SoftwareRenderer as Renderer;
+use mcskin_renderer::{Camera, Hand, Model, Options, Scene};
 use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
+use web_time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Pane {
@@ -35,7 +40,7 @@ struct Drag {
     last: [f32; 2],
     start: [f32; 2],
     velocity: [f32; 2],
-    moved_at: std::time::Instant,
+    moved_at: Instant,
 }
 
 #[derive(Default)]
@@ -109,6 +114,7 @@ struct HoverHit {
 }
 
 pub(super) struct Viewport {
+    #[cfg(not(target_family = "wasm"))]
     clipboard: Option<arboard::Clipboard>,
     hover: Option<HoverHit>,
     cube_hover: Option<[f32; 3]>,
@@ -148,6 +154,7 @@ impl Viewport {
         })
         .detach();
         Self {
+            #[cfg(not(target_family = "wasm"))]
             clipboard: None,
             hover: None,
             cube_hover: None,
@@ -346,6 +353,9 @@ impl EditorWindow {
         {
             return img.clone();
         }
+        #[cfg(target_family = "wasm")]
+        let data: Option<Vec<u8>> = None;
+        #[cfg(not(target_family = "wasm"))]
         let data = self
             .app
             .asset_files("Overlays")
@@ -465,7 +475,7 @@ impl EditorWindow {
         };
         let extent = self.viewport.surfaces[0].cube_extent();
         let worker = cx.background_executor().spawn(async move {
-            let start = benchmark.then(std::time::Instant::now);
+            let start = benchmark.then(Instant::now);
             let mut scene = Scene::new(&model, &image, &camera, &opts);
             if let Some((m, i)) = cape.as_ref() {
                 scene = scene.with_accessory(m, i, spread);
@@ -522,8 +532,11 @@ impl EditorWindow {
         cx: &mut Context<Self>,
     ) -> Option<Arc<RenderImage>> {
         let idx = pane.index();
-        // Render in physical pixels. The same viewport mapping drives display and picking.
+        // The same pixel dimensions drive the image, pointer mapping, and cube hit testing.
         let scale = w.scale_factor();
+        // Limit CPU rasterization and texture upload costs on high-DPI browsers.
+        #[cfg(target_family = "wasm")]
+        let scale = scale.min(1536. / f32::from(b.size.width.max(b.size.height)).max(1.));
         let size = [f32::from(b.size.width), f32::from(b.size.height)]
             .map(|n| (n * scale).round().clamp(1., 8192.) as u32);
         if self.viewport.surfaces[idx].size != size {
@@ -551,11 +564,7 @@ impl EditorWindow {
                     }
                 }
                 Pane::Sheet => {
-                    let start = self
-                        .app
-                        .settings
-                        .render_benchmark
-                        .then(std::time::Instant::now);
+                    let start = self.app.settings.render_benchmark.then(Instant::now);
                     let pixels = self.draw_sheet(size, want_hover);
                     let generation = if want_hover {
                         self.viewport.hover_generation
@@ -772,14 +781,14 @@ impl EditorWindow {
             last: at,
             start: at,
             velocity: [0.; 2],
-            moved_at: std::time::Instant::now(),
+            moved_at: Instant::now(),
         });
         self.viewport.gesture_id = self.viewport.gesture_id.wrapping_add(1);
         if self.app.settings.infinite_mouse && !matches!(gesture, Gesture::Paint) {
             Self::edge_frame(
                 cx.weak_entity(),
                 self.viewport.gesture_id,
-                std::time::Instant::now(),
+                Instant::now(),
                 w,
             );
         }
@@ -847,18 +856,13 @@ impl EditorWindow {
         }
         drag.last = at;
         drag.velocity = [dx.clamp(-12., 12.), dy.clamp(-12., 12.)];
-        drag.moved_at = std::time::Instant::now();
+        drag.moved_at = Instant::now();
         self.viewport.drag = Some(drag);
         self.changed(cx);
     }
     /// GPUI reports absolute positions on every desktop, including Wayland.
     /// Continue the last outward camera movement while the pointer rests on an edge.
-    fn edge_frame(
-        weak: WeakEntity<Self>,
-        gesture_id: u64,
-        previous: std::time::Instant,
-        w: &Window,
-    ) {
+    fn edge_frame(weak: WeakEntity<Self>, gesture_id: u64, previous: Instant, w: &Window) {
         w.on_next_frame(move |w, cx| {
             let next = weak.clone();
             let _ = weak.update(cx, move |this, cx| {
@@ -878,7 +882,7 @@ impl EditorWindow {
                 {
                     return;
                 }
-                let now = std::time::Instant::now();
+                let now = Instant::now();
                 if now.duration_since(drag.moved_at).as_millis() > 35 {
                     let surface = &this.viewport.surfaces[drag.pane.index()];
                     let pos = w.mouse_position();
@@ -1089,6 +1093,27 @@ impl EditorWindow {
             _ => frames[0].screenshot()?,
         };
         ensure!(img.width() > 0, "Empty viewport");
+        #[cfg(target_family = "wasm")]
+        {
+            let png = encode_png(&img)?;
+            if save {
+                crate::browser::download("Preview.png", "image/png", &png)?;
+                self.app.status = "Screenshot downloaded".into();
+            } else {
+                cx.spawn(async move |this, cx| {
+                    let result = crate::browser::clipboard_image(&png).await;
+                    let _ = this.update(cx, |this, cx| {
+                        match result {
+                            Ok(()) => this.app.status = "Screenshot copied".into(),
+                            Err(error) => this.report(Err(error)),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+        #[cfg(not(target_family = "wasm"))]
         if save {
             let data = encode_png(&img)?;
             let picker = cx.prompt_for_new_path(self.app.primary_library(), Some("Preview.png"));

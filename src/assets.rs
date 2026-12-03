@@ -4,6 +4,34 @@ use std::borrow::Cow;
 
 pub(crate) struct Assets;
 
+#[cfg(not(target_family = "wasm"))]
+use gpui_kit::assets::AllAssets as StockIcons;
+
+// The toolkit's default web source loads SVGs from a CDN. Bundle the editor's
+// Lucide icons and the toolkit's standard component icons for static hosting.
+#[cfg(target_family = "wasm")]
+#[rustfmt::skip]
+gpui_kit::assets::icon_assets!(StockIcons, [
+    ALargeSmall, ArrowDown, ArrowDownAZ, ArrowLeft, ArrowRight, ArrowRightLeft, ArrowUp, ArrowUpZA,
+    Asterisk, Ban, Battery, BatteryCharging, BatteryFull, BatteryLow, BatteryMedium, BatteryWarning,
+    Bell, BookOpen, Bot, Box, Building2, Calendar, Camera, CaseSensitive, ChartPie, Check, ChevronDown,
+    ChevronLeft, ChevronRight, ChevronUp, ChevronsUpDown, Circle, CircleAlert, CircleCheck,
+    CircleQuestionMark, CircleUser, CircleX, Close, Contrast, Copy, Cpu, Dash, Delete, Download,
+    Ellipsis, EllipsisVertical, Eraser, ExternalLink, Eye, EyeOff, File, FileInput, FileOutput, FilePlus, FileText,
+    Flame, Folder, FolderClosed, FolderInput, FolderOpen, FolderPlus, Footprints, Frame,
+    GalleryHorizontalEnd, GalleryVerticalEnd, Ghost, Github, Globe, Grid2x2, Grid2x2Check, Hand,
+    HardDrive, HardHat, Heart, HeartOff, Image, Inbox, Info, Inspector, Keyboard, Languages, Layers,
+    LayoutDashboard, LibraryBig, Loader, LoaderCircle, Lock, LockOpen, LogOut, Map, Maximize,
+    MemoryStick, Menu, Mic, Minimize, Minus, Moon, Network, Orbit, PaintBucket, Paintbrush, Palette,
+    PanelBottom, PanelBottomOpen, PanelLeft, PanelLeftClose, PanelLeftOpen, PanelRight,
+    PanelRightClose, PanelRightOpen, PanelsTopLeft, Pause, Pencil, PersonStanding, Pipette, Play, Plus,
+    RectangleVertical, Redo, Redo2, RefreshCw, Replace, ResizeCorner, RotateCcw, RotateCw, Save,
+    SaveAll, SavePen, Scaling, Search, Settings, Settings2, Shirt, SlidersHorizontal, SortAscending,
+    SortDescending, SprayCan, Sprout, Square, SquareTerminal, Stamp, Star, StarFill, StarOff, Sun,
+    TextCursorInput, ThumbsDown, ThumbsUp, Trash, TriangleAlert, Undo, Undo2, User, WindowClose,
+    WindowMaximize, WindowMinimize, WindowRestore, X, ZoomIn, ZoomOut,
+]);
+
 #[cfg(target_os = "linux")]
 const APP_ICON: &[u8] = include_bytes!("../packaging/ae-skin-3d.png");
 
@@ -72,11 +100,11 @@ impl AssetSource for Assets {
         {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
-        gpui_kit::assets::AllAssets.load(path)
+        StockIcons.load(path)
     }
 
     fn list(&self, prefix: &str) -> anyhow::Result<Vec<SharedString>> {
-        let mut paths = gpui_kit::assets::AllAssets.list(prefix)?;
+        let mut paths = StockIcons.list(prefix)?;
         paths.extend(
             ORIGINALS
                 .iter()
@@ -124,6 +152,8 @@ pub(crate) fn icon_path(key: &str, set: IconSet) -> &'static str {
             Some("original/112_ArrowCurve_Blue_Left_16x16_72.png"),
         ),
         "download" => ("icons/download.svg", Some("original/import_from_mc.png")),
+        #[cfg(target_family = "wasm")]
+        "export-skin" => ("icons/file-output.svg", None),
         "folder" => ("icons/folder.svg", Some("original/Folder_32x32.png")),
         "folder-open" => (
             "icons/folder-open.svg",

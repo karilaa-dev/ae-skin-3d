@@ -146,6 +146,13 @@ pub(crate) struct Face {
     pub bounds: [u32; 4],
 }
 
+pub(crate) struct Lighting {
+    pub ambient: f32,
+    pub background: f32,
+    pub up: f32,
+    pub directions: [Vec3; 2],
+}
+
 struct PickMesh<'a> {
     faces: &'a [Face],
     min: Vec3,
@@ -428,6 +435,53 @@ impl<'a> Scene<'a> {
             }
         }
         faces
+    }
+
+    pub(crate) fn lighting(&self) -> Lighting {
+        let ambient = daylight(self.options.level);
+        let first_person = self.hand().is_some();
+        let angle = if first_person {
+            Mat4::from_rotation_y(self.options.angle.to_radians())
+        } else {
+            Mat4::IDENTITY
+        };
+        Lighting {
+            ambient,
+            background: if self.options.lighting && self.options.surroundings {
+                ambient
+            } else {
+                1.
+            },
+            up: if first_person { 1. } else { -1. },
+            directions: [Vec3::new(0.2, 1., -0.7), Vec3::new(-0.2, 1., 0.7)]
+                .map(|v| angle.transform_vector3(v.normalize())),
+        }
+    }
+
+    /// Opaque meshes first, then translucent meshes back-to-front with their back faces first.
+    pub(crate) fn draw_order<'b>(
+        &self,
+        faces: &'b [Face],
+    ) -> impl Iterator<Item = (&'b [Face], bool)> {
+        let eye = self.view().inverse().transform_point3(Vec3::ZERO);
+        let mut meshes: Vec<_> = faces
+            .chunk_by(|a, b| a.texture == b.texture && a.part == b.part)
+            .map(|mesh| {
+                let transparent = self.transparent_mesh(&mesh[0]);
+                let distance = if transparent {
+                    let center =
+                        mesh.iter().flat_map(|f| f.quad.p).sum::<Vec3>() / (4 * mesh.len()) as f32;
+                    eye.distance_squared(center)
+                } else {
+                    0.
+                };
+                (mesh, transparent, distance)
+            })
+            .collect();
+        meshes.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.total_cmp(&a.2)));
+        meshes
+            .into_iter()
+            .map(|(mesh, transparent, _)| (mesh, transparent))
     }
 
     pub(crate) fn transparent_mesh(&self, face: &Face) -> bool {

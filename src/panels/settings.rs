@@ -4,7 +4,10 @@ use gpui_kit::component::color_picker::{
 };
 use gpui_kit::component::input::NumberInput;
 use gpui_kit::component::switch::Switch;
-use mcskin_storage::{EditorLayout, IconSet, Settings, Theme, Transparency, UpdateChannel};
+use mcskin_storage::{EditorLayout, IconSet, Settings, Theme, Transparency};
+
+#[cfg(not(target_family = "wasm"))]
+use mcskin_storage::UpdateChannel;
 
 fn rgba_bytes(color: Hsla) -> [u8; 4] {
     let rgb = color.to_rgb();
@@ -21,6 +24,7 @@ const LAYOUT_CHOICES: [(EditorLayout, &str); 2] = [
     (EditorLayout::Floating, "Floating canvas"),
 ];
 
+#[cfg(not(target_family = "wasm"))]
 const UPDATE_CHANNELS: [UpdateChannel; 3] = [
     UpdateChannel::Stable,
     UpdateChannel::PreRelease,
@@ -43,6 +47,7 @@ impl EditorWindow {
             (Page::Canvas, "grid", "Canvas"),
             (Page::Layers, "skin-layers", "3D skin layers"),
             (Page::Lighting, "lighting", "Lighting"),
+            #[cfg(not(target_family = "wasm"))]
             (Page::Library, "library", "Library"),
         ] {
             nav = nav.child(
@@ -115,43 +120,50 @@ impl EditorWindow {
                             |s, i| s.icons = ICON_CHOICES[i].0,
                         ),
                     );
-                let mut languages = div().flex().flex_wrap().gap_1();
-                for lang in self.app.languages.names() {
-                    languages = languages.child(
-                        crate::ui::choice_button(format!("lang-{lang}"), s.language == lang)
-                            .small()
-                            .label(lang.clone())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let r = this.app.language(&lang);
-                                this.report(r);
-                                this.changed(cx);
-                            })),
-                    );
+                let available = self.app.languages.names();
+                if !cfg!(target_family = "wasm") || available.len() > 1 {
+                    let mut languages = div().flex().flex_wrap().gap_1();
+                    for lang in available {
+                        languages = languages.child(
+                            crate::ui::choice_button(format!("lang-{lang}"), s.language == lang)
+                                .small()
+                                .label(lang.clone())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let r = this.app.language(&lang);
+                                    this.report(r);
+                                    this.changed(cx);
+                                })),
+                        );
+                    }
+                    body = body.child(self.preference_row("Language", languages, cx));
                 }
-                body = body
-                    .child(self.preference_row("Language", languages, cx))
-                    .child(
-                        self.choice(
-                            "Update channel",
-                            &UPDATE_CHANNELS.map(UpdateChannel::label),
-                            UPDATE_CHANNELS
-                                .iter()
-                                .position(|channel| *channel == s.update_channel())
-                                .expect("each update channel has a choice"),
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    body = body
+                        .child(
+                            self.choice(
+                                "Update channel",
+                                &UPDATE_CHANNELS.map(UpdateChannel::label),
+                                UPDATE_CHANNELS
+                                    .iter()
+                                    .position(|channel| *channel == s.update_channel())
+                                    .expect("each update channel has a choice"),
+                                cx,
+                                |s, i| s.update_channel = Some(UPDATE_CHANNELS[i]),
+                            ),
+                        )
+                        .child(self.flag(
+                            "Check for updates at startup",
+                            s.auto_update,
                             cx,
-                            |s, i| s.update_channel = Some(UPDATE_CHANNELS[i]),
-                        ),
-                    )
-                    .child(
-                        self.flag("Check for updates at startup", s.auto_update, cx, |s, v| {
-                            s.auto_update = v
-                        }),
-                    )
-                    .child(
-                        Button::new("custom-shortcuts")
-                            .label("Keyboard shortcuts…")
-                            .on_click(cx.listener(|this, _, w, cx| this.open_shortcuts(w, cx))),
-                    );
+                            |s, v| s.auto_update = v,
+                        ));
+                }
+                body = body.child(
+                    Button::new("custom-shortcuts")
+                        .label("Keyboard shortcuts…")
+                        .on_click(cx.listener(|this, _, w, cx| this.open_shortcuts(w, cx))),
+                );
             }
             Page::Canvas => {
                 body = body
@@ -372,6 +384,7 @@ impl EditorWindow {
                         })),
                 );
             }
+            #[cfg(not(target_family = "wasm"))]
             Page::Library => {
                 body = body.child(
                     div()
@@ -427,6 +440,7 @@ impl EditorWindow {
             .into_any_element()
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn select_legacy_install(&mut self, cx: &mut Context<Self>) {
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: false,

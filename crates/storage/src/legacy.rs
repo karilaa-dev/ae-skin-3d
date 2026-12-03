@@ -1,9 +1,12 @@
+#[cfg(not(target_family = "wasm"))]
 use anyhow::{Context, Result};
 use image::RgbaImage;
+#[cfg(not(target_family = "wasm"))]
 use sha2::{Digest, Sha256};
+#[cfg(not(target_family = "wasm"))]
 use std::{fs, io::ErrorKind, path::Path, time::UNIX_EPOCH};
 
-pub(crate) fn model_from_png(bytes: &[u8], pixels: &RgbaImage) -> (String, bool) {
+pub fn model_from_png(bytes: &[u8], pixels: &RgbaImage) -> (String, bool) {
     let (stored, checked) = model_chunks(bytes);
     let classic = if pixels.width() == pixels.height() {
         "Players/Steve"
@@ -72,6 +75,7 @@ fn model_chunks(bytes: &[u8]) -> (Option<String>, bool) {
     (model, checked)
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn model_from_cache(
     directory: &Path,
     path: &Path,

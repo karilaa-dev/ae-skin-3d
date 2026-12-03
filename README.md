@@ -1,6 +1,25 @@
 # AE Skin 3D
 
-A native desktop editor for Minecraft skins, ported from [karilaa-dev/mcskin3d at e4b5a3b](https://github.com/karilaa-dev/mcskin3d/tree/e4b5a3b59663ed9e8a4b17f7a18eea08c2d55dae). The skin explorer and color picker sit on the left. The workspace offers 3D, texture, hybrid and first-person views.
+A Minecraft skin editor for desktop and web, ported from [karilaa-dev/mcskin3d at e4b5a3b](https://github.com/karilaa-dev/mcskin3d/tree/e4b5a3b59663ed9e8a4b17f7a18eea08c2d55dae). The skin explorer and color picker sit on the left. The workspace offers 3D, texture, hybrid and first-person views.
+
+## Browser version
+
+The website runs the desktop GPUI editor and opens Steve on first launch. Use **File → Open PNG…** to reopen a skin in your browser library or **Import skins…** to add PNGs from your device. The explorer’s **Download player skin** button and **File → Import Minecraft player…** fetch a skin by username. The web version looks up the player through PlayerDB and downloads the PNG from Minecraft’s texture server.
+
+**Save** keeps the skin and its model choice in this browser. **Download skin** in the document toolbar or File menu exports the current PNG, including unsaved edits. Clearing site data removes the browser library.
+
+The browser library uses virtual folders in local storage and imports skins from the earlier IndexedDB library on first launch. Desktop folder selection, file-manager commands and executable updates are hidden in the browser. **Edit → Settings…** opens the editor's usual preferences. GPUI draws the interface with WebGPU or WebGL2, and a software renderer draws the 3D viewport using the shared models, camera and picking code.
+
+To build and serve the static website locally, install stable Rust and run these commands from the repository root. The wasm-bindgen CLI version must match `Cargo.lock`.
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
+bash packaging/build-web.sh
+python3 -m http.server --directory target/web 3000
+```
+
+Open [localhost:3000](http://localhost:3000). To deploy, upload the contents of `target/web/` to a static host that serves `.wasm` as `application/wasm`. The site can run at the domain root or under a subdirectory. Pass an output directory to the build script to use a different website root.
 
 ## Build and run
 
@@ -49,6 +68,8 @@ The first index or open reads the fork's `Model` and `ModelChecked` tags, includ
 Within a filesystem, the database uses native file identity. For moves across filesystems, it also considers the original encoding and decoded pixel content, including dimensions. Two existing copies can have independent model choices. If several missing, identical files had conflicting assignments, the new path can require a manual selection. To transfer preferences to another machine, back up the database along with your skins.
 
 ## Verification
+
+After building the website, run `python3 tests/web/browser.py` with Python Playwright, Pillow and Chromium installed. It opens the site under a URL prefix, imports a PNG, edits it, downloads it and checks saved pixels after reload.
 
 ```sh
 cargo test --workspace --locked

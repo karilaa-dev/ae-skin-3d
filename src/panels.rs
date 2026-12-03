@@ -30,15 +30,21 @@ enum Page {
     Canvas,
     Layers,
     Lighting,
+    #[cfg(not(target_family = "wasm"))]
     Library,
 }
 
 #[derive(Clone)]
 enum FileDialog {
+    #[cfg(target_family = "wasm")]
+    Open,
     Rename(PathBuf),
     Folder(PathBuf),
     Delete(PathBuf),
-    Move { source: PathBuf, parent: PathBuf },
+    Move {
+        source: PathBuf,
+        parent: PathBuf,
+    },
 }
 
 pub(crate) struct PanelState {
@@ -54,7 +60,10 @@ pub(crate) struct PanelState {
     name: Entity<InputState>,
     username: Entity<InputState>,
     entries: Vec<Entry>,
+    #[cfg(not(target_family = "wasm"))]
     modified: HashMap<PathBuf, std::time::SystemTime>,
+    #[cfg(target_family = "wasm")]
+    thumbnails: HashMap<PathBuf, Thumbnail>,
     visible: Vec<usize>,
     filtered_query: Option<String>,
     filtered_expansion: HashSet<PathBuf>,
@@ -125,7 +134,10 @@ impl PanelState {
             name,
             username,
             entries: Vec::new(),
+            #[cfg(not(target_family = "wasm"))]
             modified: HashMap::new(),
+            #[cfg(target_family = "wasm")]
+            thumbnails: HashMap::new(),
             visible: Vec::new(),
             filtered_query: None,
             filtered_expansion: HashSet::new(),
@@ -186,6 +198,7 @@ impl Render for DraggedPath {
 }
 
 impl EditorWindow {
+    #[cfg(not(target_family = "wasm"))]
     fn scan_if_needed(&mut self, cx: &mut Context<Self>) {
         let version = self.app.library_version;
         if self.panels.version == Some(version) {
@@ -200,25 +213,10 @@ impl EditorWindow {
             let mut entries = Vec::new();
             let mut errors = Vec::new();
             for root in &roots {
-                entries.push(Entry {
-                    path: root.clone(),
-                    name: root
-                        .file_name()
-                        .unwrap_or(root.as_os_str())
-                        .to_string_lossy()
-                        .into_owned(),
-                    is_dir: true,
-                    depth: 0,
-                });
+                entries.push(root_entry(root));
                 match mcskin_library::scan(root) {
-                    Ok(mut children) => {
-                        if reverse {
-                            children = reverse_siblings(children, root);
-                        }
-                        entries.extend(children.into_iter().map(|mut e| {
-                            e.depth += 1;
-                            e
-                        }));
+                    Ok(children) => {
+                        append_children(&mut entries, root, children, reverse);
                     }
                     Err(e) => errors.push(format!("{} — {e}", root.display())),
                 }
@@ -239,25 +237,81 @@ impl EditorWindow {
                 if this.panels.version != Some(version) || this.panels.sort_reverse != reverse {
                     return;
                 }
-                let roots: HashSet<_> = roots.into_iter().collect();
-                this.panels
-                    .expanded
-                    .extend(roots.difference(&this.panels.known_roots).cloned());
-                this.panels.known_roots = roots;
                 for (path, stamp) in &this.panels.modified {
                     if modified.get(path) != Some(stamp) {
                         cx.remove_asset::<Thumbnail>(&Thumbnail::Skin(path.clone(), Some(*stamp)));
                     }
                 }
                 this.panels.modified = modified;
-                this.panels.entries = entries;
-                this.panels.filtered_query = None;
+                this.apply_scan(roots, entries);
                 this.panels.loading = false;
                 this.panels.error = error;
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn scan_if_needed(&mut self, cx: &mut Context<Self>) {
+        let version = self.app.library_version;
+        if self.panels.version == Some(version) {
+            return;
+        }
+        self.panels.version = Some(version);
+        for (_, old) in self.panels.thumbnails.drain() {
+            cx.remove_asset::<Thumbnail>(&old);
+        }
+        let roots = self.app.library.clone();
+        let mut entries = Vec::new();
+        for root in &roots {
+            entries.push(root_entry(root));
+            append_children(
+                &mut entries,
+                root,
+                self.app.entries(root),
+                self.panels.sort_reverse,
+            );
+        }
+        for entry in entries.iter().filter(|entry| !entry.is_dir) {
+            if let Some(bytes) = self.app.png_bytes(&entry.path) {
+                let source = Thumbnail::BrowserSkin(entry.path.clone(), version, bytes.into());
+                self.panels.thumbnails.insert(entry.path.clone(), source);
+            }
+        }
+        self.apply_scan(roots, entries);
+    }
+
+    fn apply_scan(&mut self, roots: Vec<PathBuf>, entries: Vec<Entry>) {
+        let roots: HashSet<_> = roots.into_iter().collect();
+        self.panels
+            .expanded
+            .extend(roots.difference(&self.panels.known_roots).cloned());
+        self.panels.known_roots = roots;
+        self.panels.entries = entries;
+        self.panels.filtered_query = None;
+    }
+
+    fn library_is_dir(&self, path: &Path) -> bool {
+        #[cfg(target_family = "wasm")]
+        {
+            self.app.is_dir(path)
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            path.is_dir()
+        }
+    }
+
+    fn library_exists(&self, path: &Path) -> bool {
+        #[cfg(target_family = "wasm")]
+        {
+            self.app.exists(path)
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            path.exists()
+        }
     }
 
     fn explorer_icon(&self, key: &'static str, color: Hsla, size: f32) -> AnyElement {
@@ -269,7 +323,7 @@ impl EditorWindow {
             .selected
             .as_ref()
             .and_then(|p| {
-                if p.is_dir() {
+                if self.library_is_dir(p) {
                     Some(p.clone())
                 } else {
                     p.parent().map(Path::to_owned)
@@ -463,7 +517,7 @@ impl EditorWindow {
             })
             .or_else(|| self.library_parent());
         if let Some(path) = action_path {
-            let directory = path.is_dir();
+            let directory = self.library_is_dir(&path);
             actions = actions.child(
                 Button::new("tree-actions")
                     .ghost()
@@ -503,8 +557,11 @@ impl EditorWindow {
             .overflow_hidden()
             .track_focus(&self.panels.focus)
             .on_drag_move(cx.listener(Self::track_tree_drag::<DraggedPath>))
-            .on_drag_move(cx.listener(Self::track_tree_drag::<ExternalPaths>))
             .on_key_down(cx.listener(Self::tree_keys));
+        #[cfg(not(target_family = "wasm"))]
+        {
+            content = content.on_drag_move(cx.listener(Self::track_tree_drag::<ExternalPaths>));
+        }
         #[cfg(any(target_os = "linux", windows))]
         {
             content = content.on_drag_move(cx.listener(Self::promote_drag));
@@ -534,14 +591,17 @@ impl EditorWindow {
             );
         }
         if let Some(dest) = self.library_parent() {
-            let files_dest = dest.clone();
-            content = content
-                .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
-                    this.import_dropped(paths.paths(), &files_dest, cx)
-                }))
-                .on_drop(cx.listener(move |this, source: &DraggedPath, w, cx| {
-                    this.drag_library_entry(&source.0, &dest, w, cx)
-                }));
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let files_dest = dest.clone();
+                content =
+                    content.on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                        this.import_dropped(paths.paths(), &files_dest, cx)
+                    }));
+            }
+            content = content.on_drop(cx.listener(move |this, source: &DraggedPath, w, cx| {
+                this.drag_library_entry(&source.0, &dest, w, cx)
+            }));
         }
         content = content.child(tree);
         div()
@@ -627,12 +687,19 @@ impl EditorWindow {
                     16.,
                 ));
         } else {
+            #[cfg(not(target_family = "wasm"))]
             let thumb = window
                 .use_asset::<Thumbnail>(
                     &Thumbnail::Skin(p.clone(), self.panels.modified.get(p).copied()),
                     cx,
                 )
                 .flatten();
+            #[cfg(target_family = "wasm")]
+            let thumb = self
+                .panels
+                .thumbnails
+                .get(p)
+                .and_then(|source| window.use_asset::<Thumbnail>(source, cx).flatten());
             let size = f32::from(self.app.settings.explorer_row_height.saturating_sub(4)).min(256.);
             let image = if let Some(thumb) = thumb {
                 img(thumb).size(ui_size(size)).into_any_element()
@@ -646,27 +713,34 @@ impl EditorWindow {
         } else {
             p.parent().unwrap_or(p).to_owned()
         };
+        #[cfg(not(target_family = "wasm"))]
         let file_target = target.clone();
         row = row
             .drag_over::<DraggedPath>(move |s, _, _, _| s.bg(active))
-            .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(active))
-            .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
-                this.import_dropped(paths.paths(), &file_target, cx)
-            }))
             .on_drop(cx.listener(move |this, src: &DraggedPath, w, cx| {
                 this.drag_library_entry(&src.0, &target, w, cx)
             }));
-        if entry.depth > 0 {
+        #[cfg(not(target_family = "wasm"))]
+        {
             row = row
-                .on_drag(DraggedPath(p.clone()), |item, _, _, cx| {
-                    cx.new(|_| item.clone())
-                })
-                .external_drag_payload(move |item: &DraggedPath, _, _| {
+                .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(active))
+                .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                    this.import_dropped(paths.paths(), &file_target, cx)
+                }));
+        }
+        if entry.depth > 0 {
+            row = row.on_drag(DraggedPath(p.clone()), |item, _, _, cx| {
+                cx.new(|_| item.clone())
+            });
+            #[cfg(not(target_family = "wasm"))]
+            {
+                row = row.external_drag_payload(move |item: &DraggedPath, _, _| {
                     Some(ExternalDragPayload::Files(FileDragPaths::new([(
                         item.0.clone(),
                         is_dir,
                     )])))
                 });
+            }
         }
         row.child(div().min_w_0().truncate().child(label))
             .context_menu(self.entry_menu(p.clone(), is_dir, cx))
@@ -730,7 +804,7 @@ impl EditorWindow {
         match command {
             "rename" => self.begin_dialog(FileDialog::Rename(path), window, cx),
             "delete" => self.begin_dialog(FileDialog::Delete(path), window, cx),
-            "duplicate" if !path.is_dir() => {
+            "duplicate" if !self.library_is_dir(&path) => {
                 let r = self.app.duplicate(&path);
                 self.report(r);
                 self.changed(cx);
@@ -822,14 +896,14 @@ impl EditorWindow {
             self.app.copy_to(source, parent)
         } else {
             let mut dest = parent.join(source.file_name().unwrap_or_default());
-            if !source.is_dir() && dest.exists() {
+            if !self.library_is_dir(source) && self.library_exists(&dest) {
                 let mut stem = source
                     .file_stem()
                     .unwrap_or_default()
                     .to_string_lossy()
                     .into_owned();
                 let suffix = self.app.tr("Moved");
-                while dest.exists() {
+                while self.library_exists(&dest) {
                     stem.push_str(" - ");
                     stem.push_str(&suffix);
                     dest = parent.join(format!("{stem}.png"));
@@ -849,6 +923,7 @@ impl EditorWindow {
         self.changed(cx);
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn import_dropped(&mut self, paths: &[PathBuf], parent: &Path, cx: &mut Context<Self>) {
         let mut imported = 0;
         let mut errors = vec![];
@@ -877,6 +952,32 @@ impl EditorWindow {
         self.changed(cx);
     }
 
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn pick_library_paths(
+        &mut self,
+        destination: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(parent) = destination else { return };
+        let picker = crate::browser::pick_files(".png,image/png", true);
+        cx.spawn(async move |this, cx| {
+            let files = picker.await;
+            let _ = this.update(cx, |this, cx| {
+                let result = files.and_then(|files| {
+                    for (name, png) in files {
+                        this.app.import_png(&parent, &name, &png)?;
+                    }
+                    this.panels.expanded.insert(parent);
+                    Ok(())
+                });
+                this.report(result);
+                this.changed(cx);
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     fn pick_library_paths(&mut self, destination: Option<PathBuf>, cx: &mut Context<Self>) {
         let library = destination.is_none();
         let picker = cx.prompt_for_paths(PathPromptOptions {
@@ -912,6 +1013,31 @@ impl EditorWindow {
         })
         .detach();
     }
+}
+
+fn root_entry(path: &Path) -> Entry {
+    Entry {
+        path: path.to_owned(),
+        name: path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned(),
+        is_dir: true,
+        depth: 0,
+    }
+}
+
+fn append_children(entries: &mut Vec<Entry>, root: &Path, children: Vec<Entry>, reverse: bool) {
+    let children = if reverse {
+        reverse_siblings(children, root)
+    } else {
+        children
+    };
+    entries.extend(children.into_iter().map(|mut child| {
+        child.depth += 1;
+        child
+    }));
 }
 
 // Reverse only sibling names. Each folder remains before its contents and before files.

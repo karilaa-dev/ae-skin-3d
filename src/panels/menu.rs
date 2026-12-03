@@ -26,7 +26,12 @@ impl EditorWindow {
                 ("import", "Import here…"),
             ]);
         }
+        #[cfg(not(target_family = "wasm"))]
         actions.push(("open", "Show in file manager"));
+        #[cfg(target_family = "wasm")]
+        if !directory {
+            actions.push(("export-skin", "Download skin"));
+        }
         let items: Vec<_> = actions
             .into_iter()
             .map(|(key, label)| (key, self.app.tr(label)))
@@ -79,7 +84,18 @@ impl EditorWindow {
                                     this.begin_dialog(FileDialog::Folder(path.clone()), w, cx)
                                 }
                                 "import" => this.pick_library_paths(Some(path.clone()), cx),
-                                _ => cx.reveal_path(&path),
+                                #[cfg(not(target_family = "wasm"))]
+                                "open" => cx.reveal_path(&path),
+                                #[cfg(target_family = "wasm")]
+                                "export-skin" => {
+                                    let result =
+                                        this.app.export_path(&path).and_then(|(name, png)| {
+                                            crate::browser::download(&name, "image/png", &png)
+                                        });
+                                    this.report(result);
+                                    cx.notify();
+                                }
+                                _ => {}
                             }
                         });
                     }),

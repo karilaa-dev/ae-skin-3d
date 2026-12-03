@@ -1,6 +1,8 @@
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
+#[cfg(not(target_family = "wasm"))]
 use std::fs;
+#[cfg(not(target_family = "wasm"))]
 use std::path::Path;
 
 pub(crate) type Strings = BTreeMap<String, String>;
@@ -46,6 +48,7 @@ pub(crate) fn english() -> Result<Strings> {
     catalog(include_bytes!("../assets/Languages/English.lang"))
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn save_catalog(path: &Path, strings: &Strings) -> Result<()> {
     use std::io::Write;
     ensure!(
@@ -83,7 +86,7 @@ pub struct Languages {
 }
 
 impl Languages {
-    pub fn load(directory: &Path) -> Result<Self> {
+    pub fn bundled() -> Result<Self> {
         let english = english()?;
         let mut english_keys: Strings = english
             .iter()
@@ -111,7 +114,15 @@ impl Languages {
         ] {
             english_keys.insert(lookup_label(label), key.to_owned());
         }
-        let mut catalogs = BTreeMap::from([("English".to_string(), english)]);
+        Ok(Self {
+            catalogs: BTreeMap::from([("English".to_string(), english)]),
+            english_keys,
+        })
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn load(directory: &Path) -> Result<Self> {
+        let mut languages = Self::bundled()?;
         if directory.is_dir() {
             for entry in fs::read_dir(directory)? {
                 let path = entry?.path();
@@ -122,20 +133,18 @@ impl Languages {
                         .map_err(anyhow::Error::from)
                         .and_then(|data| catalog(&data))
                 {
-                    catalogs.insert(strings["#Name"].clone(), strings);
+                    languages.catalogs.insert(strings["#Name"].clone(), strings);
                 }
             }
         }
-        Ok(Self {
-            catalogs,
-            english_keys,
-        })
+        Ok(languages)
     }
 
     pub fn names(&self) -> Vec<String> {
         self.catalogs.keys().cloned().collect()
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub fn for_culture(&self, culture: &str) -> Option<String> {
         self.catalogs.iter().find_map(|(name, entries)| {
             entries
