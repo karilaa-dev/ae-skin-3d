@@ -528,6 +528,10 @@ mod tests {
         gh.name = Some("Nightly 83.2 · 2026-01-22".into());
         let build = nightly_build(gh.name.as_deref().unwrap(), "").unwrap();
         assert_eq!(
+            build.filenames("ae-skin-3d-linux-x86_64.AppImage")[0],
+            "ae-skin-3d-linux-x86_64-nightly-83.2-2026-01-22.AppImage"
+        );
+        assert_eq!(
             build.filenames("ae-skin-3d-macos-aarch64.dmg"),
             [
                 "ae-skin-3d-macos-aarch64-nightly-83.2-2026-01-22.dmg",

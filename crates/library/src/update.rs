@@ -37,9 +37,33 @@ const HELPER: &str = if cfg!(windows) {
 pub fn native_asset_name() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", "x86_64") => Some("ae-skin-3d-windows-x86_64.exe"),
-        ("linux", "x86_64") => Some("ae-skin-3d-linux-x86_64"),
+        ("linux", "x86_64") => Some("ae-skin-3d-linux-x86_64.AppImage"),
         ("macos", "aarch64") => Some("ae-skin-3d-macos-aarch64.dmg"),
         _ => None,
+    }
+}
+
+fn running_executable() -> io::Result<PathBuf> {
+    let executable = std::env::current_exe()?.canonicalize()?;
+    #[cfg(target_os = "linux")]
+    if let (Some(dir), Some(image)) = (std::env::var_os("APPDIR"), std::env::var_os("APPIMAGE")) {
+        return appimage_executable(executable, Path::new(&dir), Path::new(&image));
+    }
+    Ok(executable)
+}
+
+#[cfg(target_os = "linux")]
+fn appimage_executable(executable: PathBuf, appdir: &Path, image: &Path) -> io::Result<PathBuf> {
+    // An AppImage can also launch external programs that inherit its environment.
+    // Only its own bundled editor should replace (or relaunch) the outer image.
+    if appdir
+        .join("usr/bin/ae-skin-3d")
+        .canonicalize()
+        .is_ok_and(|inner| inner == executable)
+    {
+        image.canonicalize()
+    } else {
+        Ok(executable)
     }
 }
 
@@ -163,7 +187,7 @@ impl UpdateAsset {
     /// A failed download removes its staging directory. Existing installations
     /// are touched only after the UI hands off a prepared update.
     pub async fn stage(&self) -> Result<PreparedUpdate> {
-        let executable = std::env::current_exe()?.canonicalize()?;
+        let executable = running_executable()?;
         let installed = if self.is_bundle() {
             bundle_root(&executable)
                 .context("The running executable is not inside an app bundle")?
@@ -278,7 +302,7 @@ pub fn apply_staged_update(name: &OsStr, digest: &str) -> Result<()> {
         ),
         "Expected a single executable name"
     );
-    let helper = std::env::current_exe()?.canonicalize()?;
+    let helper = running_executable()?;
     let job = helper.parent().context("Missing update stage")?;
     let parent = job.parent().context("Missing application directory")?;
     ensure!(
@@ -385,9 +409,7 @@ fn launch_checked(
 
 fn startup_job() -> Option<(PathBuf, bool)> {
     let job = PathBuf::from(std::env::var_os(READY_VARIABLE)?);
-    let executable = std::env::current_exe()
-        .and_then(|p| p.canonicalize())
-        .ok()?;
+    let executable = running_executable().ok()?;
     let bundle = bundle_root(&executable);
     let parent = bundle.unwrap_or(&executable).parent()?;
     is_job(&job, parent).then_some((job, bundle.is_some()))
@@ -446,6 +468,30 @@ pub fn acknowledge_update_startup() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn appimage_updates_target_the_installed_image_and_its_staged_copy() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let appdir = root.join("mounted");
+        let inner = appdir.join("usr/bin/ae-skin-3d");
+        fs::create_dir_all(inner.parent().unwrap())?;
+        File::create(&inner)?;
+        let image = root.join("Renamed editor.AppImage");
+        File::create(&image)?;
+        let job = Builder::new().prefix(PREFIX).tempdir_in(&root)?;
+        let helper = job.path().join(HELPER);
+        File::create(&helper)?;
+        for outer in [&image, &helper] {
+            assert_eq!(appimage_executable(inner.clone(), &appdir, outer)?, *outer);
+        }
+        let raw = root.join("ae-skin-3d");
+        assert_eq!(appimage_executable(raw.clone(), &appdir, &image)?, raw);
+        assert!(appimage_executable(inner, &appdir, &root.join("missing")).is_err());
+        Ok(())
+    }
+
     #[test]
     fn distinguishes_bundle_binary_from_portable_binary() {
         assert_eq!(

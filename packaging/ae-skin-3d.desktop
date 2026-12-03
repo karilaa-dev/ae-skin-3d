@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=AE Skin 3D
+Comment=Edit Minecraft skins in 3D
+Exec=ae-skin-3d %F
+Icon=ae-skin-3d
+Terminal=false
+Categories=Graphics;3DGraphics;
+MimeType=image/png;

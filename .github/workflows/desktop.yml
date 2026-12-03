@@ -63,7 +63,7 @@ jobs:
       # Keep rustc and sccache command lines below the native Windows length limit.
       CARGO_TARGET_DIR: C:/t
       RUST_HOST_TARGET: x86_64-pc-windows-msvc
-      ASSET: ae-skin-3d-windows-x86_64${{ needs.identify.outputs.nightly_suffix }}.exe
+      ASSET: &windows_asset ae-skin-3d-windows-x86_64${{ needs.identify.outputs.nightly_suffix }}.exe
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/build-desktop
@@ -74,6 +74,52 @@ jobs:
           AE_SKIN_BUILD_TAG: ${{ github.ref_type == 'tag' && needs.identify.outputs.channel && github.ref_name || '' }}
           AE_SKIN_NIGHTLY_DATE: ${{ needs.identify.outputs.nightly_date }}
 
+  sign-windows:
+    name: Sign the Windows download
+    needs: [identify, build-windows]
+    if: needs.identify.outputs.channel != ''
+    runs-on: windows-2025
+    environment: windows
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ASSET: *windows_asset
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-signing-input
+          path: dist
+      - name: Sign in to Azure with GitHub OIDC
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID || secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID || secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID || secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign and timestamp the release executable
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: https://eus.codesigning.azure.net
+          signing-account-name: furryllc-signing
+          certificate-profile-name: furryllc-production
+          files: ${{ github.workspace }}\dist\${{ env.ASSET }}
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Verify the Authenticode signature and timestamp
+        shell: pwsh
+        run: |
+          $signature = Get-AuthenticodeSignature -LiteralPath "dist/$env:ASSET"
+          if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate) {
+            throw "Expected a valid timestamped signature on $env:ASSET. $($signature.StatusMessage)"
+          }
+      - name: Upload signed Windows download
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/${{ env.ASSET }}
+          archive: false
+          if-no-files-found: error
+
   build-macos:
     name: Build and test macOS ARM64
     needs: identify
@@ -81,6 +127,20 @@ jobs:
     env:
       RUST_HOST_TARGET: aarch64-apple-darwin
       ASSET: ae-skin-3d-macos-aarch64${{ needs.identify.outputs.nightly_suffix }}.dmg
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/build-desktop
+        env: *build_identity
+
+  build-linux:
+    name: Build and test Linux x64
+    needs: identify
+    runs-on: ubuntu-24.04
+    environment: linux
+    env:
+      RUST_HOST_TARGET: x86_64-unknown-linux-gnu
+      SCCACHE_GHA_ENABLED: 'true'
+      ASSET: ae-skin-3d-linux-x86_64${{ needs.identify.outputs.nightly_suffix }}.AppImage
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/build-desktop
@@ -123,7 +183,7 @@ jobs:
   publish:
     name: Publish GitHub release
     if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')))
-    needs: [identify, build-windows, sign-macos]
+    needs: [identify, sign-windows, sign-macos, build-linux]
     concurrency:
       group: desktop-publish-${{ github.ref }}
       cancel-in-progress: false
