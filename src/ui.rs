@@ -22,7 +22,7 @@ mod viewport;
 
 use crate::{panels::PanelState, session::Session};
 use anyhow::Result;
-use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
+use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::{ActiveTheme, Theme as KitTheme, ThemeMode, WindowExt as _};
 use gpui_kit::{prelude::*, *};
 use mcskin_editor::{Brush, PaintOptions};
@@ -111,6 +111,10 @@ pub(crate) struct EditorWindow {
     tab_scroll: ScrollHandle,
     revealed_tab: Option<(mcskin_editor::DocId, usize)>,
     sidebar_width: Rems,
+    sidebar_rows: Entity<ResizableState>,
+    sidebar_rows_zoom: u16,
+    color_height: Option<Rems>,
+    color_auto_height: Option<Pixels>,
     _zoom_subscription: Subscription,
     closing: bool,
     pub(crate) updates: crate::updates::Updates,
@@ -136,6 +140,7 @@ impl EditorWindow {
                 .unwrap_or(true)
         });
         let applied_appearance = (app.settings.theme, app.settings.accent_color);
+        let sidebar_rows_zoom = app.settings.interface_zoom;
         let circle = app.settings.brush_circle;
         let brush = if circle {
             Brush::circle(app.settings.brush_size)
@@ -151,6 +156,8 @@ impl EditorWindow {
         };
         let parameter_controls = sliders::ParameterControls::new(window, cx);
         let panels = PanelState::new(window, cx);
+        let sidebar_rows = cx.new(|_| ResizableState::default());
+        cx.observe(&sidebar_rows, |_, _, cx| cx.notify()).detach();
         crate::updates::check(false, window, cx);
         Self {
             app,
@@ -181,6 +188,10 @@ impl EditorWindow {
             tab_scroll: Default::default(),
             revealed_tab: None,
             sidebar_width: ui_size(259.),
+            sidebar_rows,
+            sidebar_rows_zoom,
+            color_height: None,
+            color_auto_height: None,
             _zoom_subscription: zoom_subscription,
             closing: false,
             updates: Default::default(),
@@ -433,6 +444,35 @@ impl Render for EditorWindow {
             .child(workspace);
         let explorer = self.explorer(window, cx);
         let colors = self.colors(window, cx);
+        let (color_min_raw, color_full) = self.color_panel_bounds(sidebar_px, window);
+        let measured_sidebar_h = self.sidebar_rows.read(cx).container_size();
+        let sidebar_h = if measured_sidebar_h > px(0.) {
+            measured_sidebar_h
+        } else {
+            let chrome_h = if cfg!(target_os = "macos") { 26. } else { 58. };
+            (view.height - ui_size(chrome_h).to_pixels(rem)).max(px(0.))
+        };
+        let explorer_min = ui_size(100.).to_pixels(rem).min(sidebar_h * 0.35);
+        let color_max = color_full.min((sidebar_h - explorer_min).max(px(0.)));
+        let color_min = color_min_raw.min(color_max);
+        let color_px = self
+            .color_height
+            .map(|h| h.to_pixels(rem))
+            .unwrap_or(color_max)
+            .clamp(color_min, color_max);
+        let zoom = self.app.settings.interface_zoom;
+        let resizing_rows = self.sidebar_rows.read(cx).is_resizing();
+        if self.sidebar_rows_zoom != zoom {
+            self.sidebar_rows_zoom = zoom;
+            self.color_auto_height = Some(color_px);
+            self.sidebar_rows.update(cx, |s, _| s.clear());
+        } else if self.color_height.is_none()
+            && !resizing_rows
+            && self.color_auto_height != Some(color_px)
+        {
+            self.color_auto_height = Some(color_px);
+            self.sidebar_rows.update(cx, |s, _| s.clear());
+        }
         let sidebar = div()
             .when(self.app.settings.theme == Theme::Gray, |sidebar| {
                 sidebar.bg(cx.theme().sidebar)
@@ -443,16 +483,44 @@ impl Render for EditorWindow {
             .min_h_0()
             .overflow_hidden()
             .child(
-                div()
-                    .id("explorer-panel")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(explorer),
-            )
-            .child(colors);
+                v_resizable("sidebar-rows")
+                    .with_state(&self.sidebar_rows)
+                    .on_resize(
+                        cx.listener(move |this, state: &Entity<ResizableState>, w, cx| {
+                            if let Some(&height) = state.read(cx).sizes().get(1) {
+                                if height >= color_max - px(4.) {
+                                    this.color_height = None;
+                                    // Force the next render to snap the panel to its full height.
+                                    this.color_auto_height = None;
+                                } else {
+                                    this.color_height = Some(Rems::from_pixels(height, w));
+                                }
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size_range(explorer_min..Pixels::MAX)
+                            .child(
+                                div()
+                                    .id("explorer-panel")
+                                    .flex()
+                                    .flex_col()
+                                    .size_full()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .child(explorer),
+                            ),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size(color_px)
+                            .size_range(color_min..color_max)
+                            .fixed()
+                            .child(colors),
+                    ),
+            );
         let status = div()
             .when(self.app.settings.theme == Theme::Gray, |bar| {
                 bar.bg(cx.theme().status_bar)

@@ -22,12 +22,24 @@ enum Surface {
     Channel(usize),
 }
 
+const PANEL_GAP: f32 = 10.;
+const PANEL_PAD: f32 = 12.;
+const HEADER_HEIGHT: f32 = 36.;
+const INK_SWATCH_HEIGHT: f32 = 48.;
+const INK_LABEL_GAP: f32 = 3.;
+const INK_LABEL_HEIGHT: f32 = 16.;
+const STRIP_WIDTH: f32 = 14.;
+const PICKER_GAP: f32 = 8.;
+const CHANNEL_GAP: f32 = 6.;
+const CHANNEL_ROW_HEIGHT: f32 = chrome::CONTROL - 4.;
+
 #[derive(Default)]
 pub(super) struct ColorPanel {
     palette_open: bool,
     hsv_channels: bool,
-    hsv: [f32; 3],
-    rgba: Option<Color>,
+    editing_secondary: bool,
+    hsv: [[f32; 3]; 2],
+    rgba: [Option<Color>; 2],
     drag: Option<Surface>,
     focus: Option<FocusHandle>,
     fields: Vec<Entity<InputState>>,
@@ -47,6 +59,14 @@ pub(super) struct ColorPanel {
     save_palette_task: Option<Task<()>>,
     show_palette_list: bool,
     name_form: Option<PaletteNameForm>,
+}
+
+impl ColorPanel {
+    pub(super) fn swap_state(&mut self) {
+        self.hsv.swap(0, 1);
+        self.rgba.swap(0, 1);
+        self.displayed_fields.clear();
+    }
 }
 
 struct PaletteNameForm {
@@ -147,7 +167,92 @@ fn ink_band(primary: Color, secondary: Color, cx: &App) -> impl IntoElement + St
     )
 }
 
+/// Paint a single color swatch tile with an alpha checkerboard only when translucent.
+fn ink_tile(color: Color, cx: &App) -> impl IntoElement + Styled {
+    let border = cx.theme().foreground.opacity(0.14);
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, w, _| {
+            let radius = ui_size(6.).to_pixels(w.rem_size());
+            if color[3] < 255 {
+                paint_transparency(bounds, radius, w);
+            }
+            w.paint_quad(fill(bounds, swatch_color(color)).corner_radii(radius));
+            w.paint_quad(outline(bounds, border, BorderStyle::Solid).corner_radii(radius));
+        },
+    )
+}
+
+/// Minimum (header + Primary/Secondary swatches + color field) and full heights for `#color-panel`.
+fn color_panel_heights(
+    sidebar_width: Pixels,
+    viewport_height: Pixels,
+    rem: Pixels,
+) -> (Pixels, Pixels) {
+    let u = |v: f32| ui_size(v).to_pixels(rem);
+    let inner_w = (sidebar_width - u(PANEL_PAD * 2.)).max(px(0.));
+    let picker_w = inner_w.min(viewport_height * 0.34).min(u(320.));
+    let field_side = (picker_w - u(PICKER_GAP + STRIP_WIDTH)).max(px(0.));
+    // Outer active ring adds 2px border + 2px padding on top and bottom (8px total).
+    let inks_h = u(INK_SWATCH_HEIGHT + INK_LABEL_GAP + INK_LABEL_HEIGHT) + px(8.);
+    // Stop right below the color square with one panel gap of breathing room so Hex & sliders
+    // stay cleanly below the fold at minimum height.
+    let min_h = u(HEADER_HEIGHT + PANEL_GAP) + inks_h + u(PANEL_GAP) + field_side + u(PANEL_GAP);
+    let hex_w = u(96.) + px(22.);
+    let modes_w = u(76.) + px(6.);
+    let values_h = if inner_w < hex_w + modes_w + u(4.) {
+        u(chrome::CONTROL * 2. + 4.)
+    } else {
+        u(chrome::CONTROL)
+    };
+    let channels_h = u(CHANNEL_ROW_HEIGHT * 4. + CHANNEL_GAP * 3.);
+    let full_h = min_h + values_h + u(PANEL_GAP) + channels_h + u(PANEL_PAD);
+    (min_h, full_h)
+}
+
 impl EditorWindow {
+    fn active_slot(&self) -> usize {
+        usize::from(self.color.editing_secondary)
+    }
+
+    fn active_ink(&self) -> Color {
+        if self.color.editing_secondary {
+            self.options.secondary
+        } else {
+            self.options.color
+        }
+    }
+
+    fn active_ink_mut(&mut self) -> &mut Color {
+        if self.color.editing_secondary {
+            &mut self.options.secondary
+        } else {
+            &mut self.options.color
+        }
+    }
+
+    fn select_ink(
+        &mut self,
+        secondary: bool,
+        event: &ClickEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.color.editing_secondary == secondary {
+            return;
+        }
+        let focus = w.focused(cx);
+        self.color.editing_secondary = secondary;
+        self.color.editing_field = None;
+        self.color.displayed_fields.clear();
+        self.sync_color();
+        if event.is_keyboard()
+            && let Some(focus) = focus
+        {
+            focus.focus(w, cx);
+        }
+        cx.notify();
+    }
     fn ink_swap_tip(&self) -> SharedString {
         let shortcut = self.shortcut_for(&Action::Swap);
         let action = self.app.tr("Swap colors");
@@ -168,7 +273,7 @@ impl EditorWindow {
         }
     }
 
-    /// The floating dock uses the same comparison strip as the sidebar, with a single hit target.
+    /// The floating dock shows both inks as one strip with a single swap target.
     pub(super) fn color_pair(&self, cx: &Context<Self>) -> AnyElement {
         let label = format!(
             "Primary color #{}, secondary #{}. Click to swap.",
@@ -209,27 +314,36 @@ impl EditorWindow {
     }
 
     fn write_hsv(&mut self, hsv: [f32; 3]) {
-        self.color.hsv = hsv;
-        self.options.color = from_hsv(hsv, self.options.color[3]);
-        self.color.rgba = Some(self.options.color);
+        let slot = self.active_slot();
+        let alpha = self.active_ink()[3];
+        let color = from_hsv(hsv, alpha);
+        self.color.hsv[slot] = hsv;
+        *self.active_ink_mut() = color;
+        self.color.rgba[slot] = Some(color);
     }
     fn sync_color(&mut self) {
-        if self.color.rgba == Some(self.options.color) {
-            return;
+        for (slot, color) in [self.options.color, self.options.secondary]
+            .into_iter()
+            .enumerate()
+        {
+            if self.color.rgba[slot] == Some(color) {
+                continue;
+            }
+            let mut hsv = to_hsv(color);
+            // Hue remains a useful choice at grayscale and black.
+            if hsv[1] == 0.0 {
+                hsv[0] = self.color.hsv[slot][0];
+            }
+            if hsv[2] == 0.0 {
+                hsv[1] = self.color.hsv[slot][1];
+            }
+            self.color.hsv[slot] = hsv;
+            self.color.rgba[slot] = Some(color);
         }
-        let mut hsv = to_hsv(self.options.color);
-        // Hue remains a useful choice at grayscale and black.
-        if hsv[1] == 0.0 {
-            hsv[0] = self.color.hsv[0];
-        }
-        if hsv[2] == 0.0 {
-            hsv[1] = self.color.hsv[1];
-        }
-        self.color.hsv = hsv;
-        self.color.rgba = Some(self.options.color);
     }
     fn pick(&mut self, surface: Surface, x: f32, y: f32) {
-        let mut hsv = self.color.hsv;
+        let slot = self.active_slot();
+        let mut hsv = self.color.hsv[slot];
         let square = self.app.settings.square_color_picker;
         match surface {
             Surface::Field if square => {
@@ -244,7 +358,7 @@ impl EditorWindow {
             Surface::Strip if square => hsv[0] = y * 359.99,
             Surface::Strip => hsv[2] = 1.0 - y,
             Surface::Channel(i) if i == 3 || !self.color.hsv_channels => {
-                self.options.color[i] = (255.0 * x).round() as u8;
+                self.active_ink_mut()[i] = (255.0 * x).round() as u8;
                 self.sync_color();
                 return;
             }
@@ -256,7 +370,7 @@ impl EditorWindow {
     fn color_key(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) {
         let m = e.keystroke.modifiers;
         let n = if m.shift { 10.0 } else { 1.0 };
-        let mut hsv = self.color.hsv;
+        let mut hsv = self.color.hsv[self.active_slot()];
         match (e.keystroke.key.as_str(), m.control || m.platform) {
             ("left" | "down", true) => hsv[0] = (hsv[0] - n).rem_euclid(360.0),
             ("right" | "up", true) => hsv[0] = (hsv[0] + n).rem_euclid(360.0),
@@ -272,7 +386,12 @@ impl EditorWindow {
     }
 
     fn reset_color_slider(&mut self, surface: Surface) {
-        let default = PaintOptions::default().color;
+        let defaults = PaintOptions::default();
+        let default = if self.color.editing_secondary {
+            defaults.secondary
+        } else {
+            defaults.color
+        };
         let hsv = to_hsv(default);
         match surface {
             Surface::Strip => self.pick(
@@ -298,7 +417,7 @@ impl EditorWindow {
 
     fn picker_image(&mut self, w: &mut Window) -> Arc<RenderImage> {
         let square = self.app.settings.square_color_picker;
-        let [h, _, v] = self.color.hsv;
+        let [h, _, v] = self.color.hsv[self.active_slot()];
         let key = (
             square,
             if square {
@@ -342,10 +461,10 @@ impl EditorWindow {
     ) -> AnyElement {
         let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
         let (track, down, drag) = (bounds.clone(), bounds.clone(), bounds);
-        let [h, s, v] = self.color.hsv;
+        let [h, s, v] = self.color.hsv[self.active_slot()];
         let square = self.app.settings.square_color_picker;
         let hsv_channels = self.color.hsv_channels;
-        let selected = self.options.color;
+        let selected = self.active_ink();
         let pos = move |p: Point<Pixels>, b: Bounds<Pixels>| {
             (
                 ((p.x - b.origin.x) / b.size.width).clamp(0., 1.),
@@ -524,7 +643,7 @@ impl EditorWindow {
             .child(canvas);
         elem = match surface {
             Surface::Field => elem.flex_1().min_w_0().aspect_ratio(1.),
-            Surface::Strip => elem.w(ui_size(14.)).flex_shrink_0(),
+            Surface::Strip => elem.w(ui_size(STRIP_WIDTH)).flex_shrink_0(),
             Surface::Channel(_) => elem.h(ui_size(12.)).flex_1(),
         };
         elem.into_any_element()
@@ -575,7 +694,7 @@ impl EditorWindow {
                         let raw = field.read(cx).value();
                         if i == 4 {
                             if let Some(value) = parse_hex(&raw) {
-                                this.options.color = value;
+                                *this.active_ink_mut() = value;
                             } else if matches!(event, InputEvent::PressEnter { .. }) {
                                 this.app.status = "Enter six RGB or eight RGBA hex digits".into();
                             }
@@ -595,17 +714,19 @@ impl EditorWindow {
                 self.color.fields.push(field);
             }
         }
+        let active = self.active_ink();
+        let active_hsv = self.color.hsv[self.active_slot()];
         let mut values = (0..4)
             .map(|i| {
                 if self.color.hsv_channels && i < 3 {
-                    let val = self.color.hsv[i] * if i == 0 { 1.0 } else { 100.0 };
+                    let val = active_hsv[i] * if i == 0 { 1.0 } else { 100.0 };
                     format!("{val:.0}")
                 } else {
-                    self.options.color[i].to_string()
+                    active[i].to_string()
                 }
             })
             .collect::<Vec<_>>();
-        values.push(hex(self.options.color));
+        values.push(hex(active));
         for (i, value) in values.iter().enumerate() {
             if self.color.editing_field != Some(i)
                 && self.color.displayed_fields.get(i) != Some(value)
@@ -614,6 +735,11 @@ impl EditorWindow {
             }
         }
         self.color.displayed_fields = values;
+    }
+
+    /// Minimum (header + Primary/Secondary swatches + color field) and full heights for `#color-panel`.
+    pub(super) fn color_panel_bounds(&self, sidebar_width: Pixels, w: &Window) -> (Pixels, Pixels) {
+        color_panel_heights(sidebar_width, w.viewport_size().height, w.rem_size())
     }
 
     pub(super) fn colors(&mut self, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -633,20 +759,18 @@ impl EditorWindow {
             .id("color-panel")
             .flex()
             .flex_col()
-            .gap(ui_size(10.))
-            .px(ui_size(12.))
-            .pb(ui_size(12.))
-            .flex_shrink_0()
-            .overflow_y_scroll()
-            .max_h(relative(0.75))
-            .border_t_1()
-            .border_color(theme.border);
+            .size_full()
+            .min_h_0()
+            .gap(ui_size(PANEL_GAP))
+            .px(ui_size(PANEL_PAD))
+            .pb(ui_size(PANEL_PAD))
+            .overflow_y_scroll();
         let header = div()
             .flex()
             .flex_shrink_0()
             .items_center()
             .gap_1()
-            .h(ui_size(36.))
+            .h(ui_size(HEADER_HEIGHT))
             .child(
                 div()
                     .flex_1()
@@ -656,7 +780,7 @@ impl EditorWindow {
                     .child(self.app.tr("Color")),
             )
             .child(self.palette_trigger(cx));
-        let inks = self.selected_inks(cx);
+        let inks = self.selected_inks(w, cx);
         let image = self.picker_image(w);
         let picker = div()
             .flex()
@@ -665,7 +789,7 @@ impl EditorWindow {
             .self_center()
             .items_stretch()
             .flex_shrink_0()
-            .gap_2()
+            .gap(ui_size(PICKER_GAP))
             .track_focus(self.color.focus.as_ref().unwrap())
             .on_key_down(cx.listener(|this, e, w, cx| {
                 if this.color.focus.as_ref().is_some_and(|f| f.is_focused(w)) {
@@ -725,7 +849,11 @@ impl EditorWindow {
         } else {
             [("R", "Red"), ("G", "Green"), ("B", "Blue"), ("A", "Alpha")]
         };
-        let mut channels = div().flex().flex_col().gap(ui_size(6.)).flex_shrink_0();
+        let mut channels = div()
+            .flex()
+            .flex_col()
+            .gap(ui_size(CHANNEL_GAP))
+            .flex_shrink_0();
         for (i, (label, name)) in names.into_iter().enumerate() {
             channels = channels.child(
                 div()
@@ -754,95 +882,116 @@ impl EditorWindow {
             .into_any_element()
     }
 
-    fn selected_inks(&self, cx: &Context<Self>) -> AnyElement {
-        const SAMPLE_HEIGHT: f32 = 50.;
-        const LABEL_HEIGHT: f32 = 23.;
-        let caption = |text: &str| {
-            div()
-                .h(ui_size(LABEL_HEIGHT))
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(ui_size(chrome::SMALL_TEXT))
-                .line_height(relative(1.))
-                .child(self.app.tr(text))
-        };
+    fn selected_inks(&self, w: &Window, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let primary = format!("Primary color #{}", hex(self.options.color));
-        let secondary = format!("Swap with secondary color #{}", hex(self.options.secondary));
-        let secondary_tip = format!(
-            "#{} · {}",
-            hex(self.options.secondary),
-            self.app.tr("Swap with primary")
-        );
+        let hover_bg = chrome::hover_fill(theme);
+        let border = theme.border;
+        let ring = theme.ring;
+        let foreground = theme.foreground;
+        let muted = theme.muted_foreground;
+        let tile_box_h = ui_size(INK_SWATCH_HEIGHT).to_pixels(w.rem_size()) + px(8.);
+
+        let slot = |id: &'static str, label: &'static str, color: Color, secondary: bool| {
+            let active = self.color.editing_secondary == secondary;
+            let code = hex(color);
+            let accessibility = if active {
+                format!("{label} color #{code} (editing)")
+            } else {
+                format!("{label} color #{code}. Click to edit.")
+            };
+            let tip = format!(
+                "#{code} · {}",
+                self.app
+                    .tr(if active { "Editing" } else { "Click to edit" })
+            );
+            Button::new(id)
+                .group(id)
+                .accessibility_label(accessibility)
+                .tooltip(chrome::tip(tip.into()))
+                .selected(active)
+                .aria_toggled(chrome::toggled(active))
+                .flex_1()
+                .min_w_0()
+                .flex_col()
+                .items_stretch()
+                .gap(ui_size(INK_LABEL_GAP))
+                .rounded(ui_size(9.))
+                .cursor_pointer()
+                .focus_visible(move |s| s.shadow(chrome::focus_ring(ring)))
+                .child(
+                    div()
+                        .w_full()
+                        .rounded(ui_size(9.))
+                        .p(px(2.))
+                        .border_2()
+                        .border_color(if active { ring } else { black().opacity(0.) })
+                        .when(!active, move |frame| {
+                            frame.group_hover(id, move |s| s.border_color(border))
+                        })
+                        .child(ink_tile(color, cx).w_full().h(ui_size(INK_SWATCH_HEIGHT))),
+                )
+                .child(
+                    div()
+                        .h(ui_size(INK_LABEL_HEIGHT))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(ui_size(chrome::SMALL_TEXT))
+                        .line_height(relative(1.))
+                        .when(active, move |text| {
+                            text.font_weight(FontWeight::SEMIBOLD)
+                                .text_color(foreground)
+                        })
+                        .when(!active, move |text| {
+                            text.text_color(muted)
+                                .group_hover(id, move |s| s.text_color(foreground))
+                        })
+                        .child(self.app.tr(label)),
+                )
+                .on_click(cx.listener(move |this, e, w, cx| this.select_ink(secondary, e, w, cx)))
+        };
+
         div()
-            .relative()
             .flex()
             .flex_shrink_0()
+            .items_start()
             .w_full()
-            .h(ui_size(SAMPLE_HEIGHT + LABEL_HEIGHT))
-            .text_size(ui_size(chrome::SMALL_TEXT))
-            .child(
-                ink_band(self.options.color, self.options.secondary, cx)
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .w_full()
-                    .h(ui_size(SAMPLE_HEIGHT)),
-            )
+            .gap(ui_size(4.))
+            .child(slot(
+                "primary-color-preview",
+                "Primary",
+                self.options.color,
+                false,
+            ))
             .child(
                 div()
-                    .id("primary-color-preview")
-                    .role(Role::ColorWell)
-                    .aria_label(primary.clone())
-                    .tooltip(chrome::tip(primary.into()))
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
+                    .h(tile_box_h)
+                    .flex_shrink_0()
                     .flex()
-                    .flex_col()
                     .items_center()
-                    .justify_end()
-                    .child(caption("Primary")),
+                    .child(
+                        Button::new("color-swap")
+                            .accessibility_label(self.app.tr("Swap colors"))
+                            .tooltip(chrome::tip(self.ink_swap_tip()))
+                            .w(ui_size(24.))
+                            .h(ui_size(28.))
+                            .rounded(ui_size(5.))
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(black().opacity(0.))
+                            .hover(move |s| s.bg(hover_bg).border_color(border))
+                            .focus_visible(move |s| s.shadow(chrome::focus_ring(ring)))
+                            .child(self.glyph("swap", muted, 15.))
+                            .on_click(cx.listener(Self::swap_inks)),
+                    ),
             )
-            .child(
-                Button::new("swap-colors")
-                    .accessibility_label(secondary)
-                    .tooltip(chrome::tip(secondary_tip.into()))
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex_col()
-                    .justify_end()
-                    .cursor_pointer()
-                    .rounded(ui_size(5.))
-                    .hover(|s| s.underline())
-                    .focus_visible(|s| s.shadow(chrome::focus_ring(theme.ring)).underline())
-                    .child(caption("Secondary"))
-                    .on_click(cx.listener(Self::swap_inks)),
-            )
-            .child(
-                Button::new("color-swap")
-                    .accessibility_label(self.app.tr("Swap colors"))
-                    .tooltip(chrome::tip(self.ink_swap_tip()))
-                    .absolute()
-                    .left(relative(0.5))
-                    .ml(ui_size(-14.))
-                    .top(ui_size((SAMPLE_HEIGHT - 24.) / 2.))
-                    .w(ui_size(28.))
-                    .h(ui_size(24.))
-                    .rounded(ui_size(5.))
-                    .occlude()
-                    .cursor_pointer()
-                    .bg(theme.background)
-                    .border_1()
-                    .border_color(theme.border)
-                    .hover(|s| s.bg(chrome::hover_fill(theme)))
-                    .focus_visible(|s| s.shadow(chrome::focus_ring(theme.ring)))
-                    .child(self.glyph("swap", theme.foreground, 15.))
-                    .on_click(cx.listener(Self::swap_inks)),
-            )
+            .child(slot(
+                "secondary-color-preview",
+                "Secondary",
+                self.options.secondary,
+                true,
+            ))
             .into_any_element()
     }
 
@@ -1536,7 +1685,8 @@ impl EditorWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_hex_edit;
+    use super::{ColorPanel, color_panel_heights, valid_hex_edit};
+    use gpui_kit::px;
 
     #[test]
     fn hex_field_accepts_partial_rgb_and_rgba_with_one_optional_prefix() {
@@ -1553,5 +1703,43 @@ mod tests {
         ] {
             assert!(!valid_hex_edit(edit), "{edit}");
         }
+    }
+
+    #[test]
+    fn color_panel_heights_keep_swatches_and_square_visible_at_minimum() {
+        let rem = px(16.);
+        let (min_default, full_default) = color_panel_heights(px(259.), px(775.), rem);
+        assert_eq!(min_default, px(354.));
+        assert_eq!(full_default, px(518.));
+
+        // Narrow sidebar wraps Hex + RGB/HSV onto two rows, expanding full height without
+        // shifting the compact minimum above the square.
+        let (min_narrow, full_narrow) = color_panel_heights(px(201.), px(775.), rem);
+        assert!(min_narrow < min_default);
+        assert_eq!(full_narrow - min_narrow, px(196.));
+
+        // Wider sidebar enlarges the square up to the 34% viewport / 320px cap.
+        let (min_wide, full_wide) = color_panel_heights(px(360.), px(900.), rem);
+        assert!(min_wide > min_default);
+        assert!(full_wide > min_wide);
+    }
+
+    #[test]
+    fn swap_state_exchanges_cached_slots_and_clears_displayed_fields() {
+        let mut panel = ColorPanel {
+            hsv: [[300., 0.7, 1.0], [172., 1.0, 0.59]],
+            rgba: [Some([252, 81, 255, 255]), Some([0, 151, 130, 255])],
+            displayed_fields: vec!["252".into()],
+            ..Default::default()
+        };
+
+        panel.swap_state();
+
+        assert_eq!(panel.hsv, [[172., 1.0, 0.59], [300., 0.7, 1.0]]);
+        assert_eq!(
+            panel.rgba,
+            [Some([0, 151, 130, 255]), Some([252, 81, 255, 255])]
+        );
+        assert!(panel.displayed_fields.is_empty());
     }
 }

@@ -353,6 +353,7 @@ impl EditorWindow {
                 Swap => {
                     std::mem::swap(&mut self.options.color, &mut self.options.secondary);
                     std::mem::swap(&mut self.selected_swatch, &mut self.color.secondary_swatch);
+                    self.color.swap_state();
                 }
                 SwatchEdit => self.toggle_swatch_edit(w, cx),
                 SwatchAdd => {
