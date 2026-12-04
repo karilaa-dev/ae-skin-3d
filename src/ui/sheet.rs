@@ -34,19 +34,17 @@ impl Sheet {
     }
 }
 
-pub(super) fn background([w, h]: [u32; 2], color: [u8; 4], checker: bool) -> RgbaImage {
-    let mut image = RgbaImage::from_pixel(w, h, Rgba(color));
-    if checker {
-        for (x, y, p) in image.enumerate_pixels_mut() {
-            let c = if ((x / 8) ^ (y / 8)) & 1 == 1 {
-                188
-            } else {
-                221
-            };
-            *p = Rgba([c, c, c, 255]);
-        }
+pub(super) fn background(
+    [w, h]: [u32; 2],
+    color: [u8; 4],
+    checker: Option<[[u8; 4]; 2]>,
+) -> RgbaImage {
+    match checker {
+        Some(colors) => RgbaImage::from_fn(w, h, |x, y| {
+            Rgba(colors[(((x / 8) ^ (y / 8)) & 1) as usize])
+        }),
+        None => RgbaImage::from_pixel(w, h, Rgba(color)),
     }
-    image
 }
 
 pub(super) fn composite(
@@ -212,8 +210,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn checkerboard_repeats_the_two_configured_colors() {
+        let colors = [[240, 190, 40, 255], [35, 65, 90, 255]];
+        let target = background([17, 16], [0; 4], Some(colors));
+        for (x, y, color) in [
+            (0, 0, 0),
+            (7, 7, 0),
+            (8, 0, 1),
+            (0, 8, 1),
+            (15, 15, 0),
+            (16, 8, 1),
+        ] {
+            assert_eq!(target.get_pixel(x, y).0, colors[color]);
+        }
+    }
+
+    #[test]
     fn translucent_grid_and_guide_colors_leave_interior_pixels_intact() {
-        let mut target = background([8, 8], [0, 0, 0, 255], false);
+        let mut target = background([8, 8], [0, 0, 0, 255], None);
         let texture = RgbaImage::from_pixel(2, 2, Rgba([50, 120, 200, 255]));
         let sheet = Sheet {
             id: 1,

@@ -60,7 +60,7 @@ fn head(image: &RgbaImage) -> Option<RgbaImage> {
     let mut front = imageops::crop_imm(image, unit, unit, unit, unit).to_image();
     let hat = imageops::crop_imm(image, unit * 5, unit, unit, unit).to_image();
     imageops::overlay(&mut front, &hat, 0, 0);
-    Some(front)
+    front.pixels().any(|pixel| pixel[3] != 0).then_some(front)
 }
 
 #[cfg(test)]
@@ -77,5 +77,12 @@ mod tests {
         assert_eq!(head.dimensions(), (16, 16));
         assert_eq!(head.get_pixel(1, 2), &Rgba([210, 10, 20, 255]));
         assert_eq!(head.get_pixel(2, 3), &Rgba([20, 80, 40, 255]));
+    }
+
+    #[test]
+    fn empty_head_regions_use_the_explorer_placeholder() {
+        let mut sheet = RgbaImage::new(64, 32);
+        sheet.put_pixel(4, 20, Rgba([255; 4]));
+        assert!(head(&sheet).is_none());
     }
 }

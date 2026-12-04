@@ -177,6 +177,50 @@ mod tests {
     }
 
     #[test]
+    fn indexed_external_rename_survives_paint_and_resize_undo_saves() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = session(dir.path())?;
+        let id = app.active.unwrap();
+        let original = app.image().unwrap().clone();
+        let mut indexer = MetadataDb::open(&app.paths.database)?;
+        let path = app.skin().unwrap().path.clone();
+        let database_id = indexer.identify_cached(&path)?.0;
+        app.editor.begin(id);
+        app.editor.paint(
+            0,
+            0,
+            &PaintOptions {
+                color: [101, 202, 33, 255],
+                ..Default::default()
+            },
+        );
+        app.editor.end();
+        let moved = path.with_file_name("Renamed.png");
+        fs::rename(path, &moved)?;
+        let (identity, model) = indexer.identify_cached(&moved)?;
+        assert_eq!(identity, database_id);
+        let mut changes = crate::watch::Changes::default();
+        changes.records.push((moved.clone(), identity, model));
+        app.apply_index(changes);
+        app.save()?;
+        // Alternate which connection first sees an atomic replacement.
+        assert_eq!(indexer.identify_cached(&moved)?.0, database_id);
+        app.undo()?;
+        app.save()?;
+        for size in [128, 32] {
+            app.resize(size, size, ResizeMode::Scale)?;
+            if size == 128 {
+                assert_eq!(indexer.identify_cached(&moved)?.0, database_id);
+            }
+            app.undo()?;
+            app.save()?;
+            assert_eq!(indexer.identify_cached(&moved)?.0, database_id);
+            assert_eq!(decode_png(&fs::read(&moved)?)?, original);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn model_history_is_chronological_with_resize_and_uses_the_matching_png() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut app = session(dir.path())?;

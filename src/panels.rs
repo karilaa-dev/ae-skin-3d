@@ -19,6 +19,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::*, *};
 use mcskin_library::Entry;
+use mcskin_storage::IconSet;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -164,23 +165,68 @@ impl PanelState {
 }
 
 #[derive(Clone)]
-struct DraggedPath(PathBuf);
+struct DraggedPath {
+    path: PathBuf,
+    is_dir: bool,
+    modified: Option<std::time::SystemTime>,
+    icons: IconSet,
+    head_size: f32,
+}
+
+impl DraggedPath {
+    fn icon(&self, expanded: bool, window: &mut Window, cx: &mut App) -> AnyElement {
+        if self.is_dir {
+            return icon(
+                if expanded { "folder-open" } else { "folder" },
+                self.icons,
+                cx.theme().foreground,
+                16.,
+            );
+        }
+        let source = Thumbnail::Skin(self.path.clone(), self.modified);
+        match window.use_asset::<Thumbnail>(&source, cx).flatten() {
+            Some(thumb) => img(thumb)
+                .size(ui_size(self.head_size))
+                .flex_shrink_0()
+                .bg(cx.theme().muted)
+                .into_any_element(),
+            None => icon(
+                "image",
+                self.icons,
+                cx.theme().muted_foreground,
+                self.head_size,
+            ),
+        }
+    }
+}
 
 impl Render for DraggedPath {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let icon = self.icon(false, window, cx);
+        let theme = cx.theme();
         div()
-            .bg(cx.theme().background)
+            .flex()
+            .items_center()
+            .gap(ui_size(6.))
+            .max_w(ui_size(360.))
+            .bg(theme.popover)
+            .text_color(theme.popover_foreground)
+            .text_size(ui_size(chrome::TEXT))
             .border_1()
-            .border_color(cx.theme().border)
-            .rounded_md()
+            .border_color(theme.border)
+            .rounded(ui_size(chrome::RADIUS))
+            .shadow_md()
             .px_2()
             .py_1()
+            .child(icon)
             .child(
-                self.0
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned(),
+                div().min_w_0().truncate().child(
+                    self.path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
             )
     }
 }
@@ -540,7 +586,7 @@ impl EditorWindow {
                     this.import_dropped(paths.paths(), &files_dest, cx)
                 }))
                 .on_drop(cx.listener(move |this, source: &DraggedPath, w, cx| {
-                    this.drag_library_entry(&source.0, &dest, w, cx)
+                    this.drag_library_entry(&source.path, &dest, w, cx)
                 }));
         }
         content = content.child(tree);
@@ -581,6 +627,13 @@ impl EditorWindow {
         let menu = p.clone();
         let is_dir = entry.is_dir;
         let label = entry.name.clone();
+        let item = DraggedPath {
+            path: p.clone(),
+            is_dir,
+            modified: self.panels.modified.get(p).copied(),
+            icons: self.app.settings.icons,
+            head_size: f32::from(self.app.settings.explorer_row_height.saturating_sub(4)).min(256.),
+        };
         let mut row = div()
             .id(format!("skin:{}", p.display()))
             .role(Role::TreeItem)
@@ -606,41 +659,24 @@ impl EditorWindow {
                     cx.notify();
                 }),
             )
-            .on_click(cx.listener(move |this, _, w, cx| {
+            .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
                 this.panels.focus.focus(w, cx);
-                this.open_entry(activate.clone(), is_dir, cx);
+                this.open_entry(activate.clone(), is_dir, event.click_count() >= 2, cx);
             }));
         if is_dir {
-            row = row
-                .child(self.explorer_icon(
-                    if expanded {
-                        "chevron-down"
-                    } else {
-                        "chevron-right"
-                    },
-                    fg,
-                    12.,
-                ))
-                .child(self.explorer_icon(
-                    if expanded { "folder-open" } else { "folder" },
-                    fg,
-                    16.,
-                ));
+            row = row.child(self.explorer_icon(
+                if expanded {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
+                fg,
+                12.,
+            ));
         } else {
-            let thumb = window
-                .use_asset::<Thumbnail>(
-                    &Thumbnail::Skin(p.clone(), self.panels.modified.get(p).copied()),
-                    cx,
-                )
-                .flatten();
-            let size = f32::from(self.app.settings.explorer_row_height.saturating_sub(4)).min(256.);
-            let image = if let Some(thumb) = thumb {
-                img(thumb).size(ui_size(size)).into_any_element()
-            } else {
-                self.explorer_icon("image", cx.theme().muted_foreground, size)
-            };
-            row = row.child(div().w(ui_size(12.))).child(image);
+            row = row.child(div().w(ui_size(12.)).flex_shrink_0());
         }
+        row = row.child(item.icon(expanded, window, cx));
         let target = if is_dir {
             p.clone()
         } else {
@@ -654,17 +690,15 @@ impl EditorWindow {
                 this.import_dropped(paths.paths(), &file_target, cx)
             }))
             .on_drop(cx.listener(move |this, src: &DraggedPath, w, cx| {
-                this.drag_library_entry(&src.0, &target, w, cx)
+                this.drag_library_entry(&src.path, &target, w, cx)
             }));
         if entry.depth > 0 {
             row = row
-                .on_drag(DraggedPath(p.clone()), |item, _, _, cx| {
-                    cx.new(|_| item.clone())
-                })
-                .external_drag_payload(move |item: &DraggedPath, _, _| {
+                .on_drag(item, |item, _, _, cx| cx.new(|_| item.clone()))
+                .external_drag_payload(|item: &DraggedPath, _, _| {
                     Some(ExternalDragPayload::Files(FileDragPaths::new([(
-                        item.0.clone(),
-                        is_dir,
+                        item.path.clone(),
+                        item.is_dir,
                     )])))
                 });
         }
@@ -673,7 +707,13 @@ impl EditorWindow {
             .into_any_element()
     }
 
-    fn open_entry(&mut self, path: PathBuf, directory: bool, cx: &mut Context<Self>) {
+    fn open_entry(
+        &mut self,
+        path: PathBuf,
+        directory: bool,
+        keep_open: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.panels.selected = Some(path.clone());
         if directory {
             if !self.panels.expanded.remove(&path) {
@@ -681,7 +721,11 @@ impl EditorWindow {
             }
         } else {
             self.app.editor.end();
-            let r = self.app.load_path(&path);
+            let r = if keep_open {
+                self.app.load_path(&path)
+            } else {
+                self.app.preview_path(&path)
+            };
             self.report(r);
         }
         self.changed(cx);
@@ -777,7 +821,7 @@ impl EditorWindow {
                 None
             }
             "enter" => {
-                self.open_entry(e.path, e.is_dir, cx);
+                self.open_entry(e.path, e.is_dir, true, cx);
                 None
             }
             "f2" if e.depth > 0 => {
@@ -792,7 +836,7 @@ impl EditorWindow {
             self.panels.selected = Some(path.clone());
             if !entry.is_dir {
                 self.app.editor.end();
-                let result = self.app.load_path(&path);
+                let result = self.app.preview_path(&path);
                 self.report(result);
                 self.changed(cx);
             }

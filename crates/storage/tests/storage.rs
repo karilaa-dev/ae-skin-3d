@@ -192,6 +192,10 @@ fn settings_defaults_atomic_roundtrip_and_invalid_input() -> Result<()> {
     )?;
     let mut loaded = Settings::load(&path)?;
     assert_eq!(loaded.theme, Theme::Dark);
+    assert_eq!(
+        loaded.checkerboard_colors,
+        [[127, 127, 127, 255], [80, 80, 80, 255]]
+    );
     assert_eq!(loaded.update_channel, None);
     assert_eq!(loaded.update_channel(), UpdateChannel::installed());
     for (channel, name) in [
@@ -208,9 +212,14 @@ fn settings_defaults_atomic_roundtrip_and_invalid_input() -> Result<()> {
         assert_eq!(persisted.update_channel(), channel);
     }
     assert_eq!(loaded.accent_color, None);
+    loaded.theme = Theme::Gray;
     loaded.accent_color = Some([66, 88, 111, 192]);
+    loaded.checkerboard_colors = [[25, 100, 180, 255], [180, 30, 40, 255]];
     loaded.save(&path)?;
-    assert_eq!(Settings::load(&path)?.accent_color, loaded.accent_color);
+    let restored = Settings::load(&path)?;
+    assert_eq!(restored.theme, Theme::Gray);
+    assert_eq!(restored.accent_color, loaded.accent_color);
+    assert_eq!(restored.checkerboard_colors, loaded.checkerboard_colors);
     assert_eq!(loaded.preview_resolution, 50);
     assert_eq!(loaded.light_angle, -60);
     assert_eq!(loaded.icons, IconSet::Lucid);
@@ -387,7 +396,13 @@ fn published_replacement_recovers_identity_across_restart_and_rejects_stale_writ
     fs::copy(&path, &moved)?;
     fs::remove_file(&path)?;
     let mut reopened = MetadataDb::open(&database)?;
+    // Index an independent copy of the old pixels before discovering the saved PNG.
+    let sibling = tmp.path().join("another skin.png");
+    skin(&sibling, 64, 64)?;
+    let sibling_id = reopened.identify(&sibling)?.0;
+    assert_ne!(sibling_id, id);
     assert_eq!(reopened.identify(&moved)?, (id, "Custom/New".into()));
+    assert_eq!(reopened.identify(&sibling)?.0, sibling_id);
     assert!(
         reopened
             .publish_save(id, &moved, stage()?, &original, "Custom/New", "Outdated")

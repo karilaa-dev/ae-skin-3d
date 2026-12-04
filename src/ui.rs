@@ -1,3 +1,4 @@
+mod brushes;
 pub(crate) mod chrome;
 mod color;
 mod controls;
@@ -14,6 +15,7 @@ mod parts;
 mod sheet;
 mod shortcuts;
 mod sliders;
+mod tabs;
 mod theme;
 pub(crate) use theme::choice_button;
 mod viewport;
@@ -94,6 +96,9 @@ pub(crate) struct EditorWindow {
     viewport: Viewport,
     camera_tool: bool,
     circle: bool,
+    custom_brush: Option<PathBuf>,
+    burn: bool,
+    darken: bool,
     parameter_controls: sliders::ParameterControls,
     hidden: BTreeSet<String>,
     #[cfg(target_os = "macos")]
@@ -103,6 +108,8 @@ pub(crate) struct EditorWindow {
     menu_anchor: Point<Pixels>,
     menu_index: Option<usize>,
     menu_scroll: ScrollHandle,
+    tab_scroll: ScrollHandle,
+    revealed_tab: Option<(mcskin_editor::DocId, usize)>,
     sidebar_width: Rems,
     _zoom_subscription: Subscription,
     closing: bool,
@@ -159,6 +166,9 @@ impl EditorWindow {
             viewport: Viewport::new(cx),
             camera_tool: true,
             circle,
+            custom_brush: None,
+            burn: false,
+            darken: false,
             parameter_controls,
             hidden: BTreeSet::new(),
             #[cfg(target_os = "macos")]
@@ -168,6 +178,8 @@ impl EditorWindow {
             menu_anchor: point(px(4.), px(29.)),
             menu_index: None,
             menu_scroll: Default::default(),
+            tab_scroll: Default::default(),
+            revealed_tab: None,
             sidebar_width: ui_size(259.),
             _zoom_subscription: zoom_subscription,
             closing: false,
@@ -250,174 +262,6 @@ impl EditorWindow {
             .and_then(|s| s.path.file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "AE Skin 3D".into())
-    }
-
-    fn tab_bar(&self, floating: bool, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let mut tabs = div()
-            .id("document-tabs")
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .overflow_x_scroll();
-        for (&id, doc) in &self.app.documents {
-            if doc.read_only {
-                continue;
-            }
-            let selected = self.app.active == Some(id);
-            let dirty = self.app.dirty(id);
-            let name = doc.path.file_name().unwrap_or_default().to_string_lossy();
-            let group = SharedString::from(format!("document-tab-{id}"));
-            // An unsaved tab shows a dot that turns into its close button on hover.
-            let close = div()
-                .id(("close-tab", id))
-                .relative()
-                .size(ui_size(18.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_sm()
-                .cursor_pointer()
-                .aria_label(self.app.tr("Close tab"))
-                .hover(|button| button.bg(theme.muted))
-                .child(
-                    div()
-                        .flex()
-                        .when(dirty, |icon| {
-                            icon.invisible()
-                                .group_hover(group.clone(), |icon| icon.visible())
-                        })
-                        .child(crate::assets::icon(
-                            "x",
-                            self.app.settings.icons,
-                            theme.muted_foreground,
-                            12.,
-                        )),
-                )
-                .when(dirty, |close| {
-                    close.child(
-                        div()
-                            .absolute()
-                            .size(ui_size(7.))
-                            .rounded_full()
-                            .bg(if selected {
-                                theme.foreground
-                            } else {
-                                theme.muted_foreground
-                            })
-                            .group_hover(group.clone(), |dot| dot.invisible()),
-                    )
-                })
-                .on_click(cx.listener(move |this, _, w, cx| {
-                    cx.stop_propagation();
-                    this.close_tab(id, w, cx);
-                }));
-            tabs = tabs.child(
-                div()
-                    .id(("tab", id))
-                    .group(group)
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .flex_shrink_0()
-                    .h_full()
-                    .cursor_pointer()
-                    .pl_3()
-                    .pr_2()
-                    .border_r_1()
-                    .border_color(theme.border)
-                    .text_color(if selected {
-                        theme.foreground
-                    } else {
-                        theme.muted_foreground
-                    })
-                    .when(selected, |tab| {
-                        tab.bg(theme.background)
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .right_0()
-                                    .bottom_0()
-                                    .h(px(2.))
-                                    .bg(theme.primary),
-                            )
-                    })
-                    .when(!selected, |tab| {
-                        tab.hover(|tab| tab.bg(chrome::hover_fill(theme)))
-                    })
-                    .aria_label(if dirty {
-                        format!("{name} ({})", self.app.tr("unsaved changes"))
-                    } else {
-                        name.to_string()
-                    })
-                    .child(name.into_owned())
-                    .child(close)
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.app.editor.end();
-                        let r = this.app.activate(id);
-                        this.report(r);
-                        this.focus.focus(w, cx);
-                        this.changed(cx);
-                    })),
-            );
-        }
-        div()
-            .flex()
-            .items_center()
-            .w_full()
-            .flex_shrink_0()
-            .h(ui_size(36.))
-            .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.background)
-            .child(tabs)
-            .when(floating, |bar| {
-                bar.child(
-                    div()
-                        .flex_shrink_0()
-                        .px_2()
-                        .child(self.document_actions(cx)),
-                )
-            })
-            .into_any_element()
-    }
-
-    fn close_tab(&mut self, id: mcskin_editor::DocId, w: &mut Window, cx: &mut Context<Self>) {
-        self.app.editor.end();
-        if !self.app.dirty(id) {
-            let r = self.app.close_document(id);
-            self.report(r);
-            self.changed(cx);
-            return;
-        }
-        let file = self.app.documents[&id].path.display().to_string();
-        let reply = w.prompt(
-            PromptLevel::Warning,
-            "Save changes before closing this skin?",
-            Some(&file),
-            &["Save", "Discard", "Cancel"],
-            cx,
-        );
-        cx.spawn_in(w, async move |this, cx| {
-            let choice = reply.await.unwrap_or(2);
-            let _ = this.update(cx, |this, cx| {
-                let r = match choice {
-                    0 => this
-                        .app
-                        .save_document(id)
-                        .and_then(|_| this.app.close_document(id)),
-                    1 => this.app.close_document(id),
-                    _ => Ok(()),
-                };
-                this.report(r);
-                this.changed(cx);
-            });
-        })
-        .detach();
     }
 
     fn choose_file(&mut self, import: bool, cx: &mut Context<Self>) {
@@ -551,14 +395,7 @@ impl Render for EditorWindow {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .overflow_hidden()
-            .when(floating, |canvas| {
-                canvas
-                    .m_2()
-                    .rounded(ui_size(10.))
-                    .border_1()
-                    .border_color(border)
-            });
+            .overflow_hidden();
         if mode != ViewMode::Texture {
             workspace = workspace.child(self.pane(viewport::Pane::Model, cx));
         }
@@ -581,7 +418,7 @@ impl Render for EditorWindow {
         if !floating {
             tools = tools
                 .child(self.toolbar(room, cx))
-                .child(self.parameters(room, modal_open, cx));
+                .child(self.parameters(room, rem, modal_open, cx));
         }
         if self.app.combined {
             tools = tools.child(self.accessories(compact, cx));
@@ -592,12 +429,14 @@ impl Render for EditorWindow {
             .flex_1()
             .min_w_0()
             .overflow_hidden()
-            .when(floating, |main| main.bg(cx.theme().muted))
             .child(tools)
             .child(workspace);
         let explorer = self.explorer(window, cx);
         let colors = self.colors(window, cx);
         let sidebar = div()
+            .when(self.app.settings.theme == Theme::Gray, |sidebar| {
+                sidebar.bg(cx.theme().sidebar)
+            })
             .flex()
             .flex_col()
             .size_full()
@@ -615,6 +454,9 @@ impl Render for EditorWindow {
             )
             .child(colors);
         let status = div()
+            .when(self.app.settings.theme == Theme::Gray, |bar| {
+                bar.bg(cx.theme().status_bar)
+            })
             .flex_shrink_0()
             .min_w_0()
             .overflow_hidden()
@@ -651,6 +493,13 @@ impl Render for EditorWindow {
             .text_size(ui_size(13.))
             .key_context("SkinEditor")
             .track_focus(&self.focus)
+            .on_modifiers_changed(cx.listener(|this, e: &ModifiersChangedEvent, w, cx| {
+                if this.options.shift != e.modifiers.shift {
+                    this.options.shift = e.modifiers.shift;
+                    cx.notify();
+                }
+                this.refresh_brush_modifiers(e.modifiers, w, cx);
+            }))
             .capture_key_down(cx.listener(Self::application_shortcut))
             .on_key_down(cx.listener(Self::key_down))
             .when(cfg!(not(target_os = "macos")), |root| {
@@ -665,6 +514,7 @@ impl Render for EditorWindow {
                     .on_resize(cx.listener(|this, state: &Entity<ResizableState>, w, cx| {
                         if let Some(width) = state.read(cx).sizes().first() {
                             this.sidebar_width = Rems::from_pixels(*width, w);
+                            cx.notify();
                         }
                     }))
                     .child(
@@ -677,13 +527,16 @@ impl Render for EditorWindow {
                     .child(resizable_panel().child(main.h_full())),
                 ),
             )
-            .child(status);
+            .child(status)
+            .when(!modal_open, |root| {
+                root.children(self.palette_drawer(sidebar_px, window, cx))
+            });
         #[cfg(target_os = "macos")]
         {
             root = root.on_action(cx.listener(navigation::dispatch_native));
         }
         if self.menu.is_some() {
-            let menu = self.menu_overlay(cx);
+            let menu = self.menu_overlay(window, cx);
             root = if self.parts_locked && self.layers_open && !modal_open {
                 // The model menu and other commands can overlap the pinned Parts palette.
                 root.child(deferred(menu).with_priority(gpui_kit::base::POPUP_PRIORITY + 1))

@@ -106,6 +106,7 @@ impl Session {
                     disk_model: "Players/Cape".into(),
                     disk_dimensions,
                     read_only: true,
+                    pinned: false,
                     database_id: None,
                     disk_digest: [0; 32],
                 },

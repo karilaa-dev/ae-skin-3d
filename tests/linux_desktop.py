@@ -177,6 +177,78 @@ def verify(binary, profile):
             app.wait(timeout=15)
 
 
+def verify_stamp_preview(binary, profile):
+    """Sample a skin that will close when the next explorer preview opens."""
+    library = profile / "Skins"
+    library.mkdir(parents=True)
+    source, target = library / "Source.png", library / "Target.png"
+    red, blue = (220, 32, 50), (22, 132, 223)
+    Image.new("RGB", (64, 64), red).save(source)
+    Image.new("RGB", (64, 64), blue).save(target)
+    target_bytes = target.read_bytes()
+    settings = profile / "config" / "mcskin3d" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps(dict(auto_update=False, skin_directories=[str(library)],
+                                        last_skin=str(source), view_mode="texture",
+                                        texture_overlay=False, brush_size=5)))
+    env = dict(os.environ, XDG_CONFIG_HOME=str(profile / "config"),
+               XDG_DATA_HOME=str(profile / "data"))
+    env.pop("WAYLAND_DISPLAY", None)
+    with subprocess.Popen([binary], env=env) as app:
+        try:
+            window = first_window(app.pid)
+            wait_for(lambda: xdotool("getwindowname", window) == "Source.png — AE Skin 3D",
+                     "stamp source to open")
+            xdotool("windowfocus", window, "key", "m")
+            geometry = dict(line.split("=") for line in
+                            xdotool("getwindowgeometry", "--shell", window).splitlines())
+            x, y = (int(geometry["WIDTH"]) + 260) // 2, int(geometry["HEIGHT"]) // 2
+
+            def pixel(px, py):
+                return ImageGrab.grab().getpixel((int(geometry["X"]) + px,
+                                                  int(geometry["Y"]) + py))[:3]
+
+            wait_for(lambda: pixel(x, y) == red, "source texture for sampling")
+            xdotool("mousemove", "--window", window, str(x), str(y),
+                    "keydown", "Shift_L", "click", "1", "keyup", "Shift_L")
+            # The default tree shows the root at y=146, then the two skin rows.
+            xdotool("mousemove", "--window", window, "78", "197", "click", "1")
+            wait_for(lambda: pixel(x, y) == blue, "target texture before its first stroke")
+            xdotool("mousemove", "--window", window, str(x), str(y))
+            wait_for(lambda: pixel(x, y) == red, "stamp hover on the new skin")
+            # Register the library refresh without moving the pointer off the stamp.
+            magenta = (235, 34, 170)
+            Image.new("RGB", (64, 64), magenta).save(library / "Third.png")
+            wait_for(lambda: pixel(50, 221) == magenta, "third explorer thumbnail")
+            wait_for(lambda: pixel(x, y) == red, "stationary stamp after reindexing")
+            xdotool("keydown", "Shift_L")
+            try:
+                wait_for(lambda: pixel(x, y) == (255, 255, 255), "stamp sampling footprint")
+            finally:
+                xdotool("keyup", "Shift_L")
+            wait_for(lambda: pixel(x, y) == red, "sampled stamp after releasing Shift")
+            xdotool("mousemove", "--window", window, "20", "15")
+            wait_for(lambda: pixel(x, y) == blue, "unmodified skin after hovering")
+            for key, normal, shifted in [("l", "Lighten", "Darken"), ("b", "Dodge", "Burn")]:
+                xdotool("key", key, "mousemove", "--window", window, str(x), str(y))
+                wait_for(lambda: pixel(x, y)[0] > blue[0], f"{normal} preview to brighten the target")
+                light = pixel(x, y)
+                xdotool("keydown", "Shift_L")
+                try:
+                    wait_for(lambda: pixel(x, y)[0] < blue[0], f"stationary {shifted} preview")
+                finally:
+                    xdotool("keyup", "Shift_L")
+                wait_for(lambda: pixel(x, y) == light, f"restore the {normal} preview")
+                xdotool("mousemove", "--window", window, "20", "15")
+                wait_for(lambda: pixel(x, y) == blue, "unmodified skin after effect preview")
+            assert target.read_bytes() == target_bytes
+        finally:
+            app.terminate()
+            app.wait(timeout=15)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
-        verify(Path(sys.argv[1]).resolve(), Path(directory))
+        binary = Path(sys.argv[1]).resolve()
+        verify(binary, Path(directory))
+        verify_stamp_preview(binary, Path(directory) / "stamp")

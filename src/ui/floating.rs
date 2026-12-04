@@ -1,5 +1,4 @@
-//! The floating layout: the canvas is an inset card and its controls float over
-//! it in pills, each near the part of the view it affects.
+//! Controls over the edge-to-edge canvas in the floating layout.
 use super::{
     chrome::{self, ICON_BUTTON, Look},
     controls::{Action, DISPLAY_TOGGLES},
@@ -9,7 +8,7 @@ use super::{
 /// Space the orientation cube needs in the top-right corner of the 3D view, in window pixels.
 const CUBE_CLEARANCE: f32 = 128.;
 /// Distance of every pill from the canvas edge.
-const INSET: f32 = 10.;
+pub(super) const INSET: f32 = 10.;
 /// The display column: a pill one icon button wide.
 const COLUMN: f32 = ICON_BUTTON + 2. * 3. + 2.;
 /// One row of the bottom stack: a pill around an icon button.
@@ -34,7 +33,7 @@ impl EditorWindow {
         // The top row: the model pill on the left and the view modes centered on the
         // canvas, clear of the model pill and of the orientation cube on the right.
         // Widths in unzoomed pixels.
-        let canvas = room - 18. - 2. * INSET;
+        let canvas = room - 2. * INSET;
         let model_pill = 8. + self.model_button_width(true) + 2. + ICON_BUTTON;
         let corner = match mode {
             ViewMode::Perspective | ViewMode::Hybrid => CUBE_CLEARANCE - INSET,
@@ -74,11 +73,16 @@ impl EditorWindow {
                 div().flex_shrink_0().min_w(ui_size(left)).child(
                     chrome::pill("floating-model", cx)
                         .flex_shrink_0()
+                        .relative()
+                        // Measure the whole pill for the centered popup. The model
+                        // button above its trigger keeps its own pointer and focus.
+                        .child(self.parts_picker(modal_open, true, rem, cx))
                         .child(
                             self.model_button(Look::Ghost, true, cx)
+                                .occlude()
                                 .h(ui_size(ICON_BUTTON)),
                         )
-                        .child(self.parts_picker(modal_open, cx)),
+                        .child(div().size(ui_size(ICON_BUTTON))),
                 ),
             );
         if stacked {

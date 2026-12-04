@@ -1,3 +1,5 @@
+pub(crate) mod classic;
+
 use gpui_kit::{prelude::*, *};
 use mcskin_storage::IconSet;
 use std::borrow::Cow;
@@ -65,6 +67,9 @@ lucid_icons!(
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+        if let Some(variant) = path.strip_prefix("outlined/") {
+            return Ok(classic::load_outlined(variant)?.map(Cow::Owned));
+        }
         if let Some((_, bytes)) = ORIGINALS
             .iter()
             .chain(LUCID_OVERRIDES)
@@ -148,14 +153,15 @@ pub(crate) fn icon_path(key: &str, set: IconSet) -> &'static str {
         "zoom-out" => ("icons/zoom-out.svg", Some("original/ZoomOutHS.png")),
         "view-2d" => ("icons/image.svg", Some("original/image.png")),
         "view-3d" => ("icons/box.svg", Some("original/Video.png")),
+        "model" => ("icons/box.svg", None),
         "hybrid" => ("icons/panels-top-left.svg", Some("original/hybrid.png")),
         "first-person" => ("icons/hand.svg", Some("original/first_person.png")),
         "skin-layers" => ("icons/layers.svg", Some("original/skin_layers.png")),
         "lighting" => ("icons/sun.svg", Some("original/minecraft_lighting.png")),
-        "skin-cape" => ("icons/shirt.svg", Some("original/show_chest_armor.png")),
+        "skin-cape" => ("icons/shirt.svg", Some("original/skin_cape.png")),
         "capes" => (
             "icons/gallery-horizontal-end.svg",
-            Some("original/model_pack_update.png"),
+            Some("original/capes.png"),
         ),
         "save-as" => ("icons/save-pen.svg", None),
         "resize" => ("icons/scaling.svg", None),
@@ -173,14 +179,8 @@ pub(crate) fn icon_path(key: &str, set: IconSet) -> &'static str {
         "settings" => ("icons/settings.svg", None),
         "grid" => ("icons/grid-2x2.svg", None),
         "reset" | "reset-angle" => ("icons/rotate-ccw.svg", Some("original/samesize.png")),
-        "chevron-down" => (
-            "icons/chevron-down.svg",
-            Some("original/arrow_state_grey_expanded.png"),
-        ),
-        "chevron-right" => (
-            "icons/chevron-right.svg",
-            Some("original/arrow_state_grey_right.png"),
-        ),
+        "chevron-down" => ("icons/chevron-down.svg", None),
+        "chevron-right" => ("icons/chevron-right.svg", None),
         "x" => ("icons/x.svg", None),
         "check" => ("icons/check.svg", None),
         "palette" => ("icons/palette.svg", Some("original/newswatch.png")),
@@ -235,6 +235,9 @@ pub(crate) fn icon_path(key: &str, set: IconSet) -> &'static str {
 
 pub(crate) fn icon(key: &'static str, set: IconSet, color: Hsla, size: f32) -> AnyElement {
     let path = icon_path(key, set);
+    if path.starts_with("original/") {
+        return classic::ClassicIcon { path, size }.into_any_element();
+    }
     if path.ends_with(".png") {
         return img(path)
             .flex_shrink_0()
@@ -278,7 +281,14 @@ mod tests {
         }
         for set in [IconSet::Classic, IconSet::Lucid] {
             assert_eq!(icon_path("model-cape", set), "lucid/capes.svg");
+            assert_eq!(icon_path("model", set), "icons/box.svg");
+            assert_eq!(icon_path("chevron-down", set), "icons/chevron-down.svg");
+            assert_eq!(icon_path("chevron-right", set), "icons/chevron-right.svg");
         }
+        assert_ne!(
+            icon_path("skin-cape", IconSet::Classic),
+            icon_path("jacket", IconSet::Classic)
+        );
         assert_eq!(
             icon_path("darken-lighten", IconSet::Lucid),
             "icons/contrast.svg"
@@ -314,6 +324,7 @@ mod tests {
 
 originals!(
     "camera.png",
+    "capes.png",
     "112_ArrowCurve_Blue_Left_16x16_72.png",
     "112_Minus_Orange_16x16_72.png",
     "112_Plus_Green_16x16_72.png",
@@ -327,8 +338,6 @@ originals!(
     "SaveAllHS.png",
     "ZoomInHS.png",
     "ZoomOutHS.png",
-    "arrow_state_grey_expanded.png",
-    "arrow_state_grey_right.png",
     "browseto.png",
     "dodge.png",
     "clone.png",
@@ -364,6 +373,7 @@ originals!(
     "show_right_leg.png",
     "show_right_leg_armor.png",
     "skin_layers.png",
+    "skin_cape.png",
     "sort-ascending.png",
     "sort-descending.png",
     "stamp_pattern.png",

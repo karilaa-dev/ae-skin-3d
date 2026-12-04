@@ -393,8 +393,12 @@ fn find_skin(tx: &Transaction<'_>, file: &SkinFile) -> Result<Found> {
     // Search committed replacements first, including the crash window before indexing.
     // Birth timestamps distinguish surviving edits from a recycled inode. When birth is
     // unavailable, a native-ID match still requires the same image digest.
-    let mut statement = tx.prepare("SELECT document,destination,native_id,encoded,model,NULL,token,0 FROM pending_save WHERE encoded=?4
-        UNION ALL SELECT id,path,native_id,encoded,model,birth,NULL,1 FROM skin WHERE pixels=?1 OR (native_id=?2 AND birth=?3) ORDER BY 8,1")?;
+    let mut statement = tx.prepare(
+        "WITH candidates AS (SELECT * FROM skin WHERE pixels=?1 OR (native_id=?2 AND birth=?3))
+         SELECT document,destination,native_id,encoded,model,NULL,token,0 FROM pending_save
+           WHERE encoded=?4 OR document IN (SELECT id FROM candidates)
+         UNION ALL SELECT id,path,native_id,encoded,model,birth,NULL,1 FROM candidates ORDER BY 8,1",
+    )?;
     let rows = statement.query_map(
         params![file.pixels, file.native, file.birth, file.encoded],
         |row| {
@@ -411,14 +415,22 @@ fn find_skin(tx: &Transaction<'_>, file: &SkinFile) -> Result<Found> {
     )?;
     let mut missing = Vec::new();
     let mut copies = std::collections::BTreeSet::new();
+    let mut superseded = std::collections::BTreeSet::new();
     for row in rows {
         let candidate = row?;
-        // An intent whose temp file still exists precedes the atomic replacement.
-        if candidate
-            .staged
-            .as_ref()
-            .is_some_and(|key| key_path(key.clone()).try_exists().unwrap_or(true))
-        {
+        if let Some(token) = &candidate.staged {
+            if key_path(token.clone()).try_exists().unwrap_or(true) {
+                continue;
+            }
+            // Lookups can encounter a copy of the old pixels before the saved PNG
+            // is indexed, including when the application restarts after the rename.
+            superseded.insert(candidate.id);
+            if candidate.encoded != file.encoded {
+                continue;
+            }
+        } else if superseded.contains(&candidate.id) && was_moved(&candidate) {
+            // The previous version no longer owns this identity. Checking its
+            // path also preserves the original if a staging file was only removed.
             continue;
         }
 

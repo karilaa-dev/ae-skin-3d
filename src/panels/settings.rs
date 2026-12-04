@@ -13,6 +13,12 @@ fn rgba_bytes(color: Hsla) -> [u8; 4] {
 
 const ACCENT_LABEL: &str = "Accent color";
 
+const THEME_CHOICES: [(Theme, &str); 3] = [
+    (Theme::Light, "Light"),
+    (Theme::Dark, "Dark"),
+    (Theme::Gray, "Gray"),
+];
+
 const ICON_CHOICES: [(IconSet, &str); 2] =
     [(IconSet::Lucid, "Lucid"), (IconSet::Classic, "Classic")];
 
@@ -48,10 +54,11 @@ impl EditorWindow {
             nav = nav.child(
                 crate::ui::choice_button(format!("settings-{key}"), self.panels.page == page)
                     .justify_start()
-                    .child(self.explorer_icon(
+                    .child(icon(
                         key,
+                        IconSet::Lucid,
                         if self.panels.page == page {
-                            cx.theme().primary_foreground
+                            cx.theme().button_primary_foreground
                         } else {
                             cx.theme().foreground
                         },
@@ -83,13 +90,18 @@ impl EditorWindow {
                 let accent_row = self.accent_color_row(window, cx);
                 let s = &self.app.settings;
                 body = body
-                    .child(self.choice(
-                        "Theme",
-                        &["Light", "Dark"],
-                        usize::from(s.theme == Theme::Dark),
-                        cx,
-                        |s, i| s.theme = if i == 0 { Theme::Light } else { Theme::Dark },
-                    ))
+                    .child(
+                        self.choice(
+                            "Theme",
+                            &THEME_CHOICES.map(|(_, label)| label),
+                            THEME_CHOICES
+                                .iter()
+                                .position(|(theme, _)| *theme == s.theme)
+                                .unwrap_or_default(),
+                            cx,
+                            |s, i| s.theme = THEME_CHOICES[i].0,
+                        ),
+                    )
                     .child(accent_row)
                     .child(
                         self.choice(
@@ -373,6 +385,21 @@ impl EditorWindow {
                 );
             }
             Page::Library => {
+                let label = "Preview skins on single click";
+                body = body.child(
+                    self.preference_row(
+                        label,
+                        Switch::new("preview-skin-tabs")
+                            .small()
+                            .checked(s.preview_skin_tabs)
+                            .accessibility_label(self.app.tr(label))
+                            .on_change(cx.listener(|this, enabled, _, cx| {
+                                this.app.set_preview_tabs(*enabled);
+                                this.save_preferences(cx);
+                            })),
+                        cx,
+                    ),
+                );
                 body = body.child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -506,6 +533,11 @@ impl EditorWindow {
             self.setting_color_input(ACCENT_LABEL, accent, window, cx, |settings, color| {
                 settings.accent_color = color.map(rgba_bytes);
             });
+        let (reset_label, reset_description) = if self.app.settings.theme == Theme::Gray {
+            ("Default", "Use default accent")
+        } else {
+            ("Neutral", "Use neutral accent")
+        };
         let controls = div()
             .flex()
             .items_center()
@@ -515,8 +547,8 @@ impl EditorWindow {
             .child(
                 crate::ui::choice_button("neutral-accent", accent.is_none())
                     .small()
-                    .label(self.app.tr("Neutral"))
-                    .accessibility_label(self.app.tr("Use neutral accent"))
+                    .label(self.app.tr(reset_label))
+                    .accessibility_label(self.app.tr(reset_description))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.app.settings.accent_color = None;
                         this.save_preferences(cx);
@@ -715,6 +747,8 @@ const SCALES: &[Scale] = &[
 type ColorField = fn(&mut Settings) -> &mut [u8; 4];
 const CANVAS_COLORS: &[(&str, ColorField)] = &[
     ("Background color", |s| &mut s.background_color),
+    ("Checkerboard color 1", |s| &mut s.checkerboard_colors[0]),
+    ("Checkerboard color 2", |s| &mut s.checkerboard_colors[1]),
     ("Grid color", |s| &mut s.grid_color),
     ("Outline color", |s| &mut s.guide_line_color),
     ("Label color", |s| &mut s.guide_text_color),

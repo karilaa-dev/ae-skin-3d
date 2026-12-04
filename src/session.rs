@@ -6,6 +6,8 @@ mod library_watch;
 mod models;
 mod new_skin;
 mod setup;
+mod tabs;
+pub(crate) use tabs::CloseTabs;
 mod workspace;
 pub(crate) use setup::SessionSetup;
 
@@ -27,6 +29,7 @@ pub struct SkinFile {
     pub path: PathBuf,
     pub model: String,
     pub read_only: bool,
+    pub pinned: bool,
     database_id: Option<i64>,
     // Detect another editor's save before replacing its work.
     disk_digest: [u8; 32],
@@ -40,6 +43,7 @@ pub struct Session {
     pub editor: Editor,
     pub documents: BTreeMap<DocId, SkinFile>,
     pub active: Option<DocId>,
+    preview: Option<DocId>,
     pub library: Vec<PathBuf>,
     pub library_version: u64,
     pub status: String,
@@ -88,6 +92,7 @@ impl Session {
             editor: Editor::default(),
             documents: BTreeMap::new(),
             active: None,
+            preview: None,
             library,
             library_version: 0,
             status: String::new(),
@@ -99,7 +104,7 @@ impl Session {
             indexed_version: None,
             custom_models,
         };
-        let try_skin = |session: &mut Self, path: &Path| match session.load_path(path) {
+        let try_skin = |session: &mut Self, path: &Path| match session.preview_path(path) {
             Ok(()) => true,
             Err(error) => {
                 session.status = format!("{}: {error:#}", path.display());
@@ -150,7 +155,8 @@ impl Session {
         self.persist_settings()
     }
 
-    fn open(&mut self, path: &Path) -> Result<DocId> {
+    /// Returns the document and whether this call opened it.
+    fn find_or_open(&mut self, path: &Path) -> Result<(DocId, bool)> {
         let path =
             dunce::canonicalize(path).with_context(|| format!("Opening {}", path.display()))?;
         let (database_id, model) = self.db.identify(&path)?;
@@ -160,7 +166,7 @@ impl Session {
             .find(|(_, f)| f.database_id == Some(database_id))
         {
             file.path = path;
-            return Ok(id);
+            return Ok((id, false));
         }
         let bytes = fs::read(&path)?;
         let pixels = decode_png(&bytes)?;
@@ -174,6 +180,7 @@ impl Session {
                 disk_model: model.clone(),
                 model,
                 read_only: false,
+                pinned: false,
                 database_id: Some(database_id),
                 disk_digest: Sha256::digest(&bytes).into(),
             },
@@ -191,6 +198,12 @@ impl Session {
                 .replace("{0}", &skin);
             self.model_notice = Some((database_id, message));
         }
+        Ok((id, true))
+    }
+
+    fn open(&mut self, path: &Path) -> Result<DocId> {
+        let (id, _) = self.find_or_open(path)?;
+        self.keep_tab(id);
         Ok(id)
     }
 
@@ -313,6 +326,7 @@ impl Session {
     }
     pub fn close_document(&mut self, id: DocId) -> Result<()> {
         ensure!(self.documents.contains_key(&id), "Document already closed");
+        self.keep_tab(id);
         self.editor.remove(id);
         if self
             .documents
@@ -418,6 +432,7 @@ impl Session {
         file.disk_dimensions = dimensions;
         file.disk_model = model;
         self.editor.mark_saved(id);
+        self.keep_tab(id);
         self.library_version += 1;
         self.activate(id)
     }
@@ -519,6 +534,7 @@ impl Session {
             .map(|(&id, _)| id)
             .collect();
         for id in ids {
+            self.keep_tab(id);
             self.editor.remove(id);
             self.documents.remove(&id);
             if self.skin_slot == Some(id) {

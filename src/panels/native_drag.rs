@@ -36,7 +36,7 @@ impl EditorWindow {
             if inside && x11::pointer_over(xid) {
                 return;
             }
-            let path = item.0.clone();
+            let path = item.path.clone();
             cx.stop_active_drag(window);
             let send = cx
                 .background_executor()
@@ -57,7 +57,7 @@ impl EditorWindow {
                 return;
             }
             cx.stop_active_drag(window);
-            let result = windows::drag_file(window, &item.0, cx);
+            let result = windows::drag_file(window, &item.path, cx);
             self.report(result);
             cx.notify();
         }

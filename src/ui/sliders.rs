@@ -1,6 +1,7 @@
 use super::*;
 use gpui_kit::component::{
-    input::{Input, InputEvent, InputState},
+    Sizable,
+    input::{Input, InputEvent, InputState, NumberInput},
     slider::{Slider, SliderEvent, SliderState},
     tooltip::Tooltip,
 };
@@ -96,11 +97,30 @@ impl ParameterControls {
                 _ => {}
             })
             .detach();
-            let input = cx.new(|cx| InputState::new(w, cx));
+            let input = cx.new(|cx| {
+                let field = InputState::new(w, cx);
+                if parameter == Strength {
+                    field.step(1.).min(f64::from(min)).max(f64::from(max))
+                } else {
+                    field
+                }
+            });
             cx.subscribe_in(
                 &input,
                 w,
                 move |editor, input, event: &InputEvent, w, cx| match event {
+                    InputEvent::Change if parameter == Strength => {
+                        if let Ok(value) = input.read(cx).value().trim().parse::<i16>()
+                            && (min..=max).contains(&value)
+                            && parameter.value(
+                                &editor.app.settings,
+                                editor.options.tool,
+                                editor.spread,
+                            ) != value
+                        {
+                            editor.commit_parameter(parameter, value, cx);
+                        }
+                    }
                     InputEvent::Blur => cx.notify(),
                     InputEvent::PressEnter { .. } => {
                         let raw = input.read(cx).value();
@@ -273,7 +293,8 @@ impl EditorWindow {
                     .id(parameter.label())
                     .track_focus(&control.track_focus)
                     .mx(ui_size(6.))
-                    .w(ui_size(80.))
+                    .w(ui_size(if parameter == Strength { 136. } else { 80. }))
+                    .when(parameter == Strength, |track| track.min_w(px(118.)))
                     .when(!disabled, |track| {
                         track
                             .tooltip(|w, cx| Tooltip::new("Double-click to reset").build(w, cx))
@@ -299,16 +320,30 @@ impl EditorWindow {
                             .accessibility_label(label.clone()),
                     ),
             )
-            .child(
-                div()
-                    .w(ui_size(if unit.is_empty() { 44. } else { 52. }))
-                    .child(
-                        super::chrome::field(Input::new(&control.input))
-                            .disabled(disabled)
-                            .aria_label(label)
-                            .when(!unit.is_empty(), |n| n.suffix(unit)),
+            .when(parameter == Strength, |row| {
+                row.child(
+                    div().w(ui_size(102.)).child(
+                        NumberInput::new(&control.input)
+                            .small()
+                            .h(ui_size(super::chrome::CONTROL))
+                            .text_size(ui_size(super::chrome::TEXT))
+                            .accessibility_label(label.clone())
+                            .suffix(unit),
                     ),
-            )
+                )
+            })
+            .when(parameter != Strength, |row| {
+                row.child(
+                    div()
+                        .w(ui_size(if unit.is_empty() { 44. } else { 52. }))
+                        .child(
+                            super::chrome::field(Input::new(&control.input))
+                                .disabled(disabled)
+                                .aria_label(label)
+                                .when(!unit.is_empty(), |n| n.suffix(unit)),
+                        ),
+                )
+            })
             .into_any_element()
     }
 }
