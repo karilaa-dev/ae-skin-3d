@@ -1,6 +1,8 @@
 //! Orthographic orientation control. The pointer ray and atlas lookup use the
 //! same face basis, including the narrow edge and corner snap regions.
-use image::RgbaImage;
+use super::KitTheme;
+use gpui_kit::Hsla;
+use image::{Pixel, Rgba, RgbaImage};
 use mcskin_renderer::Camera;
 use std::sync::OnceLock;
 type V = [f32; 3];
@@ -23,7 +25,11 @@ fn unrotate([x, y, z]: V, [yaw, pitch]: [f32; 2]) -> V {
 }
 struct Surface {
     target: V,
+    /// Face-local coordinates in the 64-pixel label tile.
     uv: [f32; 2],
+    tile: [u32; 2],
+    /// Distance inside the rounded edge, in tile pixels.
+    inset: f32,
 }
 fn hit([w, h]: [u32; 2], xy: [f32; 2], angles: [f32; 2], extent: u32) -> Option<Surface> {
     let size = w.min(h).min(extent) as f32;
@@ -58,11 +64,21 @@ fn hit([w, h]: [u32; 2], xy: [f32; 2], angles: [f32; 2], extent: u32) -> Option<
         } else {
             1.
         };
-        let uv = [
-            col as f32 * 64. + (1. + u * flip) * 32. - 0.5,
-            row as f32 * 64. + (1. - v * flip) * 32. - 0.5,
-        ];
-        return Some(Surface { target, uv });
+        let uv = [(1. + u * flip) * 32., (1. - v * flip) * 32.];
+        let [dx, dy] = uv.map(|p| (p - 32.).abs() - 26.);
+        let inset = 6. - dx.max(0.).hypot(dy.max(0.)) - dx.max(dy).min(0.);
+        // Adjacent visible faces meet at a solid seam; only round the outside silhouette.
+        let shared = (u.abs() > 0.8 && dot(across, dir) * u.signum() > 1e-5)
+            || (v.abs() > 0.8 && dot(up, dir) * v.signum() > 1e-5);
+        let inset = if shared { inset.max(1.) } else { inset };
+        if inset > 0. {
+            return Some(Surface {
+                target,
+                uv,
+                tile: [col, row],
+                inset,
+            });
+        }
     }
     None
 }
@@ -88,113 +104,73 @@ fn legacy_pitch(pitch: f32) -> (f32, f32) {
     (-sin, -cos)
 }
 
-fn sample(atlas: &RgbaImage, [x, y]: [f32; 2]) -> [u8; 4] {
-    let (u, v) = (x.floor() as i32, y.floor() as i32);
-    let weight = |f: f32| ((f - f.floor()) * 256.).round() as u32;
-    let lerp =
-        |lo: u8, hi: u8, t: u32| ((u32::from(lo) * (256 - t) + u32::from(hi) * t + 128) >> 8) as u8;
-    let (a, b) = (weight(x), weight(y));
-    let texel = |x: i32, y: i32| {
-        atlas
-            .get_pixel(
-                x.rem_euclid(atlas.width() as i32) as u32,
-                y.rem_euclid(atlas.height() as i32) as u32,
-            )
-            .0
-    };
-    let [tl, tr, bl, br] = [
-        texel(u, v),
-        texel(u + 1, v),
-        texel(u, v + 1),
-        texel(u + 1, v + 1),
-    ];
-    std::array::from_fn(|i| lerp(lerp(tl[i], tr[i], a), lerp(bl[i], br[i], a), b))
+type Rgb = [u8; 3];
+
+pub(super) struct Palette {
+    front: Rgb,
+    side: Rgb,
+    cap: Rgb,
+    border: Rgb,
+    text: Rgb,
+    active: Rgb,
+    active_text: Rgb,
 }
 
-fn blend(dst: &mut image::Rgba<u8>, color: [u8; 4]) {
-    let alpha = u32::from(color[3]);
-    for (d, s) in dst.0.iter_mut().zip(color) {
-        let source = (u32::from(s) * alpha + 127) / 255;
-        let dest = (u32::from(*d) * (255 - alpha) + 127) / 255;
-        *d = (source + dest).min(255) as u8;
-    }
-}
-
-// Orthographic inverse of the pointer-ray transform. OpenGL's one-pixel
-// wireframe pass includes shared edges from both adjacent front-facing faces.
-pub(super) struct Coverage {
-    size: u32,
-    alpha: Vec<u8>,
-}
-impl Coverage {
-    fn set(&mut self, width: u32, x: u32, y: u32, alpha: u8) {
-        self.alpha[(y * self.size + x - (width - self.size)) as usize] = alpha;
-    }
-
-    fn apply(&self, image: &mut RgbaImage, opaque: bool) {
-        let left = image.width() - self.size;
-        for (i, &alpha) in self.alpha.iter().enumerate().filter(|(_, a)| **a != 0) {
-            image.get_pixel_mut(left + i as u32 % self.size, i as u32 / self.size)[3] =
-                if opaque { 255 } else { alpha };
-        }
-    }
-
-    pub(super) fn restore_capture_alpha(&self, image: &mut RgbaImage) {
-        self.apply(image, false);
-    }
-}
-
-fn outline(image: &mut RgbaImage, angles: [f32; 2], extent: u32, coverage: &mut Coverage) {
-    let size = extent.min(image.width()).min(image.height()) as f32;
-    let r = size / 4.;
-    let (sp, cp) = legacy_pitch(angles[1]);
-    let (sy, cy) = angles[0].sin_cos();
-    let center = [image.width() as f32 - size / 2., size / 2.];
-    let project = |[x, y, z]: V| {
-        let z1 = sy * x + cy * z;
-        [
-            center[0] + r * (cy * x - sy * z),
-            center[1] + r * (cp * y - sp * z1),
-        ]
-    };
-    let dir = unrotate([0., 0., -1.], angles);
-    for (n, u, v, _, _) in FACES {
-        if dot(n, dir) <= 0. {
-            continue;
-        }
-        let corners = [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]]
-            .map(|[a, b]| project(std::array::from_fn(|i| n[i] + a * u[i] + b * v[i])));
-        for i in 0..4 {
-            line(image, corners[i], corners[(i + 1) % 4], coverage);
-        }
-    }
-}
-
-fn line(image: &mut RgbaImage, mut start: [f32; 2], mut end: [f32; 2], coverage: &mut Coverage) {
-    let horizontal = (end[0] - start[0]).abs() >= (end[1] - start[1]).abs();
-    let major = if horizontal { 0 } else { 1 };
-    if start[major] > end[major] {
-        std::mem::swap(&mut start, &mut end);
-    }
-    let length = end[major] - start[major];
-    if length < 1e-4 {
-        return;
-    }
-    for i in (start[major] - 0.5).ceil() as i32..(end[major] - 0.5).ceil() as i32 {
-        let t = (i as f32 + 0.5 - start[major]) / length;
-        let minor = start[1 - major] + (end[1 - major] - start[1 - major]) * t;
-        let (x, y) = if horizontal {
-            (i, (minor + 1e-4).floor() as i32)
-        } else {
-            ((minor - 1e-4).floor() as i32, i)
+impl Palette {
+    pub(super) fn from_theme(theme: &KitTheme) -> Self {
+        let rgb = |color: Hsla| {
+            let color = color.to_rgb();
+            [color.r, color.g, color.b].map(|v| (v * 255.).round() as u8)
         };
-        if x >= 0 && y >= 0 && (x as u32) < image.width() && (y as u32) < image.height() {
-            let (x, y) = (x as u32, y as u32);
-            let width = image.width();
-            let pixel = image.get_pixel_mut(x, y);
-            blend(pixel, [72, 72, 72, 190]);
-            coverage.set(width, x, y, pixel[3]);
+        Self {
+            front: rgb(theme.button),
+            side: rgb(theme.button_active),
+            cap: rgb(theme.background),
+            border: rgb(theme.input),
+            text: rgb(theme.foreground),
+            active: rgb(theme.primary),
+            active_text: rgb(theme.primary_foreground),
         }
+    }
+}
+
+fn mix(a: Rgb, b: Rgb, amount: f32) -> Rgb {
+    let t = amount.clamp(0., 1.);
+    std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t).round() as u8)
+}
+
+impl Surface {
+    fn color(&self, labels: &RgbaImage, hover: Option<V>, palette: &Palette) -> Rgba<u8> {
+        let active = hover == Some(self.target);
+        let fill = match (active, self.tile) {
+            (true, _) => palette.active,
+            (_, [_, 1]) => palette.side,
+            (_, [2 | 3, _]) => palette.cap,
+            _ => palette.front,
+        };
+        let ink = if active {
+            palette.active_text
+        } else {
+            palette.text
+        };
+        // Subtle ticks near each edge distinguish the edge snap areas from the face center.
+        let [dx, dy] = self.uv.map(|pos| (pos - 32.).abs());
+        let tick = (5. - dx.min(dy)).clamp(0., 1.) * (1.2 - (dx.max(dy) - 26.).abs()).clamp(0., 1.);
+        let face = mix(fill, ink, 0.28 * tick);
+        let face = mix(palette.border, face, self.inset - 1.);
+        let [r, g, b] = mix(face, ink, self.label_ink(labels));
+        Rgba([r, g, b, (self.inset.clamp(0., 1.) * 255.).round() as u8])
+    }
+
+    fn label_ink(&self, atlas: &RgbaImage) -> f32 {
+        // Reuse the original face labels as a mask so the lettering follows the theme.
+        let [x, y] = self.uv.map(|v| (v - 0.5).clamp(0., 62.999));
+        let (u, v) = (self.tile[0] * 64 + x as u32, self.tile[1] * 64 + y as u32);
+        let lum = |x, y| atlas.get_pixel(x, y)[0] as f32;
+        let interpolate = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        let top = interpolate(lum(u, v), lum(u + 1, v), x.fract());
+        let bottom = interpolate(lum(u, v + 1), lum(u + 1, v + 1), x.fract());
+        (232. - interpolate(top, bottom, y.fract())) / (232. - 88.)
     }
 }
 
@@ -203,65 +179,51 @@ pub(super) fn draw(
     camera: &Camera,
     hover: Option<V>,
     extent: u32,
-) -> Coverage {
-    static ATLAS: OnceLock<RgbaImage> = OnceLock::new();
-    let atlas = ATLAS.get_or_init(|| {
+    palette: &Palette,
+) {
+    static LABELS: OnceLock<RgbaImage> = OnceLock::new();
+    let labels = LABELS.get_or_init(|| {
         image::load_from_memory(include_bytes!("../../assets/icons/original/cube_sides.png"))
-            .expect("embedded orientation atlas")
+            .expect("embedded orientation labels")
             .into_rgba8()
     });
     let [w, h] = [image.width(), image.height()];
     let size = w.min(h).min(extent);
-    let mut coverage = Coverage {
-        size,
-        alpha: vec![0; (size as usize).pow(2)],
-    };
+    let angles = camera.angles();
     for y in 0..size {
         for x in w - size..w {
-            if let Some(s) = hit(
-                [w, h],
-                [x as f32 + 0.5, y as f32 + 0.5],
-                camera.angles(),
-                extent,
-            ) {
-                let mut fg = sample(atlas, s.uv);
-                fg[3] = ((u32::from(fg[3]) * 190 + 127) / 255) as u8;
-                let bg = image.get_pixel_mut(x, y);
-                blend(bg, fg);
-                if hover == Some(s.target) {
-                    blend(bg, [60, 156, 245, 150]);
-                }
-                coverage.set(w, x, y, bg[3]);
+            if let Some(surface) = hit([w, h], [x as f32 + 0.5, y as f32 + 0.5], angles, extent) {
+                image
+                    .get_pixel_mut(x, y)
+                    .blend(&surface.color(labels, hover, palette));
             }
         }
     }
-    outline(image, camera.angles(), extent, &mut coverage);
-    // The original window displays its opaque framebuffer directly, while its
-    // PNG capture preserves GL's blend result in the alpha channel.
-    coverage.apply(image, true);
-    coverage
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PALETTE: Palette = Palette {
+        front: [236; 3],
+        side: [203; 3],
+        cap: [255; 3],
+        border: [140; 3],
+        text: [20; 3],
+        active: [30, 100, 180],
+        active_text: [255; 3],
+    };
+
     #[test]
-    fn front_cube_matches_the_legacy_capture() {
-        // Top-right 120 logical pixels cropped from the fork's 930×575
-        // front-facing v2.1.0.0 GL capture with the default sky.
-        let expected = image::load_from_memory(include_bytes!(
-            "../../tests/fixtures/orientation-front-v2.1.0.0.png"
-        ))
-        .unwrap()
-        .into_rgba8();
-        let mut output = RgbaImage::from_pixel(930, 575, image::Rgba([135, 206, 235, 255]));
-        let coverage = draw(&mut output, &Camera::default(), None, 120);
-        assert_eq!(output.get_pixel(845, 35)[3], 255);
-        coverage.restore_capture_alpha(&mut output);
-        assert_eq!(
-            image::imageops::crop_imm(&output, 810, 0, 120, 120).to_image(),
-            expected
-        );
+    fn face_uses_the_theme_surface_and_keeps_rounded_corners_clear() {
+        let sky = Rgba([135, 206, 235, 255]);
+        let mut frame = RgbaImage::from_pixel(120, 120, sky);
+        let camera = Camera::default();
+        draw(&mut frame, &camera, None, 120, &PALETTE);
+        assert_eq!(&frame.get_pixel(60, 46).0[..3], &PALETTE.front);
+        assert_eq!(*frame.get_pixel(30, 30), sky);
+        assert_eq!(target([120, 120], [30.5, 30.5], &camera, 120), None);
     }
 
     #[test]
@@ -269,12 +231,12 @@ mod tests {
         let camera = Camera::default();
         let blank = RgbaImage::from_pixel(120, 120, image::Rgba([135, 206, 235, 255]));
         let mut baseline = blank.clone();
-        draw(&mut baseline, &camera, None, 120);
+        draw(&mut baseline, &camera, None, 120, &PALETTE);
         let centers = [(60, 60), (87, 60), (87, 33)];
         for (i, (x, y)) in centers.iter().copied().enumerate() {
             let target = target([120, 120], [x as f32, y as f32], &camera, 120).unwrap();
             let mut hovered = blank.clone();
-            draw(&mut hovered, &camera, Some(target), 120);
+            draw(&mut hovered, &camera, Some(target), 120, &PALETTE);
             for (j, (px, py)) in centers.iter().copied().enumerate() {
                 assert_eq!(
                     hovered.get_pixel(px, py) != baseline.get_pixel(px, py),
@@ -303,7 +265,7 @@ mod tests {
         for (face, column) in [("Top", 2), ("Bottom", 3)] {
             camera.snap(face);
             let hit = hit([240, 180], [180., 60.], camera.angles(), 120).unwrap();
-            assert_eq!((hit.uv[0] as u32) / 64, column);
+            assert_eq!(hit.tile[0], column);
         }
     }
 }

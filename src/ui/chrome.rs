@@ -215,16 +215,6 @@ pub(crate) fn step_button(id: impl Into<ElementId>, disabled: bool, cx: &App) ->
         .rounded(ui_size(RADIUS - 1.))
 }
 
-/// The value between a stepper's buttons.
-pub(crate) fn step_value(text: impl IntoElement) -> Div {
-    div()
-        .min_w(ui_size(42.))
-        .flex()
-        .justify_center()
-        .whitespace_nowrap()
-        .child(text)
-}
-
 /// A text or number field at control height.
 pub(crate) fn field(input: Input) -> Input {
     input

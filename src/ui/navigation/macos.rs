@@ -2,7 +2,7 @@
 //! the editor's icon set and keeps menu state in sync without replacing menus
 //! while the user works.
 use super::{MenuEntry, MenuSection};
-use crate::assets::{Assets, icon_path};
+use crate::assets::{Assets, classic, icon_path};
 use crate::session::Session;
 use crate::ui::{
     CloseWindow, EditorWindow, OpenSettings, QuitApplication,
@@ -10,7 +10,7 @@ use crate::ui::{
     model_picker::{self, Target},
 };
 use gpui::{AssetSource, Context, Keystroke, Menu, MenuItem, OperatingSystem, Window, point, px};
-use mcskin_storage::IconSet;
+use mcskin_storage::{IconSet, Theme};
 use objc2::{AnyThread, MainThreadMarker, rc::Retained, runtime::Sel};
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSImage, NSMenu, NSMenuItem};
 use objc2_foundation::{NSData, NSSize, NSString};
@@ -35,7 +35,7 @@ pub(in crate::ui) fn dispatch_native(
 #[derive(Default)]
 pub(in crate::ui) struct NativeMenu {
     sections: Vec<MenuSection>,
-    icons: Option<IconSet>,
+    icon_style: Option<(IconSet, bool)>,
     items: Vec<Option<NativeItem>>,
     model_items: Vec<(Target, NativeItem)>,
     custom_ids: Vec<String>,
@@ -75,9 +75,11 @@ impl NativeMenu {
         cx: &mut Context<EditorWindow>,
     ) {
         let icons = session.settings.icons;
+        let outlined = icons == IconSet::Classic && session.settings.theme != Theme::Light;
+        let icon_style = Some((icons, outlined));
         let selected = session.skin().map(|skin| skin.model.as_str());
         let catalog_changed = !self.custom_ids.iter().eq(session.custom_model_ids());
-        if self.icons == Some(icons)
+        if self.icon_style == icon_style
             && self.sections == sections
             && selected == self.selected_model.as_deref()
             && !catalog_changed
@@ -142,7 +144,7 @@ impl NativeMenu {
                 continue;
             };
             let item = &native.item;
-            let refresh_icons = rebuild || self.icons != Some(icons);
+            let refresh_icons = rebuild || self.icon_style != icon_style;
             if matches!(entry.action, Action::Menu(crate::ui::Menu::Model))
                 && (refresh_icons
                     || selected != self.selected_model.as_deref()
@@ -154,7 +156,7 @@ impl NativeMenu {
                         let key = target.icon();
                         let image = model_icons
                             .entry(key)
-                            .or_insert_with(|| menu_icon(key, icons));
+                            .or_insert_with(|| menu_icon(key, IconSet::Lucid, false));
                         row.item.setImage(image.as_deref());
                     }
                     if rebuild || selected != self.selected_model.as_deref() {
@@ -170,7 +172,7 @@ impl NativeMenu {
                 }
             }
             if refresh_icons || old.is_none_or(|old| old.icon != entry.icon) {
-                let image = menu_icon(entry.icon, icons);
+                let image = menu_icon(entry.icon, entry.action.menu_icon_set(icons), outlined);
                 item.setImage(image.as_deref());
             }
             if rebuild || old != Some(entry) {
@@ -181,7 +183,7 @@ impl NativeMenu {
         }
         self.selected_model = selected.map(str::to_owned);
         self.sections = sections;
-        self.icons = Some(icons);
+        self.icon_style = icon_style;
     }
 }
 
@@ -249,7 +251,7 @@ pub(in crate::ui) fn decorate_startup_menu() {
             .and_then(|item| item.submenu())
             .and_then(|menu| menu.itemAtIndex(0))
         {
-            item.setImage(menu_icon(key, IconSet::Lucid).as_deref());
+            item.setImage(menu_icon(key, IconSet::Lucid, false).as_deref());
         }
     }
 }
@@ -269,11 +271,18 @@ fn same_commands(old: &[MenuSection], new: &[MenuSection]) -> bool {
         })
 }
 
-fn menu_icon(key: &str, icons: IconSet) -> Option<Retained<NSImage>> {
+fn menu_icon(key: &str, icons: IconSet, outlined: bool) -> Option<Retained<NSImage>> {
     let path = icon_path(key, icons);
-    let bytes = Assets.load(path).ok()??;
+    let variant =
+        (outlined && path.starts_with("original/")).then(|| classic::outlined_path(path, 16));
+    let bytes = Assets.load(variant.as_deref().unwrap_or(path)).ok()??;
     let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&bytes))?;
-    image.setSize(NSSize::new(16., 16.));
+    let size = if variant.is_some() {
+        f64::from(16 + 2 * classic::OUTLINE_WIDTH)
+    } else {
+        16.
+    };
+    image.setSize(NSSize::new(size, size));
     image.setTemplate(path.ends_with(".svg"));
     Some(image)
 }

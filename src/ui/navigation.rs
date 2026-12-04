@@ -3,6 +3,7 @@ use super::{
     controls::{Action, TOOLS},
     *,
 };
+use mcskin_storage::IconSet;
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -53,6 +54,20 @@ pub(super) struct MenuEntry {
 }
 
 impl Action {
+    /// Match the corresponding toolbar buttons for tools and display modes.
+    /// General navigation and settings use the interface's line icons.
+    pub(super) fn menu_icon_set(&self, selected: IconSet) -> IconSet {
+        match self {
+            Self::Tool(_)
+            | Self::Mode(_)
+            | Self::Layers
+            | Self::Lighting
+            | Self::Combine
+            | Self::Capes => selected,
+            _ => IconSet::Lucid,
+        }
+    }
+
     pub(super) fn menu_icon(&self, active_model: Option<&str>) -> &'static str {
         use Action::*;
         match self {
@@ -70,10 +85,10 @@ impl Action {
             Swap => "swap",
             SwatchAdd | Resize(true) => "plus",
             SwatchRemove | Resize(false) => "minus",
-            SwatchEdit | Wheel => "palette",
+            SwatchEdit => "palette",
             ResizeExact => "resize",
             Mode(ViewMode::Perspective) => "view-3d",
-            Menu(super::Menu::Model) => active_model.map_or("view-3d", model_picker::model_icon),
+            Menu(super::Menu::Model) => active_model.map_or("model", model_picker::model_icon),
             Mode(ViewMode::Texture) => "view-2d",
             Mode(ViewMode::Hybrid) => "hybrid",
             Mode(ViewMode::FirstPerson) => "first-person",
@@ -95,7 +110,7 @@ impl Action {
                 .iter()
                 .find(|(_, _, tool)| tool == selected)
                 .map_or("brush", |(icon, _, _)| icon),
-            Menu(super::Menu::Brushes) | BrushFile | SavedBrush(_) => "brush",
+            Menu(super::Menu::Brushes) | BrushFile | BrushPreset(_) | SavedBrush(_) => "brush",
             Settings => "settings",
             Shortcuts => "keyboard",
             LanguageEditor => "languages",
@@ -119,6 +134,8 @@ impl EditorWindow {
             Model(target) => target.is_selected(active_model),
             AutoUpdate => s.auto_update,
             PartPanel => self.layers_open,
+            BrushPreset(preset) => self.preset_selected(*preset),
+            SavedBrush(path) => self.custom_brush.as_ref() == Some(path),
             Grid => s.grid,
             Checker => s.checkerboard,
             Guide => s.texture_overlay,
@@ -127,7 +144,6 @@ impl EditorWindow {
             Lighting => s.minecraft_lighting,
             Layers => s.skin_layers_3d,
             Combine => self.app.combined,
-            Wheel => s.square_color_picker,
             Overlay(name) => s.texture_overlay && *name == s.overlay,
             _ => false,
         };
@@ -192,10 +208,9 @@ impl EditorWindow {
                 vec![
                     ("Import palette…", PaletteFile(false)),
                     ("Export palette…", PaletteFile(true)),
-                    ("Square color picker", Wheel),
                 ],
                 #[cfg(not(target_os = "macos"))]
-                vec![("Settings…", Settings), ("Keyboard shortcuts…", Shortcuts)],
+                vec![("Keyboard shortcuts…", Shortcuts)],
             ],
             super::Menu::Skin => vec![
                 vec![

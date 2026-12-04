@@ -87,6 +87,86 @@ fn pencil_retrace_covers_once_and_records_one_stroke() {
 }
 
 #[test]
+fn paired_effects_at_seven_percent_match_original_rgba() {
+    let source = Rgba([56, 113, 177, 130]);
+    for (tool, inverted, expected, reversed) in [
+        (
+            Tool::DodgeBurn,
+            false,
+            [57, 115, 179, 131],
+            [55, 112, 175, 130],
+        ),
+        (
+            Tool::DodgeBurn,
+            true,
+            [55, 112, 175, 130],
+            [57, 115, 179, 131],
+        ),
+        (
+            Tool::DarkenLighten,
+            false,
+            [58, 117, 184, 130],
+            [55, 110, 173, 130],
+        ),
+        (
+            Tool::DarkenLighten,
+            true,
+            [55, 110, 173, 130],
+            [58, 117, 184, 130],
+        ),
+    ] {
+        for (shift, expected) in [(false, expected), (true, reversed)] {
+            let options = PaintOptions {
+                tool,
+                inverted,
+                shift,
+                secondary: [0; 4],
+                exposure: 0.07,
+                ..Default::default()
+            };
+            let mut editor = Editor::default();
+            let id = editor.insert(RgbaImage::from_pixel(1, 1, source), false);
+            stroke(&mut editor, id, (0, 0), &options);
+            assert_eq!(
+                editor.document(id).unwrap().image().get_pixel(0, 0).0,
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn soft_brush_retraces_use_remaining_alpha_unless_incremental() {
+    let mask = RgbaImage::from_pixel(1, 1, Rgba([0, 0, 0, 128]));
+    let brush = Brush::from_png(&encode_png(&mask).unwrap()).unwrap();
+    for (incremental, expected_alpha) in [(false, 90), (true, 128)] {
+        let options = PaintOptions {
+            color: [0, 0, 0, 128],
+            secondary: [210, 110, 25, 90],
+            shift: true,
+            incremental,
+            brush: brush.clone(),
+            ..Default::default()
+        };
+        let mut editor = Editor::default();
+        let id = empty(&mut editor);
+        editor.begin(id);
+        editor.paint(0, 0, &options);
+        assert_eq!(
+            editor.document(id).unwrap().image().get_pixel(0, 0).0,
+            [210, 110, 25, 64]
+        );
+        editor.paint(1, 0, &options);
+        editor.paint(0, 0, &options);
+        editor.end();
+        assert_eq!(
+            editor.document(id).unwrap().image().get_pixel(0, 0)[3],
+            expected_alpha
+        );
+    }
+}
+
+#[test]
 fn face_fill_honors_alpha_tolerance_and_does_not_cross_diagonal() {
     let mut image = RgbaImage::from_pixel(8, 8, Rgba([80, 80, 80, 255]));
     image.put_pixel(1, 1, Rgba([70, 81, 82, 255]));
@@ -264,6 +344,53 @@ fn hovering_previews_the_next_noise_dab_without_editing() {
     assert!(!editor.can_undo());
     stroke(&mut editor, id, (3, 3), &options);
     assert_eq!(editor.document(id).unwrap().image(), &preview);
+
+    // Clicking a series of identical texels with Noise starts a new
+    // sample sequence on each click, just as lifting the brush does.
+    let single_pixel = PaintOptions {
+        brush: Brush::default(),
+        ..options
+    };
+    let mut colors = std::collections::HashSet::new();
+    for x in 0..8 {
+        stroke(&mut editor, id, (x, 7), &single_pixel);
+        colors.insert(editor.document(id).unwrap().image().get_pixel(x, 7).0);
+    }
+    assert!(colors.len() > 1);
+}
+
+#[test]
+fn sampled_stamp_previews_on_another_skin_before_its_first_edit() {
+    let mut editor = Editor::default();
+    let source = RgbaImage::from_fn(8, 8, |x, y| Rgba([(x * 28) as u8, (y * 28) as u8, 91, 180]));
+    let source_id = editor.insert(source.clone(), false);
+    let brush = Brush::circle(3);
+    let mut options = PaintOptions {
+        tool: Tool::Stamp,
+        brush,
+        shift: true,
+        ..Default::default()
+    };
+    stroke(&mut editor, source_id, (3, 3), &options);
+    assert_eq!(editor.document(source_id).unwrap().image(), &source);
+    assert!(!editor.document(source_id).unwrap().edited_since_open());
+
+    // A single-click explorer preview may close the source as the target opens.
+    editor.remove(source_id);
+    let original = RgbaImage::from_pixel(16, 16, Rgba([9, 34, 60, 255]));
+    let target = editor.insert(original.clone(), false);
+    options.shift = false;
+    let preview = editor.preview_image(target, 7, 8, &options).unwrap();
+    assert_ne!(preview.get_pixel(7, 8), original.get_pixel(7, 8));
+    assert_eq!(preview.get_pixel(6, 7), original.get_pixel(6, 7)); // outside the circle
+    let document = editor.document(target).unwrap();
+    assert_eq!(document.image(), &original);
+    assert!(!document.edited_since_open());
+    assert!(!editor.can_undo());
+    stroke(&mut editor, target, (7, 8), &options);
+    assert_eq!(editor.document(target).unwrap().image(), &preview);
+    assert_eq!(editor.undo(), Some(target));
+    assert_eq!(editor.document(target).unwrap().image(), &original);
 }
 
 #[test]

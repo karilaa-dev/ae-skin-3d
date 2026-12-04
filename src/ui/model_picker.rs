@@ -37,7 +37,7 @@ pub(super) fn model_icon(id: &str) -> &'static str {
         "Players/Alex" | "Players/Alex (Minimal)" => "alex",
         "Players/Steve" | "Players/Steve (Minimal)" => "steve",
         "Players/Cape" => "model-cape",
-        _ => "view-3d",
+        _ => "model",
     }
 }
 
@@ -151,8 +151,8 @@ mod tests {
             ("Players/Steve", "steve"),
             ("Players/Steve (Minimal)", "steve"),
             ("Players/Cape", "model-cape"),
-            ("Custom/Steve", "view-3d"),
-            ("Items/Elytra", "view-3d"),
+            ("Custom/Steve", "model"),
+            ("Items/Elytra", "model"),
         ] {
             assert_eq!(Target::Model(id.to_owned()).icon(), icon);
         }

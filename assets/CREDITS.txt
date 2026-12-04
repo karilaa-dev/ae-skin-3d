@@ -31,3 +31,8 @@ PMC Moderation team
 Cyprezz
 
 and anybody else I've forgotten who's helped with programming, translation, or just being awesome and believing in us!
+
+Minecraft Java Edition iron armor artwork © Mojang Studios / Microsoft.
+The Outer layer picker uses iron_layer_1.png and iron_layer_2.png from
+assets/minecraft/textures/models/armor/ in the official 1.21.1 client.
+https://piston-meta.mojang.com/v1/packages/c2edce3f2e7ea75b0bb0cdf778c6876aa00f2b14/1.21.1.json

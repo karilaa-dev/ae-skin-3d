@@ -35,6 +35,9 @@ impl Brush {
     pub fn height(&self) -> u32 {
         self.height
     }
+    pub fn alpha(&self) -> &[u8] {
+        &self.alpha
+    }
     pub fn square(size: u32) -> Self {
         let size = size.clamp(1, 256);
         Self {
@@ -156,15 +159,19 @@ impl Stroke {
             after_revision,
             points: HashMap::new(),
             previous: None,
-            random: after_revision.wrapping_add(0x9e3779b97f4a7c15),
+            random: after_revision,
             filled: false,
         }
     }
-    fn random_signed(&mut self) -> f32 {
-        self.random ^= self.random << 13;
-        self.random ^= self.random >> 7;
-        self.random ^= self.random << 17;
-        (self.random >> 40) as f32 / 8_388_608.0 - 1.0
+    fn random_signed(&mut self) -> f64 {
+        // SplitMix64 gives adjacent stroke seeds distinct first dabs while
+        // keeping a hover preview reproducible when the stroke begins.
+        self.random = self.random.wrapping_add(0x9e3779b97f4a7c15);
+        let mut bits = self.random;
+        bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d049bb133111eb);
+        bits ^= bits >> 31;
+        (bits >> 11) as f64 / ((1u64 << 52) as f64) - 1.
     }
 
     fn write(&mut self, image: &mut RgbaImage, xy: (u32, u32), new: Color, coverage: u8) {
@@ -230,19 +237,23 @@ impl Stroke {
                 Tool::Stamp => stamp.as_ref().expect("matched stamp").pixels[index],
                 _ => ink,
             };
-            let mut coverage = (u16::from(mask) * u16::from(ink[3]) / 255) as u8;
+            // BrushToolBase always takes the dab opacity from the primary
+            // color. Shift changes the ink (or effect) and the retrace limit.
+            let mut opacity = f32::from(settings.color[3]) / 255.;
             if settings.tool == Tool::Stamp {
-                coverage = (u16::from(coverage) * u16::from(sampled[3]) / 255) as u8;
+                opacity *= f32::from(sampled[3]) / 255.;
             }
+            let mut coverage = (f32::from(mask) * opacity) as u8;
             let xy = (xx, yy);
-            if !settings.incremental || matches!(settings.tool, Tool::Noise | Tool::Eraser) {
-                let used = self.points.get(&xy).map_or(0, |p| p.alpha);
-                coverage = coverage.min(sampled[3].saturating_sub(used));
+            if (!settings.incremental || matches!(settings.tool, Tool::Noise | Tool::Eraser))
+                && let Some(touched) = self.points.get(&xy)
+            {
+                if touched.alpha >= sampled[3] {
+                    continue;
+                }
+                coverage = coverage.min(sampled[3] - touched.alpha);
             }
-            if coverage == 0 && settings.tool != Tool::Eraser {
-                continue;
-            }
-            let strength = settings.exposure.clamp(0.0, 1.0) * coverage as f32 / 255.0;
+            let strength = settings.exposure.clamp(0.0, 1.0) * (f32::from(coverage) / 255.0);
             let inverted = settings.inverted ^ settings.shift;
             let new = match settings.tool {
                 Tool::Eraser => [0; 4],
@@ -254,28 +265,27 @@ impl Stroke {
                 Tool::DodgeBurn => {
                     let keep = ((1.0 - strength / 10.0) * 255.0) as u16;
                     let burn = |c: u8| (u16::from(c) * keep / 255) as u8;
+                    // ColorBlending inverts normalized Color4 channels and
+                    // truncates each conversion to a byte around MultiplyByte.
+                    let invert = |c: u8| ((1. - f32::from(c) / 255.) * 255.) as u8;
+                    let dodge = |c: u8| invert(burn(invert(c)));
                     let mut color = old;
                     for c in &mut color[..3] {
-                        *c = if inverted {
-                            burn(*c)
-                        } else {
-                            255 - burn(255 - *c)
-                        };
+                        *c = if inverted { burn(*c) } else { dodge(*c) };
                     }
                     // The fork's dodge applies the inverse multiply to alpha
                     // as well. Burn explicitly restores the original alpha.
                     if !inverted {
-                        color[3] = 255 - burn(255 - old[3]);
+                        color[3] = dodge(old[3]);
                     }
                     color
                 }
                 Tool::DarkenLighten => {
-                    color::adjust_lightness(old, strength * if inverted { -0.2 } else { 0.2 })
+                    color::adjust_lightness(old, if inverted { -strength } else { strength } / 5.)
                 }
                 Tool::Noise => {
-                    let mut hsv = color::to_hsv(old);
-                    hsv[2] += self.random_signed() * settings.noise.clamp(0.0, 1.0);
-                    color::from_hsv(hsv, old[3])
+                    let amount = f64::from(settings.noise.clamp(0.0, 1.0));
+                    color::adjust_brightness(old, self.random_signed() * amount)
                 }
                 Tool::Fill | Tool::Dropper => unreachable!(),
             };

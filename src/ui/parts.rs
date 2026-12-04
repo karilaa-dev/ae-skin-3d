@@ -1,7 +1,9 @@
 //! Visible parts are laid out as the front of the player, with the player's right on the left.
+mod figure;
+
 use super::{controls::Action, *};
 use gpui_kit::{
-    base::Button as HitRegion,
+    base::{Button as HitRegion, StyledExt as _},
     component::{Sizable, checkbox::Checkbox, popover::Popover, tooltip::Tooltip},
 };
 
@@ -9,6 +11,7 @@ struct Region {
     base: (&'static str, &'static str),
     outer: (&'static str, &'static str),
     // Each cell has a 24 × 24 target. The artwork within it follows the silhouette.
+    face: &'static figure::Face,
     origin: [u8; 2],
     inset: [u8; 4], // left, top, right, bottom
 }
@@ -19,43 +22,55 @@ const REGIONS: [Region; 6] = [
     Region {
         base: ("Head", "Head"),
         outer: ("Helmet", "Hat"),
+        face: &figure::HEAD,
         origin: [24, 0],
         inset: [2, 4, 2, 0],
     },
     Region {
         base: ("RightArm", "Right arm"),
         outer: ("RightArmArmor", "Right sleeve"),
+        face: &figure::ARM,
         origin: [0, 24],
         inset: [12, 0, 0, 0],
     },
     Region {
         base: ("Chest", "Torso"),
         outer: ("ChestArmor", "Jacket"),
+        face: &figure::TORSO,
         origin: [24, 24],
         inset: [0, 0, 0, 0],
     },
     Region {
         base: ("LeftArm", "Left arm"),
         outer: ("LeftArmArmor", "Left sleeve"),
+        face: &figure::ARM,
         origin: [48, 24],
         inset: [0, 0, 12, 0],
     },
     Region {
         base: ("RightLeg", "Right leg"),
         outer: ("RightLegArmor", "Right trouser layer"),
+        face: &figure::LEG,
         origin: [12, 48],
         inset: [12, 0, 0, 0],
     },
     Region {
         base: ("LeftLeg", "Left leg"),
         outer: ("LeftLegArmor", "Left trouser layer"),
+        face: &figure::LEG,
         origin: [36, 48],
         inset: [0, 0, 12, 0],
     },
 ];
 
 impl EditorWindow {
-    pub(super) fn parts_picker(&self, modal_open: bool, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn parts_picker(
+        &self,
+        modal_open: bool,
+        floating: bool,
+        rem: Pixels,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let disabled = self.action_disabled(&Action::PartPanel);
         let open = self.layers_open && !disabled && !modal_open;
         let label = SharedString::from(self.app.tr("Visible parts"));
@@ -67,14 +82,39 @@ impl EditorWindow {
                 .accessibility_label(label.clone())
                 .tooltip(super::chrome::tip(label))
                 .child(self.glyph("parts", cx.theme().foreground, super::chrome::ICON));
-        if disabled {
+        let pill_bounds = StyleRefinement::default()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_end()
+            .pr(ui_size(3.));
+        if disabled && floating {
+            return div()
+                .refine_style(&pill_bounds)
+                .child(trigger)
+                .into_any_element();
+        } else if disabled {
             return trigger.into_any_element();
         }
+        let inset = ui_size(super::floating::INSET).to_pixels(rem);
+        let canvas = self.viewport.canvas_bounds(self.app.settings.view_mode);
+        let bounds = canvas.inset(inset);
+        // Leave room below the trigger even when a short canvas needs a scrolling palette.
+        let trigger_height = if floating {
+            ui_size(super::chrome::ICON_BUTTON + 6. + 4.).to_pixels(rem) + px(2.)
+        } else {
+            px(0.)
+        };
         Popover::new("visible-parts-popover")
+            .boundary(bounds)
+            .when(floating, |popup| {
+                popup.anchor(Anchor::TopCenter).trigger_style(pill_bounds)
+            })
             .open(open)
             .overlay_closable(!self.parts_locked)
             .track_focus(&self.parts_focus)
-            .p_2()
+            .p_0()
             .trigger(trigger)
             .on_open_change(cx.listener(|this, open, _, cx| {
                 this.layers_open = *open;
@@ -87,7 +127,12 @@ impl EditorWindow {
             .when(open, |popover| {
                 popover.child(
                     div()
+                        .id("parts-scroll")
                         .track_focus(&self.parts_focus)
+                        .max_w(bounds.size.width.max(px(1.)))
+                        .max_h((bounds.size.height - trigger_height).max(px(1.)))
+                        .p_2()
+                        .overflow_scroll()
                         .child(self.layer_controls(cx)),
                 )
             })
@@ -225,7 +270,15 @@ impl EditorWindow {
             let part = model.parts.iter().find(|part| part.kind == kind);
             let visible = part.is_some_and(|part| part.visible ^ self.hidden.contains(&part.name));
             let [x, y] = region.origin.map(f32::from);
-            let [mut left, top, mut right, bottom] = region.inset.map(f32::from);
+            let [mut left, mut top, mut right, mut bottom] = region.inset.map(f32::from);
+            if outer && kind == "Helmet" {
+                // The bottom three face rows of the helmet are transparent. Bring its
+                // visible lower edge closer to the collar, within the same hit target.
+                left -= 1.;
+                right -= 1.;
+                top += 4.;
+                bottom -= 4.;
+            }
             if slim {
                 match region.base.0 {
                     "RightArm" => left += 3.,
@@ -248,35 +301,51 @@ impl EditorWindow {
                 .left(ui_size(left + 1.))
                 .right(ui_size(right + 1.))
                 .top(ui_size(top + 1.))
-                .bottom(ui_size(bottom + 1.))
-                .rounded(ui_size(1.5))
-                .border_1()
-                .border_color(if visible {
-                    t.primary
-                } else {
-                    t.muted_foreground
-                })
-                .bg(if visible { t.primary } else { t.background })
-                .when(!visible, |shape| shape.border_dashed())
-                .when(part.is_some(), |shape| {
-                    shape.group_hover(kind, |s| {
-                        s.border_color(t.foreground).bg(if visible {
-                            t.primary_hover
-                        } else {
-                            t.accent
+                .bottom(ui_size(bottom + 1.));
+            let shape = if outer {
+                let outline = match (visible, t.mode.is_dark()) {
+                    (true, false) => 0x414141,
+                    (false, true) => 0xa0a0a0,
+                    _ => 0x616161,
+                };
+                shape
+                    .text_color(rgb(outline))
+                    .when(part.is_some(), |shape| {
+                        shape.group_hover(kind, |shape| {
+                            shape.text_color(rgb(if t.mode.is_dark() {
+                                0xe0e0e0
+                            } else {
+                                0x343434
+                            }))
                         })
                     })
-                })
-                .when(visible && kind == "Head", |shape| {
-                    let eye = || div().w(ui_size(3.)).h(ui_size(2.)).bg(t.primary_foreground);
-                    shape
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap(ui_size(5.))
-                        .child(eye())
-                        .child(eye())
-                });
+                    .child(region.face.armor(kind.starts_with("Left"), visible))
+            } else {
+                let ink = rgb(if t.mode.is_dark() { 0xb5b5b5 } else { 0x707070 });
+                let hover_ink = rgb(if t.mode.is_dark() { 0xe0e0e0 } else { 0x343434 });
+                shape
+                    .text_color(ink)
+                    .when(!visible, |shape| {
+                        shape
+                            .border_1()
+                            .border_dashed()
+                            .border_color(t.muted_foreground)
+                    })
+                    .when(part.is_some(), |shape| {
+                        shape.group_hover(kind, |shape| {
+                            shape.text_color(hover_ink).border_color(hover_ink)
+                        })
+                    })
+                    .when(visible, |shape| {
+                        shape.child(region.face.base(kind.starts_with("Left")))
+                    })
+            };
+            let (hover_fill, focus_ring) = if outer {
+                let neutral = if t.mode.is_dark() { white() } else { black() };
+                (neutral.opacity(0.12), neutral)
+            } else {
+                (t.accent, t.ring)
+            };
             let piece = HitRegion::new(kind)
                 .group(kind)
                 .absolute()
@@ -287,10 +356,10 @@ impl EditorWindow {
                 .disabled(part.is_none())
                 .when(part.is_none(), |piece| piece.opacity(0.32))
                 .when(part.is_some(), |piece| piece.cursor_pointer())
-                .hover(|piece| piece.bg(t.accent))
+                .hover(|piece| piece.bg(hover_fill))
                 .focus_visible(|piece| {
-                    piece.bg(t.accent).shadow(vec![BoxShadow {
-                        color: t.ring,
+                    piece.bg(hover_fill).shadow(vec![BoxShadow {
+                        color: focus_ring,
                         offset: point(px(0.), px(0.)),
                         blur_radius: px(0.),
                         spread_radius: px(2.),

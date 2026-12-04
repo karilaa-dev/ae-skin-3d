@@ -318,7 +318,7 @@ impl EditorWindow {
                                 .gap_2()
                                 .child(crate::assets::icon(
                                     target.icon(),
-                                    self.app.settings.icons,
+                                    mcskin_storage::IconSet::Lucid,
                                     cx.theme().foreground,
                                     15.,
                                 ))

@@ -40,7 +40,6 @@ struct Drag {
 
 #[derive(Default)]
 struct Surface {
-    cube_alpha: Option<cube::Coverage>,
     preview: Option<(u64, Arc<RenderImage>)>,
     bounds: Bounds<Pixels>,
     size: [u32; 2],
@@ -92,9 +91,6 @@ impl Surface {
         )
         .context("Invalid viewport frame")?;
         pixels.pixels_mut().for_each(|p| p.0.swap(0, 2));
-        if let Some(alpha) = &self.cube_alpha {
-            alpha.restore_capture_alpha(&mut pixels);
-        }
         Ok(pixels)
     }
 }
@@ -111,6 +107,7 @@ struct HoverHit {
 pub(super) struct Viewport {
     clipboard: Option<arboard::Clipboard>,
     hover: Option<HoverHit>,
+    stamp_cursor: Option<(Pane, u64)>,
     cube_hover: Option<[f32; 3]>,
     hover_generation: u64,
     hover_image: Option<RgbaImage>,
@@ -129,6 +126,16 @@ pub(super) struct Viewport {
 }
 
 impl Viewport {
+    /// The visible canvas in window coordinates, including both panes in hybrid view.
+    pub(super) fn canvas_bounds(&self, mode: ViewMode) -> Bounds<Pixels> {
+        let [model, sheet] = &self.surfaces;
+        match mode {
+            ViewMode::Hybrid => model.bounds.union(&sheet.bounds),
+            ViewMode::Texture => sheet.bounds,
+            _ => model.bounds,
+        }
+    }
+
     pub fn new(cx: &mut Context<EditorWindow>) -> Self {
         let task = cx
             .background_executor()
@@ -150,6 +157,7 @@ impl Viewport {
         Self {
             clipboard: None,
             hover: None,
+            stamp_cursor: None,
             cube_hover: None,
             hover_generation: 0,
             hover_image: None,
@@ -376,7 +384,11 @@ impl EditorWindow {
 
     fn draw_sheet(&self, size: [u32; 2], hover: bool) -> RgbaImage {
         let s = &self.app.settings;
-        let mut pixels = sheet::background(size, s.background_color, s.checkerboard);
+        let mut pixels = sheet::background(
+            size,
+            s.background_color,
+            s.checkerboard.then_some(s.checkerboard_colors),
+        );
         for sheet in self.sheets(size) {
             let image = self.display_texture(sheet.id, hover).unwrap();
             sheet::composite(&mut pixels, sheet, image, s.grid.then_some(s.grid_color));
@@ -464,6 +476,7 @@ impl EditorWindow {
             None
         };
         let extent = self.viewport.surfaces[0].cube_extent();
+        let palette = cube::Palette::from_theme(cx.theme());
         let worker = cx.background_executor().spawn(async move {
             let start = benchmark.then(std::time::Instant::now);
             let mut scene = Scene::new(&model, &image, &camera, &opts);
@@ -471,18 +484,15 @@ impl EditorWindow {
                 scene = scene.with_accessory(m, i, spread);
             }
             let mut image = renderer.render(&scene, size);
-            let cube_alpha = if opts.first_person.is_none() {
-                image
-                    .as_mut()
-                    .ok()
-                    .map(|img| cube::draw(img, &camera, cube_hover, extent))
-            } else {
-                None
-            };
-            (renderer, image, cube_alpha, start.map(|s| s.elapsed()))
+            if opts.first_person.is_none()
+                && let Ok(frame) = image.as_mut()
+            {
+                cube::draw(frame, &camera, cube_hover, extent, &palette);
+            }
+            (renderer, image, start.map(|s| s.elapsed()))
         });
         cx.spawn_in(w, async move |this, cx| {
-            let (renderer, image, cube_alpha, elapsed) = worker.await;
+            let (renderer, image, elapsed) = worker.await;
             let _ = this.update_in(cx, |this, w, cx| {
                 this.viewport.renderer = Some(renderer);
                 if let Some(elapsed) = elapsed {
@@ -491,9 +501,6 @@ impl EditorWindow {
                 match image {
                     Ok(image) => {
                         this.viewport.failed = None;
-                        if !hover {
-                            this.viewport.surfaces[0].cube_alpha = cube_alpha;
-                        }
                         this.viewport.surfaces[0].replace(image, gen_id, hover, w);
                     }
                     Err(error) => {
@@ -530,7 +537,23 @@ impl EditorWindow {
             self.viewport.surfaces[idx].size = size;
             self.viewport.invalidate();
         }
-        self.viewport.surfaces[idx].bounds = b;
+        if self.viewport.surfaces[idx].bounds != b {
+            self.viewport.surfaces[idx].bounds = b;
+            if self.layers_open {
+                cx.notify();
+            }
+        }
+        // A library update or skin switch invalidates the rendered image even if
+        // the pointer hasn't moved. Re-pick on the new texture and geometry.
+        if self
+            .viewport
+            .stamp_cursor
+            .is_some_and(|(over, generation)| {
+                over == pane && generation != self.viewport.generation
+            })
+        {
+            self.refresh_stamp_cursor(pane, w.mouse_position(), w.modifiers(), cx);
+        }
         let clean = self.viewport.surfaces[idx].generation == self.viewport.generation;
         let want_hover = clean
             && (self.viewport.hover_image.is_some()
@@ -588,12 +611,6 @@ impl EditorWindow {
     pub(super) fn pane(&self, pane: Pane, cx: &Context<Self>) -> AnyElement {
         let weak = cx.weak_entity();
         let floating = self.app.settings.layout == EditorLayout::Floating;
-        // The floating layout rounds the canvas card. Hybrid splits the rounding
-        // between the model above and the texture below.
-        let hybrid = self.app.settings.view_mode == ViewMode::Hybrid;
-        let round_top = floating && (pane == Pane::Model || !hybrid);
-        let round_bottom = floating && (pane == Pane::Sheet || !hybrid);
-        let radius = ui_size(9.);
         let mut panel = div()
             .relative()
             .id(("viewport", pane.index()))
@@ -608,8 +625,6 @@ impl EditorWindow {
                 CursorStyle::Crosshair
             })
             .bg(rgba(u32::from_be_bytes(self.app.settings.background_color)))
-            .when(round_top, |panel| panel.rounded_t(radius))
-            .when(round_bottom, |panel| panel.rounded_b(radius))
             .child(
                 canvas(
                     move |b, w, cx| {
@@ -619,18 +634,7 @@ impl EditorWindow {
                     },
                     move |b, frame, w, _| {
                         if let Some(frame) = frame {
-                            let r = radius.to_pixels(w.rem_size());
-                            let (top, bottom) = (
-                                if round_top { r } else { px(0.) },
-                                if round_bottom { r } else { px(0.) },
-                            );
-                            let corners = Corners {
-                                top_left: top,
-                                top_right: top,
-                                bottom_left: bottom,
-                                bottom_right: bottom,
-                            };
-                            let _ = w.paint_image(b, b, corners, frame, 0, false);
+                            let _ = w.paint_image(b, b, Corners::default(), frame, 0, false);
                         }
                     },
                 )
@@ -677,6 +681,14 @@ impl EditorWindow {
         }
         panel
             .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                if !over
+                    && this
+                        .viewport
+                        .stamp_cursor
+                        .is_some_and(|(over, _)| over == pane)
+                {
+                    this.viewport.stamp_cursor = None;
+                }
                 if !over
                     && (this.viewport.hover.is_some_and(|h| h.pane == pane)
                         || (pane == Pane::Model && this.viewport.cube_hover.is_some()))
@@ -795,7 +807,7 @@ impl EditorWindow {
     fn pointer_move(&mut self, pane: Pane, e: &MouseMoveEvent, cx: &mut Context<Self>) {
         let Some(mut drag) = self.viewport.drag else {
             if e.pressed_button.is_none() {
-                self.hover_at(pane, e, cx);
+                self.hover_at(pane, e.position, e.modifiers, cx);
             }
             return;
         };
@@ -981,15 +993,71 @@ impl EditorWindow {
         })
     }
 
-    fn hover_at(&mut self, pane: Pane, e: &MouseMoveEvent, cx: &mut Context<Self>) {
+    pub(super) fn refresh_brush_modifiers(
+        &mut self,
+        modifiers: Modifiers,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(
+            self.options.tool,
+            mcskin_editor::Tool::DarkenLighten | mcskin_editor::Tool::DodgeBurn
+        ) {
+            if let Some(mut hit) = self.viewport.hover {
+                hit.shift = modifiers.shift;
+                self.update_hover(Some(hit), None, cx);
+            }
+        } else if let Some((pane, _)) = self.viewport.stamp_cursor {
+            self.refresh_stamp_cursor(pane, w.mouse_position(), modifiers, cx);
+        }
+    }
+
+    fn refresh_stamp_cursor(
+        &mut self,
+        pane: Pane,
+        position: Point<Pixels>,
+        modifiers: Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        if self.camera_tool
+            || self.options.tool != mcskin_editor::Tool::Stamp
+            || !self.viewport.surfaces[pane.index()]
+                .bounds
+                .contains(&position)
+        {
+            self.viewport.stamp_cursor = None;
+        } else if self.viewport.drag.is_none() {
+            self.hover_at(pane, position, modifiers, cx);
+        }
+    }
+
+    fn hover_at(
+        &mut self,
+        pane: Pane,
+        position: Point<Pixels>,
+        modifiers: Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        self.viewport.stamp_cursor = (!self.camera_tool
+            && self.options.tool == mcskin_editor::Tool::Stamp)
+            .then_some((pane, self.viewport.generation));
         let cube = (pane == Pane::Model && self.app.settings.view_mode != ViewMode::FirstPerson)
-            .then(|| self.viewport.surfaces[0].cube_target(e.position, &self.viewport.camera))
+            .then(|| self.viewport.surfaces[0].cube_target(position, &self.viewport.camera))
             .flatten();
         let hit = if cube.is_some() {
             None
         } else {
-            self.hover_hit(pane, e.position, e.modifiers)
+            self.hover_hit(pane, position, modifiers)
         };
+        self.update_hover(hit, cube, cx);
+    }
+
+    fn update_hover(
+        &mut self,
+        hit: Option<HoverHit>,
+        cube: Option<[f32; 3]>,
+        cx: &mut Context<Self>,
+    ) {
         if hit == self.viewport.hover && cube == self.viewport.cube_hover {
             return;
         }

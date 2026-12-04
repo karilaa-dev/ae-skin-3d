@@ -33,6 +33,7 @@ pub struct Document {
     read_only: bool,
     revision: u64,
     saved_revision: u64,
+    edited_since_open: bool,
 }
 
 impl Document {
@@ -41,6 +42,10 @@ impl Document {
     }
     pub fn is_dirty(&self) -> bool {
         self.revision != self.saved_revision
+    }
+    /// Includes edits that have since been saved or undone.
+    pub fn edited_since_open(&self) -> bool {
+        self.edited_since_open
     }
     pub fn is_read_only(&self) -> bool {
         self.read_only
@@ -106,6 +111,7 @@ impl Editor {
                 read_only,
                 revision: 0,
                 saved_revision: 0,
+                edited_since_open: false,
             },
         );
         self.next_id
@@ -140,6 +146,7 @@ impl Editor {
         stroke.apply(&mut document.pixels, x, y, options, &mut self.stamp);
         if !stroke.points.is_empty() {
             document.revision = stroke.after_revision;
+            document.edited_since_open = true;
         }
         None
     }
@@ -441,16 +448,18 @@ impl Editor {
             },
         });
         doc.revision = self.next_revision;
+        doc.edited_since_open = true;
         Ok(())
     }
 
     pub fn record_model_change(&mut self, id: DocId, from: &str, to: &str) -> io::Result<()> {
         self.end();
-        let doc = self.docs.get(&id).ok_or(io::ErrorKind::NotFound)?;
+        let doc = self.docs.get_mut(&id).ok_or(io::ErrorKind::NotFound)?;
         if doc.read_only {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         if from != to {
+            doc.edited_since_open = true;
             self.redo.clear();
             self.undo.push(Change {
                 id,

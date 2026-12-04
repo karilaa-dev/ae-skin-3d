@@ -392,6 +392,7 @@ impl EditorWindow {
         if k.key == "escape" {
             self.menu = None;
             self.layers_open = false;
+            self.close_palette(w, cx);
             cx.notify();
             return;
         }
