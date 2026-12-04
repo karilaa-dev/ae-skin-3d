@@ -35,8 +35,8 @@ pub(crate) fn outlined_path(path: &str, size: u32) -> String {
     format!("outlined/{size}/{path}")
 }
 
-// GPUI caches each generated asset by path. Include the display size so a
-// twelve-pixel menu glyph and a larger explorer glyph both get a two-pixel rim.
+// GPUI caches each generated asset by path. Include the display size so
+// menu and toolbar icons both get a two-pixel rim.
 pub(super) fn load_outlined(variant: &str) -> anyhow::Result<Option<Vec<u8>>> {
     let Some((size, path)) = variant.split_once('/') else {
         return Ok(None);

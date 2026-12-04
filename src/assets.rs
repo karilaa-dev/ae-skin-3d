@@ -22,47 +22,62 @@ pub(crate) fn window_options() -> WindowOptions {
     }
 }
 
-macro_rules! originals {
-    ($($file:literal),* $(,)?) => {
-        const ORIGINALS: &[(&str, &[u8])] = &[$((concat!("original/", $file), include_bytes!(concat!("../assets/icons/original/", $file)))),*];
-    }
-}
-
-// A semantic action key doubles as the filename stem. Keeping the lookup and the
-// embedded asset list together makes every override available in portable builds.
-macro_rules! lucid_icons {
-    ($($key:literal => $format:literal),* $(,)?) => {
-        const LUCID_OVERRIDES: &[(&str, &[u8])] = &[$((
-            concat!("lucid/", $key, ".", $format),
-            include_bytes!(concat!("../assets/icons/lucid/", $key, ".", $format)),
+// Register each override for both lookup and embedding in portable builds.
+macro_rules! icon_overrides {
+    ($assets:ident, $lookup:ident, $dir:literal, $($key:literal => $file:literal),* $(,)?) => {
+        const $assets: &[(&str, &[u8])] = &[$((
+            concat!($dir, "/", $file),
+            include_bytes!(concat!("../assets/icons/", $dir, "/", $file)),
         )),*];
 
-        fn lucid_override(key: &str) -> Option<&'static str> {
+        fn $lookup(key: &str) -> Option<&'static str> {
             match key {
-                $($key => Some(concat!("lucid/", $key, ".", $format)),)*
+                $($key => Some(concat!($dir, "/", $file)),)*
                 _ => None,
             }
         }
     };
 }
 
-lucid_icons!(
-    "alex" => "svg",
-    "steve" => "svg",
-    "parts" => "svg",
-    "view-2d" => "svg",
-    "hybrid" => "svg",
-    "first-person" => "svg",
-    "skin-layers" => "svg",
-    "lighting" => "svg",
-    "skin-cape" => "svg",
-    "capes" => "svg",
-    "head" => "svg",
-    "body" => "svg",
-    "right-arm" => "svg",
-    "left-arm" => "svg",
-    "right-leg" => "svg",
-    "left-leg" => "svg",
+icon_overrides!(
+    ORIGINALS, classic_override, "original",
+    "camera" => "eye (1).png",
+    "pencil" => "pen.png",
+    "eraser" => "erase.png",
+    "dropper" => "pipette.png",
+    "dodge-burn" => "dodge.png",
+    "darken-lighten" => "darkenlighten.png",
+    "fill" => "fill-bucket.png",
+    "noise" => "noise.png",
+    "stamp" => "stamp_pattern.png",
+    "view-3d" => "Video.png",
+    "view-2d" => "image.png",
+    "hybrid" => "hybrid.png",
+    "first-person" => "first_person.png",
+    "skin-layers" => "skin_layers.png",
+    "lighting" => "minecraft_lighting.png",
+    "skin-cape" => "skin_cape.png",
+    "capes" => "capes.png",
+);
+
+icon_overrides!(
+    LUCID_OVERRIDES, lucid_override, "lucid",
+    "alex" => "alex.svg",
+    "steve" => "steve.svg",
+    "parts" => "parts.svg",
+    "view-2d" => "view-2d.svg",
+    "hybrid" => "hybrid.svg",
+    "first-person" => "first-person.svg",
+    "skin-layers" => "skin-layers.svg",
+    "lighting" => "lighting.svg",
+    "skin-cape" => "skin-cape.svg",
+    "capes" => "capes.svg",
+    "head" => "head.svg",
+    "body" => "body.svg",
+    "right-arm" => "right-arm.svg",
+    "left-arm" => "left-arm.svg",
+    "right-leg" => "right-leg.svg",
+    "left-leg" => "left-leg.svg",
 );
 
 impl AssetSource for Assets {
@@ -94,142 +109,90 @@ impl AssetSource for Assets {
 }
 
 pub(crate) fn icon_path(key: &str, set: IconSet) -> &'static str {
-    let (key, set) = match key {
-        "model-cape" => ("capes", IconSet::Lucid),
-        "alex" | "steve" => (key, IconSet::Lucid),
-        _ => (key, set),
-    };
-    if set == IconSet::Lucid
-        && let Some(path) = lucid_override(key)
+    if set == IconSet::Classic
+        && let Some(path) = classic_override(key)
     {
         return path;
     }
-    let (vector, classic) = match key {
-        "screenshot" => ("icons/camera.svg", Some("original/camera.png")),
-        "camera" => ("icons/orbit.svg", Some("original/eye (1).png")),
-        "pencil" => ("icons/pencil.svg", Some("original/pen.png")),
-        "eraser" => ("icons/eraser.svg", Some("original/erase.png")),
-        "dropper" => ("icons/pipette.svg", Some("original/pipette.png")),
-        "fill" => ("icons/paint-bucket.svg", Some("original/fill-bucket.png")),
-        "dodge-burn" => ("icons/flame.svg", Some("original/dodge.png")),
-        "darken-lighten" => ("icons/contrast.svg", Some("original/darkenlighten.png")),
-        "noise" => ("icons/spray-can.svg", Some("original/noise.png")),
-        "stamp" => ("icons/stamp.svg", Some("original/stamp_pattern.png")),
-        "save" => ("icons/save.svg", Some("original/Save.png")),
-        "save-all" => ("icons/save-all.svg", Some("original/SaveAllHS.png")),
-        "undo" => ("icons/undo-2.svg", Some("original/Edit_UndoHS.png")),
-        "redo" => ("icons/redo-2.svg", Some("original/Edit_RedoHS.png")),
-        "new" => ("icons/file-plus.svg", Some("original/newskin.png")),
-        "open" => (
-            "icons/folder-open.svg",
-            Some("original/FolderOpen_32x32_72.png"),
-        ),
-        "import" => (
-            "icons/file-input.svg",
-            Some("original/112_ArrowCurve_Blue_Left_16x16_72.png"),
-        ),
-        "download" => ("icons/download.svg", Some("original/import_from_mc.png")),
-        "folder" => ("icons/folder.svg", Some("original/Folder_32x32.png")),
-        "folder-open" => (
-            "icons/folder-open.svg",
-            Some("original/FolderOpen_32x32_72.png"),
-        ),
-        "folder-plus" => ("icons/folder-plus.svg", Some("original/NewFolderHS.png")),
-        "rename" => ("icons/text-cursor-input.svg", Some("original/Rename.png")),
-        "move" => ("icons/folder-input.svg", Some("original/browseto.png")),
-        "clone" => ("icons/copy.svg", Some("original/clone.png")),
-        "delete" => ("icons/trash.svg", Some("original/delete.png")),
-        "search" => ("icons/search.svg", Some("original/filter.png")),
-        "refresh" => ("icons/refresh-cw.svg", None),
-        "sort-asc" => (
-            "icons/arrow-down-a-z.svg",
-            Some("original/sort-ascending.png"),
-        ),
-        "sort-desc" => (
-            "icons/arrow-up-z-a.svg",
-            Some("original/sort-descending.png"),
-        ),
-        "zoom-in" => ("icons/zoom-in.svg", Some("original/ZoomInHS.png")),
-        "zoom-out" => ("icons/zoom-out.svg", Some("original/ZoomOutHS.png")),
-        "view-2d" => ("icons/image.svg", Some("original/image.png")),
-        "view-3d" => ("icons/box.svg", Some("original/Video.png")),
-        "model" => ("icons/box.svg", None),
-        "hybrid" => ("icons/panels-top-left.svg", Some("original/hybrid.png")),
-        "first-person" => ("icons/hand.svg", Some("original/first_person.png")),
-        "skin-layers" => ("icons/layers.svg", Some("original/skin_layers.png")),
-        "lighting" => ("icons/sun.svg", Some("original/minecraft_lighting.png")),
-        "skin-cape" => ("icons/shirt.svg", Some("original/skin_cape.png")),
-        "capes" => (
-            "icons/gallery-horizontal-end.svg",
-            Some("original/capes.png"),
-        ),
-        "save-as" => ("icons/save-pen.svg", None),
-        "resize" => ("icons/scaling.svg", None),
-        "swap" => ("icons/arrow-right-left.svg", None),
-        "checker" => ("icons/grid-2x2-check.svg", None),
-        "grass" => ("icons/sprout.svg", None),
-        "ghost" => ("icons/ghost.svg", None),
-        "keyboard" => ("icons/keyboard.svg", None),
-        "languages" => ("icons/languages.svg", None),
-        "credits" => ("icons/book-open.svg", None),
-        "help" => ("icons/circle-question-mark.svg", None),
-        "external" => ("icons/external-link.svg", None),
-        "brush" => ("icons/paintbrush.svg", None),
-        "quit" => ("icons/log-out.svg", None),
-        "settings" => ("icons/settings.svg", None),
-        "grid" => ("icons/grid-2x2.svg", None),
-        "reset" | "reset-angle" => ("icons/rotate-ccw.svg", Some("original/samesize.png")),
-        "chevron-down" => ("icons/chevron-down.svg", None),
-        "chevron-right" => ("icons/chevron-right.svg", None),
-        "x" => ("icons/x.svg", None),
-        "check" => ("icons/check.svg", None),
-        "palette" => ("icons/palette.svg", Some("original/newswatch.png")),
-        "image" => ("icons/image.svg", Some("original/image.png")),
-        "plus" => (
-            "icons/plus.svg",
-            Some("original/112_Plus_Green_16x16_72.png"),
-        ),
-        "minus" => (
-            "icons/minus.svg",
-            Some("original/112_Minus_Orange_16x16_72.png"),
-        ),
-        "more" => ("icons/ellipsis.svg", None),
-        "square" => ("icons/square.svg", None),
-        "circle" => ("icons/circle.svg", None),
-        "brightness" => ("icons/sun.svg", None),
-        "library" => ("icons/library-big.svg", Some("original/Folder_32x32.png")),
-        "controls" => ("icons/sliders-horizontal.svg", None),
-        "lock" => ("icons/lock.svg", None),
-        "lock-open" => ("icons/lock-open.svg", None),
-        "eye" => ("icons/eye.svg", Some("original/eye (1).png")),
-        "parts" => ("icons/person-standing.svg", None),
-        "arrow-left" => ("icons/arrow-left.svg", None),
-        "head" => ("icons/square.svg", Some("original/show_head.png")),
-        "body" => (
-            "icons/rectangle-vertical.svg",
-            Some("original/show_chest.png"),
-        ),
-        "right-arm" => ("icons/hand.svg", Some("original/show_right_arm.png")),
-        "left-arm" => ("icons/hand.svg", Some("original/show_left_arm.png")),
-        "right-leg" => ("icons/footprints.svg", Some("original/show_right_leg.png")),
-        "left-leg" => ("icons/footprints.svg", Some("original/show_left_leg.png")),
-        "hat" => ("icons/hard-hat.svg", Some("original/show_helmet.png")),
-        "jacket" => ("icons/shirt.svg", Some("original/show_chest_armor.png")),
-        "right-sleeve" => ("icons/hand.svg", Some("original/show_right_arm_armor.png")),
-        "left-sleeve" => ("icons/hand.svg", Some("original/show_left_arm_armor.png")),
-        "right-trouser" => (
-            "icons/footprints.svg",
-            Some("original/show_right_leg_armor.png"),
-        ),
-        "left-trouser" => (
-            "icons/footprints.svg",
-            Some("original/show_left_leg_armor.png"),
-        ),
-        _ => ("icons/circle.svg", None),
-    };
-    match set {
-        IconSet::Classic => classic.unwrap_or(vector),
-        IconSet::Lucid => vector,
+    let key = if key == "model-cape" { "capes" } else { key };
+    if let Some(path) = lucid_override(key) {
+        return path;
+    }
+    match key {
+        "screenshot" => "icons/camera.svg",
+        "camera" => "icons/orbit.svg",
+        "pencil" => "icons/pencil.svg",
+        "eraser" => "icons/eraser.svg",
+        "dropper" => "icons/pipette.svg",
+        "fill" => "icons/paint-bucket.svg",
+        "dodge-burn" => "icons/flame.svg",
+        "darken-lighten" => "icons/contrast.svg",
+        "noise" => "icons/spray-can.svg",
+        "stamp" => "icons/stamp.svg",
+        "save" => "icons/save.svg",
+        "save-all" => "icons/save-all.svg",
+        "undo" => "icons/undo-2.svg",
+        "redo" => "icons/redo-2.svg",
+        "new" => "icons/file-plus.svg",
+        "open" => "icons/folder-open.svg",
+        "import" => "icons/file-input.svg",
+        "download" => "icons/download.svg",
+        "folder" => "icons/folder.svg",
+        "folder-open" => "icons/folder-open.svg",
+        "folder-plus" => "icons/folder-plus.svg",
+        "rename" => "icons/text-cursor-input.svg",
+        "move" => "icons/folder-input.svg",
+        "clone" => "icons/copy.svg",
+        "delete" => "icons/trash.svg",
+        "search" => "icons/search.svg",
+        "refresh" => "icons/refresh-cw.svg",
+        "sort-asc" => "icons/arrow-down-a-z.svg",
+        "sort-desc" => "icons/arrow-up-z-a.svg",
+        "zoom-in" => "icons/zoom-in.svg",
+        "zoom-out" => "icons/zoom-out.svg",
+        "view-3d" => "icons/box.svg",
+        "model" => "icons/box.svg",
+        "save-as" => "icons/save-pen.svg",
+        "resize" => "icons/scaling.svg",
+        "swap" => "icons/arrow-right-left.svg",
+        "checker" => "icons/grid-2x2-check.svg",
+        "grass" => "icons/sprout.svg",
+        "ghost" => "icons/ghost.svg",
+        "keyboard" => "icons/keyboard.svg",
+        "languages" => "icons/languages.svg",
+        "credits" => "icons/book-open.svg",
+        "help" => "icons/circle-question-mark.svg",
+        "external" => "icons/external-link.svg",
+        "brush" => "icons/paintbrush.svg",
+        "quit" => "icons/log-out.svg",
+        "settings" => "icons/settings.svg",
+        "grid" => "icons/grid-2x2.svg",
+        "reset" | "reset-angle" => "icons/rotate-ccw.svg",
+        "chevron-down" => "icons/chevron-down.svg",
+        "chevron-right" => "icons/chevron-right.svg",
+        "x" => "icons/x.svg",
+        "check" => "icons/check.svg",
+        "palette" => "icons/palette.svg",
+        "image" => "icons/image.svg",
+        "plus" => "icons/plus.svg",
+        "minus" => "icons/minus.svg",
+        "more" => "icons/ellipsis.svg",
+        "square" => "icons/square.svg",
+        "circle" => "icons/circle.svg",
+        "brightness" => "icons/sun.svg",
+        "library" => "icons/library-big.svg",
+        "controls" => "icons/sliders-horizontal.svg",
+        "lock" => "icons/lock.svg",
+        "lock-open" => "icons/lock-open.svg",
+        "eye" => "icons/eye.svg",
+        "arrow-left" => "icons/arrow-left.svg",
+        "hat" => "icons/hard-hat.svg",
+        "jacket" => "icons/shirt.svg",
+        "right-sleeve" => "icons/hand.svg",
+        "left-sleeve" => "icons/hand.svg",
+        "right-trouser" => "icons/footprints.svg",
+        "left-trouser" => "icons/footprints.svg",
+        _ => "icons/circle.svg",
     }
 }
 
@@ -271,13 +234,18 @@ mod tests {
                 .0;
             assert_eq!(icon_path(key, IconSet::Lucid), *path);
             assert_eq!(Assets.load(path).unwrap().unwrap().as_ref(), *bytes);
-            let classic = icon_path(key, IconSet::Classic);
-            match key {
-                "alex" | "steve" => assert_eq!(classic, *path),
-                "parts" => assert_eq!(classic, "icons/person-standing.svg"),
-                _ => assert!(classic.starts_with("original/")),
+            if !matches!(
+                key,
+                "view-2d"
+                    | "hybrid"
+                    | "first-person"
+                    | "skin-layers"
+                    | "lighting"
+                    | "skin-cape"
+                    | "capes"
+            ) {
+                assert_eq!(icon_path(key, IconSet::Classic), *path);
             }
-            assert!(Assets.load(classic).unwrap().is_some(), "{classic}");
         }
         for set in [IconSet::Classic, IconSet::Lucid] {
             assert_eq!(icon_path("model-cape", set), "lucid/capes.svg");
@@ -320,61 +288,67 @@ mod tests {
             assert!(Assets.load(stock).unwrap().is_some(), "{stock}");
         }
     }
-}
 
-originals!(
-    "camera.png",
-    "capes.png",
-    "112_ArrowCurve_Blue_Left_16x16_72.png",
-    "112_Minus_Orange_16x16_72.png",
-    "112_Plus_Green_16x16_72.png",
-    "Edit_RedoHS.png",
-    "Edit_UndoHS.png",
-    "FolderOpen_32x32_72.png",
-    "Folder_32x32.png",
-    "NewFolderHS.png",
-    "Rename.png",
-    "Save.png",
-    "SaveAllHS.png",
-    "ZoomInHS.png",
-    "ZoomOutHS.png",
-    "browseto.png",
-    "dodge.png",
-    "clone.png",
-    "Video.png",
-    "darkenlighten.png",
-    "delete.png",
-    "erase.png",
-    "eye (1).png",
-    "fill-bucket.png",
-    "filter.png",
-    "first_person.png",
-    "hybrid.png",
-    "image.png",
-    "import_from_mc.png",
-    "minecraft_lighting.png",
-    "model_pack_update.png",
-    "newskin.png",
-    "newswatch.png",
-    "noise.png",
-    "pen.png",
-    "pipette.png",
-    "samesize.png",
-    "show_chest.png",
-    "show_chest_armor.png",
-    "show_head.png",
-    "show_helmet.png",
-    "show_left_arm.png",
-    "show_left_arm_armor.png",
-    "show_left_leg.png",
-    "show_left_leg_armor.png",
-    "show_right_arm.png",
-    "show_right_arm_armor.png",
-    "show_right_leg.png",
-    "show_right_leg_armor.png",
-    "skin_layers.png",
-    "skin_cape.png",
-    "sort-ascending.png",
-    "sort-descending.png",
-    "stamp_pattern.png",
-);
+    #[test]
+    fn classic_uses_original_artwork_for_tools_view_modes_and_display_toggles() {
+        for (key, expected) in [
+            ("camera", "original/eye (1).png"),
+            ("pencil", "original/pen.png"),
+            ("eraser", "original/erase.png"),
+            ("dropper", "original/pipette.png"),
+            ("fill", "original/fill-bucket.png"),
+            ("dodge-burn", "original/dodge.png"),
+            ("darken-lighten", "original/darkenlighten.png"),
+            ("noise", "original/noise.png"),
+            ("stamp", "original/stamp_pattern.png"),
+            ("view-2d", "original/image.png"),
+            ("view-3d", "original/Video.png"),
+            ("hybrid", "original/hybrid.png"),
+            ("first-person", "original/first_person.png"),
+            ("skin-layers", "original/skin_layers.png"),
+            ("lighting", "original/minecraft_lighting.png"),
+            ("skin-cape", "original/skin_cape.png"),
+            ("capes", "original/capes.png"),
+        ] {
+            assert_eq!(icon_path(key, IconSet::Classic), expected, "{key}");
+            assert!(Assets.load(expected).unwrap().is_some(), "{expected}");
+            assert_ne!(icon_path(key, IconSet::Lucid), expected, "{key}");
+        }
+    }
+
+    #[test]
+    fn document_explorer_color_and_navigation_controls_share_their_icons() {
+        for key in [
+            "save",
+            "save-all",
+            "save-as",
+            "undo",
+            "redo",
+            "new",
+            "open",
+            "folder",
+            "folder-open",
+            "folder-plus",
+            "library",
+            "import",
+            "rename",
+            "move",
+            "delete",
+            "search",
+            "sort-asc",
+            "palette",
+            "plus",
+            "minus",
+            "swap",
+            "model-cape",
+            "parts",
+            "reset",
+            "zoom-in",
+            "screenshot",
+        ] {
+            let path = icon_path(key, IconSet::Lucid);
+            assert_eq!(icon_path(key, IconSet::Classic), path, "{key}");
+            assert!(path.ends_with(".svg"), "{key} resolved to {path}");
+        }
+    }
+}

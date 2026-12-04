@@ -54,7 +54,7 @@ pub(super) struct MenuEntry {
 }
 
 impl Action {
-    /// Match the corresponding toolbar buttons for tools and display modes.
+    /// Match the corresponding toolbar buttons for tools, view modes, and display options.
     /// General navigation and settings use the interface's line icons.
     pub(super) fn menu_icon_set(&self, selected: IconSet) -> IconSet {
         match self {
