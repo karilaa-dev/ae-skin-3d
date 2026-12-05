@@ -598,13 +598,16 @@ impl EditorWindow {
         div()
             .flex()
             .items_center()
+            .flex_wrap()
             .justify_between()
             .gap_2()
+            .flex_shrink_0()
             .min_h(ui_size(36.))
             .py(ui_size(4.))
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(div().flex_1().min_w_0().child(self.app.tr(label)))
+            // Narrow rows put the control below its label instead of squeezing either.
+            .child(div().flex_1().min_w(ui_size(96.)).child(self.app.tr(label)))
             .child(control)
             .into_any_element()
     }

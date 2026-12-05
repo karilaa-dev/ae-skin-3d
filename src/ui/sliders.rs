@@ -326,7 +326,8 @@ impl EditorWindow {
         w: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        self.slider_fields(parameter, div(), w, cx)
+        // Settings rows wrap the number field below the slider when both cannot fit.
+        self.slider_fields(parameter, div().flex_wrap().justify_end(), w, cx)
     }
 
     fn slider_fields(
@@ -355,9 +356,6 @@ impl EditorWindow {
                 div()
                     .id(parameter.label())
                     .flex()
-                    .min_w_0()
-                    // In rows too narrow for both, clip the slider rather than the value.
-                    .overflow_hidden()
                     .when(!disabled, |track| {
                         track
                             .tooltip(chrome::tip("Double-click to reset".into()))

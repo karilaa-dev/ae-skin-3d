@@ -56,10 +56,10 @@ fn tree(source: &Path, staged: Option<&Path>, verify: bool) -> io::Result<Invent
                         output.write_all(&buf[..count])?;
                         hash.update(&buf[..count]);
                     }
-                    output.sync_all()?;
                 } else {
                     io::copy(&mut input, &mut output)?;
                 }
+                output.sync_all()?;
                 if let Ok(time) = meta.modified() {
                     output.set_modified(time)?;
                 }
