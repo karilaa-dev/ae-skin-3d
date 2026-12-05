@@ -211,7 +211,9 @@ fn install_with(
             .context("The installed editor could not restart")?;
         return Err(error);
     }
-    launch_checked(job, &binary, &backup, || exchange(installed, &backup))
+    launch_checked(job, &binary, &binary, &backup, || {
+        exchange(installed, &backup)
+    })
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]

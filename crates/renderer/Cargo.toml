@@ -12,7 +12,7 @@ glam = "0.30"
 image = { version = "0.25", default-features = false, features = ["png"] }
 roxmltree = "0.21"
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "metal", "vulkan", "dx12", "gles"] }
-zip = { version = "4", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 pollster = "0.4"

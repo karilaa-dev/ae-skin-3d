@@ -1,38 +1,85 @@
-"""Mount the DMG, copy the app as Finder would, and open it on a clean CI account."""
+"""Copy the app as Finder would, then update and relaunch it on a clean CI account."""
 import argparse
+import hashlib
 import json
 import os
 import plistlib
 from pathlib import Path
+import shutil
+import signal
 import subprocess
 import tempfile
 import time
 
 
-def launch_editor(binary, directory):
-    # The updater receives this acknowledgement after the editable window opens.
+def await_helper_window(helper, marker):
+    deadline = time.monotonic() + 20
+    while not marker.exists():
+        if helper.poll() is not None or time.monotonic() >= deadline:
+            raise RuntimeError("The helper did not acknowledge its progress window")
+        time.sleep(0.05)
+    marker.unlink()
+
+
+def update_editor(app, dmg):
+    directory = app.parent
+    original_inode = app.stat().st_ino
     with tempfile.TemporaryDirectory(prefix=".mcskin3d-update-", dir=directory) as job:
         job = Path(job)
-        env = dict(os.environ, MCSKIN3D_UPDATE_JOB=str(job))
-        with subprocess.Popen([binary], cwd=directory, env=env) as app:
+        helper = job / "helper"
+        shutil.copy2(app / "Contents/MacOS/ae-skin-3d", helper)
+        shutil.copyfile(dmg, job / "download")
+        with dmg.open("rb") as release:
+            digest = hashlib.file_digest(release, "sha256").hexdigest()
+        args = [helper, "--mcskin-apply-update", app.name, digest, dmg.name]
+        ready = job / "window-ready"
+        # Closing without the install byte cancels even when the editor exits.
+        with subprocess.Popen(args, cwd=directory, stdin=subprocess.PIPE) as canceled:
             try:
-                deadline = time.monotonic() + 60
-                while not (job / "started").exists():
-                    error = job / "startup-error"
-                    if error.exists():
-                        raise RuntimeError(error.read_text())
-                    if app.poll() is not None:
-                        raise RuntimeError(f"The packaged editor exited with status {app.returncode}")
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("The packaged editor did not open its window")
-                    time.sleep(0.2)
+                await_helper_window(canceled, ready)
+                canceled.stdin.close()
+                assert canceled.wait(timeout=30) == 0
             finally:
-                if app.poll() is None:
-                    app.terminate()
-                    try:
-                        app.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        app.kill()
+                if canceled.poll() is None:
+                    canceled.kill()
+        assert app.stat().st_ino == original_inode
+        with subprocess.Popen(args, cwd=directory, stdin=subprocess.PIPE,
+                              start_new_session=True) as updater:
+            try:
+                await_helper_window(updater, ready)
+                # Keep stdin open, just as the editor does before exiting. The helper
+                # must have a visible window while its installer waits for EOF.
+                subprocess.run(["/usr/bin/swift", "-", str(updater.pid)], input="""
+import Foundation
+import CoreGraphics
+let pid = Int(CommandLine.arguments[1])!
+let deadline = Date().addingTimeInterval(20)
+while true {
+    let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID)
+        as? [[String: Any]] ?? []
+    if windows.contains(where: { ($0[kCGWindowOwnerPID as String] as? Int) == pid
+        && ($0[kCGWindowLayer as String] as? Int) == 0 }) { break }
+    precondition(Date() < deadline, "The updater did not show a progress window")
+    Thread.sleep(forTimeInterval: 0.1)
+}
+""", text=True, check=True, timeout=90)
+                assert app.stat().st_ino == original_inode
+                updater.stdin.write(b"\x01")
+                updater.stdin.close()
+                assert updater.wait(timeout=180) == 0, "The updater failed"
+                assert app.stat().st_ino != original_inode, "The installed bundle was not replaced"
+                # The new editor cleans up only after opening its editable window.
+                deadline = time.monotonic() + 15
+                while job.exists():
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("The updated editor did not finish startup and cleanup")
+                    time.sleep(0.1)
+            finally:
+                # Both the helper and the relaunched editor belong to this test.
+                try:
+                    os.killpg(updater.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
 
 
 def verify(dmg, signed):
@@ -92,7 +139,7 @@ def verify(dmg, signed):
         app_data = Path.home() / "Library/Application Support/org.MCSkin3D.MCSkin3D"
         app_data.symlink_to(profile, target_is_directory=True)
         try:
-            launch_editor(binary, directory)
+            update_editor(app, dmg)
             assert not list(skins.iterdir()), "The app added files to an empty skin folder"
         finally:
             app_data.unlink()

@@ -309,7 +309,7 @@ pub fn duplicate_skin(root: &Path, source: &Path) -> io::Result<PathBuf> {
 
 /// Atomic same-filesystem move with no replacement, including on POSIX where
 /// std::fs::rename would silently replace another user's file.
-fn rename_exclusive(source: &Path, target: &Path) -> io::Result<()> {
+pub(crate) fn rename_exclusive(source: &Path, target: &Path) -> io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use std::{ffi::CString, os::unix::ffi::OsStrExt};

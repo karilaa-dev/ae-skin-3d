@@ -64,19 +64,19 @@ chmod +x ae-skin-3d-linux-x86_64.AppImage
 ./ae-skin-3d-linux-x86_64.AppImage
 ```
 
-Keep the AppImage in a writable directory so in-app updates can replace it automatically.
-
-> [!NOTE]
-> If you are upgrading from an older standalone Linux executable, download the current AppImage once from the releases page.
-
-### Automatic updates
+### Updating AE Skin 3D
 
 AE Skin 3D can check for updates at startup or manually via **Help → Check for updates**.
 
-- Choose your update track under **Settings → Appearance → Update channel**: **Stable**, **Pre-release**, or **Nightly**. By default, the channel follows whichever build you installed until you change it.
-- Clicking **Update and restart** verifies the download and replaces the app in place. If the new build fails during startup, AE Skin 3D restores the previous version automatically.
-- On macOS, read-only installations can save the updated DMG to install manually in Finder.
-- Older installations that show **Open release page** can install the current [nightly build](https://github.com/karilaa-dev/ae-skin-3d/releases/tag/nightly) once to resume in-app updates.
+Choose **Stable**, **Pre-release**, or **Nightly** under **Settings → Appearance → Update channel**. By default, the channel follows the build you installed. Stable and pre-release prompts show release notes when available. Nightly prompts show the new build number.
+
+- **macOS** — Choose **Update and restart** to download and verify the update. A progress bar stays visible while the updater replaces the app in its current location and relaunches it. If the app is on a read-only disk image, install the updated DMG manually in Finder.
+- **Windows** — Choose **Update and restart** to download and launch the new executable in the same folder as the running one. The updater moves the previous executable into the `old` subfolder.
+- **Linux** — Open the release page from the update prompt, download the new AppImage, and make it executable as described above.
+
+If the new build fails to start on macOS or Windows, the updater restores and relaunches the previous version.
+
+If an older Windows or macOS build only offers **Open release page**, install the current release manually once to resume in-app updates.
 
 ---
 
