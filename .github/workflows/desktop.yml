@@ -27,7 +27,7 @@ env:
 jobs:
   identify:
     name: Identify release channel and build date
-    runs-on: avrea-ubuntu-24.04-1-vcpu
+    runs-on: ubuntu-24.04
     outputs:
       channel: ${{ steps.identity.outputs.channel }}
       utc: ${{ steps.identity.outputs.utc }}
@@ -58,7 +58,7 @@ jobs:
   build-windows:
     name: Build and test Windows x64
     needs: identify
-    runs-on: avrea-windows-2025-8-vcpu
+    runs-on: windows-2025
     env:
       # Keep rustc and sccache command lines below the native Windows length limit.
       CARGO_TARGET_DIR: C:/t
@@ -123,7 +123,7 @@ jobs:
   build-macos:
     name: Build and test macOS ARM64
     needs: identify
-    runs-on: avrea-macos-26-8-vcpu
+    runs-on: macos-26
     env:
       RUST_HOST_TARGET: aarch64-apple-darwin
       ASSET: ae-skin-3d-macos-aarch64${{ needs.identify.outputs.nightly_suffix }}.dmg
@@ -150,7 +150,7 @@ jobs:
     name: Sign and notarize the macOS download
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     needs: [identify, build-macos]
-    runs-on: avrea-macos-26-8-vcpu
+    runs-on: macos-26
     environment: macos-signing
     env:
       ASSET: ae-skin-3d-macos-aarch64${{ needs.identify.outputs.nightly_suffix }}.dmg
@@ -187,7 +187,7 @@ jobs:
     concurrency:
       group: desktop-publish-${{ github.ref }}
       cancel-in-progress: false
-    runs-on: avrea-ubuntu-24.04-1-vcpu
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:

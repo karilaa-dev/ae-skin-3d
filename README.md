@@ -262,8 +262,8 @@ AE Skin 3D stores preferences and metadata in standard platform application-data
 **Builds & releases**:
 
 - **Linux x64**: Built as an AppImage on GitHub's Ubuntu 24.04 runner with desktop editing tests executed against the packaged app.
-- **Windows x64**: Built on 8-vCPU Avrea runners. Nightlies and version-tag releases are signed via Azure Artifact Signing, and CI verifies the Authenticode signature and timestamp before publishing. Other builds produce an unsigned executable.
-- **macOS ARM64**: Built on 8-vCPU Avrea runners and packaged as a DMG with an Applications shortcut. Pushes and manual runs sign and notarize the app and DMG immediately after the build passes; pull requests produce ad-hoc-signed test builds. CI mounts the DMG, copies the app out, verifies its signature, and opens the editor window.
+- **Windows x64** builds run on GitHub's `windows-2025` runner. Nightlies and version-tag releases are signed via Azure Artifact Signing, and CI verifies the Authenticode signature and timestamp before publishing. Other builds produce an unsigned executable.
+- **macOS ARM64** builds run on GitHub's `macos-26` runner and produce a DMG with an Applications shortcut. Pushes and manual runs sign and notarize the app and DMG immediately after the build passes. Pull requests produce ad-hoc-signed test builds. CI mounts the DMG, copies the app out, verifies its signature, and opens the editor window.
 - **Rolling nightlies**: Each successful build of `main` updates the `nightly` release (e.g., `ae-skin-3d-windows-x86_64-nightly-83.2-2026-12-01.exe` encoding platform, run, attempt, and UTC date).
 - **Versioned releases**: Pushing a tag matching the version in `Cargo.toml` publishes tested downloads and SHA-256 checksums (e.g., `v0.2.0-beta.1` as a pre-release, `v0.2.0` as a stable release).
 
