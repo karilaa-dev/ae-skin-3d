@@ -3,7 +3,6 @@ use gpui_kit::component::{
     Sizable,
     input::{Input, InputEvent, InputState, NumberInput},
     slider::{Slider, SliderEvent, SliderState},
-    tooltip::Tooltip,
 };
 use mcskin_editor::Tool;
 use mcskin_storage::Settings;
@@ -91,9 +90,11 @@ impl ParameterControls {
             cx.subscribe(&slider, move |editor, _, event, cx| match event {
                 SliderEvent::Change(value) => {
                     editor.set_parameter(parameter, value.end() as i16);
-                    editor.changed(cx);
+                    editor.notify_parameter(parameter, false, cx);
                 }
-                SliderEvent::Release(_) if parameter != Spread => editor.persist(cx),
+                SliderEvent::Release(_) if parameter != Spread => {
+                    editor.notify_parameter(parameter, true, cx);
+                }
                 _ => {}
             })
             .detach();
@@ -168,11 +169,10 @@ impl EditorWindow {
             if slider.read(cx).value().end() != f32::from(value) {
                 slider.update(cx, |s, cx| s.set_value(f32::from(value), w, cx));
             }
-            if !input.read(cx).focus_handle(cx).is_focused(w) {
-                let text = value.to_string();
-                if input.read(cx).value().as_str() != text {
-                    input.update(cx, |s, cx| s.set_value(text, w, cx));
-                }
+            if !input.read(cx).focus_handle(cx).is_focused(w)
+                && input.read(cx).value().parse::<i16>().ok() != Some(value)
+            {
+                input.update(cx, |s, cx| s.set_value(value.to_string(), w, cx));
             }
         }
     }
@@ -206,68 +206,62 @@ impl EditorWindow {
         }
     }
 
-    fn commit_parameter(&mut self, parameter: Parameter, value: i16, cx: &mut Context<Self>) {
-        self.set_parameter(parameter, value);
-        if parameter == Spread {
-            self.changed(cx);
-        } else {
-            self.persist(cx);
+    fn notify_parameter(&mut self, parameter: Parameter, persist: bool, cx: &mut Context<Self>) {
+        let ui_only = matches!(parameter, Strength | Threshold) && !self.viewport.has_hover();
+        match (persist && parameter != Spread, ui_only) {
+            (true, true) => self.persist_ui(cx),
+            (true, false) => self.persist(cx),
+            (false, true) => self.ui_changed(cx),
+            (false, false) => self.changed(cx),
         }
     }
 
-    pub(super) fn slider(&self, parameter: Parameter, cx: &Context<Self>) -> AnyElement {
-        self.labelled_slider(parameter, true, cx)
+    fn commit_parameter(&mut self, parameter: Parameter, value: i16, cx: &mut Context<Self>) {
+        self.set_parameter(parameter, value);
+        self.notify_parameter(parameter, true, cx);
     }
 
-    /// A slider whose name takes a fixed width, so a column of them lines up.
+    fn slider_label(&self, parameter: Parameter) -> Div {
+        div()
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .child(self.app.tr(parameter.label()))
+    }
+
+    pub(super) fn slider(
+        &self,
+        parameter: Parameter,
+        label: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let row = div().when(label, |row| row.child(self.slider_label(parameter)));
+        self.slider_fields(parameter, row, cx)
+    }
+
     pub(super) fn aligned_slider(
         &self,
         parameter: Parameter,
         label_width: f32,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let row = div().child(
-            div()
-                .flex_shrink_0()
-                .w(ui_size(label_width))
-                .whitespace_nowrap()
-                .child(self.app.tr(parameter.label())),
-        );
-        self.slider_fields(parameter, row, cx)
+        self.slider_fields(
+            parameter,
+            div().child(self.slider_label(parameter).w(ui_size(label_width))),
+            cx,
+        )
     }
 
-    /// A slider with or without its name in front. Without it, the name stays in
-    /// the slider's and the field's accessibility labels.
-    pub(super) fn labelled_slider(
-        &self,
-        parameter: Parameter,
-        label: bool,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let row = div().when(label, |row| {
-            row.child(
-                div()
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .child(self.app.tr(parameter.label())),
-            )
-        });
-        self.slider_fields(parameter, row, cx)
-    }
-
-    /// A parameter labelled by an icon, with its name in the tooltip.
     pub(super) fn parameter_with_icon(
         &self,
         parameter: Parameter,
         key: &'static str,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let label = self.app.tr(parameter.label());
         let row = div().child(
             div()
                 .id((parameter.label(), 1usize))
                 .flex()
-                .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
+                .tooltip(super::chrome::tip(self.app.tr(parameter.label()).into()))
                 .child(self.glyph(key, cx.theme().foreground, super::chrome::LABEL_ICON)),
         );
         self.slider_fields(parameter, row, cx)
@@ -297,7 +291,7 @@ impl EditorWindow {
                     .when(parameter == Strength, |track| track.min_w(px(118.)))
                     .when(!disabled, |track| {
                         track
-                            .tooltip(|w, cx| Tooltip::new("Double-click to reset").build(w, cx))
+                            .tooltip(super::chrome::tip("Double-click to reset".into()))
                             .capture_any_mouse_down(cx.listener(
                                 move |this, e: &MouseDownEvent, w, cx| {
                                     if e.button == MouseButton::Left && e.click_count == 2 {

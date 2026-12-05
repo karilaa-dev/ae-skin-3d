@@ -38,11 +38,13 @@ impl EditorWindow {
             }
             let path = item.path.clone();
             cx.stop_active_drag(window);
-            let send = cx
-                .background_executor()
-                .spawn(async move { x11::drag_file(&path) });
+            // Xdnd polls at 12ms and blocks up to 5s on drop; keep it off GPUI's background pool.
+            let (tx, rx) = async_channel::bounded(1);
+            std::thread::spawn(move || {
+                let _ = tx.send_blocking(x11::drag_file(&path));
+            });
             cx.spawn(async move |this, cx| {
-                if let Err(error) = send.await {
+                if let Ok(Err(error)) = rx.recv().await {
                     let _ = this.update(cx, |this, cx| {
                         this.report(Err(error));
                         cx.notify();

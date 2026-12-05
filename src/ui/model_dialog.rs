@@ -232,19 +232,21 @@ impl EditorWindow {
                 mode,
                 ..
             } => (|| {
-                let width = width
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .parse()
-                    .context("Enter a positive integer for width")?;
-                let height = height
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .parse()
-                    .context("Enter a positive integer for height")?;
-                self.app.apply_resize(*id, width, height, *mode, None)
+                let dim = |field: &Entity<InputState>, axis| {
+                    field
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .parse()
+                        .with_context(|| format!("Enter a positive integer for {axis}"))
+                };
+                self.app.apply_resize(
+                    *id,
+                    dim(width, "width")?,
+                    dim(height, "height")?,
+                    *mode,
+                    None,
+                )
             })(),
         };
         match result {
@@ -357,25 +359,27 @@ impl EditorWindow {
                         )
                         .child(rows)
                         .child(
-                            div()
-                                .flex()
-                                .gap_1()
-                                .child(
-                                    choice_button("template-base", *use_base)
+                            div().flex().gap_1().children(
+                                [
+                                    ("template-base", "Model texture", true),
+                                    ("template-guide", "UV face guide", false),
+                                ]
+                                .map(|(id, label, base)| {
+                                    choice_button(id, *use_base == base)
                                         .small()
-                                        .label("Model texture")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_texture_base(true, cx)
-                                        })),
-                                )
-                                .child(
-                                    choice_button("template-guide", !*use_base)
-                                        .small()
-                                        .label("UV face guide")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_texture_base(false, cx)
-                                        })),
-                                ),
+                                        .label(label)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(ModelDialog {
+                                                form: Form::New { use_base, .. },
+                                                ..
+                                            }) = &mut this.model_dialog
+                                            {
+                                                *use_base = base;
+                                                cx.notify();
+                                            }
+                                        }))
+                                }),
+                            ),
                         );
                     ("New skin", "Create skin")
                 }
@@ -405,25 +409,27 @@ impl EditorWindow {
                                 )),
                         )
                         .child(
-                            div()
-                                .flex()
-                                .gap_1()
-                                .child(
-                                    choice_button("resize-scale", *mode == ResizeMode::Scale)
+                            div().flex().gap_1().children(
+                                [
+                                    ("resize-scale", "Scale pixels", ResizeMode::Scale),
+                                    ("resize-canvas", "Crop or pad canvas", ResizeMode::Canvas),
+                                ]
+                                .map(|(id, label, target)| {
+                                    choice_button(id, *mode == target)
                                         .small()
-                                        .label("Scale pixels")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_resize_mode(ResizeMode::Scale, cx)
-                                        })),
-                                )
-                                .child(
-                                    choice_button("resize-canvas", *mode == ResizeMode::Canvas)
-                                        .small()
-                                        .label("Crop or pad canvas")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_resize_mode(ResizeMode::Canvas, cx)
-                                        })),
-                                ),
+                                        .label(label)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(ModelDialog {
+                                                form: Form::Resize { mode, .. },
+                                                ..
+                                            }) = &mut this.model_dialog
+                                            {
+                                                *mode = target;
+                                                cx.notify();
+                                            }
+                                        }))
+                                }),
+                            ),
                         )
                         .child("Resizing saves the texture. You can undo the resize.");
                     ("Resize texture", "Resize and save")
@@ -436,27 +442,16 @@ impl EditorWindow {
                     .child(dialog.error.clone()),
             );
         }
-        let panel = div()
-            .id("model-dialog")
-            .occlude()
-            .flex()
-            .flex_col()
+        let panel = chrome::modal_card("model-dialog", cx)
             .gap_3()
-            .p_4()
             .max_h(relative(0.96))
             .w(ui_size(400.))
             .max_w(relative(0.96))
             .rounded_md()
-            .shadow_lg()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().background)
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| {
                 if e.keystroke.key == "escape" {
-                    this.model_dialog = None;
-                    this.focus.focus(w, cx);
+                    this.close_model_dialog(w, cx);
                     cx.stop_propagation();
-                    cx.notify();
                 }
             }))
             .child(
@@ -475,11 +470,7 @@ impl EditorWindow {
                         Button::new("cancel-model")
                             .small()
                             .label("Cancel")
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                this.model_dialog = None;
-                                this.focus.focus(w, cx);
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(|this, _, w, cx| this.close_model_dialog(w, cx))),
                     )
                     .child(
                         Button::new("accept-model")
@@ -492,37 +483,15 @@ impl EditorWindow {
                     ),
             );
         Some(
-            div()
-                .absolute()
-                .inset_0()
-                .occlude()
-                .bg(rgba(0x00000066))
-                .flex()
-                .items_center()
-                .justify_center()
+            chrome::modal_scrim("model-scrim")
                 .child(panel)
                 .into_any_element(),
         )
     }
 
-    fn set_texture_base(&mut self, base: bool, cx: &mut Context<Self>) {
-        if let Some(ModelDialog {
-            form: Form::New { use_base, .. },
-            ..
-        }) = &mut self.model_dialog
-        {
-            *use_base = base;
-            cx.notify();
-        }
-    }
-    fn set_resize_mode(&mut self, new: ResizeMode, cx: &mut Context<Self>) {
-        if let Some(ModelDialog {
-            form: Form::Resize { mode, .. },
-            ..
-        }) = &mut self.model_dialog
-        {
-            *mode = new;
-            cx.notify();
-        }
+    fn close_model_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.model_dialog = None;
+        self.focus.focus(w, cx);
+        cx.notify();
     }
 }

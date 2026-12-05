@@ -315,17 +315,18 @@ impl EditorWindow {
                             "lock-palette",
                             if locked { "lock" } else { "lock-open" },
                             label,
-                            Some(locked),
+                            locked,
                             false,
                             cx,
                         )
+                        .aria_toggled(chrome::toggled(locked))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.color.palette_locked = !this.color.palette_locked;
                             cx.notify();
                         })),
                     )
                     .child(
-                        self.icon_button("close-palette", "x", "Close palette", None, false, cx)
+                        self.icon_button("close-palette", "x", "Close palette", false, false, cx)
                             .on_click(cx.listener(|this, _, w, cx| this.close_palette(w, cx))),
                     )
                     .child(self.palette_grip(panel_size, available, cx)),

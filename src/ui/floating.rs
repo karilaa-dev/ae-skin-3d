@@ -155,13 +155,13 @@ impl EditorWindow {
             .flex_col()
             // Scrolls when a short canvas cannot fit the whole column.
             .max_h_full()
-            .overflow_y_scroll();
-        for (key, label, action) in &DISPLAY_TOGGLES {
-            if texture && matches!(action, Action::Layers | Action::Lighting) {
-                continue;
-            }
-            display = display.child(self.display_toggle(key, label, action.clone(), cx));
-        }
+            .overflow_y_scroll()
+            .children(
+                DISPLAY_TOGGLES
+                    .iter()
+                    .filter(|(_, _, a)| !texture || !matches!(a, Action::Layers | Action::Lighting))
+                    .map(|(k, l, a)| self.display_toggle(k, l, a.clone(), cx)),
+            );
         if !texture {
             display = display
                 .child(

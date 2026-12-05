@@ -103,16 +103,17 @@ fn wheel_xy(hue: f32, saturation: f32) -> (f32, f32) {
 fn paint_color_ramp(
     bounds: Bounds<Pixels>,
     vertical: bool,
+    segments: usize,
     color_at: impl Fn(f32) -> Color,
     w: &mut Window,
 ) {
-    // Interpolate between samples from the same RGB/HSV model used for picking.
-    // A multiple of six includes every primary and secondary stop of the hue ramp.
-    const SEGMENTS: usize = 24;
+    // GPUI interpolates linear gradients in sRGB: 1 segment is exact for linear
+    // RGB/A/S/V ramps, and 6 segments hits every vertex of the piecewise-linear HSV hue ramp.
     let mut from = swatch_color(color_at(0.));
-    for i in 0..SEGMENTS {
-        let start = i as f32 / SEGMENTS as f32;
-        let end = (i + 1) as f32 / SEGMENTS as f32;
+    let angle = if vertical { 180. } else { 90. };
+    for i in 0..segments {
+        let start = i as f32 / segments as f32;
+        let end = (i + 1) as f32 / segments as f32;
         let mut segment = bounds;
         if vertical {
             segment.origin.y += bounds.size.height * start;
@@ -125,7 +126,7 @@ fn paint_color_ramp(
         w.paint_quad(fill(
             segment,
             linear_gradient(
-                if vertical { 180. } else { 90. },
+                angle,
                 linear_color_stop(from, 0.),
                 linear_color_stop(to, 1.),
             ),
@@ -520,6 +521,7 @@ impl EditorWindow {
                         paint_color_ramp(
                             bounds,
                             true,
+                            if square { 6 } else { 1 },
                             |t| {
                                 if square {
                                     from_hsv([t * 360., 1., 1.], 255)
@@ -545,6 +547,7 @@ impl EditorWindow {
                         paint_color_ramp(
                             bounds,
                             false,
+                            if hsv_channels && i == 0 { 6 } else { 1 },
                             |t| {
                                 if hsv_channels && i < 3 {
                                     let mut hsv = [h, s, v];
@@ -716,16 +719,15 @@ impl EditorWindow {
         }
         let active = self.active_ink();
         let active_hsv = self.color.hsv[self.active_slot()];
-        let mut values = (0..4)
-            .map(|i| {
-                if self.color.hsv_channels && i < 3 {
-                    let val = active_hsv[i] * if i == 0 { 1.0 } else { 100.0 };
-                    format!("{val:.0}")
-                } else {
-                    active[i].to_string()
-                }
-            })
-            .collect::<Vec<_>>();
+        let mut values = Vec::with_capacity(5);
+        for i in 0..4 {
+            values.push(if self.color.hsv_channels && i < 3 {
+                let val = active_hsv[i] * if i == 0 { 1.0 } else { 100.0 };
+                format!("{val:.0}")
+            } else {
+                active[i].to_string()
+            });
+        }
         values.push(hex(active));
         for (i, value) in values.iter().enumerate() {
             if self.color.editing_field != Some(i)
@@ -743,12 +745,13 @@ impl EditorWindow {
     }
 
     pub(super) fn colors(&mut self, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.app.settings.swatch_palette.is_empty() {
+        let s = &mut self.app.settings;
+        if s.swatch_palette.is_empty() {
             let stock = Palette::quick_picks();
-            self.app.settings.swatch_palette = "Quick Picks".into();
-            if self.app.settings.swatches.is_empty() {
-                self.app.settings.swatches = stock.colors.iter().map(|s| s.color).collect();
-                self.app.settings.swatch_names = stock.colors.into_iter().map(|s| s.name).collect();
+            s.swatch_palette = "Quick Picks".into();
+            if s.swatches.is_empty() {
+                (s.swatches, s.swatch_names) =
+                    stock.colors.into_iter().map(|s| (s.color, s.name)).unzip();
             }
         }
         self.sync_color();
@@ -996,22 +999,11 @@ impl EditorWindow {
     }
 
     fn palette_entries(&self) -> Vec<(Color, String)> {
-        self.app
-            .settings
-            .swatches
+        let s = &self.app.settings;
+        s.swatches
             .iter()
             .enumerate()
-            .map(|(i, &color)| {
-                (
-                    color,
-                    self.app
-                        .settings
-                        .swatch_names
-                        .get(i)
-                        .cloned()
-                        .unwrap_or_default(),
-                )
-            })
+            .map(|(i, &c)| (c, s.swatch_names.get(i).cloned().unwrap_or_default()))
             .collect()
     }
 
@@ -1035,7 +1027,7 @@ impl EditorWindow {
         self.color.secondary_swatch = None;
         self.color.show_palette_list = false;
         self.color.name_form = None;
-        self.persist(cx);
+        self.persist_ui(cx);
     }
 
     fn switch_palette(&mut self, name: &str, cx: &mut Context<Self>) {
@@ -1046,17 +1038,14 @@ impl EditorWindow {
     }
 
     fn unique_palette_name(&self, name: &str) -> String {
-        if self.app.settings.swatch_palette != name
-            && !self.app.settings.saved_palettes.contains_key(name)
-        {
+        let s = &self.app.settings;
+        let free = |n: &str| s.swatch_palette != n && !s.saved_palettes.contains_key(n);
+        if free(name) {
             return name.into();
         }
         (2..)
             .map(|n| format!("{name} ({n})"))
-            .find(|n| {
-                *n != self.app.settings.swatch_palette
-                    && !self.app.settings.saved_palettes.contains_key(n)
-            })
+            .find(|n| free(n))
             .unwrap()
     }
 
@@ -1132,7 +1121,7 @@ impl EditorWindow {
         } else {
             self.app.settings.swatch_palette = name;
             self.color.name_form = None;
-            self.persist(cx);
+            self.persist_ui(cx);
         }
     }
 
@@ -1164,7 +1153,7 @@ impl EditorWindow {
             size.saturating_sub(1)
         }
         .clamp(11, 128);
-        self.persist(cx);
+        self.persist_ui(cx);
     }
 
     fn sync_selected_swatches(&mut self, cx: &mut Context<Self>) {
@@ -1195,11 +1184,7 @@ impl EditorWindow {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(250))
                     .await;
-                let _ = this.update(cx, |this, cx| {
-                    let r = this.app.persist_settings();
-                    this.report(r);
-                    cx.notify();
-                });
+                let _ = this.update(cx, |this, cx| this.persist_ui(cx));
             }));
         }
     }
@@ -1238,6 +1223,19 @@ impl EditorWindow {
                                 .filter(|name| !name.is_empty())
                                 .unwrap_or("Swatch");
                             let description = SharedString::from(format!("{name} #{}", hex(color)));
+                            let pick = |secondary: bool| {
+                                cx.listener(move |this, _, w, cx| {
+                                    this.focus_swatches(w, cx);
+                                    if secondary {
+                                        this.options.secondary = color;
+                                        this.color.secondary_swatch = Some(i);
+                                    } else {
+                                        this.options.color = color;
+                                        this.selected_swatch = Some(i);
+                                    }
+                                    cx.notify();
+                                })
+                            };
                             cells = cells.child(
                                 div()
                                     .id(("swatch", i))
@@ -1273,24 +1271,8 @@ impl EditorWindow {
                                         )
                                     })
                                     .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, w, cx| {
-                                            this.focus_swatches(w, cx);
-                                            this.options.color = color;
-                                            this.selected_swatch = Some(i);
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener(move |this, _, w, cx| {
-                                            this.focus_swatches(w, cx);
-                                            this.options.secondary = color;
-                                            this.color.secondary_swatch = Some(i);
-                                            cx.notify();
-                                        }),
-                                    ),
+                                    .on_mouse_down(MouseButton::Left, pick(false))
+                                    .on_mouse_down(MouseButton::Right, pick(true)),
                             );
                         }
                         cells
@@ -1321,6 +1303,10 @@ impl EditorWindow {
                 .px(ui_size(7.))
                 .accessibility_label(label.clone())
                 .child(label)
+        };
+        let action_btn = |id: &'static str, label: &str, action: Action| {
+            self.control(id, label, None, None, action, cx)
+                .px(ui_size(7.))
         };
         if let Some(form) = &self.color.name_form {
             let label = if form.create {
@@ -1448,42 +1434,29 @@ impl EditorWindow {
                                 cx.listener(|this, _, w, cx| this.confirm_delete_palette(w, cx)),
                             ),
                     )
-                    .child(
-                        self.control(
-                            "swatch-import",
-                            "Import…",
-                            None,
-                            None,
-                            Action::PaletteFile(false),
-                            cx,
-                        )
-                        .px(ui_size(7.)),
-                    )
-                    .child(
-                        self.control(
-                            "swatch-export",
-                            "Export…",
-                            None,
-                            None,
-                            Action::PaletteFile(true),
-                            cx,
-                        )
-                        .px(ui_size(7.)),
-                    ),
+                    .child(action_btn(
+                        "swatch-import",
+                        "Import…",
+                        Action::PaletteFile(false),
+                    ))
+                    .child(action_btn(
+                        "swatch-export",
+                        "Export…",
+                        Action::PaletteFile(true),
+                    )),
             )
         }
+        let s = &self.app.settings;
         let selected = self.selected_swatch.filter(|i| *i < n);
         let selected_name = selected.map(|i| {
-            self.app
-                .settings
-                .swatch_names
+            s.swatch_names
                 .get(i)
                 .filter(|name| !name.is_empty())
                 .cloned()
-                .unwrap_or_else(|| format!("#{}", hex(self.app.settings.swatches[i])))
+                .unwrap_or_else(|| format!("#{}", hex(s.swatches[i])))
         });
         let zoom = |id, key, label, increase| {
-            self.icon_button(id, key, label, None, false, cx)
+            self.icon_button(id, key, label, false, false, cx)
                 .on_click(cx.listener(move |this, _, w, cx| {
                     this.focus_swatches(w, cx);
                     this.zoom_swatches(increase, cx);
@@ -1518,17 +1491,7 @@ impl EditorWindow {
             .flex_wrap()
             .items_center()
             .gap_1()
-            .child(
-                self.control(
-                    "swatch-add",
-                    "Add primary",
-                    None,
-                    None,
-                    Action::SwatchAdd,
-                    cx,
-                )
-                .px(ui_size(7.)),
-            )
+            .child(action_btn("swatch-add", "Add primary", Action::SwatchAdd))
             .child(
                 chrome::button(
                     "swatch-replace",
@@ -1549,21 +1512,13 @@ impl EditorWindow {
                         .and_then(|i| this.app.settings.swatches.get_mut(i))
                     {
                         *entry = this.options.color;
-                        this.persist(cx);
+                        this.persist_ui(cx);
                     }
                 })),
             )
             .child(
-                self.control(
-                    "swatch-remove",
-                    "Remove",
-                    None,
-                    None,
-                    Action::SwatchRemove,
-                    cx,
-                )
-                .accessibility_label(self.app.tr("Remove selected swatch"))
-                .px(ui_size(7.)),
+                action_btn("swatch-remove", "Remove", Action::SwatchRemove)
+                    .accessibility_label(self.app.tr("Remove selected swatch")),
             );
         let link = gpui_kit::component::checkbox::Checkbox::new("swatch-edit-mode")
             .checked(self.color.edit_swatches)
@@ -1597,21 +1552,9 @@ impl EditorWindow {
             let palette = Palette {
                 name: self.app.settings.swatch_palette.clone(),
                 colors: self
-                    .app
-                    .settings
-                    .swatches
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &color)| Swatch {
-                        color,
-                        name: self
-                            .app
-                            .settings
-                            .swatch_names
-                            .get(i)
-                            .cloned()
-                            .unwrap_or_default(),
-                    })
+                    .palette_entries()
+                    .into_iter()
+                    .map(|(color, name)| Swatch { color, name })
                     .collect(),
             };
             let path = cx.prompt_for_new_path(self.app.primary_library(), Some("Palette.swtch"));

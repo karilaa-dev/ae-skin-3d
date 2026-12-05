@@ -34,6 +34,18 @@ fn extent([width, height]: [u32; 2]) -> Extent3d {
     }
 }
 
+fn color_attachment(view: &TextureView, clear: Color) -> RenderPassColorAttachment<'_> {
+    RenderPassColorAttachment {
+        view,
+        depth_slice: None,
+        resolve_target: None,
+        ops: Operations {
+            load: LoadOp::Clear(clear),
+            store: StoreOp::Store,
+        },
+    }
+}
+
 struct BlitTarget {
     output: Texture,
     view: TextureView,
@@ -53,63 +65,38 @@ struct Targets {
 
 impl Targets {
     fn new(renderer: &Renderer, size: [u32; 2], viewport: [u32; 2]) -> Self {
-        let device = &renderer.device;
-        let target = |label, format, usage| {
-            device.create_texture(&TextureDescriptor {
-                label: Some(label),
-                size: extent(size),
-                dimension: TextureDimension::D2,
-                format,
-                sample_count: 1,
-                mip_level_count: 1,
-                usage,
-                view_formats: &[],
-            })
-        };
-        let color = target(
+        let color = renderer.texture(
             "Viewport RGBA",
+            size,
             COLOR,
             TextureUsages::RENDER_ATTACHMENT
                 | TextureUsages::TEXTURE_BINDING
                 | TextureUsages::COPY_SRC,
         );
         let color_view = color.create_view(&Default::default());
-        let depth = target("Viewport depth", DEPTH, TextureUsages::RENDER_ATTACHMENT)
+        let depth = renderer
+            .texture(
+                "Viewport depth",
+                size,
+                DEPTH,
+                TextureUsages::RENDER_ATTACHMENT,
+            )
             .create_view(&Default::default());
         let blit = (size != viewport).then(|| {
-            let output = device.create_texture(&TextureDescriptor {
-                label: Some("Display-resolution viewport"),
-                size: extent(viewport),
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: COLOR,
-                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-            let view = output.create_view(&Default::default());
-            let source = device.create_bind_group(&BindGroupDescriptor {
-                label: Some("Resolved viewport"),
-                layout: &renderer.texture_layout,
-                entries: &[
-                    BindGroupEntry {
-                        binding: 0,
-                        resource: BindingResource::TextureView(&color_view),
-                    },
-                    BindGroupEntry {
-                        binding: 1,
-                        resource: BindingResource::Sampler(&renderer.linear),
-                    },
-                ],
-            });
+            let output = renderer.texture(
+                "Display-resolution viewport",
+                viewport,
+                COLOR,
+                TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            );
             BlitTarget {
+                view: output.create_view(&Default::default()),
                 output,
-                view,
-                source,
+                source: renderer.texture_bind("Resolved viewport", &color_view, &renderer.linear),
             }
         });
         let stride = (viewport[0] * 4).next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT);
-        let staging = device.create_buffer(&BufferDescriptor {
+        let staging = renderer.device.create_buffer(&BufferDescriptor {
             label: Some("Viewport readback"),
             size: stride as u64 * viewport[1] as u64,
             usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
@@ -196,7 +183,7 @@ impl Renderer {
             label: Some("Viewport uniforms"),
             entries: &[BindGroupLayoutEntry {
                 binding: 0,
-                visibility: ShaderStages::VERTEX,
+                visibility: ShaderStages::VERTEX_FRAGMENT,
                 ty: BindingType::Buffer {
                     ty: BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -302,13 +289,48 @@ impl Renderer {
             textures: [None, None, None],
             vertices: None,
         };
-        let grass = image::load_from_memory_with_format(
-            include_bytes!("../assets/grass.png"),
-            image::ImageFormat::Png,
-        )?
+        let grass = image::DynamicImage::from_decoder(image::codecs::png::PngDecoder::new(
+            std::io::Cursor::new(include_bytes!("../assets/grass.png")),
+        )?)?
         .into_rgba8();
         renderer.upload(2, &grass)?;
         Ok(renderer)
+    }
+
+    fn texture(
+        &self,
+        label: &str,
+        size: [u32; 2],
+        format: TextureFormat,
+        usage: TextureUsages,
+    ) -> Texture {
+        self.device.create_texture(&TextureDescriptor {
+            label: Some(label),
+            size: extent(size),
+            dimension: TextureDimension::D2,
+            format,
+            sample_count: 1,
+            mip_level_count: 1,
+            usage,
+            view_formats: &[],
+        })
+    }
+
+    fn texture_bind(&self, label: &str, view: &TextureView, sampler: &Sampler) -> BindGroup {
+        self.device.create_bind_group(&BindGroupDescriptor {
+            label: Some(label),
+            layout: &self.texture_layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(view),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(sampler),
+                },
+            ],
+        })
     }
 
     fn upload(&mut self, slot: usize, pixels: &RgbaImage) -> Result<()> {
@@ -319,36 +341,19 @@ impl Renderer {
             "Texture dimensions exceed adapter limits"
         );
         if self.textures[slot].as_ref().is_none_or(|a| a.size != size) {
-            let texture = self.device.create_texture(&TextureDescriptor {
-                label: Some("Pixel atlas"),
-                size: extent(size),
-                dimension: TextureDimension::D2,
-                mip_level_count: 1,
-                sample_count: 1,
-                format: COLOR,
-                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
+            let texture = self.texture(
+                "Pixel atlas",
+                size,
+                COLOR,
+                TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            );
             let view = texture.create_view(&Default::default());
             let sampler = if slot == 2 {
                 &self.grass_sampler
             } else {
                 &self.sampler
             };
-            let bind = self.device.create_bind_group(&BindGroupDescriptor {
-                label: Some("Pixel atlas"),
-                layout: &self.texture_layout,
-                entries: &[
-                    BindGroupEntry {
-                        binding: 0,
-                        resource: BindingResource::TextureView(&view),
-                    },
-                    BindGroupEntry {
-                        binding: 1,
-                        resource: BindingResource::Sampler(sampler),
-                    },
-                ],
-            });
+            let bind = self.texture_bind("Pixel atlas", &view, sampler);
             self.textures[slot] = Some(Atlas {
                 pixels: Vec::new(),
                 size,
@@ -427,6 +432,19 @@ impl Renderer {
     }
 
     pub fn render(&mut self, scene: &Scene<'_>, size: [u32; 2]) -> Result<RgbaImage> {
+        self.render_with_format(scene, size, false)
+    }
+
+    pub fn render_bgra(&mut self, scene: &Scene<'_>, size: [u32; 2]) -> Result<RgbaImage> {
+        self.render_with_format(scene, size, true)
+    }
+
+    fn render_with_format(
+        &mut self,
+        scene: &Scene<'_>,
+        size: [u32; 2],
+        bgra: bool,
+    ) -> Result<RgbaImage> {
         let limit = self.device.limits().max_texture_dimension_2d;
         ensure!(
             size.iter().all(|&d| d > 0 && d <= limit),
@@ -474,7 +492,7 @@ impl Renderer {
                 ambient,
                 if scene.hand().is_some() { 1. } else { -1. },
                 background_light,
-                0.,
+                if bgra { 1. } else { 0. },
             ],
         };
         self.queue
@@ -563,23 +581,15 @@ impl Renderer {
             });
         let [r, g, b, a] = opts.background;
         let clear = Color {
-            r: (r * background_light) as f64,
+            r: ((if bgra { b } else { r }) * background_light) as f64,
             g: (g * background_light) as f64,
-            b: (b * background_light) as f64,
+            b: ((if bgra { r } else { b }) * background_light) as f64,
             a: a as f64,
         };
         {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("Draw character"),
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &targets.color_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: Operations {
-                        load: LoadOp::Clear(clear),
-                        store: StoreOp::Store,
-                    },
-                })],
+                color_attachments: &[Some(color_attachment(&targets.color_view, clear))],
                 depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
                     view: &targets.depth,
                     depth_ops: Some(Operations {
@@ -588,9 +598,7 @@ impl Renderer {
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
+                ..Default::default()
             });
 
             pass.set_bind_group(0, &self.uniform_bind, &[]);
@@ -604,15 +612,7 @@ impl Renderer {
         let output = if let Some(blit) = &targets.blit {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("Scale resolved viewport"),
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &blit.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: Operations {
-                        load: LoadOp::Clear(Color::TRANSPARENT),
-                        store: StoreOp::Store,
-                    },
-                })],
+                color_attachments: &[Some(color_attachment(&blit.view, Color::TRANSPARENT))],
                 ..Default::default()
             });
             pass.set_pipeline(&self.blit_pipeline);
@@ -643,13 +643,19 @@ impl Renderer {
         });
         self.device.poll(PollType::wait_indefinitely())?;
         rx.recv()??;
-        let mut pixels = Vec::with_capacity((size[0] * size[1] * 4) as usize);
-        for row in slice
-            .get_mapped_range()?
-            .chunks_exact(targets.stride as usize)
-        {
-            pixels.extend_from_slice(&row[..(size[0] * 4) as usize]);
-        }
+        let row_bytes = (size[0] * 4) as usize;
+        let total = row_bytes * size[1] as usize;
+        let mapped = slice.get_mapped_range()?;
+        let pixels = if targets.stride as usize == row_bytes {
+            mapped[..total].to_vec()
+        } else {
+            let mut pixels = Vec::with_capacity(total);
+            for row in mapped.chunks_exact(targets.stride as usize) {
+                pixels.extend_from_slice(&row[..row_bytes]);
+            }
+            pixels
+        };
+        drop(mapped);
         targets.staging.unmap();
         RgbaImage::from_raw(size[0], size[1], pixels).context("Invalid GPU readback length")
     }

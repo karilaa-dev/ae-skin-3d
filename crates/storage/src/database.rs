@@ -1,8 +1,9 @@
 use crate::legacy::{model_from_cache, model_from_png};
 use anyhow::{Context, Result, ensure};
 use directories::BaseDirs;
+#[cfg(not(unix))]
 use file_id::{FileId, get_file_id};
-use image::{ImageFormat, ImageReader, RgbaImage};
+use image::{DynamicImage, RgbaImage, codecs::png::PngDecoder};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
@@ -31,43 +32,33 @@ impl MetadataDb {
         let mut conn =
             Connection::open(path).with_context(|| format!("Opening {}", path.display()))?;
         conn.busy_timeout(Duration::from_secs(5))?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        match tx.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))? {
-            0 => tx.execute_batch(
-                "CREATE TABLE skin (
-                id INTEGER PRIMARY KEY,
-                path BLOB NOT NULL,
-                native_id BLOB,
-                birth TEXT,
-                pixels BLOB NOT NULL,
-                encoded BLOB NOT NULL,
-                model TEXT NOT NULL
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -8000;",
+        )?;
+        const MIGRATIONS: [&str; 4] = [
+            "CREATE TABLE skin (id INTEGER PRIMARY KEY, path BLOB NOT NULL, native_id BLOB, birth TEXT, pixels BLOB NOT NULL, encoded BLOB NOT NULL, model TEXT NOT NULL);
+             CREATE INDEX by_native_id ON skin(native_id, birth);
+             CREATE INDEX by_pixels ON skin(pixels); PRAGMA user_version = 1;",
+            "ALTER TABLE skin ADD COLUMN revision BLOB; CREATE INDEX by_path ON skin(path); PRAGMA user_version = 2;",
+            "CREATE TABLE pending_save (token BLOB PRIMARY KEY, document INTEGER NOT NULL, destination BLOB NOT NULL, native_id BLOB, encoded BLOB NOT NULL, model TEXT NOT NULL);
+             CREATE INDEX pending_digest ON pending_save(encoded); PRAGMA user_version = 3;",
+            "CREATE TABLE detection_notice(document INTEGER PRIMARY KEY, model TEXT NOT NULL); PRAGMA user_version = 4;",
+        ];
+        let version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version < 4 {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let v: u32 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            ensure!(v <= 4, "The skin database uses unsupported version {v}");
+            for sql in &MIGRATIONS[v as usize..] {
+                tx.execute_batch(sql)?;
+            }
+            tx.commit()?;
+        } else {
+            ensure!(
+                version == 4,
+                "The skin database uses unsupported version {version}"
             );
-            CREATE INDEX by_native_id ON skin(native_id, birth);
-            CREATE INDEX by_pixels ON skin(pixels);
-            PRAGMA user_version = 1;",
-            )?,
-            1..=4 => (),
-            version => anyhow::bail!("The skin database uses unsupported version {version}"),
         }
-        if tx.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))? == 1 {
-            tx.execute_batch(
-                "ALTER TABLE skin ADD COLUMN revision BLOB;
-                CREATE INDEX by_path ON skin(path); PRAGMA user_version = 2;",
-            )?;
-        }
-        if tx.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))? == 2 {
-            tx.execute_batch(
-                "CREATE TABLE pending_save (
-                token BLOB PRIMARY KEY, document INTEGER NOT NULL, destination BLOB NOT NULL,
-                native_id BLOB, encoded BLOB NOT NULL, model TEXT NOT NULL
-            ); CREATE INDEX pending_digest ON pending_save(encoded); PRAGMA user_version = 3;",
-            )?;
-        }
-        if tx.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))? == 3 {
-            tx.execute_batch("CREATE TABLE detection_notice(document INTEGER PRIMARY KEY, model TEXT NOT NULL); PRAGMA user_version=4;")?;
-        }
-        tx.commit()?;
         Ok(Self { conn, cache })
     }
 
@@ -91,22 +82,29 @@ impl MetadataDb {
 
     pub fn cached(&self, path: &Path) -> Result<Option<(i64, String)>> {
         let path = dunce::canonicalize(path)?;
-        let revision = revision(&fs::metadata(&path)?)?;
-        Ok(self.conn.query_row("SELECT id,model FROM skin WHERE path=?1 AND revision=?2 AND native_id IS ?3 ORDER BY id LIMIT 1",
-            params![path_key(&path), revision, native_key(&path)], |row| Ok((row.get(0)?,row.get(1)?))).optional()?)
+        let meta = fs::metadata(&path)?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id,model FROM skin WHERE path=?1 AND revision=?2 AND native_id IS ?3 ORDER BY id LIMIT 1",
+        )?;
+        Ok(stmt
+            .query_row(
+                params![
+                    path_key(&path),
+                    revision(&meta)?,
+                    native_key_meta(&path, &meta)
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
     }
 
     /// Library discovery can run before the first selection. Consume its automatic model
     /// correction on opening a document, including after a restart or external rename.
     pub fn take_detection_notice(&self, id: i64) -> Result<Option<String>> {
-        Ok(self
+        let mut stmt = self
             .conn
-            .query_row(
-                "DELETE FROM detection_notice WHERE document=?1 RETURNING model",
-                [id],
-                |row| row.get(0),
-            )
-            .optional()?)
+            .prepare_cached("DELETE FROM detection_notice WHERE document=?1 RETURNING model")?;
+        Ok(stmt.query_row([id], |row| row.get(0)).optional()?)
     }
 
     /// A model selection changes the database immediately, including on read-only libraries.
@@ -149,10 +147,7 @@ impl MetadataDb {
         expected_model: &str,
         model: &str,
     ) -> Result<[u8; 32]> {
-        ensure!(
-            !model.is_empty() && !model.contains('\0'),
-            "Invalid model name"
-        );
+        validate_model(model)?;
         let path = dunce::canonicalize(destination)?;
         ensure!(
             self.identify_cached(&path)?.0 == id,
@@ -206,10 +201,7 @@ impl MetadataDb {
         target: RecordTarget<'_>,
     ) -> Result<(i64, String)> {
         if let Some(value) = choice {
-            ensure!(
-                !value.is_empty() && !value.contains('\0'),
-                "Invalid model name"
-            );
+            validate_model(value)?;
         }
         let file = SkinFile::read(path)?;
         let tx = self
@@ -293,6 +285,14 @@ impl MetadataDb {
     }
 }
 
+fn validate_model(model: &str) -> Result<()> {
+    ensure!(
+        !model.is_empty() && !model.contains('\0'),
+        "Invalid model name"
+    );
+    Ok(())
+}
+
 enum RecordTarget<'a> {
     Identify,
     Rebind(i64),
@@ -316,16 +316,17 @@ impl SkinFile {
             dunce::canonicalize(path).with_context(|| format!("Locating {}", path.display()))?;
         let mut handle = fs::File::open(&path)?;
         let meta = handle.metadata()?;
-        let native = native_key(&path);
+        let native = native_key_meta(&path, &meta);
         let birth = meta
             .created()
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|t| t.as_nanos().to_string());
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(16 << 20));
         handle.read_to_end(&mut bytes)?;
-        let image = ImageReader::with_format(Cursor::new(&bytes), ImageFormat::Png)
-            .decode()
+        let decoder = PngDecoder::new(Cursor::new(&bytes))
+            .with_context(|| format!("Decoding {}", path.display()))?;
+        let image = DynamicImage::from_decoder(decoder)
             .with_context(|| format!("Decoding {}", path.display()))?
             .into_rgba8();
         let mut hash = Sha256::new();
@@ -393,7 +394,7 @@ fn find_skin(tx: &Transaction<'_>, file: &SkinFile) -> Result<Found> {
     // Search committed replacements first, including the crash window before indexing.
     // Birth timestamps distinguish surviving edits from a recycled inode. When birth is
     // unavailable, a native-ID match still requires the same image digest.
-    let mut statement = tx.prepare(
+    let mut statement = tx.prepare_cached(
         "WITH candidates AS (SELECT * FROM skin WHERE pixels=?1 OR (native_id=?2 AND birth=?3))
          SELECT document,destination,native_id,encoded,model,NULL,token,0 FROM pending_save
            WHERE encoded=?4 OR document IN (SELECT id FROM candidates)
@@ -483,6 +484,21 @@ fn was_moved(candidate: &Candidate) -> bool {
 }
 
 fn native_key(path: &Path) -> Option<Vec<u8>> {
+    native_key_meta(path, &fs::metadata(path).ok()?)
+}
+
+#[cfg(unix)]
+fn native_key_meta(_path: &Path, meta: &fs::Metadata) -> Option<Vec<u8>> {
+    use std::os::unix::fs::MetadataExt;
+    let mut key = Vec::with_capacity(25);
+    key.push(0u8);
+    key.extend(meta.dev().to_be_bytes());
+    key.extend((meta.ino() as u128).to_be_bytes());
+    Some(key)
+}
+
+#[cfg(not(unix))]
+fn native_key_meta(path: &Path, _meta: &fs::Metadata) -> Option<Vec<u8>> {
     // Store fixed-width big-endian values for all platforms (SQLite integers are signed).
     let (platform, volume, index) = match get_file_id(path).ok()? {
         FileId::Inode {
@@ -498,7 +514,8 @@ fn native_key(path: &Path) -> Option<Vec<u8>> {
             file_id,
         } => (2, volume_serial_number, file_id),
     };
-    let mut key = vec![platform];
+    let mut key = Vec::with_capacity(25);
+    key.push(platform);
     key.extend(volume.to_be_bytes());
     key.extend(index.to_be_bytes());
     Some(key)
@@ -526,8 +543,10 @@ fn path_key(path: &Path) -> Vec<u8> {
 fn key_path(bytes: Vec<u8>) -> PathBuf {
     use std::os::windows::ffi::OsStringExt;
     let wide: Vec<_> = bytes
-        .chunks_exact(2)
-        .map(|p| u16::from_le_bytes([p[0], p[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&p| u16::from_le_bytes(p))
         .collect();
     OsString::from_wide(&wide).into()
 }

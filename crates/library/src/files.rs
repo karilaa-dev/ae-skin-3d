@@ -6,6 +6,7 @@ use std::{
     fs,
     io::{self, Write},
     path::{Component, Path, PathBuf},
+    time::SystemTime,
 };
 
 use tempfile::NamedTempFile;
@@ -17,6 +18,7 @@ pub struct Entry {
     pub name: String,
     pub is_dir: bool,
     pub depth: usize,
+    pub modified: Option<SystemTime>,
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -85,9 +87,21 @@ fn children(directory: &Path, depth: usize) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for item in fs::read_dir(directory)? {
         let item = item?;
+        let file_name = item.file_name();
         let path = item.path();
-        let meta = fs::symlink_metadata(&path)?;
-        if linked(&meta) || hidden(&meta, &item.file_name()) {
+        if file_name.as_encoded_bytes().starts_with(b".")
+            || item
+                .file_type()
+                .is_ok_and(|ft| !(ft.is_dir() || (ft.is_file() && is_png(&path))))
+        {
+            continue;
+        }
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        if linked(&meta) || hidden(&meta, &file_name) {
             continue;
         }
         let is_dir = meta.is_dir();
@@ -102,11 +116,13 @@ fn children(directory: &Path, depth: usize) -> io::Result<Vec<Entry>> {
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
+        let modified = (!is_dir).then(|| meta.modified().ok()).flatten();
         entries.push(Entry {
             path,
             name,
             is_dir,
             depth,
+            modified,
         });
     }
     entries
@@ -222,10 +238,9 @@ fn staged(folder: &Path, bytes: &[u8]) -> io::Result<NamedTempFile> {
 }
 
 fn validate_png(bytes: &[u8]) -> io::Result<()> {
-    let mut reader =
-        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
-    reader.limits(image::Limits::default());
-    reader.decode().map_err(io::Error::other)?;
+    let decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(bytes))
+        .map_err(io::Error::other)?;
+    image::DynamicImage::from_decoder(decoder).map_err(io::Error::other)?;
     Ok(())
 }
 

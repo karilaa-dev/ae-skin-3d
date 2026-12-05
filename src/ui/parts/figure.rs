@@ -1,6 +1,6 @@
 //! Front-facing figures for the base and outer player-layer controls.
 use super::*;
-use image::GrayAlphaImage;
+use image::RgbaImage;
 use std::sync::OnceLock;
 
 pub(super) struct Face {
@@ -51,19 +51,15 @@ enum ArmorLayer {
     Outer,
 }
 
-fn iron_layers() -> &'static [GrayAlphaImage; 2] {
-    static MASKS: OnceLock<[GrayAlphaImage; 2]> = OnceLock::new();
+fn iron_layers() -> &'static [RgbaImage; 2] {
+    static MASKS: OnceLock<[RgbaImage; 2]> = OnceLock::new();
     MASKS.get_or_init(|| {
         // The belt and leggings fit underneath the chestplate and boots.
         [
             include_bytes!("../../../assets/armor/iron_layer_2.png").as_slice(),
             include_bytes!("../../../assets/armor/iron_layer_1.png").as_slice(),
         ]
-        .map(|png| {
-            image::load_from_memory(png)
-                .expect("embedded iron armor")
-                .into_luma_alpha8()
-        })
+        .map(|png| mcskin_editor::decode_png(png).expect("embedded iron armor"))
     })
 }
 
@@ -132,9 +128,9 @@ impl Face {
                     }
                     let x = self.armor_uv[0] + (if mirrored { width - 1 - x } else { x }) as u32;
                     let y = self.armor_uv[1] + y as u32;
-                    if shell.get_pixel(x, y)[1] > 0 {
+                    if shell.get_pixel(x, y)[3] > 0 {
                         Some(ArmorLayer::Outer)
-                    } else if inner.get_pixel(x, y)[1] > 0 {
+                    } else if inner.get_pixel(x, y)[3] > 0 {
                         Some(ArmorLayer::Inner)
                     } else {
                         None

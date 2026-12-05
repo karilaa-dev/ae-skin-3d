@@ -5,7 +5,7 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::{BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -251,7 +251,7 @@ impl Settings {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e).with_context(|| format!("Reading {}", path.display())),
         };
-        let mut settings: Self = serde_json::from_reader(file)
+        let mut settings: Self = serde_json::from_reader(BufReader::new(file))
             .with_context(|| format!("Invalid settings in {}", path.display()))?;
         settings.interface_zoom = settings.interface_zoom.clamp(75, 200);
         settings.layer_parts &= 63;
@@ -288,9 +288,10 @@ impl Settings {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         fs::create_dir_all(directory)?;
+        let mut bytes = serde_json::to_vec_pretty(self)?;
+        bytes.push(b'\n');
         let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-        serde_json::to_writer_pretty(&mut temporary, self)?;
-        temporary.write_all(b"\n")?;
+        temporary.write_all(&bytes)?;
         temporary.as_file().sync_all()?;
         temporary
             .persist(path)

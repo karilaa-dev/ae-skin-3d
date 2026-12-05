@@ -5,9 +5,13 @@ mod paint;
 mod palette;
 
 pub use image::RgbaImage;
-use image::{ImageFormat, ImageReader, Rgba, imageops};
+use image::{
+    DynamicImage, ExtendedColorType, ImageEncoder, Rgba,
+    codecs::png::{PngDecoder, PngEncoder},
+    imageops,
+};
 pub use paint::{Brush, PaintOptions, Tool};
-use paint::{Stamp, Stroke};
+use paint::{Stamp, Stroke, UniformFill};
 pub use palette::{Palette, Swatch};
 use std::{
     collections::HashMap,
@@ -18,14 +22,18 @@ pub type DocId = u64;
 pub type Color = [u8; 4];
 
 pub fn decode_png(data: &[u8]) -> image::ImageResult<RgbaImage> {
-    let reader = ImageReader::with_format(Cursor::new(data), ImageFormat::Png);
-    Ok(reader.decode()?.into_rgba8())
+    Ok(DynamicImage::from_decoder(PngDecoder::new(Cursor::new(data))?)?.into_rgba8())
 }
 
 pub fn encode_png(image: &RgbaImage) -> image::ImageResult<Vec<u8>> {
-    let mut encoded = Cursor::new(Vec::new());
-    image.write_to(&mut encoded, ImageFormat::Png)?;
-    Ok(encoded.into_inner())
+    let mut encoded = Vec::with_capacity(image.len() / 2);
+    PngEncoder::new(&mut encoded).write_image(
+        image.as_raw(),
+        image.width(),
+        image.height(),
+        ExtendedColorType::Rgba8,
+    )?;
+    Ok(encoded)
 }
 
 pub struct Document {
@@ -39,6 +47,9 @@ pub struct Document {
 impl Document {
     pub fn image(&self) -> &RgbaImage {
         &self.pixels
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
     pub fn is_dirty(&self) -> bool {
         self.revision != self.saved_revision
@@ -70,6 +81,7 @@ enum Edit {
         tool: Tool,
         points: Vec<((u32, u32), Color, Color)>,
     },
+    FillSpans(UniformFill),
     Resize {
         from: (u32, u32),
         to: (u32, u32),
@@ -144,7 +156,7 @@ impl Editor {
             return None;
         }
         stroke.apply(&mut document.pixels, x, y, options, &mut self.stamp);
-        if !stroke.points.is_empty() {
+        if !stroke.is_empty() {
             document.revision = stroke.after_revision;
             document.edited_since_open = true;
         }
@@ -191,15 +203,20 @@ impl Editor {
                 );
             }
             Tool::Stamp if options.shift => {
-                for (_, xx, yy, _) in options.brush.texels(x, y, image.dimensions()) {
-                    let pixel = image.get_pixel_mut(xx, yy);
-                    pixel.0 = [255, 255, 255, pixel[3]];
-                }
+                options
+                    .brush
+                    .for_each_texel(x, y, image.dimensions(), |_, xx, yy, _| {
+                        let pixel = image.get_pixel_mut(xx, yy);
+                        pixel.0 = [255, 255, 255, pixel[3]];
+                    });
             }
             _ => {
                 let mut stroke = Stroke::new(id, doc.revision, self.next_revision + 1);
-                stroke.apply(&mut image, x, y, options, &mut self.stamp.clone());
-                if stroke.points.is_empty() {
+                let mut stamp = (options.tool == Tool::Stamp)
+                    .then(|| self.stamp.clone())
+                    .flatten();
+                stroke.apply(&mut image, x, y, options, &mut stamp);
+                if stroke.is_empty() {
                     return None;
                 }
             }
@@ -252,27 +269,32 @@ impl Editor {
             .docs
             .get_mut(&stroke.id)
             .expect("active document exists");
-        let points: Vec<_> = stroke
-            .points
-            .into_iter()
-            .filter_map(|((x, y), previous)| {
-                let after = doc.pixels.get_pixel(x, y).0;
-                (after != previous.color).then_some(((x, y), previous.color, after))
-            })
-            .collect();
-        if points.is_empty() {
-            doc.revision = stroke.before_revision;
-            return;
-        }
+        let edit = if let Some(fill) = stroke.fill_spans {
+            Edit::FillSpans(fill)
+        } else {
+            let points: Vec<_> = stroke
+                .points
+                .into_iter()
+                .filter_map(|((x, y), previous)| {
+                    let after = doc.pixels.get_pixel(x, y).0;
+                    (after != previous.color).then_some(((x, y), previous.color, after))
+                })
+                .collect();
+            if points.is_empty() {
+                doc.revision = stroke.before_revision;
+                return;
+            }
+            Edit::Paint {
+                tool: stroke.tool,
+                points,
+            }
+        };
         self.redo.clear();
         self.undo.push(Change {
             id: stroke.id,
             before_revision: stroke.before_revision,
             after_revision: stroke.after_revision,
-            edit: Edit::Paint {
-                tool: stroke.tool,
-                points,
-            },
+            edit,
         });
     }
 
@@ -300,6 +322,15 @@ impl Editor {
                 for &((x, y), before, after) in points.iter() {
                     doc.pixels
                         .put_pixel(x, y, Rgba(if redo { after } else { before }));
+                }
+            }
+            Edit::FillSpans(fill) => {
+                let stride = doc.pixels.width() as usize;
+                let pixels = doc.pixels.as_mut().as_chunks_mut::<4>().0;
+                let color = if redo { fill.after } else { fill.before };
+                for &(y, lx, rx) in &fill.spans {
+                    let row = y as usize * stride;
+                    pixels[row + lx as usize..row + rx as usize].fill(color);
                 }
             }
             Edit::Resize { other, .. } => std::mem::swap(&mut doc.pixels, other),
@@ -331,6 +362,10 @@ impl Editor {
                     tool: *tool,
                     pixels: points.len(),
                 },
+                Edit::FillSpans(fill) => HistoryAction::Paint {
+                    tool: Tool::Fill,
+                    pixels: fill.pixels,
+                },
                 Edit::Resize { from, to, .. } => HistoryAction::Resize {
                     from: *from,
                     to: *to,
@@ -342,7 +377,7 @@ impl Editor {
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty() || self.stroke.as_ref().is_some_and(|s| !s.points.is_empty())
+        !self.undo.is_empty() || self.stroke.as_ref().is_some_and(|s| !s.is_empty())
     }
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()

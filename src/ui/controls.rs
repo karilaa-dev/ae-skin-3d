@@ -120,38 +120,43 @@ pub(super) const TOOLS: &[(&str, &str, Option<Tool>)] = &[
 
 impl EditorWindow {
     pub(super) fn act(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
+        use self::Action::*;
+        use mcskin_editor::Tool as T;
         self.menu = None;
         if !self.parts_locked
             && !matches!(
                 action,
-                Action::PartPanel
-                    | Action::Part(_)
-                    | Action::PartGroup(_)
-                    | Action::InterfaceZoom(_)
+                PartPanel | Part(_) | PartGroup(_) | InterfaceZoom(_)
             )
         {
             self.layers_open = false;
         }
-        if !matches!(action, Action::InterfaceZoom(_)) {
+        if !matches!(action, InterfaceZoom(_)) {
             self.app.editor.end();
             // Swatch actions leave keyboard navigation in the palette.
             if matches!(
                 action,
-                Action::Swap
-                    | Action::SwatchAdd
-                    | Action::SwatchRemove
-                    | Action::SwatchEdit
-                    | Action::PaletteFile(_)
+                Swap | SwatchAdd | SwatchRemove | SwatchEdit | PaletteFile(_)
             ) && self.palette_contains_focus(w, cx)
             {
                 self.focus_swatches(w, cx);
-            } else if !matches!(action, Action::Part(_) | Action::PartGroup(_)) {
+            } else if !matches!(action, Part(_) | PartGroup(_)) {
                 // Part visibility controls retain focus for repeated Space and Tab.
                 self.focus.focus(w, cx);
             }
         }
-        use self::Action::*;
         let mut settings = false;
+        let mut invalidate_viewport = match &action {
+            New | Open | Import | Save | SaveAll | SaveAs | Close | Quit | InterfaceZoom(_)
+            | LanguageEditor | Shortcuts | Settings | Download | Capes | Update | AutoUpdate
+            | HelpLink(_) | Licenses | Menu(_) | PartPanel | Incremental | SwatchEdit
+            | SwatchAdd | SwatchRemove | ResizeExact | Capture(_) | CustomModel | BrushFile
+            | PaletteFile(_) => false,
+            Tool(_) | SavedBrush(_) | CircleBrush(_) | BrushPreset(_) | Brush(_)
+            | EffectMode(_) | Swap => self.viewport.has_hover(),
+            Reset => self.app.settings.view_mode != ViewMode::FirstPerson,
+            _ => true,
+        };
         let result: Result<()> = (|| {
             match action {
                 QuickNew => self.app.new_skin()?,
@@ -177,8 +182,21 @@ impl EditorWindow {
                 Download => self.panels.show_download = true,
                 Capes => self.panels.show_capes = true,
                 Update => crate::updates::check(true, w, cx),
-                AutoUpdate => {
-                    self.app.settings.auto_update ^= true;
+                AutoUpdate | Grid | Grass | Guide | Ghost | Checker | Lighting | Layers
+                | Surroundings => {
+                    let s = &mut self.app.settings;
+                    match action {
+                        AutoUpdate => s.auto_update ^= true,
+                        Grid => s.grid ^= true,
+                        Grass => s.grass ^= true,
+                        Guide => s.texture_overlay ^= true,
+                        Ghost => s.ghost ^= true,
+                        Checker => s.checkerboard ^= true,
+                        Lighting => s.minecraft_lighting ^= true,
+                        Layers => s.skin_layers_3d ^= true,
+                        Surroundings => s.light_surroundings ^= true,
+                        _ => unreachable!(),
+                    }
                     settings = true;
                 }
                 HelpLink(url) => cx.open_url(url),
@@ -209,55 +227,19 @@ impl EditorWindow {
                     if m == super::Menu::Model {
                         self.model_folder.clear();
                     }
-                    self.menu = Some(m);
-                    self.menu_index = None;
-                    self.menu_scroll = ScrollHandle::new();
+                    self.open_menu(m);
                 }
                 Mode(mode) => {
                     self.app.settings.view_mode = mode;
                     settings = true;
                 }
                 Tool(tool) => self.select_tool(tool),
-                Grid => {
-                    self.app.settings.grid ^= true;
-                    settings = true;
-                }
-                Grass => {
-                    self.app.settings.grass ^= true;
-                    settings = true;
-                }
-                Guide => {
-                    self.app.settings.texture_overlay ^= true;
-                    settings = true;
-                }
-                Ghost => {
-                    self.app.settings.ghost ^= true;
-                    settings = true;
-                }
-                Checker => {
-                    self.app.settings.checkerboard ^= true;
-                    settings = true;
-                }
-                Lighting => {
-                    self.app.settings.minecraft_lighting ^= true;
-                    settings = true;
-                }
                 Overlay(name) => {
                     self.app.settings.texture_overlay = true;
                     self.app.settings.overlay = name;
                     settings = true;
                 }
-                SavedBrush(path) => {
-                    self.load_brush(&path)?;
-                }
-                Layers => {
-                    self.app.settings.skin_layers_3d ^= true;
-                    settings = true;
-                }
-                Surroundings => {
-                    self.app.settings.light_surroundings ^= true;
-                    settings = true;
-                }
+                SavedBrush(path) => self.load_brush(&path)?,
                 SetHand(hand) => {
                     self.app.settings.first_person_left_hand = hand == mcskin_renderer::Hand::Left;
                     settings = true;
@@ -276,21 +258,16 @@ impl EditorWindow {
                     if let Some(id) = target.open(&mut self.model_folder) {
                         self.choose_model(&id, w, cx)?;
                     } else {
-                        self.menu = Some(super::Menu::Model);
-                        self.menu_index = None;
-                        self.menu_scroll = ScrollHandle::new();
+                        invalidate_viewport = false;
+                        self.open_menu(super::Menu::Model);
                     }
                 }
                 PartPanel => self.layers_open ^= true,
                 PartGroup(kind) => {
                     if let Some(model) = self.view_model() {
-                        let group = model
-                            .parts
-                            .iter()
-                            .filter(|p| p.kind == kind)
-                            .collect::<Vec<_>>();
+                        let group = model.parts.iter().filter(|p| p.kind == kind);
                         let show = !group
-                            .iter()
+                            .clone()
                             .any(|p| p.visible ^ self.hidden.contains(&p.name));
                         for p in group {
                             if show == p.visible {
@@ -332,20 +309,16 @@ impl EditorWindow {
                     self.options.incremental ^= true;
                     let s = &mut self.app.settings;
                     match self.options.tool {
-                        mcskin_editor::Tool::DodgeBurn => {
-                            s.dodge_burn_incremental = self.options.incremental
-                        }
-                        mcskin_editor::Tool::DarkenLighten => {
-                            s.darken_lighten_incremental = self.options.incremental
-                        }
+                        T::DodgeBurn => s.dodge_burn_incremental = self.options.incremental,
+                        T::DarkenLighten => s.darken_lighten_incremental = self.options.incremental,
                         _ => s.pencil_incremental = self.options.incremental,
                     }
                     settings = true;
                 }
                 EffectMode(inverted) => {
                     match self.options.tool {
-                        mcskin_editor::Tool::DodgeBurn => self.burn = inverted,
-                        mcskin_editor::Tool::DarkenLighten => self.darken = inverted,
+                        T::DodgeBurn => self.burn = inverted,
+                        T::DarkenLighten => self.darken = inverted,
                         _ => return Ok(()),
                     }
                     self.options.inverted = inverted;
@@ -357,40 +330,32 @@ impl EditorWindow {
                 }
                 SwatchEdit => self.toggle_swatch_edit(w, cx),
                 SwatchAdd => {
-                    self.app
-                        .settings
-                        .swatch_names
-                        .resize(self.app.settings.swatches.len(), String::new());
-                    self.app.settings.swatch_names.push("New Color".into());
-                    self.app.settings.swatches.push(self.options.color);
-                    self.selected_swatch = Some(self.app.settings.swatches.len() - 1);
+                    let s = &mut self.app.settings;
+                    s.swatch_names.resize(s.swatches.len(), String::new());
+                    s.swatch_names.push("New Color".into());
+                    s.swatches.push(self.options.color);
+                    self.selected_swatch = Some(s.swatches.len() - 1);
                     settings = true;
                 }
                 SwatchRemove => {
+                    let s = &mut self.app.settings;
                     if let Some(i) = self
                         .selected_swatch
                         .take()
-                        .filter(|i| *i < self.app.settings.swatches.len())
+                        .filter(|i| *i < s.swatches.len())
                     {
-                        self.app.settings.swatches.remove(i);
-                        self.color.secondary_swatch = self.color.secondary_swatch.and_then(|s| {
-                            if s > i {
-                                Some(s - 1)
-                            } else if s == i {
-                                None
-                            } else {
-                                Some(s)
-                            }
-                        });
-                        self.selected_swatch = self
-                            .app
-                            .settings
-                            .swatches
-                            .len()
-                            .checked_sub(1)
-                            .map(|last| i.min(last));
-                        if i < self.app.settings.swatch_names.len() {
-                            self.app.settings.swatch_names.remove(i);
+                        s.swatches.remove(i);
+                        self.color.secondary_swatch =
+                            self.color
+                                .secondary_swatch
+                                .and_then(|sec| match sec.cmp(&i) {
+                                    std::cmp::Ordering::Greater => Some(sec - 1),
+                                    std::cmp::Ordering::Equal => None,
+                                    std::cmp::Ordering::Less => Some(sec),
+                                });
+                        self.selected_swatch = s.swatches.len().checked_sub(1).map(|l| i.min(l));
+                        if i < s.swatch_names.len() {
+                            s.swatch_names.remove(i);
                         }
                         settings = true;
                     }
@@ -399,12 +364,14 @@ impl EditorWindow {
                 Resize(larger) => {
                     if let Some(img) = self.app.image() {
                         let (w, h) = img.dimensions();
-                        let (w, h) = if larger {
-                            (w.saturating_mul(2), h.saturating_mul(2))
-                        } else {
-                            ((w / 2).max(1), (h / 2).max(1))
+                        let scale = |n: u32| {
+                            if larger {
+                                n.saturating_mul(2)
+                            } else {
+                                (n / 2).max(1)
+                            }
                         };
-                        self.app.resize(w, h, ResizeMode::Scale)?;
+                        self.app.resize(scale(w), scale(h), ResizeMode::Scale)?;
                     }
                 }
                 Capture(save) => self.capture(save, cx)?,
@@ -415,11 +382,18 @@ impl EditorWindow {
             Ok(())
         })();
         self.report(result);
-        if settings {
-            self.persist(cx)
-        } else {
-            self.changed(cx)
+        match (settings, invalidate_viewport) {
+            (true, true) => self.persist(cx),
+            (true, false) => self.persist_ui(cx),
+            (false, true) => self.changed(cx),
+            (false, false) => self.ui_changed(cx),
         }
+    }
+
+    fn open_menu(&mut self, menu: Menu) {
+        self.menu = Some(menu);
+        self.menu_index = None;
+        self.menu_scroll = ScrollHandle::new();
     }
 
     fn replay_history(&mut self, redo: bool, count: usize) -> Result<()> {
@@ -482,15 +456,9 @@ impl EditorWindow {
             .unwrap_or_else(|| self.app.primary_library());
         let path = cx.prompt_for_new_path(dir, doc.path.file_name().and_then(|n| n.to_str()));
         cx.spawn(async move |this, cx| {
-            let r: Result<Option<PathBuf>> = async { Ok(path.await??) }.await;
+            let r: Result<Option<PathBuf>> = async { path.await? }.await;
             let _ = this.update(cx, |this, cx| {
-                let res = r.and_then(|p| {
-                    if let Some(p) = p {
-                        this.app.save_as(&p)
-                    } else {
-                        Ok(())
-                    }
-                });
+                let res = r.and_then(|p| p.map_or(Ok(()), |p| this.app.save_as(&p)));
                 this.report(res);
                 this.changed(cx);
             });
@@ -514,7 +482,7 @@ impl EditorWindow {
         });
         cx.spawn(async move |this, cx| {
             let r: Result<Option<PathBuf>> =
-                async { Ok(paths.await??.and_then(|paths| paths.into_iter().next())) }.await;
+                async { Ok(paths.await??.and_then(|p| p.into_iter().next())) }.await;
             let _ = this.update_in(cx, |this, w, cx| {
                 let res = r.and_then(|p| {
                     if let Some(p) = p {
@@ -598,18 +566,13 @@ impl EditorWindow {
             _ => None,
         };
         let open = menu.is_some_and(|m| self.menu == Some(m));
-        let text = SharedString::from(self.app.tr(label));
         let button = if let Some(key) = key {
-            chrome::button(id, Look::Ghost, pressed == Some(true) || open, disabled, cx)
-                .size(ui_size(ICON_BUTTON))
-                .px_0()
-                .accessibility_label(text.clone())
-                .tooltip(chrome::tip(text))
-                .child(self.glyph(key, cx.theme().foreground, ICON))
+            self.icon_button(id, key, label, pressed == Some(true) || open, disabled, cx)
         } else if menu.is_some() {
-            self.menu_button(id, Look::Outline, None, text, open, cx)
+            self.menu_button(id, Look::Outline, None, self.app.tr(label), open, cx)
                 .disabled(disabled)
         } else {
+            let text = SharedString::from(self.app.tr(label));
             chrome::button(id, Look::Outline, pressed == Some(true), disabled, cx)
                 .accessibility_label(text.clone())
                 .child(text)
@@ -1015,9 +978,9 @@ impl EditorWindow {
         }
         match tool {
             Tool::DodgeBurn | Tool::DarkenLighten | Tool::Noise => {
-                items.push(self.labelled_slider(Parameter::Strength, !compact, cx));
+                items.push(self.slider(Parameter::Strength, !compact, cx));
             }
-            Tool::Fill => items.push(self.labelled_slider(Parameter::Threshold, !compact, cx)),
+            Tool::Fill => items.push(self.slider(Parameter::Threshold, !compact, cx)),
             _ => {}
         }
         items
@@ -1114,10 +1077,20 @@ impl EditorWindow {
             .on_click(self.on_action(action, cx))
     }
 
+    fn surroundings_control(&self, cx: &Context<Self>) -> HitRegion {
+        self.control(
+            "surround",
+            "Surroundings",
+            None,
+            Some(self.app.settings.light_surroundings),
+            Action::Surroundings,
+            cx,
+        )
+    }
+
     /// Lighting settings in one row: brightness, the first-person angle and surroundings.
     fn lighting_row(&self, cx: &Context<Self>) -> Div {
-        let s = &self.app.settings;
-        let first_person = s.view_mode == ViewMode::FirstPerson;
+        let first_person = self.app.settings.view_mode == ViewMode::FirstPerson;
         div()
             .flex()
             .flex_shrink_0()
@@ -1125,16 +1098,9 @@ impl EditorWindow {
             .gap_2()
             .child(self.parameter_with_icon(Parameter::Brightness, "brightness", cx))
             .when(first_person, |row| {
-                row.child(self.slider(Parameter::Angle, cx))
+                row.child(self.slider(Parameter::Angle, true, cx))
             })
-            .child(self.control(
-                "surround",
-                "Surroundings",
-                None,
-                Some(s.light_surroundings),
-                Action::Surroundings,
-                cx,
-            ))
+            .child(self.surroundings_control(cx))
     }
 
     /// A compact brightness button that opens the lighting settings in a popover.
@@ -1202,14 +1168,7 @@ impl EditorWindow {
                         .when(first_person, |col| {
                             col.child(self.aligned_slider(Parameter::Angle, 76., cx))
                         })
-                        .child(div().flex().child(self.control(
-                            "surround",
-                            "Surroundings",
-                            None,
-                            Some(s.light_surroundings),
-                            Action::Surroundings,
-                            cx,
-                        )))
+                        .child(div().flex().child(self.surroundings_control(cx)))
                         .when(first_person && !chip, |col| {
                             col.child(div().flex().child(self.first_person_hand(true, cx)))
                         }),
@@ -1325,6 +1284,8 @@ impl EditorWindow {
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| default.into())
         };
+        let ctrl =
+            |id, label: &str, pressed, action| self.control(id, label, None, pressed, action, cx);
         let mut row = div()
             .id("accessory-controls")
             .flex()
@@ -1344,37 +1305,29 @@ impl EditorWindow {
             .border_b_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().background)
-            .child(self.control(
+            .child(ctrl(
                 "skin-slot",
                 &slot_name(self.app.skin_slot, "Choose skin"),
                 None,
-                None,
                 Action::Menu(Menu::SkinFiles),
-                cx,
             ))
-            .child(self.control(
+            .child(ctrl(
                 "cape-slot",
                 &slot_name(self.app.cape_slot, "Choose cape"),
                 None,
-                None,
                 Action::Menu(Menu::CapeFiles),
-                cx,
             ))
-            .child(self.control(
+            .child(ctrl(
                 "edit-skin",
                 "Edit skin",
-                None,
                 Some(self.app.active == self.app.skin_slot),
                 Action::Slot(false),
-                cx,
             ))
-            .child(self.control(
+            .child(ctrl(
                 "edit-cape",
                 "Edit cape",
-                None,
                 Some(self.app.cape_slot.is_some() && self.app.active == self.app.cape_slot),
                 Action::Slot(true),
-                cx,
             ))
             .child(self.choice_group(
                 "cape-mode",
@@ -1388,7 +1341,7 @@ impl EditorWindow {
                 cx,
             ));
         if self.elytra {
-            row = row.child(self.slider(Parameter::Spread, cx));
+            row = row.child(self.slider(Parameter::Spread, true, cx));
         }
         row.into_any_element()
     }
@@ -1414,7 +1367,7 @@ impl EditorWindow {
                 .child(text)
         };
         for &m in super::navigation::TOP_MENUS {
-            let (id, _) = m.navigation().expect("top-level menu");
+            let id = m.navigation().expect("top-level menu");
             let open = self.menu == Some(m);
             bar = bar.child(
                 button(id, open)
@@ -1445,8 +1398,7 @@ impl EditorWindow {
         match m {
             super::Menu::Undo | super::Menu::Redo => {
                 let redo = m == super::Menu::Redo;
-                return self
-                    .app
+                self.app
                     .editor
                     .history(redo)
                     .enumerate()
@@ -1458,8 +1410,9 @@ impl EditorWindow {
                             .and_then(|f| f.path.file_name())
                             .unwrap_or_default()
                             .to_string_lossy();
+                        use mcskin_editor::HistoryAction;
                         let description = match action {
-                            mcskin_editor::HistoryAction::Paint { tool, pixels } => {
+                            HistoryAction::Paint { tool, pixels } => {
                                 let tool = TOOLS
                                     .iter()
                                     .find(|(_, _, t)| *t == Some(tool))
@@ -1467,58 +1420,45 @@ impl EditorWindow {
                                     .unwrap_or("Brush");
                                 format!("{tool} ({pixels} px)")
                             }
-                            mcskin_editor::HistoryAction::Resize {
-                                from: (old_width, old_height),
-                                to: (new_width, new_height),
-                            } => format!(
-                                "Resize {old_width} × {old_height} → {new_width} × {new_height}"
-                            ),
-                            mcskin_editor::HistoryAction::Model { from, to } => {
-                                format!("Model {from} → {to}")
+                            HistoryAction::Resize {
+                                from: (ow, oh),
+                                to: (nw, nh),
+                            } => {
+                                format!("Resize {ow} × {oh} → {nw} × {nh}")
                             }
+                            HistoryAction::Model { from, to } => format!("Model {from} → {to}"),
                         };
                         (
                             format!("{name} · {description}"),
                             History { redo, count: i + 1 },
                         )
                     })
-                    .collect();
+                    .collect()
             }
-            super::Menu::ViewModes => {
-                return VIEW_MODES
-                    .iter()
-                    .map(|&(_, label, mode)| (self.app.tr(label), Mode(mode)))
-                    .collect();
-            }
-            super::Menu::Display => {
-                return DISPLAY_TOGGLES
-                    .iter()
-                    .map(|(_, label, action)| (self.app.tr(label), action.clone()))
-                    .collect();
-            }
-            super::Menu::Brushes => {
-                return self.brush_presets();
-            }
+            super::Menu::ViewModes => VIEW_MODES
+                .iter()
+                .map(|&(_, label, mode)| (self.app.tr(label), Mode(mode)))
+                .collect(),
+            super::Menu::Display => DISPLAY_TOGGLES
+                .iter()
+                .map(|(_, label, action)| (self.app.tr(label), action.clone()))
+                .collect(),
+            super::Menu::Brushes => self.brush_presets(),
             super::Menu::Overlays => {
-                let mut names: std::collections::BTreeSet<String> = super::sheet::OVERLAYS
+                let names: std::collections::BTreeSet<String> = super::sheet::OVERLAYS
                     .iter()
-                    .map(|(name, _)| name.to_string())
+                    .map(|(n, _)| (*n).to_owned())
+                    .chain(self.app.asset_files("Overlays").into_iter().map(|(n, _)| n))
                     .collect();
-                names.extend(
-                    self.app
-                        .asset_files("Overlays")
-                        .into_iter()
-                        .map(|(name, _)| name),
-                );
-                return std::iter::once(("Dynamic face labels".to_owned(), Overlay(None)))
+                std::iter::once(("Dynamic face labels".to_owned(), Overlay(None)))
                     .chain(names.into_iter().map(|n| (n.clone(), Overlay(Some(n)))))
-                    .collect();
+                    .collect()
             }
             super::Menu::Model => {
-                return model_picker::entries(&self.app.model_ids(), &self.model_folder, "")
+                model_picker::entries(&self.app.model_ids(), &self.model_folder, "")
                     .into_iter()
                     .map(|(label, target)| (label, Model(target)))
-                    .collect();
+                    .collect()
             }
             super::Menu::SkinFiles | super::Menu::CapeFiles => {
                 let cape = m == super::Menu::CapeFiles;
@@ -1538,7 +1478,7 @@ impl EditorWindow {
                         .to_string();
                     (name, SelectFile(p, cape))
                 }));
-                return items;
+                items
             }
             _ => unreachable!("handled by navigation_section"),
         }
@@ -1606,31 +1546,25 @@ impl EditorWindow {
                 } else {
                     cx.theme().muted_foreground
                 };
+                let role = {
+                    use self::Action::*;
+                    match &action {
+                        Model(model_picker::Target::Model(_))
+                        | Mode(_)
+                        | BrushPreset(_)
+                        | SavedBrush(_) => Some(Role::MenuItemRadio),
+                        Layers | Lighting | Combine | Grid | Checker | Guide | Ghost | Grass
+                        | AutoUpdate | PartPanel | Overlay(_) => Some(Role::MenuItemCheckBox),
+                        _ => None,
+                    }
+                };
                 let mut row = div()
                     .id(("menu-command", index))
                     .role(Role::MenuItem)
                     .aria_label(entry.label.clone())
-                    .when_some(
-                        match &action {
-                            Action::Model(model_picker::Target::Model(_))
-                            | Action::Mode(_)
-                            | Action::BrushPreset(_)
-                            | Action::SavedBrush(_) => Some(Role::MenuItemRadio),
-                            Action::Layers
-                            | Action::Lighting
-                            | Action::Combine
-                            | Action::Grid
-                            | Action::Checker
-                            | Action::Guide
-                            | Action::Ghost
-                            | Action::Grass
-                            | Action::AutoUpdate
-                            | Action::PartPanel
-                            | Action::Overlay(_) => Some(Role::MenuItemCheckBox),
-                            _ => None,
-                        },
-                        |row, role| row.role(role).aria_toggled(chrome::toggled(entry.checked)),
-                    )
+                    .when_some(role, |row, role| {
+                        row.role(role).aria_toggled(chrome::toggled(entry.checked))
+                    })
                     .flex()
                     .flex_shrink_0()
                     .items_center()

@@ -324,17 +324,10 @@ impl Session {
     pub fn save_document(&mut self, id: DocId) -> Result<()> {
         self.save_id(id)
     }
-    pub fn close_document(&mut self, id: DocId) -> Result<()> {
-        ensure!(self.documents.contains_key(&id), "Document already closed");
+    fn detach_document(&mut self, id: DocId) -> Option<SkinFile> {
         self.keep_tab(id);
         self.editor.remove(id);
-        if self
-            .documents
-            .remove(&id)
-            .is_some_and(|file| file.model != file.disk_model)
-        {
-            self.library_version += 1;
-        }
+        let removed = self.documents.remove(&id);
         if self.cape_slot == Some(id) {
             self.cape_slot = None;
         }
@@ -344,6 +337,19 @@ impl Session {
         }
         if self.active == Some(id) {
             self.active = None;
+        }
+        removed
+    }
+
+    pub fn close_document(&mut self, id: DocId) -> Result<()> {
+        ensure!(self.documents.contains_key(&id), "Document already closed");
+        if self
+            .detach_document(id)
+            .is_some_and(|file| file.model != file.disk_model)
+        {
+            self.library_version += 1;
+        }
+        if self.active.is_none() {
             let next = self.skin_slot.or_else(|| {
                 self.documents
                     .iter()
@@ -479,30 +485,29 @@ impl Session {
             .context("Add a skin library in Settings")
     }
 
+    pub(crate) fn open_created(&mut self, path: &Path, model: &str) -> Result<()> {
+        self.db.remember(path, model)?;
+        self.library_version += 1;
+        self.load_path(path)
+    }
     pub fn import(&mut self, source: &Path) -> Result<()> {
         self.import_into(source, &self.current_folder()?)
     }
     pub fn import_into(&mut self, source: &Path, parent: &Path) -> Result<()> {
         let model = self.db.resolve(source)?;
         let path = library::import_skin(self.root_for(parent)?, parent, source)?;
-        self.db.remember(&path, &model)?;
-        self.library_version += 1;
-        self.load_path(&path)
+        self.open_created(&path, &model)
     }
     pub fn import_download(&mut self, name: &str, download: library::DownloadedSkin) -> Result<()> {
         let parent = self.current_folder()?;
         let path = library::import_bytes(self.root_for(&parent)?, &parent, name, &download.png)?;
-        self.db.remember(&path, &download.model_path)?;
-        self.library_version += 1;
-        self.load_path(&path)
+        self.open_created(&path, &download.model_path)
     }
 
     pub fn duplicate(&mut self, path: &Path) -> Result<()> {
         let model = self.db.resolve(path)?;
         let copy = library::duplicate_skin(self.root_for(path)?, path)?;
-        self.db.remember(&copy, &model)?;
-        self.library_version += 1;
-        self.load_path(&copy)
+        self.open_created(&copy, &model)
     }
     pub fn rename(&mut self, path: &Path, name: &str) -> Result<()> {
         self.move_named(path, path.parent().context("Cannot rename the root")?, name)
@@ -534,18 +539,7 @@ impl Session {
             .map(|(&id, _)| id)
             .collect();
         for id in ids {
-            self.keep_tab(id);
-            self.editor.remove(id);
-            self.documents.remove(&id);
-            if self.skin_slot == Some(id) {
-                self.skin_slot = None;
-            }
-            if self.cape_slot == Some(id) {
-                self.cape_slot = None;
-            }
-            if self.active == Some(id) {
-                self.active = None;
-            }
+            self.detach_document(id);
         }
         if self.active.is_none() {
             if let Some(id) = self

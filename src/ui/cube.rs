@@ -17,11 +17,14 @@ const FACES: [(V, V, V, u32, u32); 6] = [
 fn dot(a: V, b: V) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
-fn unrotate([x, y, z]: V, [yaw, pitch]: [f32; 2]) -> V {
+fn basis([yaw, pitch]: [f32; 2]) -> (V, V, V, f32) {
     let (sp, cp) = legacy_pitch(pitch);
     let (sy, cy) = yaw.sin_cos();
-    let (y, z) = (cp * y + sp * z, -sp * y + cp * z);
-    [cy * x + sy * z, y, -sy * x + cy * z]
+    let rot = |[x, y, z]: V| {
+        let (y, z) = (cp * y + sp * z, -sp * y + cp * z);
+        [cy * x + sy * z, y, -sy * x + cy * z]
+    };
+    (rot([1., 0., 0.]), rot([0., 1., 0.]), rot([0., 0., -1.]), cy)
 }
 struct Surface {
     target: V,
@@ -31,21 +34,20 @@ struct Surface {
     /// Distance inside the rounded edge, in tile pixels.
     inset: f32,
 }
-fn hit([w, h]: [u32; 2], xy: [f32; 2], angles: [f32; 2], extent: u32) -> Option<Surface> {
+fn hit_with_basis(
+    [w, h]: [u32; 2],
+    xy: [f32; 2],
+    (bx, by, dir, cy): (V, V, V, f32),
+    extent: u32,
+) -> Option<Surface> {
     let size = w.min(h).min(extent) as f32;
     if size < 1. || xy[0] < w as f32 - size || xy[1] > size {
         return None;
     }
     let r = size / 4.;
-    let origin = unrotate(
-        [
-            (xy[0] - w as f32 + size / 2.) / r,
-            (xy[1] - size / 2.) / r,
-            0.,
-        ],
-        angles,
-    );
-    let dir = unrotate([0., 0., -1.], angles);
+    let ox = (xy[0] - w as f32 + size / 2.) / r;
+    let oy = (xy[1] - size / 2.) / r;
+    let origin = std::array::from_fn(|i| ox * bx[i] + oy * by[i]);
     for (normal, across, up, col, row) in FACES {
         let facing = dot(normal, dir);
         if facing <= 1e-5 {
@@ -59,11 +61,7 @@ fn hit([w, h]: [u32; 2], xy: [f32; 2], angles: [f32; 2], extent: u32) -> Option<
         }
         let axis = |x: f32| if x.abs() < 0.58 { 0. } else { x.signum() };
         let target = std::array::from_fn(|i| normal[i] + axis(u) * across[i] + axis(v) * up[i]);
-        let flip = if normal[1] != 0. && angles[0].cos() < 0. {
-            -1.
-        } else {
-            1.
-        };
+        let flip = if normal[1] != 0. && cy < 0. { -1. } else { 1. };
         let uv = [(1. + u * flip) * 32., (1. - v * flip) * 32.];
         let [dx, dy] = uv.map(|p| (p - 32.).abs() - 26.);
         let inset = 6. - dx.max(0.).hypot(dy.max(0.)) - dx.max(dy).min(0.);
@@ -83,7 +81,7 @@ fn hit([w, h]: [u32; 2], xy: [f32; 2], angles: [f32; 2], extent: u32) -> Option<
     None
 }
 pub(super) fn target(size: [u32; 2], xy: [f32; 2], camera: &Camera, extent: u32) -> Option<V> {
-    hit(size, xy, camera.angles(), extent).map(|h| h.target)
+    hit_with_basis(size, xy, basis(camera.angles()), extent).map(|h| h.target)
 }
 pub(super) fn snap(camera: &mut Camera, target: V) {
     let [x, y, z] = target;
@@ -106,6 +104,7 @@ fn legacy_pitch(pitch: f32) -> (f32, f32) {
 
 type Rgb = [u8; 3];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Palette {
     front: Rgb,
     side: Rgb,
@@ -174,6 +173,53 @@ impl Surface {
     }
 }
 
+fn for_each_cube_pixel(
+    [w, h]: [u32; 2],
+    camera: &Camera,
+    hover: Option<V>,
+    extent: u32,
+    palette: &Palette,
+    mut put: impl FnMut(u32, u32, Rgba<u8>),
+) {
+    static LABELS: OnceLock<RgbaImage> = OnceLock::new();
+    let labels = LABELS.get_or_init(|| {
+        mcskin_editor::decode_png(include_bytes!("../../assets/icons/original/cube_sides.png"))
+            .expect("embedded orientation labels")
+    });
+    let size = w.min(h).min(extent);
+    let b = basis(camera.angles());
+    for y in 0..size {
+        for x in w - size..w {
+            if let Some(surface) =
+                hit_with_basis([w, h], [x as f32 + 0.5, y as f32 + 0.5], b, extent)
+            {
+                put(x, y, surface.color(labels, hover, palette));
+            }
+        }
+    }
+}
+
+pub(super) fn render_bgra(
+    camera: &Camera,
+    hover: Option<V>,
+    size: u32,
+    palette: &Palette,
+) -> RgbaImage {
+    let mut img = RgbaImage::new(size, size);
+    let pixels = img.as_chunks_mut::<4>().0;
+    for_each_cube_pixel(
+        [size, size],
+        camera,
+        hover,
+        size,
+        palette,
+        |x, y, Rgba([r, g, b, a])| {
+            pixels[(y * size + x) as usize] = [b, g, r, a];
+        },
+    );
+    img
+}
+
 pub(super) fn draw(
     image: &mut RgbaImage,
     camera: &Camera,
@@ -181,24 +227,10 @@ pub(super) fn draw(
     extent: u32,
     palette: &Palette,
 ) {
-    static LABELS: OnceLock<RgbaImage> = OnceLock::new();
-    let labels = LABELS.get_or_init(|| {
-        image::load_from_memory(include_bytes!("../../assets/icons/original/cube_sides.png"))
-            .expect("embedded orientation labels")
-            .into_rgba8()
+    let dims = [image.width(), image.height()];
+    for_each_cube_pixel(dims, camera, hover, extent, palette, |x, y, color| {
+        image.get_pixel_mut(x, y).blend(&color);
     });
-    let [w, h] = [image.width(), image.height()];
-    let size = w.min(h).min(extent);
-    let angles = camera.angles();
-    for y in 0..size {
-        for x in w - size..w {
-            if let Some(surface) = hit([w, h], [x as f32 + 0.5, y as f32 + 0.5], angles, extent) {
-                image
-                    .get_pixel_mut(x, y)
-                    .blend(&surface.color(labels, hover, palette));
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -257,14 +289,15 @@ mod tests {
                         continue;
                     }
                     snap(&mut camera, direction);
-                    let hit = hit([240, 180], [180., 60.], camera.angles(), 120).unwrap();
+                    let hit = hit_with_basis([240, 180], [180., 60.], basis(camera.angles()), 120)
+                        .unwrap();
                     assert_eq!(hit.target, direction);
                 }
             }
         }
         for (face, column) in [("Top", 2), ("Bottom", 3)] {
             camera.snap(face);
-            let hit = hit([240, 180], [180., 60.], camera.angles(), 120).unwrap();
+            let hit = hit_with_basis([240, 180], [180., 60.], basis(camera.angles()), 120).unwrap();
             assert_eq!(hit.tile[0], column);
         }
     }

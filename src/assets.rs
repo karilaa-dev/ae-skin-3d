@@ -9,13 +9,66 @@ pub(crate) struct Assets;
 #[cfg(target_os = "linux")]
 const APP_ICON: &[u8] = include_bytes!("../packaging/ae-skin-3d.png");
 
+gpui_kit::assets::icon_assets!(
+    AppIcons,
+    [
+        ArrowDownAZ,
+        ArrowRightLeft,
+        ArrowUpZA,
+        Box,
+        Camera,
+        Circle,
+        CircleQuestionMark,
+        Contrast,
+        Download,
+        Eraser,
+        FileInput,
+        FilePlus,
+        Flame,
+        FolderInput,
+        FolderPlus,
+        Footprints,
+        Ghost,
+        Grid2x2,
+        Grid2x2Check,
+        Hand,
+        HardHat,
+        Image,
+        Keyboard,
+        Languages,
+        LibraryBig,
+        Lock,
+        LockOpen,
+        LogOut,
+        Orbit,
+        PaintBucket,
+        Paintbrush,
+        Pencil,
+        Pin,
+        Pipette,
+        RotateCcw,
+        Save,
+        SaveAll,
+        SavePen,
+        Scaling,
+        Shirt,
+        SlidersHorizontal,
+        SprayCan,
+        Sprout,
+        Stamp,
+        TextCursorInput,
+        Trash,
+        X,
+        ZoomIn,
+        ZoomOut,
+    ]
+);
+
 pub(crate) fn window_options() -> WindowOptions {
     WindowOptions {
         #[cfg(target_os = "linux")]
         icon: Some(std::sync::Arc::new(
-            image::load_from_memory(APP_ICON)
-                .expect("embedded application icon")
-                .into_rgba8(),
+            mcskin_editor::decode_png(APP_ICON).expect("embedded application icon"),
         )),
         app_id: Some("org.mcskin3d.editor".into()),
         ..Default::default()
@@ -92,11 +145,15 @@ impl AssetSource for Assets {
         {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
-        gpui_kit::assets::AllAssets.load(path)
+        if let Some(bytes) = AppIcons.load(path)? {
+            return Ok(Some(bytes));
+        }
+        gpui_kit::assets::Assets.load(path)
     }
 
     fn list(&self, prefix: &str) -> anyhow::Result<Vec<SharedString>> {
-        let mut paths = gpui_kit::assets::AllAssets.list(prefix)?;
+        let mut paths = gpui_kit::assets::Assets.list(prefix)?;
+        paths.extend(AppIcons.list(prefix)?);
         paths.extend(
             ORIGINALS
                 .iter()
@@ -134,11 +191,10 @@ pub(crate) fn icon_path(key: &str, set: IconSet) -> &'static str {
         "undo" => "icons/undo-2.svg",
         "redo" => "icons/redo-2.svg",
         "new" => "icons/file-plus.svg",
-        "open" => "icons/folder-open.svg",
+        "open" | "folder-open" => "icons/folder-open.svg",
         "import" => "icons/file-input.svg",
         "download" => "icons/download.svg",
         "folder" => "icons/folder.svg",
-        "folder-open" => "icons/folder-open.svg",
         "folder-plus" => "icons/folder-plus.svg",
         "rename" => "icons/text-cursor-input.svg",
         "move" => "icons/folder-input.svg",
@@ -150,8 +206,7 @@ pub(crate) fn icon_path(key: &str, set: IconSet) -> &'static str {
         "sort-desc" => "icons/arrow-up-z-a.svg",
         "zoom-in" => "icons/zoom-in.svg",
         "zoom-out" => "icons/zoom-out.svg",
-        "view-3d" => "icons/box.svg",
-        "model" => "icons/box.svg",
+        "view-3d" | "model" => "icons/box.svg",
         "save-as" => "icons/save-pen.svg",
         "resize" => "icons/scaling.svg",
         "swap" => "icons/arrow-right-left.svg",
@@ -188,10 +243,8 @@ pub(crate) fn icon_path(key: &str, set: IconSet) -> &'static str {
         "arrow-left" => "icons/arrow-left.svg",
         "hat" => "icons/hard-hat.svg",
         "jacket" => "icons/shirt.svg",
-        "right-sleeve" => "icons/hand.svg",
-        "left-sleeve" => "icons/hand.svg",
-        "right-trouser" => "icons/footprints.svg",
-        "left-trouser" => "icons/footprints.svg",
+        "right-sleeve" | "left-sleeve" => "icons/hand.svg",
+        "right-trouser" | "left-trouser" => "icons/footprints.svg",
         _ => "icons/circle.svg",
     }
 }
@@ -200,12 +253,6 @@ pub(crate) fn icon(key: &'static str, set: IconSet, color: Hsla, size: f32) -> A
     let path = icon_path(key, set);
     if path.starts_with("original/") {
         return classic::ClassicIcon { path, size }.into_any_element();
-    }
-    if path.ends_with(".png") {
-        return img(path)
-            .flex_shrink_0()
-            .size(crate::ui::ui_size(size))
-            .into_any_element();
     }
     svg()
         .path(path)

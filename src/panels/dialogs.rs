@@ -12,14 +12,12 @@ impl EditorWindow {
             FileDialog::Folder(_) => Some(String::new()),
             _ => None,
         };
-        let moving = if let FileDialog::Move { parent, .. } = &dialog {
+        if let FileDialog::Move { parent, .. } = &dialog {
             self.panels
                 .move_expanded
                 .extend(parent.ancestors().map(Path::to_owned));
-            true
-        } else {
-            false
-        };
+            self.panels.move_focus.focus(window, cx);
+        }
         self.panels.dialog = Some(dialog);
         self.panels.dialog_error.clear();
         if let Some(value) = value {
@@ -28,13 +26,11 @@ impl EditorWindow {
                 s.focus(window, cx);
             });
         }
-        if moving {
-            self.panels.move_focus.focus(window, cx);
-        }
         cx.notify();
     }
 
     fn close_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_preferences(cx);
         let from_explorer = self.panels.dialog.is_some();
         self.panels.show_settings = false;
         self.panels.show_capes = false;
@@ -55,21 +51,17 @@ impl EditorWindow {
             return;
         };
         let name = self.panels.name.read(cx).value().trim().to_owned();
+        let named = |dir: bool, name: String| if dir { name } else { format!("{name}.png") };
         let r = match dialog {
             FileDialog::Folder(parent) => self.app.create_folder(&parent, &name).map(|_| {
                 self.panels.expanded.insert(parent.clone());
                 self.panels.selected = Some(parent.join(name));
             }),
             FileDialog::Rename(path) => self.app.rename(&path, &name).map(|_| {
-                let path = if path
+                let dir = !path
                     .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("png"))
-                {
-                    path.with_file_name(format!("{name}.png"))
-                } else {
-                    path.with_file_name(name)
-                };
-                self.panels.selected = Some(path);
+                    .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+                self.panels.selected = Some(path.with_file_name(named(dir, name)));
             }),
             FileDialog::Delete(path) => self
                 .app
@@ -79,8 +71,7 @@ impl EditorWindow {
                 let folder = source.is_dir();
                 self.app.move_named(&source, &parent, &name).map(|_| {
                     self.panels.expanded.insert(parent.clone());
-                    self.panels.selected =
-                        Some(parent.join(if folder { name } else { format!("{name}.png") }));
+                    self.panels.selected = Some(parent.join(named(folder, name)));
                 })
             }
         };
@@ -89,10 +80,10 @@ impl EditorWindow {
                 self.panels.dialog = None;
                 self.panels.focus.focus(window, cx);
                 self.panels.dialog_error.clear();
-                if let Some(source) = self.panels.move_return.take() {
-                    if let Some(parent) = self.panels.selected.clone() {
-                        self.begin_dialog(FileDialog::Move { source, parent }, window, cx);
-                    }
+                if let Some(source) = self.panels.move_return.take()
+                    && let Some(parent) = self.panels.selected.clone()
+                {
+                    self.begin_dialog(FileDialog::Move { source, parent }, window, cx);
                 }
             }
             Err(error) => self.panels.dialog_error = format!("{error:#}"),
@@ -208,21 +199,10 @@ impl EditorWindow {
                     this.close_panels(w, cx)
                 }),
             );
-        let mut panel = div()
-            .id("library-dialog")
+        let mut panel = crate::ui::chrome::modal_card("library-dialog", cx)
             .track_focus(&self.panels.modal_focus)
             .role(Role::Dialog)
             .aria_label(title)
-            .occlude()
-            .bg(cx.theme().background)
-            .border_1()
-            .border_color(cx.theme().border)
-            .text_color(cx.theme().foreground)
-            .shadow_lg()
-            .rounded_lg()
-            .p_4()
-            .flex()
-            .flex_col()
             .gap_3()
             .w(ui_size(width))
             .max_w(relative(0.93))
@@ -237,16 +217,7 @@ impl EditorWindow {
             );
         }
         Some(
-            div()
-                .id("modal-scrim")
-                .absolute()
-                .inset_0()
-                .size_full()
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(rgba(0x00000068))
+            crate::ui::chrome::modal_scrim("modal-scrim")
                 .capture_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
                     if event.keystroke.key == "escape" {
                         this.close_panels(w, cx);
@@ -522,22 +493,15 @@ impl EditorWindow {
             let thumb = window
                 .use_asset::<Thumbnail>(&Thumbnail::Cape(index), cx)
                 .flatten();
+            let theme = cx.theme();
             grid = grid.child(
                 div()
                     .id(("official-cape", index))
                     .cursor_pointer()
                     .rounded_md()
                     .border_1()
-                    .border_color(if active {
-                        cx.theme().primary
-                    } else {
-                        cx.theme().border
-                    })
-                    .bg(if active {
-                        cx.theme().accent
-                    } else {
-                        cx.theme().muted
-                    })
+                    .border_color(if active { theme.primary } else { theme.border })
+                    .bg(if active { theme.accent } else { theme.muted })
                     .w(ui_size(108.))
                     .h(ui_size(112.))
                     .p_1()
@@ -609,7 +573,7 @@ impl EditorWindow {
                 self.panels.show_capes = false;
                 self.panels.dialog_error.clear();
             }
-            Err(e) => self.panels.dialog_error = e.to_string(),
+            Err(e) => self.panels.dialog_error = format!("{e:#}"),
         }
         self.changed(cx);
     }

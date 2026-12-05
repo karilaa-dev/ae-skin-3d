@@ -25,8 +25,10 @@ fn old_ini(path: &Path) -> Result<String> {
     if let Some(raw) = bytes.strip_prefix(&[0xff, 0xfe]) {
         ensure!(raw.len() % 2 == 0, "Incomplete UTF-16 settings");
         Ok(String::from_utf16(
-            &raw.chunks_exact(2)
-                .map(|p| u16::from_le_bytes([p[0], p[1]]))
+            &raw.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&p| u16::from_le_bytes(p))
                 .collect::<Vec<_>>(),
         )?)
     } else {

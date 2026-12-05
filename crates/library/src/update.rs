@@ -338,9 +338,9 @@ fn install_and_restart(job: &Path, installed: &Path, helper: &Path, digest: &str
         "Installed editor changed during the download"
     );
     ensure!(checksum(&payload)? == digest, "Update verification failed");
-    fs::copy(&installed, &backup)?;
+    fs::copy(installed, &backup)?;
     File::options().write(true).open(&backup)?.sync_all()?;
-    replace_with_retry(&payload, &installed)?;
+    replace_with_retry(&payload, installed)?;
 
     launch_checked(job, installed, &backup, || {
         replace_with_retry(&backup, installed)

@@ -22,16 +22,16 @@ pub(super) const TOP_MENUS: &[Menu] = &[
 ];
 
 impl Menu {
-    pub(super) fn navigation(self) -> Option<(&'static str, &'static str)> {
+    pub(super) fn navigation(self) -> Option<&'static str> {
         Some(match self {
             #[cfg(target_os = "macos")]
-            Self::Application => ("AE Skin 3D", "settings"),
-            Self::File => ("File", "folder"),
-            Self::Edit => ("Edit", "pencil"),
-            Self::Skin => ("Skin", "skin-cape"),
-            Self::View => ("View", "eye"),
-            Self::Tools => ("Tools", "controls"),
-            Self::Help => ("Help", "help"),
+            Self::Application => "AE Skin 3D",
+            Self::File => "File",
+            Self::Edit => "Edit",
+            Self::Skin => "Skin",
+            Self::View => "View",
+            Self::Tools => "Tools",
+            Self::Help => "Help",
             _ => return None,
         })
     }
@@ -173,7 +173,8 @@ impl EditorWindow {
 
     pub(super) fn navigation_section(&self, menu: Menu) -> Option<MenuSection> {
         use Action::*;
-        let (title, _) = menu.navigation()?;
+        use shortcuts::Zoom;
+        let title = menu.navigation()?;
         let groups = match menu {
             #[cfg(target_os = "macos")]
             super::Menu::Application => vec![
@@ -230,12 +231,9 @@ impl EditorWindow {
             ],
             super::Menu::View => vec![
                 vec![
-                    ("Zoom interface in", InterfaceZoom(shortcuts::Zoom::In)),
-                    ("Zoom interface out", InterfaceZoom(shortcuts::Zoom::Out)),
-                    (
-                        "Reset interface zoom",
-                        InterfaceZoom(shortcuts::Zoom::Reset),
-                    ),
+                    ("Zoom interface in", InterfaceZoom(Zoom::In)),
+                    ("Zoom interface out", InterfaceZoom(Zoom::Out)),
+                    ("Reset interface zoom", InterfaceZoom(Zoom::Reset)),
                 ],
                 vec![
                     ("3D", Mode(ViewMode::Perspective)),

@@ -25,9 +25,7 @@ impl Session {
         let image = model.base_image(use_base)?;
         let path =
             library::import_bytes(self.root_for(parent)?, parent, name, &encode_png(&image)?)?;
-        self.library_version += 1;
-        self.db.remember(&path, id)?;
-        self.load_path(&path)
+        self.open_created(&path, id)
     }
 
     /// The original mismatch dialog compares aspect ratios. HD textures that

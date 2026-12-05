@@ -55,6 +55,7 @@ pub(crate) struct PanelState {
     name: Entity<InputState>,
     username: Entity<InputState>,
     entries: Vec<Entry>,
+    dirs: HashSet<PathBuf>,
     modified: HashMap<PathBuf, std::time::SystemTime>,
     visible: Vec<usize>,
     filtered_query: Option<String>,
@@ -80,6 +81,7 @@ pub(crate) struct PanelState {
     downloading: bool,
     selected_cape: Option<usize>,
     move_return: Option<PathBuf>,
+    save_settings_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -126,6 +128,7 @@ impl PanelState {
             name,
             username,
             entries: Vec::new(),
+            dirs: HashSet::new(),
             modified: HashMap::new(),
             visible: Vec::new(),
             filtered_query: None,
@@ -151,6 +154,7 @@ impl PanelState {
             downloading: false,
             selected_cape: None,
             move_return: None,
+            save_settings_task: None,
             _subscriptions: subscriptions,
         }
     }
@@ -255,6 +259,7 @@ impl EditorWindow {
                         .into_owned(),
                     is_dir: true,
                     depth: 0,
+                    modified: None,
                 });
                 match mcskin_library::scan(root) {
                     Ok(mut children) => {
@@ -272,10 +277,7 @@ impl EditorWindow {
             let modified: HashMap<_, _> = entries
                 .iter()
                 .filter(|e| !e.is_dir)
-                .filter_map(|e| {
-                    let stamp = e.path.metadata().ok()?.modified().ok()?;
-                    Some((e.path.clone(), stamp))
-                })
+                .filter_map(|e| Some((e.path.clone(), e.modified?)))
                 .collect();
             (roots, entries, modified, errors.join("\n"))
         });
@@ -286,6 +288,17 @@ impl EditorWindow {
                     return;
                 }
                 let roots: HashSet<_> = roots.into_iter().collect();
+                this.panels.dirs = entries
+                    .iter()
+                    .filter(|e| e.is_dir)
+                    .map(|e| e.path.clone())
+                    .collect();
+                this.panels
+                    .expanded
+                    .retain(|p| this.panels.dirs.contains(p));
+                this.panels
+                    .move_expanded
+                    .retain(|p| this.panels.dirs.contains(p));
                 this.panels
                     .expanded
                     .extend(roots.difference(&this.panels.known_roots).cloned());
@@ -310,12 +323,18 @@ impl EditorWindow {
         icon(key, self.app.settings.icons, color, size)
     }
 
+    fn is_entry_dir(&self, path: &Path) -> bool {
+        self.panels.dirs.contains(path)
+            || self.app.library.iter().any(|r| r == path)
+            || (!self.panels.modified.contains_key(path) && path.is_dir())
+    }
+
     fn library_parent(&self) -> Option<PathBuf> {
         self.panels
             .selected
             .as_ref()
             .and_then(|p| {
-                if p.is_dir() {
+                if self.is_entry_dir(p) {
                     Some(p.clone())
                 } else {
                     p.parent().map(Path::to_owned)
@@ -332,18 +351,21 @@ impl EditorWindow {
         cx: &Context<Self>,
         handle: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> gpui_kit::base::Button {
-        self.icon_button(id, key, title, None, false, cx)
+        self.icon_button(id, key, title, false, false, cx)
             .size(ui_size(chrome::CONTROL))
             .on_click(cx.listener(move |this, _, w, cx| handle(this, w, cx)))
     }
 
-    pub(crate) fn explorer(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        self.scan_if_needed(cx);
-        let active = self
-            .app
+    fn active_editable_path(&self) -> Option<PathBuf> {
+        self.app
             .skin()
             .filter(|f| !f.read_only)
-            .map(|f| f.path.clone());
+            .map(|f| f.path.clone())
+    }
+
+    pub(crate) fn explorer(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.scan_if_needed(cx);
+        let active = self.active_editable_path();
         if active != self.panels.last_active_path {
             if let Some(p) = &active
                 && self.app.library.iter().any(|root| p.starts_with(root))
@@ -501,15 +523,10 @@ impl EditorWindow {
             .panels
             .selected
             .clone()
-            .or_else(|| {
-                self.app
-                    .skin()
-                    .filter(|s| !s.read_only)
-                    .map(|s| s.path.clone())
-            })
+            .or_else(|| self.active_editable_path())
             .or_else(|| self.library_parent());
         if let Some(path) = action_path {
-            let directory = path.is_dir();
+            let directory = self.is_entry_dir(&path);
             actions = actions.child(
                 Button::new("tree-actions")
                     .ghost()
@@ -719,6 +736,7 @@ impl EditorWindow {
             if !self.panels.expanded.remove(&path) {
                 self.panels.expanded.insert(path);
             }
+            cx.notify();
         } else {
             self.app.editor.end();
             let r = if keep_open {
@@ -727,8 +745,8 @@ impl EditorWindow {
                 self.app.preview_path(&path)
             };
             self.report(r);
+            self.changed(cx);
         }
-        self.changed(cx);
     }
 
     fn zoom_library(&mut self, increase: bool, cx: &mut Context<Self>) {
@@ -739,9 +757,7 @@ impl EditorWindow {
             height.saturating_sub(1)
         }
         .clamp(12, 32766);
-        let r = self.app.persist_settings();
-        self.report(r);
-        cx.notify();
+        self.persist_ui(cx);
     }
 
     pub(crate) fn explorer_command(
@@ -760,12 +776,12 @@ impl EditorWindow {
             }
             return;
         }
-        let Some(path) = self.panels.selected.clone().or_else(|| {
-            self.app
-                .skin()
-                .filter(|s| !s.read_only)
-                .map(|s| s.path.clone())
-        }) else {
+        let Some(path) = self
+            .panels
+            .selected
+            .clone()
+            .or_else(|| self.active_editable_path())
+        else {
             return;
         };
         if self.app.library.contains(&path) {
@@ -867,16 +883,15 @@ impl EditorWindow {
         } else {
             let mut dest = parent.join(source.file_name().unwrap_or_default());
             if !source.is_dir() && dest.exists() {
-                let mut stem = source
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
+                let base_stem = source.file_stem().unwrap_or_default().to_string_lossy();
                 let suffix = self.app.tr("Moved");
+                let mut stem = format!("{base_stem} - {suffix}");
+                dest = parent.join(format!("{stem}.png"));
+                let mut n = 2u32;
                 while dest.exists() {
-                    stem.push_str(" - ");
-                    stem.push_str(&suffix);
+                    stem = format!("{base_stem} - {suffix} ({n})");
                     dest = parent.join(format!("{stem}.png"));
+                    n += 1;
                 }
                 self.app.move_named(source, parent, &stem).map(|_| dest)
             } else {
@@ -923,38 +938,33 @@ impl EditorWindow {
 
     fn pick_library_paths(&mut self, destination: Option<PathBuf>, cx: &mut Context<Self>) {
         let library = destination.is_none();
-        let picker = cx.prompt_for_paths(PathPromptOptions {
-            files: !library,
-            directories: library,
-            multiple: !library,
-            prompt: Some(
-                if library {
-                    "Add a skin library"
-                } else {
-                    "Import PNG skins"
-                }
-                .into(),
-            ),
-        });
-        cx.spawn(async move |this, cx| {
-            let result: anyhow::Result<Option<Vec<PathBuf>>> = async { Ok(picker.await??) }.await;
-            let _ = this.update(cx, |this, cx| {
-                let r = result.and_then(|picked| {
-                    for path in picked.into_iter().flatten() {
-                        if let Some(dir) = &destination {
-                            this.app.import_into(&path, dir)?;
-                        } else {
-                            this.app.add_root(&path)?;
-                            this.panels.expanded.insert(path);
-                        }
+        self.prompt_paths(
+            PathPromptOptions {
+                files: !library,
+                directories: library,
+                multiple: !library,
+                prompt: Some(
+                    if library {
+                        "Add a skin library"
+                    } else {
+                        "Import PNG skins"
                     }
-                    Ok(())
-                });
-                this.report(r);
-                this.changed(cx);
-            });
-        })
-        .detach();
+                    .into(),
+                ),
+            },
+            cx,
+            move |this, picked| {
+                for path in picked {
+                    if let Some(dir) = &destination {
+                        this.app.import_into(&path, dir)?;
+                    } else {
+                        this.app.add_root(&path)?;
+                        this.panels.expanded.insert(path);
+                    }
+                }
+                Ok(())
+            },
+        );
     }
 }
 
@@ -1022,6 +1032,7 @@ mod tests {
             path,
             depth,
             is_dir: dir,
+            modified: None,
         }
     }
     #[test]

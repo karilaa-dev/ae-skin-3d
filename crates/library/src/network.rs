@@ -83,14 +83,18 @@ impl Network {
 
 async fn response_bytes(mut response: reqwest::Response) -> Result<Vec<u8>> {
     ensure!(
-        response.status().is_success(),
+        response.status().is_success() && response.status() != reqwest::StatusCode::NO_CONTENT,
         "Service returned HTTP {}",
         response.status()
     );
-    if let Some(size) = response.content_length() {
-        ensure!(size <= MAX_RESPONSE as u64, "Response is too large");
-    }
-    let mut bytes = Vec::new();
+    let initial = match response.content_length() {
+        Some(size) => {
+            ensure!(size <= MAX_RESPONSE as u64, "Response is too large");
+            size as usize
+        }
+        None => 0,
+    };
+    let mut bytes = Vec::with_capacity(initial);
     while let Some(chunk) = response.chunk().await? {
         ensure!(
             chunk.len() <= MAX_RESPONSE - bytes.len(),
@@ -131,15 +135,15 @@ fn texture_url(input: &str) -> Result<Url> {
 }
 
 fn validate_player_png(png: &[u8]) -> Result<u32> {
-    let reader = || image::ImageReader::with_format(Cursor::new(png), image::ImageFormat::Png);
-    let (width, height) = reader()
-        .into_dimensions()
+    let decoder = image::codecs::png::PngDecoder::new(Cursor::new(png))
         .context("Invalid Minecraft skin PNG")?;
+    let (width, height) = image::ImageDecoder::dimensions(&decoder);
     ensure!(
         width == 64 && matches!(height, 32 | 64),
         "A Minecraft skin must be 64×32 or 64×64 pixels"
     );
-    reader().decode().context("Invalid Minecraft skin pixels")?;
+    let mut buf = vec![0u8; image::ImageDecoder::total_bytes(&decoder) as usize];
+    image::ImageDecoder::read_image(decoder, &mut buf).context("Invalid Minecraft skin pixels")?;
     Ok(height)
 }
 

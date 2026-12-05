@@ -25,14 +25,6 @@ impl Preset {
     pub(super) fn is_circle(self) -> bool {
         matches!(self, Self::Circle(_))
     }
-
-    fn brush(self) -> Brush {
-        if self.is_circle() {
-            Brush::circle(self.size())
-        } else {
-            Brush::square(self.size())
-        }
-    }
 }
 
 impl EditorWindow {
@@ -90,21 +82,36 @@ impl EditorWindow {
     ) -> AnyElement {
         match action {
             Action::BrushPreset(preset) => {
-                let brush = preset.brush();
+                let preset = *preset;
                 canvas(
                     |_, _, _| {},
                     move |bounds, _, window, _| {
-                        // A pixel of the mask is a pixel at 100% interface zoom.
                         let pixel = bounds.size.width / 16.;
-                        let left = bounds.center().x - pixel * (brush.width() as f32 / 2.);
-                        let top = bounds.center().y - pixel * (brush.height() as f32 / 2.);
-                        for (i, &alpha) in brush.alpha().iter().enumerate() {
-                            if alpha != 0 {
-                                let x = (i as u32 % brush.width()) as f32;
-                                let y = (i as u32 / brush.width()) as f32;
-                                let origin = point(left + pixel * x, top + pixel * y);
+                        let side = preset.size();
+                        let left = bounds.center().x - pixel * (side as f32 / 2.);
+                        let top = bounds.center().y - pixel * (side as f32 / 2.);
+                        if !preset.is_circle() {
+                            let span = pixel * side as f32;
+                            window.paint_quad(fill(
+                                Bounds::new(point(left, top), size(span, span)),
+                                color,
+                            ));
+                            return;
+                        }
+                        let brush = Brush::circle(side);
+                        let w = brush.width() as usize;
+                        for (y, row) in brush.alpha().chunks_exact(w).enumerate() {
+                            if let (Some(start), Some(end)) = (
+                                row.iter().position(|&a| a != 0),
+                                row.iter().rposition(|&a| a != 0),
+                            ) {
+                                let origin =
+                                    point(left + pixel * start as f32, top + pixel * y as f32);
                                 window.paint_quad(fill(
-                                    Bounds::new(origin, size(pixel, pixel)),
+                                    Bounds::new(
+                                        origin,
+                                        size(pixel * (end - start + 1) as f32, pixel),
+                                    ),
                                     color,
                                 ));
                             }

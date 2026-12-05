@@ -1,6 +1,8 @@
 use gpui_kit::{App, Asset, RenderImage};
-use image::{Frame, RgbaImage, imageops};
-use std::{path::PathBuf, sync::Arc, time::SystemTime};
+use image::{
+    DynamicImage, Frame, ImageDecoder, Limits, RgbaImage, codecs::png::PngDecoder, imageops,
+};
+use std::{fs::File, io::BufReader, path::PathBuf, sync::Arc, time::SystemTime};
 
 #[derive(Clone, Hash)]
 pub(super) enum Thumbnail {
@@ -8,10 +10,22 @@ pub(super) enum Thumbnail {
     Cape(usize),
 }
 
+fn head(image: &RgbaImage) -> Option<RgbaImage> {
+    let unit = image.width() / 8;
+    if unit == 0 || unit * 2 > image.height() {
+        return None;
+    }
+    let mut face = imageops::crop_imm(image, unit, unit, unit, unit).to_image();
+    let hat = imageops::crop_imm(image, unit * 5, unit, unit, unit);
+    imageops::overlay(&mut face, &*hat, 0, 0);
+    face.pixels().any(|p| p[3] != 0).then_some(face)
+}
+
 impl Asset for Thumbnail {
     type Source = Thumbnail;
     type Output = Option<Arc<RenderImage>>;
 
+    #[allow(clippy::manual_async_fn)]
     fn load(
         source: Self::Source,
         _: &mut App,
@@ -19,13 +33,10 @@ impl Asset for Thumbnail {
         async move {
             let (pixels, width, height) = match source {
                 Thumbnail::Skin(path, _) => {
-                    let image = image::ImageReader::open(path)
-                        .ok()?
-                        .with_guessed_format()
-                        .ok()?
-                        .decode()
-                        .ok()?
-                        .into_rgba8();
+                    let mut decoder =
+                        PngDecoder::new(BufReader::new(File::open(&path).ok()?)).ok()?;
+                    decoder.set_limits(Limits::default()).ok()?;
+                    let image = DynamicImage::from_decoder(decoder).ok()?.into_rgba8();
                     (head(&image)?, 64, 64)
                 }
                 Thumbnail::Cape(index) => {
@@ -44,23 +55,12 @@ impl Asset for Thumbnail {
             };
             let mut thumbnail =
                 imageops::resize(&pixels, width, height, imageops::FilterType::Nearest);
-            for px in thumbnail.pixels_mut() {
-                px.0.swap(0, 2);
+            for px in thumbnail.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
             }
             Some(Arc::new(RenderImage::new(vec![Frame::new(thumbnail)])))
         }
     }
-}
-
-fn head(image: &RgbaImage) -> Option<RgbaImage> {
-    let unit = image.width() / 8;
-    if unit == 0 || unit * 2 > image.height() {
-        return None;
-    }
-    let mut front = imageops::crop_imm(image, unit, unit, unit, unit).to_image();
-    let hat = imageops::crop_imm(image, unit * 5, unit, unit, unit).to_image();
-    imageops::overlay(&mut front, &hat, 0, 0);
-    front.pixels().any(|pixel| pixel[3] != 0).then_some(front)
 }
 
 #[cfg(test)]

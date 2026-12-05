@@ -114,7 +114,7 @@ impl Model {
         for model in doc.descendants().filter(|n| n.has_tag_name("Model")) {
             let dims = numbers::<2>(field(model, "TextureSize").context("Missing texture size")?)?;
             ensure!(
-                dims.iter().all(|&x| x >= 1.0 && x <= 16384.0),
+                dims.iter().all(|x| (1.0..=16384.0).contains(x)),
                 "Invalid texture size"
             );
             if texture_size.is_none() {
@@ -151,8 +151,10 @@ impl Model {
         let [width, height] = self.texture_size;
         let mut atlas = RgbaImage::from_pixel(width, height, image::Rgba([255, 255, 255, 0]));
         if !self.png.is_empty() {
-            let texture = image::load_from_memory_with_format(&self.png, image::ImageFormat::Png)?
-                .into_rgba8();
+            let texture = image::DynamicImage::from_decoder(image::codecs::png::PngDecoder::new(
+                std::io::Cursor::new(&self.png),
+            )?)?
+            .into_rgba8();
             // The legacy templates are drawn at (0,0) at their original dimensions.
             // The cape is 22x17 on a 64x32 sheet; the crystal is larger than its sheet.
             image::imageops::overlay(&mut atlas, &texture, 0, 0);

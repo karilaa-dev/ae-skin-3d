@@ -61,11 +61,9 @@ impl Surface {
             f32::from(p.y) * self.size[1] as f32 / f32::from(self.bounds.size.height).max(1.),
         ]
     }
-    fn replace(&mut self, pixels: RgbaImage, generation: u64, hover: bool, w: &mut Window) {
-        let mut pixels = pixels;
-        // GPUI's RenderImage expects straight-alpha BGRA.
-        pixels.pixels_mut().for_each(|p| p.0.swap(0, 2));
-        let image = Arc::new(RenderImage::new(vec![Frame::new(pixels)]));
+    /// Store an already-BGRA image directly into GPUI without a UI-thread channel swap.
+    fn replace_bgra(&mut self, bgra: RgbaImage, generation: u64, hover: bool, w: &mut Window) {
+        let image = Arc::new(RenderImage::new(vec![Frame::new(bgra)]));
         let old = if hover {
             self.preview
                 .replace((generation, image))
@@ -90,10 +88,15 @@ impl Surface {
             frame.as_bytes(0).context("No viewport frame")?.to_vec(),
         )
         .context("Invalid viewport frame")?;
-        pixels.pixels_mut().for_each(|p| p.0.swap(0, 2));
+        for px in pixels.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
         Ok(pixels)
     }
 }
+
+type CubeKey = ([u32; 2], Option<[u32; 3]>, u32, cube::Palette);
+type PaneImages = (Option<Arc<RenderImage>>, Option<(Arc<RenderImage>, Pixels)>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct HoverHit {
@@ -104,18 +107,20 @@ struct HoverHit {
     shift: bool,
 }
 
+#[derive(Default)]
 pub(super) struct Viewport {
     clipboard: Option<arboard::Clipboard>,
     hover: Option<HoverHit>,
     stamp_cursor: Option<(Pane, u64)>,
     cube_hover: Option<[f32; 3]>,
+    cube_overlay: Option<(CubeKey, Arc<RenderImage>)>,
     hover_generation: u64,
     hover_image: Option<RgbaImage>,
     pub camera: Camera,
     zoom: f32,
     pan: [f32; 2],
     renderer: Option<Renderer>,
-    generation: u64,
+    generations: [u64; 2],
     surfaces: [Surface; 2],
     models: RefCell<(u64, BTreeMap<String, Model>)>,
     drag: Option<Drag>,
@@ -150,52 +155,35 @@ impl Viewport {
                         this.app.status = format!("{error:#}");
                     }
                 }
-                this.changed(cx);
+                this.viewport.invalidate_pane(Pane::Model);
+                cx.notify();
             });
         })
         .detach();
         Self {
-            clipboard: None,
-            hover: None,
-            stamp_cursor: None,
-            cube_hover: None,
-            hover_generation: 0,
-            hover_image: None,
-            camera: Camera::default(),
             zoom: 1.,
-            pan: [0.; 2],
-            renderer: None,
-            generation: 1,
-            surfaces: Default::default(),
-            models: Default::default(),
-            drag: None,
-            overlay: Default::default(),
-            failed: None,
-            last_render: Default::default(),
-            gesture_id: 0,
+            generations: [1, 1],
+            ..Default::default()
         }
     }
     pub fn timing(&self, mode: ViewMode) -> String {
-        let items = [
+        [
             (0, "3D", mode != ViewMode::Texture),
             (
                 1,
                 "2D",
                 matches!(mode, ViewMode::Texture | ViewMode::Hybrid),
             ),
-        ];
-        items
-            .into_iter()
-            .filter(|(_, _, show)| *show)
-            .map(|(i, name, _)| {
-                let [w, h] = self.surfaces[i].size;
-                format!(
-                    "{name} {w} × {h} · {:.1} ms",
-                    self.last_render[i].as_secs_f64() * 1000.
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("    ")
+        ]
+        .into_iter()
+        .filter(|(_, _, show)| *show)
+        .map(|(i, name, _)| {
+            let [w, h] = self.surfaces[i].size;
+            let ms = self.last_render[i].as_secs_f64() * 1000.;
+            format!("{name} {w} × {h} · {ms:.1} ms")
+        })
+        .collect::<Vec<_>>()
+        .join("    ")
     }
     pub fn reset(&mut self, combined: bool) {
         self.camera.reset_scene(combined);
@@ -204,7 +192,16 @@ impl Viewport {
     }
     pub fn invalidate(&mut self) {
         self.clear_hover();
-        self.generation = self.generation.wrapping_add(1);
+        self.generations[0] = self.generations[0].wrapping_add(1);
+        self.generations[1] = self.generations[1].wrapping_add(1);
+    }
+    pub fn invalidate_pane(&mut self, pane: Pane) {
+        self.clear_hover();
+        let idx = pane.index();
+        self.generations[idx] = self.generations[idx].wrapping_add(1);
+    }
+    pub fn has_hover(&self) -> bool {
+        self.hover.is_some()
     }
     fn clear_hover(&mut self) {
         self.hover = None;
@@ -316,9 +313,7 @@ impl EditorWindow {
                 let img = self.app.editor.document(id)?.image();
                 let dims = [img.width(), img.height()];
                 let baseline = self
-                    .model(&self.app.documents.get(&id)?.model)
-                    .ok()
-                    .map(|m| m.texture_size)
+                    .with_model(&self.app.documents.get(&id)?.model, |m| m.texture_size)
                     .unwrap_or(dims);
                 Some((id, dims, baseline))
             })
@@ -382,16 +377,17 @@ impl EditorWindow {
         Some(self.app.editor.document(id)?.image())
     }
 
-    fn draw_sheet(&self, size: [u32; 2], hover: bool) -> RgbaImage {
+    fn draw_sheet_bgra(&self, size: [u32; 2], hover: bool) -> RgbaImage {
         let s = &self.app.settings;
         let mut pixels = sheet::background(
             size,
-            s.background_color,
-            s.checkerboard.then_some(s.checkerboard_colors),
+            sheet::to_bgra(s.background_color),
+            s.checkerboard
+                .then(|| s.checkerboard_colors.map(sheet::to_bgra)),
         );
         for sheet in self.sheets(size) {
             let image = self.display_texture(sheet.id, hover).unwrap();
-            sheet::composite(&mut pixels, sheet, image, s.grid.then_some(s.grid_color));
+            sheet::composite_bgra(&mut pixels, sheet, image, s.grid.then_some(s.grid_color));
             let overlay = s
                 .overlay
                 .as_deref()
@@ -402,26 +398,27 @@ impl EditorWindow {
                     dims: [img.width(), img.height()],
                     ..sheet
                 };
-                sheet::composite(&mut pixels, guide, &img, None);
-            } else if s.texture_overlay
-                && let Ok(model) = self.model(&self.app.documents[&sheet.id].model)
-            {
-                for (label, bounds) in model.uv_faces(sheet.dims) {
-                    let rect = sheet.project(bounds);
-                    sheet::line_rect(&mut pixels, rect, s.guide_line_color, s.guide_line_size);
-                    sheet::label(
-                        &mut pixels,
-                        &label,
-                        rect,
-                        s.guide_text_color,
-                        s.guide_text_size,
-                    );
-                }
+                sheet::composite_bgra(&mut pixels, guide, &img, None);
+            } else if s.texture_overlay {
+                let line_color = sheet::to_bgra(s.guide_line_color);
+                let text_color = sheet::to_bgra(s.guide_text_color);
+                let _ = self.with_model(&self.app.documents[&sheet.id].model, |model| {
+                    for (label, bounds) in model.uv_faces(sheet.dims) {
+                        let rect = sheet.project(bounds);
+                        sheet::line_rect(&mut pixels, rect, line_color, s.guide_line_size);
+                        sheet::label(&mut pixels, &label, rect, text_color, s.guide_text_size);
+                    }
+                });
             }
             if self.app.combined {
                 let [x, y, r, b] = sheet.project([0, 0, sheet.dims[0], sheet.dims[1]]);
                 if self.app.active == Some(sheet.id) {
-                    sheet::line_rect(&mut pixels, [x - 1, y - 1, r, b], [243, 183, 48, 255], 1);
+                    sheet::line_rect(
+                        &mut pixels,
+                        [x - 1, y - 1, r, b],
+                        sheet::to_bgra([243, 183, 48, 255]),
+                        1,
+                    );
                 }
                 let cape = Some(sheet.id) == self.app.cape_slot;
                 let top = if cape { y - 11 } else { b + 2 };
@@ -466,29 +463,17 @@ impl EditorWindow {
         let gen_id = if hover {
             self.viewport.hover_generation
         } else {
-            self.viewport.generation
+            self.viewport.generations[0]
         };
         let mut renderer = self.viewport.renderer.take().unwrap();
         let benchmark = self.app.settings.render_benchmark;
-        let cube_hover = if hover {
-            self.viewport.cube_hover
-        } else {
-            None
-        };
-        let extent = self.viewport.surfaces[0].cube_extent();
-        let palette = cube::Palette::from_theme(cx.theme());
         let worker = cx.background_executor().spawn(async move {
             let start = benchmark.then(std::time::Instant::now);
             let mut scene = Scene::new(&model, &image, &camera, &opts);
             if let Some((m, i)) = cape.as_ref() {
                 scene = scene.with_accessory(m, i, spread);
             }
-            let mut image = renderer.render(&scene, size);
-            if opts.first_person.is_none()
-                && let Ok(frame) = image.as_mut()
-            {
-                cube::draw(frame, &camera, cube_hover, extent, &palette);
-            }
+            let image = renderer.render_bgra(&scene, size);
             (renderer, image, start.map(|s| s.elapsed()))
         });
         cx.spawn_in(w, async move |this, cx| {
@@ -501,7 +486,7 @@ impl EditorWindow {
                 match image {
                     Ok(image) => {
                         this.viewport.failed = None;
-                        this.viewport.surfaces[0].replace(image, gen_id, hover, w);
+                        this.viewport.surfaces[0].replace_bgra(image, gen_id, hover, w);
                     }
                     Err(error) => {
                         let msg = format!("{error:#}");
@@ -521,13 +506,57 @@ impl EditorWindow {
         Ok(())
     }
 
+    fn cube_overlay_image(
+        &mut self,
+        surface_size: [u32; 2],
+        w: &mut Window,
+        cx: &Context<Self>,
+    ) -> Option<(Arc<RenderImage>, Pixels)> {
+        let cube_px = (self.app.settings.view_mode != ViewMode::FirstPerson)
+            .then(|| {
+                surface_size[0]
+                    .min(surface_size[1])
+                    .min(self.viewport.surfaces[0].cube_extent())
+            })
+            .filter(|&n| n > 0)?;
+        let palette = cube::Palette::from_theme(cx.theme());
+        let key = (
+            self.viewport.camera.angles().map(f32::to_bits),
+            self.viewport.cube_hover.map(|v| v.map(f32::to_bits)),
+            cube_px,
+            palette,
+        );
+        if self
+            .viewport
+            .cube_overlay
+            .as_ref()
+            .is_none_or(|(k, _)| *k != key)
+        {
+            let bgra = cube::render_bgra(
+                &self.viewport.camera,
+                self.viewport.cube_hover,
+                cube_px,
+                &palette,
+            );
+            let image = Arc::new(RenderImage::new(vec![Frame::new(bgra)]));
+            if let Some((_, old)) = self.viewport.cube_overlay.replace((key, image)) {
+                let _ = w.drop_image(old);
+            }
+        }
+        let logical = px(cube_px as f32 / w.scale_factor().max(0.01));
+        self.viewport
+            .cube_overlay
+            .as_ref()
+            .map(|(_, img)| (img.clone(), logical))
+    }
+
     fn frame(
         &mut self,
         pane: Pane,
         b: Bounds<Pixels>,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<Arc<RenderImage>> {
+    ) -> PaneImages {
         let idx = pane.index();
         // Render in physical pixels. The same viewport mapping drives display and picking.
         let scale = w.scale_factor();
@@ -535,7 +564,7 @@ impl EditorWindow {
             .map(|n| (n * scale).round().clamp(1., 8192.) as u32);
         if self.viewport.surfaces[idx].size != size {
             self.viewport.surfaces[idx].size = size;
-            self.viewport.invalidate();
+            self.viewport.invalidate_pane(pane);
         }
         if self.viewport.surfaces[idx].bounds != b {
             self.viewport.surfaces[idx].bounds = b;
@@ -549,15 +578,14 @@ impl EditorWindow {
             .viewport
             .stamp_cursor
             .is_some_and(|(over, generation)| {
-                over == pane && generation != self.viewport.generation
+                over == pane && generation != self.viewport.generations[idx]
             })
         {
             self.refresh_stamp_cursor(pane, w.mouse_position(), w.modifiers(), cx);
         }
-        let clean = self.viewport.surfaces[idx].generation == self.viewport.generation;
-        let want_hover = clean
-            && (self.viewport.hover_image.is_some()
-                || (pane == Pane::Model && self.viewport.cube_hover.is_some()));
+        let target_gen = self.viewport.generations[idx];
+        let clean = self.viewport.surfaces[idx].generation == target_gen;
+        let want_hover = clean && self.viewport.hover_image.is_some();
         let hover_ready = self.viewport.surfaces[idx]
             .preview
             .as_ref()
@@ -567,7 +595,7 @@ impl EditorWindow {
                 Pane::Model => {
                     if let Err(error) = self.model_frame(size, want_hover, w, cx) {
                         self.viewport.failed = Some(format!("{error:#}"));
-                        self.viewport.surfaces[idx].generation = self.viewport.generation;
+                        self.viewport.surfaces[idx].generation = target_gen;
                         if let Some(old) = self.viewport.surfaces[idx].image.take() {
                             let _ = w.drop_image(old);
                         }
@@ -579,13 +607,13 @@ impl EditorWindow {
                         .settings
                         .render_benchmark
                         .then(std::time::Instant::now);
-                    let pixels = self.draw_sheet(size, want_hover);
+                    let pixels = self.draw_sheet_bgra(size, want_hover);
                     let generation = if want_hover {
                         self.viewport.hover_generation
                     } else {
-                        self.viewport.generation
+                        target_gen
                     };
-                    self.viewport.surfaces[idx].replace(pixels, generation, want_hover, w);
+                    self.viewport.surfaces[idx].replace_bgra(pixels, generation, want_hover, w);
                     if let Some(start) = start {
                         self.viewport.last_render[1] = start.elapsed();
                         w.on_next_frame({
@@ -599,13 +627,18 @@ impl EditorWindow {
             }
         }
         let surface = &self.viewport.surfaces[idx];
-        if want_hover
-            && let Some((generation, frame)) = &surface.preview
-            && *generation == self.viewport.hover_generation
-        {
-            return Some(frame.clone());
-        }
-        surface.image.clone()
+        let main = want_hover
+            .then_some(surface.preview.as_ref())
+            .flatten()
+            .filter(|(g, _)| *g == self.viewport.hover_generation)
+            .map(|(_, frame)| frame.clone())
+            .or_else(|| surface.image.clone());
+        let cube = if pane == Pane::Model && main.is_some() {
+            self.cube_overlay_image(size, w, cx)
+        } else {
+            None
+        };
+        (main, cube)
     }
 
     pub(super) fn pane(&self, pane: Pane, cx: &Context<Self>) -> AnyElement {
@@ -629,12 +662,20 @@ impl EditorWindow {
                 canvas(
                     move |b, w, cx| {
                         weak.update(cx, |this, cx| this.frame(pane, b, w, cx))
-                            .ok()
-                            .flatten()
+                            .unwrap_or((None, None))
                     },
-                    move |b, frame, w, _| {
+                    move |b, (frame, cube), w, _| {
+                        let mut paint = |rect, img| {
+                            let _ = w.paint_image(rect, b, Corners::default(), img, 0, false);
+                        };
                         if let Some(frame) = frame {
-                            let _ = w.paint_image(b, b, Corners::default(), frame, 0, false);
+                            paint(b, frame);
+                        }
+                        if let Some((cube_img, s)) = cube {
+                            paint(
+                                Bounds::new(point(b.right() - s, b.top()), size(s, s)),
+                                cube_img,
+                            );
                         }
                     },
                 )
@@ -681,17 +722,14 @@ impl EditorWindow {
         }
         panel
             .on_hover(cx.listener(move |this, over: &bool, _, cx| {
-                if !over
-                    && this
-                        .viewport
-                        .stamp_cursor
-                        .is_some_and(|(over, _)| over == pane)
-                {
+                if *over {
+                    return;
+                }
+                if this.viewport.stamp_cursor.is_some_and(|(p, _)| p == pane) {
                     this.viewport.stamp_cursor = None;
                 }
-                if !over
-                    && (this.viewport.hover.is_some_and(|h| h.pane == pane)
-                        || (pane == Pane::Model && this.viewport.cube_hover.is_some()))
+                if this.viewport.hover.is_some_and(|h| h.pane == pane)
+                    || (pane == Pane::Model && this.viewport.cube_hover.is_some())
                 {
                     this.viewport.clear_hover();
                     cx.notify();
@@ -706,7 +744,8 @@ impl EditorWindow {
                     ScrollDelta::Pixels(p) => f32::from(p.y) / 36.,
                 };
                 this.zoom_pane(pane, steps, e.position);
-                this.changed(cx);
+                this.viewport.invalidate_pane(pane);
+                cx.notify();
                 cx.stop_propagation();
             }))
             .into_any_element()
@@ -763,18 +802,12 @@ impl EditorWindow {
             None
         };
         let gesture = match e.button {
-            MouseButton::Left if cube.is_some() => Gesture::Cube(cube.unwrap()),
+            MouseButton::Left if let Some(target) = cube => Gesture::Cube(target),
             MouseButton::Left if !self.camera_tool => Gesture::Paint,
             MouseButton::Left | MouseButton::Right if pane == Pane::Sheet => Gesture::Pan,
-            MouseButton::Middle if self.camera_tool => Gesture::Pan,
+            MouseButton::Middle if self.camera_tool || e.modifiers.shift => Gesture::Pan,
+            MouseButton::Middle => Gesture::Zoom,
             MouseButton::Right if self.camera_tool => Gesture::Zoom,
-            MouseButton::Middle => {
-                if e.modifiers.shift {
-                    Gesture::Pan
-                } else {
-                    Gesture::Zoom
-                }
-            }
             _ if e.modifiers.shift => Gesture::Pan,
             _ => Gesture::Orbit,
         };
@@ -800,8 +833,11 @@ impl EditorWindow {
         {
             self.app.editor.begin(id);
             self.stroke(pane, at, at, e.modifiers);
+            self.changed(cx);
+        } else if self.viewport.hover.is_some() || self.viewport.cube_hover.is_some() {
+            self.viewport.clear_hover();
+            cx.notify();
         }
-        self.changed(cx);
         cx.stop_propagation();
     }
     fn pointer_move(&mut self, pane: Pane, e: &MouseMoveEvent, cx: &mut Context<Self>) {
@@ -814,7 +850,7 @@ impl EditorWindow {
         if e.pressed_button.is_none() {
             self.app.editor.end();
             self.viewport.drag = None;
-            self.changed(cx);
+            cx.notify();
             return;
         }
         if drag.pane != pane {
@@ -830,38 +866,52 @@ impl EditorWindow {
         let at = surface.local(e.position);
         let size = surface.size;
         let (dx, dy) = (at[0] - drag.last[0], at[1] - drag.last[1]);
+        let moved = dx != 0. || dy != 0.;
+        let (mut both, mut one) = (false, false);
         match drag.gesture {
-            Gesture::Paint => self.stroke(pane, drag.last, at, e.modifiers),
-            Gesture::Pan => {
+            Gesture::Paint => both = self.stroke(pane, drag.last, at, e.modifiers),
+            Gesture::Pan if moved => {
                 if pane == Pane::Sheet {
-                    self.viewport.pan[0] += dx;
-                    self.viewport.pan[1] += dy;
+                    self.viewport.pan = [self.viewport.pan[0] + dx, self.viewport.pan[1] + dy];
                 } else {
                     self.viewport.camera.pan(dx, dy);
                 }
+                one = true;
             }
-            Gesture::Orbit => self.viewport.camera.orbit_drag(size[0] as f32, dx, dy),
-            Gesture::Zoom => self.zoom_pane(pane, -dy / 16., e.position),
-            Gesture::Cube(_) => {
+            Gesture::Orbit if moved => {
+                self.viewport.camera.orbit_drag(size[0] as f32, dx, dy);
+                one = true;
+            }
+            Gesture::Zoom if dy != 0. => {
+                self.zoom_pane(pane, -dy / 16., e.position);
+                one = true;
+            }
+            Gesture::Cube(_)
                 if (at[0] - drag.start[0])
                     .abs()
                     .max((at[1] - drag.start[1]).abs())
-                    > 3.
-                {
-                    self.viewport.camera.orbit_drag(
-                        size[0] as f32,
-                        at[0] - drag.start[0],
-                        at[1] - drag.start[1],
-                    );
-                    drag.gesture = Gesture::Orbit;
-                }
+                    > 3. =>
+            {
+                self.viewport.camera.orbit_drag(
+                    size[0] as f32,
+                    at[0] - drag.start[0],
+                    at[1] - drag.start[1],
+                );
+                drag.gesture = Gesture::Orbit;
+                one = true;
             }
+            _ => {}
         }
         drag.last = at;
         drag.velocity = [dx.clamp(-12., 12.), dy.clamp(-12., 12.)];
         drag.moved_at = std::time::Instant::now();
         self.viewport.drag = Some(drag);
-        self.changed(cx);
+        if both {
+            self.changed(cx);
+        } else if one {
+            self.viewport.invalidate_pane(pane);
+            cx.notify();
+        }
     }
     /// GPUI reports absolute positions on every desktop, including Wayland.
     /// Continue the last outward camera movement while the pointer rests on an edge.
@@ -921,7 +971,8 @@ impl EditorWindow {
                             Gesture::Zoom => this.zoom_pane(drag.pane, -delta[1] / 16., pos),
                             _ => {}
                         }
-                        this.changed(cx);
+                        this.viewport.invalidate_pane(drag.pane);
+                        cx.notify();
                     }
                 }
                 Self::edge_frame(next, gesture_id, now, w);
@@ -933,14 +984,41 @@ impl EditorWindow {
         let Some(drag) = self.viewport.drag.take() else {
             return;
         };
-        if let Gesture::Cube(target) = drag.gesture {
-            let surface = &self.viewport.surfaces[0];
-            if surface.cube_target(e.position, &self.viewport.camera) == Some(target) {
-                cube::snap(&mut self.viewport.camera, target);
-            }
-        }
         self.app.editor.end();
-        self.changed(cx);
+        if let Gesture::Cube(target) = drag.gesture
+            && self.viewport.surfaces[0].cube_target(e.position, &self.viewport.camera)
+                == Some(target)
+        {
+            cube::snap(&mut self.viewport.camera, target);
+            self.viewport.invalidate_pane(Pane::Model);
+            cx.notify();
+        } else if matches!(drag.gesture, Gesture::Paint) {
+            cx.notify();
+        }
+    }
+
+    fn with_scene<T>(&self, f: impl FnOnce(Scene<'_>) -> T) -> Option<T> {
+        let model = self.visible_model().ok()?;
+        let image = self.app.editor.document(self.main_id()?)?.image();
+        let options = self.render_options();
+        let cape = self.cape();
+        let mut scene = Scene::new(&model, image, &self.viewport.camera, &options);
+        if let Some((m, i)) = &cape {
+            scene = scene.with_accessory(m, i, self.spread);
+        }
+        Some(f(scene))
+    }
+
+    fn sheet_face(&self, sheet: Sheet, pixel: [u32; 2], control: bool) -> Option<[u32; 4]> {
+        control
+            .then(|| {
+                self.with_model(&self.app.documents[&sheet.id].model, |m| {
+                    m.face_bounds(pixel, sheet.dims)
+                })
+                .ok()
+                .flatten()
+            })
+            .flatten()
     }
 
     fn hover_hit(&self, pane: Pane, p: Point<Pixels>, m: Modifiers) -> Option<HoverHit> {
@@ -957,30 +1035,11 @@ impl EditorWindow {
             Pane::Sheet => {
                 let sheet = self.sheets(surface.size).into_iter().find(|s| s.id == id)?;
                 let pixel = sheet.pixel(pos)?;
-                let face = m
-                    .control
-                    .then(|| {
-                        self.model(&self.app.documents[&id].model)
-                            .ok()?
-                            .face_bounds(pixel, sheet.dims)
-                    })
-                    .flatten();
-                (pixel, face)
+                (pixel, self.sheet_face(sheet, pixel, m.control))
             }
             Pane::Model => {
-                let model = self.visible_model().ok()?;
-                let image = self.app.editor.document(self.main_id()?)?.image();
-                let options = self.render_options();
-                let cape = self.cape();
-                let mut scene = Scene::new(&model, image, &self.viewport.camera, &options);
-                if let Some((m, i)) = &cape {
-                    scene = scene.with_accessory(m, i, self.spread);
-                }
-                let hit = scene.pick_target(
-                    surface.size,
-                    pos,
-                    self.app.combined && Some(id) == self.app.cape_slot,
-                )?;
+                let editing = self.app.combined && Some(id) == self.app.cape_slot;
+                let hit = self.with_scene(|s| s.pick_target(surface.size, pos, editing))??;
                 (hit.pixel, m.control.then_some(hit.bounds))
             }
         };
@@ -1040,7 +1099,7 @@ impl EditorWindow {
     ) {
         self.viewport.stamp_cursor = (!self.camera_tool
             && self.options.tool == mcskin_editor::Tool::Stamp)
-            .then_some((pane, self.viewport.generation));
+            .then_some((pane, self.viewport.generations[pane.index()]));
         let cube = (pane == Pane::Model && self.app.settings.view_mode != ViewMode::FirstPerson)
             .then(|| self.viewport.surfaces[0].cube_target(position, &self.viewport.camera))
             .flatten();
@@ -1058,68 +1117,60 @@ impl EditorWindow {
         cube: Option<[f32; 3]>,
         cx: &mut Context<Self>,
     ) {
-        if hit == self.viewport.hover && cube == self.viewport.cube_hover {
+        let hit_changed = hit != self.viewport.hover;
+        let cube_changed = cube != self.viewport.cube_hover;
+        if !hit_changed && !cube_changed {
             return;
         }
         self.viewport.cube_hover = cube;
-        self.viewport.hover = hit;
-        self.viewport.hover_image = hit.and_then(|h| {
-            let mut options = self.options.clone();
-            options.shift = h.shift;
-            options.face = h.face;
-            self.app
-                .editor
-                .preview_image(h.document, h.pixel[0], h.pixel[1], &options)
-        });
-        self.viewport.hover_generation = self.viewport.hover_generation.wrapping_add(1);
+        if hit_changed {
+            self.viewport.hover = hit;
+            self.viewport.hover_image = hit.and_then(|h| {
+                let mut options = self.options.clone();
+                options.shift = h.shift;
+                options.face = h.face;
+                self.app
+                    .editor
+                    .preview_image(h.document, h.pixel[0], h.pixel[1], &options)
+            });
+            self.viewport.hover_generation = self.viewport.hover_generation.wrapping_add(1);
+        }
+        // Only cube_changed updates the tiny cached cube overlay without touching the 3D GPU render.
         cx.notify();
     }
 
-    fn stroke(&mut self, pane: Pane, from: [f32; 2], to: [f32; 2], modifiers: Modifiers) {
+    /// Returns true if the document texture or active ink color changed.
+    fn stroke(&mut self, pane: Pane, from: [f32; 2], to: [f32; 2], modifiers: Modifiers) -> bool {
         let shift = modifiers.shift;
         self.options.shift = shift;
         let size = self.viewport.surfaces[pane.index()].size;
+        let revision = |app: &Session| Some(app.editor.document(app.active?)?.revision());
+        let rev_before = revision(&self.app);
+        let mut color_picked = false;
         if pane == Pane::Sheet {
             let Some(sheet) = self
                 .sheets(size)
                 .into_iter()
                 .find(|s| Some(s.id) == self.app.active)
             else {
-                return;
+                return false;
             };
             let Some([x, y]) = sheet.pixel(to) else {
-                return;
+                return false;
             };
             let [fx, fy] = sheet.pixel(from).unwrap_or([x, y]);
-            let face = self
-                .model(&self.app.documents[&sheet.id].model)
-                .ok()
-                .and_then(|m| m.face_bounds([x, y], sheet.dims));
-            self.options.face = face
-                .filter(|_| modifiers.control)
+            self.options.face = self
+                .sheet_face(sheet, [x, y], modifiers.control)
                 .map(|[l, t, r, b]| [l, t, r - l, b - t]);
             if let Some(color) = self.app.editor.paint_line((fx, fy), (x, y), &self.options) {
                 self.picked(color, shift);
+                color_picked = true;
             }
         } else {
-            let Ok(model) = self.visible_model() else {
-                return;
-            };
-            let Some(img) = self
-                .main_id()
-                .and_then(|id| self.app.editor.document(id))
-                .map(|d| d.image())
-            else {
-                return;
-            };
-            let opts = self.render_options();
-            let accessory = self.cape();
-            let mut scene = Scene::new(&model, img, &self.viewport.camera, &opts);
-            if let Some((m, i)) = &accessory {
-                scene = scene.with_accessory(m, i, self.spread);
-            }
             let editing = self.app.combined && self.app.active == self.app.cape_slot;
-            let hits = scene.pick_path(size, from, to, editing);
+            let Some(hits) = self.with_scene(|s| s.pick_path(size, from, to, editing)) else {
+                return false;
+            };
             for hit in hits.into_iter().flatten() {
                 let [l, t, r, b] = hit.bounds;
                 self.options.face = modifiers.control.then_some([l, t, r - l, b - t]);
@@ -1129,9 +1180,11 @@ impl EditorWindow {
                         .paint(hit.pixel[0], hit.pixel[1], &self.options)
                 {
                     self.picked(color, shift);
+                    color_picked = true;
                 }
             }
         }
+        color_picked || rev_before != revision(&self.app)
     }
 
     fn picked(&mut self, color: [u8; 4], secondary: bool) {
@@ -1144,26 +1197,43 @@ impl EditorWindow {
 
     pub(super) fn capture(&mut self, save: bool, cx: &mut Context<Self>) -> Result<()> {
         let frames = &self.viewport.surfaces;
+        let model_screenshot = || -> Result<RgbaImage> {
+            let mut img = frames[0].screenshot()?;
+            if self.app.settings.view_mode != ViewMode::FirstPerson {
+                let palette = cube::Palette::from_theme(cx.theme());
+                cube::draw(
+                    &mut img,
+                    &self.viewport.camera,
+                    None,
+                    frames[0].cube_extent(),
+                    &palette,
+                );
+            }
+            Ok(img)
+        };
         let img = match self.app.settings.view_mode {
             ViewMode::Texture => frames[1].screenshot()?,
             ViewMode::Hybrid => {
-                let a = frames[0].screenshot()?;
+                let a = model_screenshot()?;
                 let b = frames[1].screenshot()?;
                 let mut merged = RgbaImage::new(a.width().max(b.width()), a.height() + b.height());
                 image::imageops::replace(&mut merged, &a, 0, 0);
                 image::imageops::replace(&mut merged, &b, 0, a.height() as i64);
                 merged
             }
-            _ => frames[0].screenshot()?,
+            _ => model_screenshot()?,
         };
         ensure!(img.width() > 0, "Empty viewport");
         if save {
-            let data = encode_png(&img)?;
             let picker = cx.prompt_for_new_path(self.app.primary_library(), Some("Preview.png"));
             cx.spawn(async move |this, cx| {
                 let r: Result<()> = async {
-                    if let Some(p) = picker.await?? {
-                        std::fs::write(&p, data)?;
+                    if let Some(path) = picker.await?? {
+                        cx.background_executor()
+                            .spawn(async move {
+                                Ok::<_, anyhow::Error>(std::fs::write(&path, encode_png(&img)?)?)
+                            })
+                            .await?;
                     }
                     Ok(())
                 }

@@ -39,14 +39,18 @@ pub(crate) fn pressed_fill(theme: &KitTheme) -> Hsla {
     theme.background.blend(theme.primary.opacity(0.17))
 }
 
-fn outline_shadow(color: Hsla, width: f32) -> Vec<BoxShadow> {
+fn band_shadow(color: Hsla, width: f32, inset: bool) -> Vec<BoxShadow> {
     vec![BoxShadow {
         color,
         offset: point(px(0.), px(0.)),
         blur_radius: px(0.),
         spread_radius: px(width),
-        inset: false,
+        inset,
     }]
+}
+
+pub(crate) fn outline_shadow(color: Hsla, width: f32) -> Vec<BoxShadow> {
+    band_shadow(color, width, false)
 }
 
 /// The keyboard focus ring, a band just inside the control's edge. GPUI fills the
@@ -58,13 +62,7 @@ pub(crate) fn focus_ring(color: Hsla) -> Vec<BoxShadow> {
 /// A focus ring `width` pixels deep. A control with a thick border, which covers
 /// the outer part of the band, passes its border width plus the ring's.
 pub(crate) fn focus_band(color: Hsla, width: f32) -> Vec<BoxShadow> {
-    vec![BoxShadow {
-        color,
-        offset: point(px(0.), px(0.)),
-        blur_radius: px(0.),
-        spread_radius: px(width),
-        inset: true,
-    }]
+    band_shadow(color, width, true)
 }
 
 pub(crate) fn tip(text: SharedString) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
@@ -261,6 +259,36 @@ pub(crate) fn pill(id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {
         .text_size(ui_size(TEXT))
 }
 
+/// Backdrop for modal dialogs.
+pub(crate) fn modal_scrim(id: impl Into<ElementId>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .absolute()
+        .inset_0()
+        .size_full()
+        .occlude()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x00000068))
+}
+
+/// Shared container card for modal dialogs.
+pub(crate) fn modal_card(id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {
+    div()
+        .id(id)
+        .occlude()
+        .bg(cx.theme().background)
+        .border_1()
+        .border_color(cx.theme().border)
+        .text_color(cx.theme().foreground)
+        .shadow_lg()
+        .rounded_lg()
+        .p_4()
+        .flex()
+        .flex_col()
+}
+
 impl EditorWindow {
     pub(crate) fn glyph(&self, key: &'static str, color: Hsla, size: f32) -> AnyElement {
         crate::assets::icon(key, self.app.settings.icons, color, size)
@@ -272,17 +300,14 @@ impl EditorWindow {
         id: impl Into<ElementId>,
         key: &'static str,
         label: &str,
-        pressed: Option<bool>,
+        active: bool,
         disabled: bool,
         cx: &App,
     ) -> HitRegion {
         let label = SharedString::from(self.app.tr(label));
-        button(id, Look::Ghost, pressed == Some(true), disabled, cx)
+        button(id, Look::Ghost, active, disabled, cx)
             .size(ui_size(ICON_BUTTON))
             .px_0()
-            .when_some(pressed, |button, pressed| {
-                button.aria_toggled(toggled(pressed))
-            })
             .accessibility_label(label.clone())
             .tooltip(tip(label))
             .child(self.glyph(key, cx.theme().foreground, ICON))

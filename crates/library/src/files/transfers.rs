@@ -3,14 +3,15 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use tempfile::{Builder, TempDir};
 
-/// Copy files in streams and inventory the exact source tree. For cross-volume
-/// moves the inventory is checked again before relinquishing the original.
+/// Copy files in streams and optionally inventory the exact source tree. For
+/// cross-volume moves the inventory is checked again before relinquishing the original.
 type Inventory = BTreeMap<PathBuf, Option<[u8; 32]>>;
 
-fn tree(source: &Path, staged: Option<&Path>) -> io::Result<Inventory> {
+fn tree(source: &Path, staged: Option<&Path>, verify: bool) -> io::Result<Inventory> {
     let mut entries = vec![PathBuf::new()];
     let mut result = Inventory::new();
     let mut directories = Vec::new();
+    let mut buffer = verify.then(|| vec![0u8; 64 * 1024]);
     while let Some(relative) = entries.pop() {
         let path = if relative.as_os_str().is_empty() {
             source.to_owned()
@@ -38,30 +39,37 @@ fn tree(source: &Path, staged: Option<&Path>) -> io::Result<Inventory> {
             for child in fs::read_dir(&path)? {
                 entries.push(relative.join(child?.file_name()));
             }
-            result.insert(relative, None);
+            if verify {
+                result.insert(relative, None);
+            }
         } else if meta.is_file() {
             let mut input = fs::File::open(&path)?;
-            let mut hash = Sha256::new();
+            let mut hash = verify.then(Sha256::new);
             if let Some(target) = target {
                 let mut output = fs::File::create_new(&target)?;
-                let mut buffer = [0u8; 64 * 1024];
-                loop {
-                    let count = io::Read::read(&mut input, &mut buffer)?;
-                    if count == 0 {
-                        break;
+                if let Some((buf, hash)) = buffer.as_mut().zip(hash.as_mut()) {
+                    loop {
+                        let count = io::Read::read(&mut input, buf)?;
+                        if count == 0 {
+                            break;
+                        }
+                        output.write_all(&buf[..count])?;
+                        hash.update(&buf[..count]);
                     }
-                    output.write_all(&buffer[..count])?;
-                    hash.update(&buffer[..count]);
+                    output.sync_all()?;
+                } else {
+                    io::copy(&mut input, &mut output)?;
                 }
-                output.sync_all()?;
-                output.set_permissions(meta.permissions())?;
                 if let Ok(time) = meta.modified() {
-                    output.set_modified(time)?;
+                    let _ = output.set_modified(time);
                 }
-            } else {
-                io::copy(&mut input, &mut hash)?;
+                output.set_permissions(meta.permissions())?;
+            } else if let Some(hash) = hash.as_mut() {
+                io::copy(&mut input, hash)?;
             }
-            result.insert(relative, Some(hash.finalize().into()));
+            if let Some(hash) = hash {
+                result.insert(relative, Some(hash.finalize().into()));
+            }
         } else {
             return Err(invalid("Folders containing special files cannot be copied"));
         }
@@ -116,17 +124,14 @@ pub fn copy_entry_between(
     };
     let stage = stage(&folder)?;
     let copy = stage.path().join("copy");
-    tree(&from, Some(&copy))?;
+    tree(&from, Some(&copy), false)?;
     for n in 0u32.. {
-        let name = match n {
+        let name: std::ffi::OsString = match n {
             0 => original.to_owned(),
             1 => format!("{} - Copy{ext}", stem.to_string_lossy()).into(),
             n => format!("{} - Copy {n}{ext}", stem.to_string_lossy()).into(),
         };
         let target = folder.join(&name);
-        if fs::symlink_metadata(&target).is_ok() {
-            continue;
-        }
         match rename_exclusive(&copy, &target) {
             Ok(()) => return Ok(parent.join(name)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -166,7 +171,7 @@ fn cross_volume_move(source: &Path, target: &Path) -> io::Result<()> {
             .ok_or_else(|| invalid("Missing destination"))?,
     )?;
     let copy = staging.path().join("copy");
-    let snapshot = tree(source, Some(&copy))?;
+    let snapshot = tree(source, Some(&copy), true)?;
 
     // Quarantine the original on its own volume. A failed publication restores
     // it with a no-replace rename. A crash leaves the original recoverable.
@@ -183,7 +188,7 @@ fn cross_volume_move(source: &Path, target: &Path) -> io::Result<()> {
     rename_exclusive(source, &backup)?;
     let recovery_path = recovery.keep();
     let publish = || -> io::Result<()> {
-        if tree(&backup, None)? != snapshot {
+        if tree(&backup, None, true)? != snapshot {
             return Err(io::Error::other(
                 "The source changed while it was being copied",
             ));

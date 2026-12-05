@@ -343,11 +343,11 @@ impl Network {
     ) -> Result<Option<Release>> {
         // GitHub has no latest-prerelease endpoint. Keep pagination on our fixed repository URL.
         let mut latest: Option<Release> = None;
-        for page in 1u32.. {
+        for page in 1u32..=20 {
             let response = self
                 .client
                 .get(API)
-                .query(&[("per_page", 20), ("page", page)])
+                .query(&[("per_page", 100), ("page", page)])
                 .send()
                 .await
                 .context("Could not load releases on GitHub")?;
