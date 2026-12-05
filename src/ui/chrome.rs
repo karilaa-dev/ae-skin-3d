@@ -31,6 +31,8 @@ pub(crate) const ICON: f32 = 16.;
 pub(crate) const LABEL_ICON: f32 = 15.;
 /// Horizontal slider width, including symmetrical end clearance for its thumb.
 pub(crate) const SLIDER_WIDTH: f32 = 116.;
+/// Narrow rows shrink the slider to this width before its number field.
+const SLIDER_MIN_WIDTH: f32 = 48.;
 const SLIDER_TRACK_H: f32 = 6.;
 const SLIDER_THUMB: f32 = 14.;
 /// End padding around the inner rail: thumb radius (7) + 2px ring clearance on both ends.
@@ -281,9 +283,9 @@ pub(crate) fn slider(
             s.track_focus(&handle)
         })
         .flex()
-        .flex_shrink_0()
         .items_center()
         .w(ui_size(SLIDER_WIDTH))
+        .min_w(ui_size(SLIDER_MIN_WIDTH))
         .h(ui_size(CONTROL))
         .child(
             SliderTrack::new(state)

@@ -238,9 +238,10 @@ fn staged(folder: &Path, bytes: &[u8]) -> io::Result<NamedTempFile> {
 }
 
 fn validate_png(bytes: &[u8]) -> io::Result<()> {
-    let decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(bytes))
-        .map_err(io::Error::other)?;
-    image::DynamicImage::from_decoder(decoder).map_err(io::Error::other)?;
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+    reader.limits(image::Limits::default());
+    reader.decode().map_err(io::Error::other)?;
     Ok(())
 }
 

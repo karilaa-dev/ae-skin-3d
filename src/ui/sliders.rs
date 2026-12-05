@@ -146,12 +146,12 @@ impl ParameterControls {
                 &input,
                 w,
                 move |editor, input, event: &InputEvent, w, cx| match event {
+                    // Commit clamped while typing: GPUI renders the new focus, which
+                    // resyncs this field, before it delivers `Blur`.
                     InputEvent::Change => {
                         let raw = input.read(cx).value();
-                        if let Some(value) = parse_value(&raw)
-                            && (i32::from(min)..=i32::from(max)).contains(&value)
-                        {
-                            let value = value as i16;
+                        if let Some(value) = parse_value(&raw) {
+                            let value = value.clamp(i32::from(min), i32::from(max)) as i16;
                             if parameter.value(
                                 &editor.app.settings,
                                 editor.options.tool,
@@ -162,21 +162,7 @@ impl ParameterControls {
                             }
                         }
                     }
-                    InputEvent::Blur => {
-                        let raw = input.read(cx).value();
-                        if let Some(value) = parse_value(&raw) {
-                            let clamped = value.clamp(i32::from(min), i32::from(max)) as i16;
-                            if parameter.value(
-                                &editor.app.settings,
-                                editor.options.tool,
-                                editor.spread,
-                            ) != clamped
-                            {
-                                editor.commit_parameter(parameter, clamped, cx);
-                            }
-                        }
-                        cx.notify();
-                    }
+                    InputEvent::Blur => cx.notify(),
                     InputEvent::PressEnter { .. } => {
                         let raw = input.read(cx).value();
                         if let Some(value) = parse_value(&raw) {
@@ -361,14 +347,17 @@ impl EditorWindow {
         ) && !self.app.settings.minecraft_lighting;
         let track_focus = control.track_focus.clone();
         row.flex()
-            .flex_shrink_0()
+            .min_w_0()
             .items_center()
             .gap_1p5()
             .when(disabled, |row| row.opacity(0.5))
             .child(
                 div()
                     .id(parameter.label())
-                    .flex_shrink_0()
+                    .flex()
+                    .min_w_0()
+                    // In rows too narrow for both, clip the slider rather than the value.
+                    .overflow_hidden()
                     .when(!disabled, |track| {
                         track
                             .tooltip(chrome::tip("Double-click to reset".into()))

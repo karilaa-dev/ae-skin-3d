@@ -869,7 +869,10 @@ impl EditorWindow {
         let moved = dx != 0. || dy != 0.;
         let (mut both, mut one) = (false, false);
         match drag.gesture {
-            Gesture::Paint => both = self.stroke(pane, drag.last, at, e.modifiers),
+            Gesture::Paint => {
+                self.stroke(pane, drag.last, at, e.modifiers);
+                both = true;
+            }
             Gesture::Pan if moved => {
                 if pane == Pane::Sheet {
                     self.viewport.pan = [self.viewport.pan[0] + dx, self.viewport.pan[1] + dy];
@@ -1139,24 +1142,20 @@ impl EditorWindow {
         cx.notify();
     }
 
-    /// Returns true if the document texture or active ink color changed.
-    fn stroke(&mut self, pane: Pane, from: [f32; 2], to: [f32; 2], modifiers: Modifiers) -> bool {
+    fn stroke(&mut self, pane: Pane, from: [f32; 2], to: [f32; 2], modifiers: Modifiers) {
         let shift = modifiers.shift;
         self.options.shift = shift;
         let size = self.viewport.surfaces[pane.index()].size;
-        let revision = |app: &Session| Some(app.editor.document(app.active?)?.revision());
-        let rev_before = revision(&self.app);
-        let mut color_picked = false;
         if pane == Pane::Sheet {
             let Some(sheet) = self
                 .sheets(size)
                 .into_iter()
                 .find(|s| Some(s.id) == self.app.active)
             else {
-                return false;
+                return;
             };
             let Some([x, y]) = sheet.pixel(to) else {
-                return false;
+                return;
             };
             let [fx, fy] = sheet.pixel(from).unwrap_or([x, y]);
             self.options.face = self
@@ -1164,12 +1163,11 @@ impl EditorWindow {
                 .map(|[l, t, r, b]| [l, t, r - l, b - t]);
             if let Some(color) = self.app.editor.paint_line((fx, fy), (x, y), &self.options) {
                 self.picked(color, shift);
-                color_picked = true;
             }
         } else {
             let editing = self.app.combined && self.app.active == self.app.cape_slot;
             let Some(hits) = self.with_scene(|s| s.pick_path(size, from, to, editing)) else {
-                return false;
+                return;
             };
             for hit in hits.into_iter().flatten() {
                 let [l, t, r, b] = hit.bounds;
@@ -1180,11 +1178,9 @@ impl EditorWindow {
                         .paint(hit.pixel[0], hit.pixel[1], &self.options)
                 {
                     self.picked(color, shift);
-                    color_picked = true;
                 }
             }
         }
-        color_picked || rev_before != revision(&self.app)
     }
 
     fn picked(&mut self, color: [u8; 4], secondary: bool) {

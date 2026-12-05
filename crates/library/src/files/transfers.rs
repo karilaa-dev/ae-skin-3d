@@ -61,7 +61,7 @@ fn tree(source: &Path, staged: Option<&Path>, verify: bool) -> io::Result<Invent
                     io::copy(&mut input, &mut output)?;
                 }
                 if let Ok(time) = meta.modified() {
-                    let _ = output.set_modified(time);
+                    output.set_modified(time)?;
                 }
                 output.set_permissions(meta.permissions())?;
             } else if let Some(hash) = hash.as_mut() {

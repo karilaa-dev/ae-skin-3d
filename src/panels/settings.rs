@@ -451,26 +451,17 @@ impl EditorWindow {
                     move |this, input, event: &InputEvent, w, cx| {
                         let parsed = input.read(cx).value().trim().parse::<f32>().ok();
                         match event {
+                            // Clamp while typing; the field resyncs before `Blur` arrives.
                             InputEvent::Change => {
-                                if let Some(v) = parsed
-                                    && (1.001..=max).contains(&v)
+                                if let Some(v) = parsed.map(|v| v.clamp(1.001, max))
                                     && *field(&mut this.app.settings) != v
                                 {
                                     *field(&mut this.app.settings) = v;
                                     this.save_preferences(cx);
                                 }
                             }
-                            InputEvent::Blur | InputEvent::PressEnter { .. } => {
-                                if let Some(v) = parsed {
-                                    let clamped = v.clamp(1.001, max);
-                                    if *field(&mut this.app.settings) != clamped {
-                                        *field(&mut this.app.settings) = clamped;
-                                        this.save_preferences(cx);
-                                    }
-                                }
-                                if matches!(event, InputEvent::PressEnter { .. }) {
-                                    this.panels.modal_focus.focus(w, cx);
-                                }
+                            InputEvent::PressEnter { .. } => {
+                                this.panels.modal_focus.focus(w, cx);
                                 cx.notify();
                             }
                             _ => {}

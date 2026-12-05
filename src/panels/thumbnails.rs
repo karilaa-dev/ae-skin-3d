@@ -1,8 +1,6 @@
 use gpui_kit::{App, Asset, RenderImage};
-use image::{
-    DynamicImage, Frame, ImageDecoder, Limits, RgbaImage, codecs::png::PngDecoder, imageops,
-};
-use std::{fs::File, io::BufReader, path::PathBuf, sync::Arc, time::SystemTime};
+use image::{Frame, RgbaImage, imageops};
+use std::{path::PathBuf, sync::Arc, time::SystemTime};
 
 #[derive(Clone, Hash)]
 pub(super) enum Thumbnail {
@@ -33,10 +31,13 @@ impl Asset for Thumbnail {
         async move {
             let (pixels, width, height) = match source {
                 Thumbnail::Skin(path, _) => {
-                    let mut decoder =
-                        PngDecoder::new(BufReader::new(File::open(&path).ok()?)).ok()?;
-                    decoder.set_limits(Limits::default()).ok()?;
-                    let image = DynamicImage::from_decoder(decoder).ok()?.into_rgba8();
+                    let image = image::ImageReader::open(path)
+                        .ok()?
+                        .with_guessed_format()
+                        .ok()?
+                        .decode()
+                        .ok()?
+                        .into_rgba8();
                     (head(&image)?, 64, 64)
                 }
                 Thumbnail::Cape(index) => {

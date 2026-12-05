@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use directories::BaseDirs;
 #[cfg(not(unix))]
 use file_id::{FileId, get_file_id};
-use image::{DynamicImage, RgbaImage, codecs::png::PngDecoder};
+use image::{ImageFormat, ImageReader, RgbaImage};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
@@ -33,7 +33,7 @@ impl MetadataDb {
             Connection::open(path).with_context(|| format!("Opening {}", path.display()))?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -8000;",
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -8000;",
         )?;
         const MIGRATIONS: [&str; 4] = [
             "CREATE TABLE skin (id INTEGER PRIMARY KEY, path BLOB NOT NULL, native_id BLOB, birth TEXT, pixels BLOB NOT NULL, encoded BLOB NOT NULL, model TEXT NOT NULL);
@@ -324,9 +324,8 @@ impl SkinFile {
             .map(|t| t.as_nanos().to_string());
         let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(16 << 20));
         handle.read_to_end(&mut bytes)?;
-        let decoder = PngDecoder::new(Cursor::new(&bytes))
-            .with_context(|| format!("Decoding {}", path.display()))?;
-        let image = DynamicImage::from_decoder(decoder)
+        let image = ImageReader::with_format(Cursor::new(&bytes), ImageFormat::Png)
+            .decode()
             .with_context(|| format!("Decoding {}", path.display()))?
             .into_rgba8();
         let mut hash = Sha256::new();

@@ -6,8 +6,7 @@ mod palette;
 
 pub use image::RgbaImage;
 use image::{
-    DynamicImage, ExtendedColorType, ImageEncoder, Rgba,
-    codecs::png::{PngDecoder, PngEncoder},
+    ExtendedColorType, ImageEncoder, ImageFormat, ImageReader, Rgba, codecs::png::PngEncoder,
     imageops,
 };
 pub use paint::{Brush, PaintOptions, Tool};
@@ -22,7 +21,8 @@ pub type DocId = u64;
 pub type Color = [u8; 4];
 
 pub fn decode_png(data: &[u8]) -> image::ImageResult<RgbaImage> {
-    Ok(DynamicImage::from_decoder(PngDecoder::new(Cursor::new(data))?)?.into_rgba8())
+    let reader = ImageReader::with_format(Cursor::new(data), ImageFormat::Png);
+    Ok(reader.decode()?.into_rgba8())
 }
 
 pub fn encode_png(image: &RgbaImage) -> image::ImageResult<Vec<u8>> {
@@ -47,9 +47,6 @@ pub struct Document {
 impl Document {
     pub fn image(&self) -> &RgbaImage {
         &self.pixels
-    }
-    pub fn revision(&self) -> u64 {
-        self.revision
     }
     pub fn is_dirty(&self) -> bool {
         self.revision != self.saved_revision
