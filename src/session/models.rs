@@ -89,6 +89,7 @@ impl Session {
         if dest != path && dest.canonicalize().ok() != path.canonicalize().ok() {
             let mut temp = tempfile::NamedTempFile::new_in(&base)?;
             std::io::copy(&mut fs::File::open(path)?, &mut temp)?;
+            temp.as_file().sync_all()?;
             temp.persist_noclobber(&dest)
                 .context("A custom model with this filename is already installed")?;
         }

@@ -3,6 +3,10 @@ use std::{env, fmt::Write, fs, path::PathBuf};
 fn main() {
     let directory = PathBuf::from("assets/OfficialCapes");
     println!("cargo:rerun-if-changed={}", directory.display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        directory.join("catalog.xml").display()
+    );
     let catalog = fs::read_to_string(directory.join("catalog.xml")).expect("read cape catalog");
     let xml = roxmltree::Document::parse(&catalog).expect("parse cape catalog");
     let mut capes: Vec<_> = xml

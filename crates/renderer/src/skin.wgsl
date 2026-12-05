@@ -36,7 +36,8 @@ struct Fragment {
     let color = textureSample(atlas, nearest, input.uv);
     let alpha = select(color.a, 1.0, input.material.y > 0.5) * input.material.z;
     if alpha <= 0.0 || (input.material.w < -0.5 && alpha < 0.1) { discard; }
-    return vec4<f32>(color.rgb * input.material.x, alpha);
+    let rgb = color.rgb * input.material.x;
+    return vec4<f32>(select(rgb, rgb.bgr, scene.environment.w > 0.5), alpha);
 }
 
 // Match GL's linear framebuffer blit when scaling the viewport.

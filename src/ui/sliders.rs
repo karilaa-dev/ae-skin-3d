@@ -1,33 +1,49 @@
-use super::*;
+use super::{chrome, *};
 use gpui_kit::component::{
-    Sizable,
-    input::{Input, InputEvent, InputState, NumberInput},
-    slider::{Slider, SliderEvent, SliderState},
-    tooltip::Tooltip,
+    input::{InputEvent, InputState},
+    slider::{SliderEvent, SliderState},
 };
 use mcskin_editor::Tool;
 use mcskin_storage::Settings;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Parameter {
+pub(crate) enum Parameter {
     Brightness,
     Angle,
     Spread,
     Strength,
     Threshold,
     RenderResolution,
+    OutlineThickness,
+    LabelSize,
+    GridOpacity,
+    SettingsBrightness,
+    SettingsAngle,
 }
 
 use Parameter::*;
-const PARAMETERS: [Parameter; 6] = [
+const PARAMETERS: [Parameter; 11] = [
     Brightness,
     Angle,
     Spread,
     Strength,
     Threshold,
     RenderResolution,
+    OutlineThickness,
+    LabelSize,
+    GridOpacity,
+    SettingsBrightness,
+    SettingsAngle,
 ];
 pub(super) const DEFAULT_SPREAD: f32 = 0.;
+/// Unzoomed pixel budget inside every parameter `number_input` (fits `-90°`, `200%`, `16px`, `255`).
+pub(super) const PARAMETER_TEXT_W: f32 = 48.;
+/// Unzoomed width of a bare slider + editable number input (`116 + 6 + 104`).
+pub(super) const PARAMETER_CONTROL_W: f32 = chrome::SLIDER_WIDTH
+    + 6.
+    + chrome::NUMBER_STEP_W * 2.
+    + PARAMETER_TEXT_W
+    + chrome::NUMBER_INPUT_CHROME_PX;
 
 impl Parameter {
     fn label(self) -> &'static str {
@@ -38,31 +54,43 @@ impl Parameter {
             Strength => "Strength",
             Threshold => "Threshold",
             RenderResolution => "3D render resolution",
+            OutlineThickness => "Outline thickness",
+            LabelSize => "Label size",
+            GridOpacity => "Grid opacity",
+            SettingsBrightness => "Light level",
+            SettingsAngle => "First-person light angle",
         }
     }
 
     fn range(self) -> (i16, i16) {
         match self {
-            Brightness => (0, 15),
-            Angle => (-90, 90),
+            Brightness | SettingsBrightness => (0, 15),
+            Angle | SettingsAngle => (-90, 90),
             RenderResolution => (50, 200),
-            _ => (0, 100),
+            OutlineThickness | LabelSize => (1, 16),
+            GridOpacity => (0, 255),
+            Spread | Strength | Threshold => (0, 100),
         }
     }
 
     fn unit(self) -> &'static str {
         match self {
-            Brightness => "",
-            Angle => "°",
-            _ => "%",
+            Brightness | SettingsBrightness | GridOpacity => "",
+            Angle | SettingsAngle => "°",
+            OutlineThickness => "px",
+            LabelSize => "×",
+            Spread | Strength | Threshold | RenderResolution => "%",
         }
     }
 
     fn value(self, settings: &Settings, tool: Tool, spread: f32) -> i16 {
         let fraction = match self {
-            Brightness => return settings.light_level.into(),
-            Angle => return settings.light_angle,
+            Brightness | SettingsBrightness => return settings.light_level.into(),
+            Angle | SettingsAngle => return settings.light_angle,
             RenderResolution => return settings.preview_resolution as i16,
+            OutlineThickness => return settings.guide_line_size.into(),
+            LabelSize => return settings.guide_text_size.into(),
+            GridOpacity => return settings.grid_color[3].into(),
             Spread => spread,
             Strength => match tool {
                 Tool::Noise => settings.noise_saturation,
@@ -73,6 +101,15 @@ impl Parameter {
         };
         (fraction * 100.).round() as i16
     }
+}
+
+fn parse_value(raw: &str) -> Option<i32> {
+    raw.trim()
+        .trim_end_matches("px")
+        .trim_end_matches(['%', '°', '×'])
+        .trim()
+        .parse()
+        .ok()
 }
 
 struct ParameterControl {
@@ -90,54 +127,58 @@ impl ParameterControls {
             let slider = cx.new(|_| SliderState::new().min(min.into()).max(max.into()));
             cx.subscribe(&slider, move |editor, _, event, cx| match event {
                 SliderEvent::Change(value) => {
-                    editor.set_parameter(parameter, value.end() as i16);
-                    editor.changed(cx);
+                    editor.set_parameter(parameter, value.end().round() as i16);
+                    editor.notify_parameter(parameter, false, cx);
                 }
-                SliderEvent::Release(_) if parameter != Spread => editor.persist(cx),
+                SliderEvent::Release(_) if parameter != Spread => {
+                    editor.notify_parameter(parameter, true, cx);
+                }
                 _ => {}
             })
             .detach();
             let input = cx.new(|cx| {
-                let field = InputState::new(w, cx);
-                if parameter == Strength {
-                    field.step(1.).min(f64::from(min)).max(f64::from(max))
-                } else {
-                    field
-                }
+                InputState::new(w, cx)
+                    .step(1.)
+                    .min(f64::from(min))
+                    .max(f64::from(max))
             });
             cx.subscribe_in(
                 &input,
                 w,
                 move |editor, input, event: &InputEvent, w, cx| match event {
-                    InputEvent::Change if parameter == Strength => {
-                        if let Ok(value) = input.read(cx).value().trim().parse::<i16>()
-                            && (min..=max).contains(&value)
-                            && parameter.value(
+                    // Commit clamped while typing: GPUI renders the new focus, which
+                    // resyncs this field, before it delivers `Blur`.
+                    InputEvent::Change => {
+                        let raw = input.read(cx).value();
+                        if let Some(value) = parse_value(&raw) {
+                            let value = value.clamp(i32::from(min), i32::from(max)) as i16;
+                            if parameter.value(
                                 &editor.app.settings,
                                 editor.options.tool,
                                 editor.spread,
                             ) != value
-                        {
-                            editor.commit_parameter(parameter, value, cx);
+                            {
+                                editor.commit_parameter(parameter, value, cx);
+                            }
                         }
                     }
                     InputEvent::Blur => cx.notify(),
                     InputEvent::PressEnter { .. } => {
                         let raw = input.read(cx).value();
-                        match raw
-                            .trim()
-                            .trim_end_matches(['%', '°'])
-                            .trim()
-                            .parse::<i32>()
-                        {
-                            Ok(value) => editor.commit_parameter(
+                        if let Some(value) = parse_value(&raw) {
+                            editor.commit_parameter(
                                 parameter,
                                 value.clamp(i32::from(min), i32::from(max)) as i16,
                                 cx,
-                            ),
-                            Err(_) => editor.app.status = "Enter a whole number".into(),
+                            );
+                        } else {
+                            editor.app.status = "Enter a whole number".into();
                         }
-                        editor.focus.focus(w, cx);
+                        if editor.panels.modal_open() {
+                            editor.panels.focus_modal(w, cx);
+                        } else {
+                            editor.focus.focus(w, cx);
+                        }
                         cx.notify();
                     }
                     _ => {}
@@ -182,9 +223,12 @@ impl EditorWindow {
         let s = &mut self.app.settings;
         match parameter {
             Spread => self.spread = fraction,
-            Brightness => s.light_level = value as u8,
-            Angle => s.light_angle = value,
+            Brightness | SettingsBrightness => s.light_level = value as u8,
+            Angle | SettingsAngle => s.light_angle = value,
             RenderResolution => s.preview_resolution = value as u16,
+            OutlineThickness => s.guide_line_size = value as u8,
+            LabelSize => s.guide_text_size = value as u8,
+            GridOpacity => s.grid_color[3] = value as u8,
             Threshold => {
                 self.options.threshold = fraction;
                 s.flood_fill_threshold = fraction;
@@ -206,144 +250,204 @@ impl EditorWindow {
         }
     }
 
-    fn commit_parameter(&mut self, parameter: Parameter, value: i16, cx: &mut Context<Self>) {
-        self.set_parameter(parameter, value);
-        if parameter == Spread {
-            self.changed(cx);
-        } else {
-            self.persist(cx);
+    fn notify_parameter(&mut self, parameter: Parameter, persist: bool, cx: &mut Context<Self>) {
+        let ui_only = matches!(parameter, Strength | Threshold) && !self.viewport.has_hover();
+        match (persist && parameter != Spread, ui_only) {
+            (true, true) => self.persist_ui(cx),
+            (true, false) => self.persist(cx),
+            (false, true) => self.ui_changed(cx),
+            (false, false) => self.changed(cx),
         }
     }
 
-    pub(super) fn slider(&self, parameter: Parameter, cx: &Context<Self>) -> AnyElement {
-        self.labelled_slider(parameter, true, cx)
+    fn commit_parameter(&mut self, parameter: Parameter, value: i16, cx: &mut Context<Self>) {
+        self.set_parameter(parameter, value);
+        self.notify_parameter(parameter, true, cx);
     }
 
-    /// A slider whose name takes a fixed width, so a column of them lines up.
+    fn slider_label(&self, parameter: Parameter) -> Div {
+        div()
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .child(self.app.tr(parameter.label()))
+    }
+
+    pub(super) fn slider(
+        &self,
+        parameter: Parameter,
+        label: bool,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let row = div().when(label, |row| row.child(self.slider_label(parameter)));
+        self.slider_fields(parameter, row, w, cx)
+    }
+
     pub(super) fn aligned_slider(
         &self,
         parameter: Parameter,
         label_width: f32,
+        w: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let row = div().child(
-            div()
-                .flex_shrink_0()
-                .w(ui_size(label_width))
-                .whitespace_nowrap()
-                .child(self.app.tr(parameter.label())),
-        );
-        self.slider_fields(parameter, row, cx)
+        self.slider_fields(
+            parameter,
+            div().child(
+                self.slider_label(parameter)
+                    .w(ui_size(label_width))
+                    .truncate(),
+            ),
+            w,
+            cx,
+        )
     }
 
-    /// A slider with or without its name in front. Without it, the name stays in
-    /// the slider's and the field's accessibility labels.
-    pub(super) fn labelled_slider(
-        &self,
-        parameter: Parameter,
-        label: bool,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let row = div().when(label, |row| {
-            row.child(
-                div()
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .child(self.app.tr(parameter.label())),
-            )
-        });
-        self.slider_fields(parameter, row, cx)
-    }
-
-    /// A parameter labelled by an icon, with its name in the tooltip.
     pub(super) fn parameter_with_icon(
         &self,
         parameter: Parameter,
         key: &'static str,
+        w: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let label = self.app.tr(parameter.label());
         let row = div().child(
             div()
                 .id((parameter.label(), 1usize))
                 .flex()
-                .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
-                .child(self.glyph(key, cx.theme().foreground, super::chrome::LABEL_ICON)),
+                .items_center()
+                .tooltip(chrome::tip(self.app.tr(parameter.label()).into()))
+                .child(self.glyph(key, cx.theme().foreground, chrome::LABEL_ICON)),
         );
-        self.slider_fields(parameter, row, cx)
+        self.slider_fields(parameter, row, w, cx)
     }
 
-    pub(crate) fn render_resolution_control(&self, cx: &Context<Self>) -> AnyElement {
-        self.slider_fields(RenderResolution, div(), cx)
+    pub(crate) fn parameter_control(
+        &self,
+        parameter: Parameter,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        // Settings rows wrap the number field below the slider when both cannot fit.
+        self.slider_fields(parameter, div().flex_wrap().justify_end(), w, cx)
     }
 
-    fn slider_fields(&self, parameter: Parameter, row: Div, cx: &Context<Self>) -> AnyElement {
+    fn slider_fields(
+        &self,
+        parameter: Parameter,
+        row: Div,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let control = &self.parameter_controls.0[parameter as usize];
-        let label = self.app.tr(parameter.label());
+        let label = SharedString::from(self.app.tr(parameter.label()));
         let unit = parameter.unit();
-        let disabled =
-            matches!(parameter, Angle | Brightness) && !self.app.settings.minecraft_lighting;
+        let (min, max) = parameter.range();
+        let value = parameter.value(&self.app.settings, self.options.tool, self.spread);
+        let disabled = matches!(
+            parameter,
+            Angle | Brightness | SettingsAngle | SettingsBrightness
+        ) && !self.app.settings.minecraft_lighting;
+        let track_focus = control.track_focus.clone();
         row.flex()
-            .flex_shrink_0()
+            .min_w_0()
             .items_center()
             .gap_1p5()
             .when(disabled, |row| row.opacity(0.5))
             .child(
                 div()
                     .id(parameter.label())
-                    .track_focus(&control.track_focus)
-                    .mx(ui_size(6.))
-                    .w(ui_size(if parameter == Strength { 136. } else { 80. }))
-                    .when(parameter == Strength, |track| track.min_w(px(118.)))
+                    .flex()
                     .when(!disabled, |track| {
                         track
-                            .tooltip(|w, cx| Tooltip::new("Double-click to reset").build(w, cx))
+                            .tooltip(chrome::tip("Double-click to reset".into()))
                             .capture_any_mouse_down(cx.listener(
                                 move |this, e: &MouseDownEvent, w, cx| {
-                                    if e.button == MouseButton::Left && e.click_count == 2 {
+                                    if e.button != MouseButton::Left {
+                                        return;
+                                    }
+                                    if e.click_count == 2 {
                                         let default = parameter.value(
                                             &Settings::default(),
                                             this.options.tool,
                                             DEFAULT_SPREAD,
                                         );
-                                        this.focus.focus(w, cx);
+                                        if this.panels.modal_open() {
+                                            this.panels.focus_modal(w, cx);
+                                        } else {
+                                            this.focus.focus(w, cx);
+                                        }
                                         this.commit_parameter(parameter, default, cx);
                                         w.prevent_default();
                                         cx.stop_propagation();
+                                    } else if !track_focus.is_focused(w) {
+                                        // Blur the text input so dragging updates it live.
+                                        track_focus.focus(w, cx);
                                     }
                                 },
                             ))
                     })
-                    .child(
-                        Slider::new(&control.slider)
-                            .disabled(disabled)
-                            .accessibility_label(label.clone()),
-                    ),
+                    .child(chrome::slider(
+                        &control.slider,
+                        &control.track_focus,
+                        label.clone(),
+                        disabled,
+                        w,
+                        cx,
+                    )),
             )
-            .when(parameter == Strength, |row| {
-                row.child(
-                    div().w(ui_size(102.)).child(
-                        NumberInput::new(&control.input)
-                            .small()
-                            .h(ui_size(super::chrome::CONTROL))
-                            .text_size(ui_size(super::chrome::TEXT))
-                            .accessibility_label(label.clone())
-                            .suffix(unit),
-                    ),
-                )
-            })
-            .when(parameter != Strength, |row| {
-                row.child(
-                    div()
-                        .w(ui_size(if unit.is_empty() { 44. } else { 52. }))
-                        .child(
-                            super::chrome::field(Input::new(&control.input))
-                                .disabled(disabled)
-                                .aria_label(label)
-                                .when(!unit.is_empty(), |n| n.suffix(unit)),
-                        ),
-                )
-            })
+            .child(chrome::number_input(
+                &control.input,
+                (label, unit),
+                PARAMETER_TEXT_W,
+                (value <= min, value >= max),
+                disabled,
+                w,
+                cx,
+            ))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PARAMETER_TEXT_W, PARAMETERS, parse_value};
+    use crate::ui::chrome;
+    use gpui_kit::px;
+
+    #[test]
+    fn parse_value_strips_units_and_whitespace() {
+        assert_eq!(parse_value("15"), Some(15));
+        assert_eq!(parse_value(" -90° "), Some(-90));
+        assert_eq!(parse_value("200%"), Some(200));
+        assert_eq!(parse_value("16 px"), Some(16));
+        assert_eq!(parse_value("4×"), Some(4));
+        assert_eq!(parse_value(""), None);
+        assert_eq!(parse_value("abc"), None);
+    }
+
+    #[test]
+    fn parameter_number_inputs_fit_widest_values_at_every_zoom() {
+        for zoom in [75u16, 90, 100, 110, 125, 150, 175, 200] {
+            let rem = px(16. * f32::from(zoom) / 100.);
+            let total = chrome::number_input_width(PARAMETER_TEXT_W, rem);
+            let buttons = crate::ui::ui_size(chrome::NUMBER_STEP_W * 2.).to_pixels(rem);
+            let inner = f32::from(total - buttons - px(chrome::NUMBER_INPUT_CHROME_PX));
+            let char_w = f32::from(crate::ui::ui_size(chrome::TEXT).to_pixels(rem)) * 0.6;
+            for param in PARAMETERS {
+                let (min, max) = param.range();
+                let unit = param.unit();
+                let suffix_pad = if unit.is_empty() {
+                    0.
+                } else {
+                    f32::from(crate::ui::ui_size(4.).to_pixels(rem))
+                };
+                let chars = min.to_string().len().max(max.to_string().len()) + unit.chars().count();
+                let needed = chars as f32 * char_w + suffix_pad;
+                assert!(
+                    inner >= needed + 4.,
+                    "{:?} at {zoom}%: inner {inner:.1}px < needed {needed:.1}px",
+                    param.label()
+                );
+            }
+        }
     }
 }

@@ -89,6 +89,8 @@ fn commands() -> &'static [Shortcut] {
 fn default_commands() -> Vec<Shortcut> {
     use Action as A;
     use Command::*;
+    use Zoom as Z;
+    use mcskin_storage::Transparency as T;
     let mut bindings = vec![
         ("New skin", "mod-shift-m", Run(A::QuickNew)),
         ("Open PNG", "", Run(A::Open)),
@@ -103,20 +105,12 @@ fn default_commands() -> Vec<Shortcut> {
         ("Hybrid view", "mod-h", Run(A::Mode(ViewMode::Hybrid))),
         ("First-person view", "", Run(A::Mode(ViewMode::FirstPerson))),
         ("Cycle view", "mod-v", CycleView),
-        (
-            "Zoom interface in",
-            "mod-=",
-            Run(A::InterfaceZoom(Zoom::In)),
-        ),
-        (
-            "Zoom interface out",
-            "mod--",
-            Run(A::InterfaceZoom(Zoom::Out)),
-        ),
+        ("Zoom interface in", "mod-=", Run(A::InterfaceZoom(Z::In))),
+        ("Zoom interface out", "mod--", Run(A::InterfaceZoom(Z::Out))),
         (
             "Reset interface zoom",
             "mod-0",
-            Run(A::InterfaceZoom(Zoom::Reset)),
+            Run(A::InterfaceZoom(Z::Reset)),
         ),
         ("Reset camera", "mod-shift-r", Run(A::Reset)),
         ("Grass", "mod-g", Run(A::Grass)),
@@ -124,20 +118,16 @@ fn default_commands() -> Vec<Shortcut> {
         ("Checkerboard", "mod-a", Run(A::Checker)),
         ("Texture overlay", "mod-o", Run(A::Guide)),
         ("Cycle transparency", "shift-u", Transparency(None)),
-        (
-            "Opaque",
-            "mod-shift-j",
-            Transparency(Some(mcskin_storage::Transparency::Off)),
-        ),
+        ("Opaque", "mod-shift-j", Transparency(Some(T::Off))),
         (
             "Helmet transparency",
             "mod-shift-o",
-            Transparency(Some(mcskin_storage::Transparency::Helmet)),
+            Transparency(Some(T::Helmet)),
         ),
         (
             "All transparency",
             "mod-shift-p",
-            Transparency(Some(mcskin_storage::Transparency::All)),
+            Transparency(Some(T::All)),
         ),
         ("Copy screenshot", "mod-b", Run(A::Capture(false))),
         ("Save screenshot", "mod-shift-b", Run(A::Capture(true))),
@@ -291,10 +281,10 @@ impl EditorWindow {
             self.app.settings.interface_zoom = percent;
             apply_interface_zoom(percent, cx);
             self.app.status = format!("Interface zoom {percent}%");
-            let result = self.app.persist_settings();
-            self.report(result);
+            self.persist_ui(cx);
+        } else {
+            cx.notify();
         }
-        cx.notify();
     }
 
     pub(super) fn shortcut_for(&self, action: &Action) -> &str {
@@ -373,8 +363,7 @@ impl EditorWindow {
                     self.app.settings.shortcuts.insert(name.to_owned(), key);
                     self.shortcuts.recording = None;
                     self.shortcuts.message.clear();
-                    let result = self.app.persist_settings();
-                    self.report(result);
+                    self.persist_ui(cx);
                 }
             }
             cx.notify();
@@ -499,23 +488,19 @@ impl EditorWindow {
         } else {
             &self.shortcuts.message
         };
-        let panel = div()
-            .id("shortcuts")
-            .occlude()
+        let panel = chrome::modal_card("shortcuts", cx)
             .role(Role::Dialog)
             .aria_label("Keyboard shortcuts")
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
             .w(ui_size(525.))
             .max_w(relative(0.9))
             .h(relative(0.8))
-            .rounded_lg()
-            .shadow_lg()
-            .p_4()
-            .flex()
-            .flex_col()
             .gap_2()
-            .child(div().text_lg().child("Keyboard shortcuts"))
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Keyboard shortcuts"),
+            )
             .child(list)
             .child(div().text_sm().child(message.to_string()))
             .child(
@@ -545,15 +530,7 @@ impl EditorWindow {
                             })),
                     ),
             );
-        div()
-            .id("shortcut-modal")
-            .occlude()
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgba(0x00000068))
+        chrome::modal_scrim("shortcut-modal")
             .child(panel)
             .into_any_element()
     }

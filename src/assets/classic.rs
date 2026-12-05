@@ -1,8 +1,7 @@
 use crate::ui::ui_size;
 use gpui::{App, IntoElement, RenderOnce, Styled, Window, div, img, prelude::*};
 use gpui_kit::component::ActiveTheme;
-use image::{ImageFormat, Rgba, RgbaImage, imageops};
-use std::io::Cursor;
+use image::{DynamicImage, Rgba, RgbaImage, imageops};
 
 pub(crate) const OUTLINE_WIDTH: u32 = 2;
 
@@ -49,7 +48,7 @@ pub(super) fn load_outlined(variant: &str) -> anyhow::Result<Option<Vec<u8>>> {
     };
     const SCALE: u32 = 2;
     let side = size * SCALE;
-    let glyph = image::load_from_memory(bytes)?
+    let glyph = DynamicImage::ImageRgba8(mcskin_editor::decode_png(bytes)?)
         .resize(side, side, imageops::FilterType::Nearest)
         .into_rgba8();
     let pad = SCALE * OUTLINE_WIDTH;
@@ -76,9 +75,7 @@ pub(super) fn load_outlined(variant: &str) -> anyhow::Result<Option<Vec<u8>>> {
         (x_offset + pad).into(),
         (y_offset + pad).into(),
     );
-    let mut png = Cursor::new(Vec::new());
-    bitmap.write_to(&mut png, ImageFormat::Png)?;
-    Ok(Some(png.into_inner()))
+    Ok(Some(mcskin_editor::encode_png(&bitmap)?))
 }
 
 #[cfg(test)]

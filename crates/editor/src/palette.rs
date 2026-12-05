@@ -51,7 +51,9 @@ impl Palette {
                     return Err(invalid("Incomplete ACT swatch"));
                 }
                 palette.colors = data
-                    .chunks_exact(3)
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
                     .enumerate()
                     .map(|(i, c)| Swatch {
                         color: [c[0], c[1], c[2], if i == transparent { 0 } else { 255 }],
@@ -134,20 +136,21 @@ impl Palette {
                 Ok(bytes)
             }
             ext @ ("swtch" | "gpl" | "gimp") => {
+                use std::fmt::Write as _;
                 let gimp = ext != "swtch";
-                let mut text = if gimp {
-                    format!(
-                        "GIMP Palette\nName: {}\n#\n",
+                let mut text = String::with_capacity(self.colors.len() * 24 + 48);
+                if gimp {
+                    let _ = writeln!(
+                        text,
+                        "GIMP Palette\nName: {}\n#",
                         self.name.replace(['\n', '\r'], " ")
-                    )
-                } else {
-                    String::new()
-                };
+                    );
+                }
                 for swatch in &self.colors {
                     let [r, g, b, a] = swatch.color;
-                    text.push_str(&format!("{r} {g} {b}"));
+                    let _ = write!(text, "{r} {g} {b}");
                     if !gimp {
-                        text.push_str(&format!(" {a}"));
+                        let _ = write!(text, " {a}");
                     }
                     if !swatch.name.is_empty() {
                         text.push('\t');
@@ -198,8 +201,10 @@ fn decode_aco(mut bytes: &[u8]) -> io::Result<Vec<Swatch>> {
                     .ok_or_else(|| invalid("Truncated ACO name"))?;
                 bytes = &bytes[size..];
                 let units: Vec<_> = data
-                    .chunks_exact(2)
-                    .map(|b| u16::from_be_bytes([b[0], b[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&b| u16::from_be_bytes(b))
                     .collect();
                 String::from_utf16_lossy(units.strip_suffix(&[0]).unwrap_or(&units))
             } else {

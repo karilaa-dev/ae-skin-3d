@@ -10,17 +10,40 @@ use std::{
     io::Write,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
+static STARTUP_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("Unexpected startup failure")
+}
+
+pub(super) fn install_panic_hook() {
+    STARTUP_ACTIVE.store(true, Ordering::Release);
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if STARTUP_ACTIVE.load(Ordering::Acquire) {
+            let detail = report(&anyhow!("{}", panic_message(info.payload())));
+            if !mcskin_library::report_update_startup_failure(&detail) {
+                native_alert(&detail);
+            }
+        }
+        previous(info);
+    }));
+}
+
+pub(super) fn mark_started() {
+    STARTUP_ACTIVE.store(false, Ordering::Release);
+}
+
 pub(super) fn guard<T>(action: impl FnOnce() -> Result<T>) -> Result<T> {
-    catch_unwind(AssertUnwindSafe(action)).map_err(|payload| {
-        let message = payload
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| payload.downcast_ref::<&str>().copied())
-            .unwrap_or("Unexpected startup failure");
-        anyhow!("{message}")
-    })?
+    catch_unwind(AssertUnwindSafe(action))
+        .map_err(|payload| anyhow!("{}", panic_message(&*payload)))?
 }
 
 fn write_log(directory: &Path, detail: &str) -> Result<PathBuf> {

@@ -109,6 +109,7 @@ struct CatalogWindow {
     dirty: bool,
     confirming: bool,
     status: String,
+    last_title: String,
 }
 
 #[derive(Clone, Copy)]
@@ -162,6 +163,7 @@ impl CatalogWindow {
             dirty: false,
             confirming: false,
             status: String::new(),
+            last_title: String::new(),
         }
     }
 
@@ -296,7 +298,7 @@ impl CatalogWindow {
         self.confirming = true;
         let path = cx.prompt_for_new_path(parent, Some("Translation.lang"));
         cx.spawn_in(w, async move |this, cx| {
-            let selection: Result<_> = async { Ok(path.await??) }.await;
+            let selection: Result<_> = path.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update_in(cx, |this, w, cx| {
                 this.confirming = false;
                 match selection {
@@ -321,10 +323,14 @@ impl Render for CatalogWindow {
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy())
             .unwrap_or("New language".into());
-        w.set_window_title(&format!(
+        let title = format!(
             "{name}{} — AE Skin 3D Language Editor",
             if self.dirty { " *" } else { "" }
-        ));
+        );
+        if self.last_title != title {
+            w.set_window_title(&title);
+            self.last_title = title;
+        }
         let query = self.search.read(cx).value().to_lowercase();
         let keys: BTreeSet<_> = self
             .base
@@ -375,35 +381,33 @@ impl Render for CatalogWindow {
                     })),
             );
         }
+        let btn = |id: &'static str,
+                   label: &'static str,
+                   f: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+            Button::new(id)
+                .small()
+                .label(label)
+                .on_click(cx.listener(move |this, _, w, cx| f(this, w, cx)))
+        };
         let toolbar = div()
             .flex()
             .gap_2()
             .items_center()
+            .child(btn("catalog-new", "New", |t, w, cx| {
+                t.request(Change::New, w, cx)
+            }))
+            .child(btn("catalog-open", "Open…", |t, w, cx| {
+                t.request(Change::Open, w, cx)
+            }))
             .child(
-                Button::new("catalog-new")
-                    .small()
-                    .label("New")
-                    .on_click(cx.listener(|this, _, w, cx| this.request(Change::New, w, cx))),
+                btn("catalog-save", "Save", |t, w, cx| {
+                    t.save(false, None, w, cx)
+                })
+                .primary(),
             )
-            .child(
-                Button::new("catalog-open")
-                    .small()
-                    .label("Open…")
-                    .on_click(cx.listener(|this, _, w, cx| this.request(Change::Open, w, cx))),
-            )
-            .child(
-                Button::new("catalog-save")
-                    .small()
-                    .primary()
-                    .label("Save")
-                    .on_click(cx.listener(|this, _, w, cx| this.save(false, None, w, cx))),
-            )
-            .child(
-                Button::new("catalog-save-as")
-                    .small()
-                    .label("Save as…")
-                    .on_click(cx.listener(|this, _, w, cx| this.save(true, None, w, cx))),
-            );
+            .child(btn("catalog-save-as", "Save as…", |t, w, cx| {
+                t.save(true, None, w, cx)
+            }));
         div()
             .size_full()
             .bg(cx.theme().background)
@@ -414,7 +418,7 @@ impl Render for CatalogWindow {
             .p_3()
             .gap_2()
             .child(toolbar)
-            .child(Input::new(&self.search))
+            .child(crate::ui::chrome::field(Input::new(&self.search)))
             .child(rows)
             .child(self.selected.clone())
             .child(
@@ -422,7 +426,7 @@ impl Render for CatalogWindow {
                     .text_color(cx.theme().muted_foreground)
                     .child(self.base.get(&self.selected).cloned().unwrap_or_default()),
             )
-            .child(Input::new(&self.edit))
+            .child(crate::ui::chrome::field(Input::new(&self.edit)))
             .child(self.status.clone())
     }
 }

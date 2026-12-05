@@ -4,7 +4,7 @@ mod figure;
 use super::{controls::Action, *};
 use gpui_kit::{
     base::{Button as HitRegion, StyledExt as _},
-    component::{Sizable, checkbox::Checkbox, popover::Popover, tooltip::Tooltip},
+    component::{Sizable, checkbox::Checkbox, popover::Popover},
 };
 
 struct Region {
@@ -73,15 +73,9 @@ impl EditorWindow {
     ) -> AnyElement {
         let disabled = self.action_disabled(&Action::PartPanel);
         let open = self.layers_open && !disabled && !modal_open;
-        let label = SharedString::from(self.app.tr("Visible parts"));
-        let trigger =
-            super::chrome::button("part-vis", super::chrome::Look::Ghost, open, disabled, cx)
-                .size(ui_size(super::chrome::ICON_BUTTON))
-                .px_0()
-                .aria_expanded(open)
-                .accessibility_label(label.clone())
-                .tooltip(super::chrome::tip(label))
-                .child(self.glyph("parts", cx.theme().foreground, super::chrome::ICON));
+        let trigger = self
+            .icon_button("part-vis", "parts", "Visible parts", open, disabled, cx)
+            .aria_expanded(open);
         let pill_bounds = StyleRefinement::default()
             .absolute()
             .inset_0()
@@ -157,13 +151,9 @@ impl EditorWindow {
             .rounded_sm()
             .hover(|button| button.bg(theme.accent))
             .focus_visible(|button| button.border_1().border_color(theme.ring))
-            .aria_toggled(if locked {
-                Toggled::True
-            } else {
-                Toggled::False
-            })
+            .aria_toggled(chrome::toggled(locked))
             .accessibility_label(label.clone())
-            .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
+            .tooltip(chrome::tip(label.into()))
             .child(
                 div()
                     .size(ui_size(16.))
@@ -302,8 +292,10 @@ impl EditorWindow {
                 .right(ui_size(right + 1.))
                 .top(ui_size(top + 1.))
                 .bottom(ui_size(bottom + 1.));
+            let dark = t.mode.is_dark();
+            let hover_ink = rgb(if dark { 0xe0e0e0 } else { 0x343434 });
             let shape = if outer {
-                let outline = match (visible, t.mode.is_dark()) {
+                let outline = match (visible, dark) {
                     (true, false) => 0x414141,
                     (false, true) => 0xa0a0a0,
                     _ => 0x616161,
@@ -311,20 +303,12 @@ impl EditorWindow {
                 shape
                     .text_color(rgb(outline))
                     .when(part.is_some(), |shape| {
-                        shape.group_hover(kind, |shape| {
-                            shape.text_color(rgb(if t.mode.is_dark() {
-                                0xe0e0e0
-                            } else {
-                                0x343434
-                            }))
-                        })
+                        shape.group_hover(kind, |shape| shape.text_color(hover_ink))
                     })
                     .child(region.face.armor(kind.starts_with("Left"), visible))
             } else {
-                let ink = rgb(if t.mode.is_dark() { 0xb5b5b5 } else { 0x707070 });
-                let hover_ink = rgb(if t.mode.is_dark() { 0xe0e0e0 } else { 0x343434 });
                 shape
-                    .text_color(ink)
+                    .text_color(rgb(if dark { 0xb5b5b5 } else { 0x707070 }))
                     .when(!visible, |shape| {
                         shape
                             .border_1()
@@ -341,7 +325,7 @@ impl EditorWindow {
                     })
             };
             let (hover_fill, focus_ring) = if outer {
-                let neutral = if t.mode.is_dark() { white() } else { black() };
+                let neutral = if dark { white() } else { black() };
                 (neutral.opacity(0.12), neutral)
             } else {
                 (t.accent, t.ring)
@@ -358,22 +342,14 @@ impl EditorWindow {
                 .when(part.is_some(), |piece| piece.cursor_pointer())
                 .hover(|piece| piece.bg(hover_fill))
                 .focus_visible(|piece| {
-                    piece.bg(hover_fill).shadow(vec![BoxShadow {
-                        color: focus_ring,
-                        offset: point(px(0.), px(0.)),
-                        blur_radius: px(0.),
-                        spread_radius: px(2.),
-                        inset: false,
-                    }])
+                    piece
+                        .bg(hover_fill)
+                        .shadow(chrome::outline_shadow(focus_ring, 2.))
                 })
                 .role(Role::CheckBox)
-                .aria_toggled(if visible {
-                    Toggled::True
-                } else {
-                    Toggled::False
-                })
+                .aria_toggled(chrome::toggled(visible))
                 .accessibility_label(format!("{title} · {label}"))
-                .tooltip(move |w, cx| Tooltip::new(description.clone()).build(w, cx))
+                .tooltip(chrome::tip(description.into()))
                 .child(shape)
                 .on_click(
                     cx.listener(move |this, _, w, cx| this.act(Action::PartGroup(kind), w, cx)),

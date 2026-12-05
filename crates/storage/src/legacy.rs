@@ -16,10 +16,9 @@ pub(crate) fn model_from_png(bytes: &[u8], pixels: &RgbaImage) -> (String, bool)
             model,
             "Players/Steve" | "Players/Alex" | "Players/Steve (Minimal)" | "Players/Alex (Minimal)"
         )
+        && let Some(detected) = detect_player(pixels)
     {
-        if let Some(detected) = detect_player(pixels) {
-            return (detected.to_string(), detected != model);
-        }
+        return (detected.to_string(), detected != model);
     }
     (model.to_owned(), false)
 }

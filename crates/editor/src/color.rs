@@ -38,16 +38,20 @@ pub fn from_hsv([hue, saturation, value]: [f32; 3], alpha: u8) -> Color {
 
 /// The fork blends the RGB channels by source coverage and adds alpha.
 pub(crate) fn blend(source: Color, dest: Color) -> Color {
-    if dest[3] == 0 {
+    if dest[3] == 0 || source[3] == 255 {
         return source;
+    }
+    if source[3] == 0 {
+        return dest;
     }
     // OpenTK blends normalized Color4 values, then truncates back to bytes.
     let a = f32::from(source[3]) / 255.;
+    let inv_a = 1. - a;
     let mut out = dest;
     for i in 0..3 {
         let src = f32::from(source[i]) / 255.;
         let dst = f32::from(dest[i]) / 255.;
-        out[i] = ((src * a + dst * (1. - a)) * 255.) as u8;
+        out[i] = ((src * a + dst * inv_a) * 255.) as u8;
     }
     out[3] = dest[3].saturating_add(source[3]);
     out
@@ -118,7 +122,7 @@ pub fn parse_hex(input: &str) -> Option<Color> {
         return None;
     }
     let mut color = [255; 4];
-    for (i, pair) in hex.as_bytes().chunks_exact(2).enumerate() {
+    for (i, pair) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         color[i] = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
     }
     Some(color)

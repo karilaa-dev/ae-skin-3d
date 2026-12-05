@@ -92,7 +92,8 @@ impl FolderPrompt {
             prompt: Some("Add folders".into()),
         });
         cx.spawn(async move |this, cx| {
-            let result: Result<Option<Vec<PathBuf>>> = async { Ok(picked.await??) }.await;
+            let result: Result<Option<Vec<PathBuf>>> =
+                picked.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |form, cx| {
                 match result {
                     Ok(paths) => {
@@ -252,11 +253,7 @@ impl FolderPrompt {
                 gpui_kit::base::Button::new(name)
                     .role(Role::RadioButton)
                     .accessibility_label(name)
-                    .aria_toggled(if selected {
-                        Toggled::True
-                    } else {
-                        Toggled::False
-                    })
+                    .aria_toggled(crate::ui::chrome::toggled(selected))
                     .flex_1()
                     .min_w_0()
                     .flex_col()
@@ -439,10 +436,7 @@ fn layout_preview(layout: EditorLayout, cx: &App) -> Div {
                             .absolute()
                             .top(px(18.))
                             .right(px(4.))
-                            .flex_col()
-                            .child(div().flex().flex_col().gap(px(2.)).children(
-                                (0..4).map(|_| div().size(px(4.)).rounded(px(1.)).bg(ink)),
-                            )),
+                            .child(dots(4, 4.).flex_col()),
                     )
                     .child(centered(pill().child(dots(3, 4.))).bottom(px(16.)))
                     .child(centered(pill().child(dots(9, 5.))).bottom(px(4.))),

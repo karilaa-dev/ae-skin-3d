@@ -9,6 +9,7 @@ use gpui_kit::{prelude::*, *};
 use std::{cell::Cell, path::PathBuf, process::ExitCode, rc::Rc};
 
 pub(crate) fn launch() -> ExitCode {
+    errors::install_panic_hook();
     let result = errors::guard(|| {
         if updates::handle_helper_mode()? {
             return Ok(ExitCode::SUCCESS);
@@ -86,7 +87,10 @@ fn run(paths: Vec<PathBuf>) -> Result<ExitCode> {
                     return;
                 }
                 match session.and_then(|session| ui::open_editor(session, cx)) {
-                    Ok(editor) => files::listen(editor, pending, cx),
+                    Ok(editor) => {
+                        errors::mark_started();
+                        files::listen(editor, pending, cx);
+                    }
                     Err(error) => {
                         exit_status.set(ExitCode::FAILURE);
                         errors::present(&error, cx);

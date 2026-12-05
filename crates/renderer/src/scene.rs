@@ -177,8 +177,9 @@ impl<'a> PickMesh<'a> {
                     return false;
                 }
             } else {
-                let a = (self.min[i] - from[i]) / dir[i];
-                let b = (self.max[i] - from[i]) / dir[i];
+                let inv = 1.0 / dir[i];
+                let a = (self.min[i] - from[i]) * inv;
+                let b = (self.max[i] - from[i]) * inv;
                 enter = enter.max(a.min(b));
                 exit = exit.min(a.max(b));
                 if enter > exit {
@@ -459,7 +460,9 @@ impl<'a> Scene<'a> {
             (y0..y1).any(|y| {
                 let offset = y as usize * image.width() as usize;
                 image.as_raw()[(offset + x0 as usize) * 4..(offset + x1 as usize) * 4]
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .any(|p| p[3] != 255)
             })
         })

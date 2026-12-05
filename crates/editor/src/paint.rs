@@ -1,6 +1,23 @@
 use crate::{Color, DocId, color, decode_png};
-use image::{Rgba, RgbaImage};
-use std::{collections::HashMap, sync::Arc};
+use image::RgbaImage;
+use std::{
+    collections::HashMap,
+    hash::{BuildHasherDefault, Hasher},
+    sync::Arc,
+};
+
+#[derive(Default)]
+pub(crate) struct PixelHash(u64);
+impl Hasher for PixelHash {
+    fn write(&mut self, _: &[u8]) {}
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517cc1b727220a95);
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+pub(crate) type PointMap<V> = HashMap<(u32, u32), V, BuildHasherDefault<PixelHash>>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tool {
@@ -76,23 +93,31 @@ impl Brush {
             alpha: image.pixels().map(|p| p[3]).collect::<Vec<_>>().into(),
         })
     }
-    pub(crate) fn texels(
+    pub(crate) fn for_each_texel(
         &self,
         x: u32,
         y: u32,
-        size: (u32, u32),
-    ) -> impl Iterator<Item = (usize, u32, u32, u8)> + '_ {
-        let left = x as i64 - (self.width / 2) as i64;
-        let top = y as i64 - (self.height / 2) as i64;
-        self.alpha
-            .iter()
-            .enumerate()
-            .filter_map(move |(index, &alpha)| {
-                let px = left + (index % self.width as usize) as i64;
-                let py = top + (index / self.width as usize) as i64;
-                (alpha != 0 && (0..size.0 as i64).contains(&px) && (0..size.1 as i64).contains(&py))
-                    .then_some((index, px as u32, py as u32, alpha))
-            })
+        (w, h): (u32, u32),
+        mut f: impl FnMut(usize, u32, u32, u8),
+    ) {
+        let (left, top) = (
+            x as i64 - (self.width / 2) as i64,
+            y as i64 - (self.height / 2) as i64,
+        );
+        let (x0, y0) = ((-left).max(0) as u32, (-top).max(0) as u32);
+        let x1 = (w as i64 - left).min(self.width as i64).max(0) as u32;
+        let y1 = (h as i64 - top).min(self.height as i64).max(0) as u32;
+        let bw = self.width as usize;
+        for by in y0..y1 {
+            let (py, row) = ((top + by as i64) as u32, by as usize * bw);
+            for bx in x0..x1 {
+                let idx = row + bx as usize;
+                let alpha = self.alpha[idx];
+                if alpha != 0 {
+                    f(idx, (left + bx as i64) as u32, py, alpha);
+                }
+            }
+        }
     }
 }
 
@@ -139,12 +164,19 @@ pub(crate) struct Touched {
     pub color: Color,
     alpha: u8,
 }
+pub(crate) struct UniformFill {
+    pub before: Color,
+    pub after: Color,
+    pub pixels: usize,
+    pub spans: Vec<(u32, u32, u32)>,
+}
 pub(crate) struct Stroke {
     pub tool: Tool,
     pub id: DocId,
     pub before_revision: u64,
     pub after_revision: u64,
-    pub points: HashMap<(u32, u32), Touched>,
+    pub points: PointMap<Touched>,
+    pub fill_spans: Option<UniformFill>,
     previous: Option<(u32, u32)>,
     random: u64,
     filled: bool,
@@ -157,11 +189,15 @@ impl Stroke {
             tool: Tool::Pencil,
             before_revision,
             after_revision,
-            points: HashMap::new(),
+            points: PointMap::default(),
+            fill_spans: None,
             previous: None,
             random: after_revision,
             filled: false,
         }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.points.is_empty() && self.fill_spans.is_none()
     }
     fn random_signed(&mut self) -> f64 {
         // SplitMix64 gives adjacent stroke seeds distinct first dabs while
@@ -174,15 +210,22 @@ impl Stroke {
         (bits >> 11) as f64 / ((1u64 << 52) as f64) - 1.
     }
 
-    fn write(&mut self, image: &mut RgbaImage, xy: (u32, u32), new: Color, coverage: u8) {
-        let pixel = image.get_pixel_mut(xy.0, xy.1);
-        if pixel.0 != new {
+    fn write_pixel(
+        &mut self,
+        pixels: &mut [[u8; 4]],
+        stride: usize,
+        xy: (u32, u32),
+        new: Color,
+        coverage: u8,
+    ) {
+        let pixel = &mut pixels[xy.1 as usize * stride + xy.0 as usize];
+        if *pixel != new {
             let touched = self.points.entry(xy).or_insert(Touched {
-                color: pixel.0,
+                color: *pixel,
                 alpha: 0,
             });
             touched.alpha = touched.alpha.saturating_add(coverage);
-            *pixel = Rgba(new);
+            *pixel = new;
         }
     }
 
@@ -212,16 +255,19 @@ impl Stroke {
             return;
         }
 
+        let dims = image.dimensions();
+        let stride = dims.0 as usize;
+        let pixels = image.as_mut().as_chunks_mut::<4>().0;
         let brush = &settings.brush;
         if settings.tool == Tool::Stamp {
             if settings.shift {
-                let mut pixels = vec![[0; 4]; brush.alpha.len()];
-                for (index, xx, yy, _) in brush.texels(x, y, image.dimensions()) {
-                    pixels[index] = image.get_pixel(xx, yy).0;
-                }
+                let mut sampled = vec![[0; 4]; brush.alpha.len()];
+                brush.for_each_texel(x, y, dims, |index, xx, yy, _| {
+                    sampled[index] = pixels[yy as usize * stride + xx as usize];
+                });
                 *stamp = Some(Stamp {
                     brush: brush.clone(),
-                    pixels,
+                    pixels: sampled,
                 });
                 return;
             }
@@ -231,36 +277,42 @@ impl Stroke {
             }
         }
 
-        for (index, xx, yy, mask) in brush.texels(x, y, image.dimensions()) {
-            let old = image.get_pixel(xx, yy).0;
-            let sampled = match settings.tool {
-                Tool::Stamp => stamp.as_ref().expect("matched stamp").pixels[index],
-                _ => ink,
-            };
+        let primary_opacity = f32::from(settings.color[3]) / 255.;
+        let limit_retrace =
+            !settings.incremental || matches!(settings.tool, Tool::Noise | Tool::Eraser);
+        let exposure = settings.exposure.clamp(0.0, 1.0);
+        let noise = f64::from(settings.noise.clamp(0.0, 1.0));
+        let inverted = settings.inverted ^ settings.shift;
+        let stamp_pixels = (settings.tool == Tool::Stamp)
+            .then(|| stamp.as_ref().expect("matched stamp").pixels.as_slice());
+
+        brush.for_each_texel(x, y, dims, |index, xx, yy, mask| {
+            let old = pixels[yy as usize * stride + xx as usize];
+            let sampled = stamp_pixels.map_or(ink, |s| s[index]);
             // BrushToolBase always takes the dab opacity from the primary
             // color. Shift changes the ink (or effect) and the retrace limit.
-            let mut opacity = f32::from(settings.color[3]) / 255.;
-            if settings.tool == Tool::Stamp {
+            let mut opacity = primary_opacity;
+            if stamp_pixels.is_some() {
                 opacity *= f32::from(sampled[3]) / 255.;
             }
             let mut coverage = (f32::from(mask) * opacity) as u8;
-            let xy = (xx, yy);
-            if (!settings.incremental || matches!(settings.tool, Tool::Noise | Tool::Eraser))
-                && let Some(touched) = self.points.get(&xy)
+            if (settings.tool == Tool::Pencil && coverage == 255 && old == sampled)
+                || (settings.tool == Tool::Eraser && old == [0; 4])
             {
+                return;
+            }
+            let xy = (xx, yy);
+            if limit_retrace && let Some(touched) = self.points.get(&xy) {
                 if touched.alpha >= sampled[3] {
-                    continue;
+                    return;
                 }
                 coverage = coverage.min(sampled[3] - touched.alpha);
             }
-            let strength = settings.exposure.clamp(0.0, 1.0) * (f32::from(coverage) / 255.0);
-            let inverted = settings.inverted ^ settings.shift;
+            let strength = exposure * (f32::from(coverage) / 255.0);
             let new = match settings.tool {
                 Tool::Eraser => [0; 4],
                 Tool::Pencil | Tool::Stamp => {
-                    let mut source = sampled;
-                    source[3] = coverage;
-                    color::blend(source, old)
+                    color::blend([sampled[0], sampled[1], sampled[2], coverage], old)
                 }
                 Tool::DodgeBurn => {
                     let keep = ((1.0 - strength / 10.0) * 255.0) as u16;
@@ -283,14 +335,11 @@ impl Stroke {
                 Tool::DarkenLighten => {
                     color::adjust_lightness(old, if inverted { -strength } else { strength } / 5.)
                 }
-                Tool::Noise => {
-                    let amount = f64::from(settings.noise.clamp(0.0, 1.0));
-                    color::adjust_brightness(old, self.random_signed() * amount)
-                }
+                Tool::Noise => color::adjust_brightness(old, self.random_signed() * noise),
                 Tool::Fill | Tool::Dropper => unreachable!(),
             };
-            self.write(image, xy, new, coverage);
-        }
+            self.write_pixel(pixels, stride, xy, new, coverage);
+        });
     }
 
     fn fill(
@@ -300,45 +349,76 @@ impl Stroke {
         replacement: Color,
         settings: &PaintOptions,
     ) {
-        let target = image.get_pixel(start.0, start.1).0;
+        let (img_w, img_h) = image.dimensions();
+        let stride = img_w as usize;
+        let pixels = image.as_mut().as_chunks_mut::<4>().0;
+        let target = pixels[start.1 as usize * stride + start.0 as usize];
         let tolerance = (settings.threshold.clamp(0.0, 1.0).powi(2) * 255.0) as u8;
         if tolerance == 0 && target == replacement {
             return;
         }
-        let [left, top, width, height] =
-            settings
-                .face
-                .unwrap_or([0, 0, image.width(), image.height()]);
-        let right = left.saturating_add(width).min(image.width());
-        let bottom = top.saturating_add(height).min(image.height());
+        let [left, top, width, height] = settings.face.unwrap_or([0, 0, img_w, img_h]);
+        let right = left.saturating_add(width).min(img_w);
+        let bottom = top.saturating_add(height).min(img_h);
         if !(left..right).contains(&start.0) || !(top..bottom).contains(&start.1) {
             return;
         }
-        let region_width = (right - left) as usize;
-        let mut visited = vec![false; region_width * (bottom - top) as usize];
-        let mut pending = vec![start];
-        while let Some((x, y)) = pending.pop() {
-            let pos = (y - top) as usize * region_width + (x - left) as usize;
-            if std::mem::replace(&mut visited[pos], true) {
+        let rw = (right - left) as usize;
+        let mut visited = (tolerance > 0).then(|| vec![false; rw * (bottom - top) as usize]);
+        let matches = |x: u32, y: u32, pixels: &[[u8; 4]], vis: &Option<Vec<bool>>| {
+            let c = pixels[y as usize * stride + x as usize];
+            vis.as_ref()
+                .is_none_or(|v| !v[(y - top) as usize * rw + (x - left) as usize])
+                && (tolerance == 0 && c == target
+                    || tolerance > 0 && (0..4).all(|i| c[i].abs_diff(target[i]) <= tolerance))
+        };
+        let (mut spans, mut filled, mut stack) = (Vec::new(), 0usize, vec![start]);
+        while let Some((sx, y)) = stack.pop() {
+            if !matches(sx, y, pixels, &visited) {
                 continue;
             }
-            let color = image.get_pixel(x, y).0;
-            if (0..4).any(|c| color[c].abs_diff(target[c]) > tolerance) {
-                continue;
+            let (mut lx, mut rx) = (sx, sx + 1);
+            while lx > left && matches(lx - 1, y, pixels, &visited) {
+                lx -= 1;
             }
-            self.write(image, (x, y), replacement, 255);
-            if x > left {
-                pending.push((x - 1, y));
+            while rx < right && matches(rx, y, pixels, &visited) {
+                rx += 1;
             }
-            if x + 1 < right {
-                pending.push((x + 1, y));
+            let (row, vrow) = (y as usize * stride, (y - top) as usize * rw);
+            if let Some(vis) = &mut visited {
+                vis[vrow + (lx - left) as usize..vrow + (rx - left) as usize].fill(true);
+                for x in lx..rx {
+                    self.write_pixel(pixels, stride, (x, y), replacement, 255);
+                }
+            } else {
+                pixels[row + lx as usize..row + rx as usize].fill(replacement);
+                spans.push((y, lx, rx));
+                filled += (rx - lx) as usize;
             }
-            if y > top {
-                pending.push((x, y - 1));
+            for ny in [
+                y.checked_sub(1).filter(|&ny| ny >= top),
+                (y + 1 < bottom).then_some(y + 1),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let mut in_span = false;
+                for x in lx..rx {
+                    let hit = matches(x, ny, pixels, &visited);
+                    if hit && !in_span {
+                        stack.push((x, ny));
+                    }
+                    in_span = hit;
+                }
             }
-            if y + 1 < bottom {
-                pending.push((x, y + 1));
-            }
+        }
+        if filled > 0 {
+            self.fill_spans = Some(UniformFill {
+                before: target,
+                after: replacement,
+                pixels: filled,
+                spans,
+            });
         }
     }
 }

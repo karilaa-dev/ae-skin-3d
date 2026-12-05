@@ -143,8 +143,7 @@ fn offer(
                 0 => cx.open_url(&release.url),
                 1 => {
                     this.app.settings.skipped_update_version = Some(release.skip_id());
-                    let result = this.app.persist_settings();
-                    this.report(result);
+                    this.persist_ui(cx);
                 }
                 _ => {}
             }
@@ -208,13 +207,11 @@ fn download(
     this.updates.busy = true;
     this.app.status = format!("Downloading and verifying AE Skin 3D {}…", release.version);
     cx.spawn_in(window, async move |weak, cx| {
-        let result = async {
-            network::runtime()?
-                .spawn(async move { asset.stage().await })
-                .await
-                .context("Update download task stopped")?
-        }
-        .await;
+        let result = network::runtime().map(|rt| rt.spawn(async move { asset.stage().await }));
+        let result = match result {
+            Ok(task) => task.await.context("Update download task stopped").flatten(),
+            Err(error) => Err(error),
+        };
         let _ = weak.update_in(cx, |this, window, cx| {
             match result {
                 Ok(stage) => restart(stage, this, window, cx),
@@ -259,25 +256,28 @@ fn restart(
             Ok(false)
         };
         let _ = weak.update_in(cx, |this, window, cx| {
-            match catalogs {
+            let err = match catalogs {
                 Ok(true) if crate::language_editor::has_unsaved(cx) => {
-                    restart(stage, this, window, cx)
+                    restart(stage, this, window, cx);
+                    return;
                 }
                 Ok(true) => match this.app.save_all() {
-                    Ok(()) => handoff(stage, this, cx),
-                    Err(error) => {
-                        this.updates.busy = false;
-                        this.report(Err(error));
+                    Ok(()) => {
+                        handoff(stage, this, cx);
+                        cx.notify();
+                        return;
                     }
+                    Err(error) => Some(error),
                 },
                 Ok(false) => {
-                    this.updates.busy = false;
                     this.app.status = "Update canceled.".into();
+                    None
                 }
-                Err(error) => {
-                    this.updates.busy = false;
-                    this.report(Err(error));
-                }
+                Err(error) => Some(error),
+            };
+            this.updates.busy = false;
+            if let Some(error) = err {
+                this.report(Err(error));
             }
             cx.notify();
         });

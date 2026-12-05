@@ -64,7 +64,9 @@ pub(crate) fn append(
             (y0..y1).flat_map(move |y| {
                 let row = y as usize * img.width() as usize;
                 img.as_raw()[(row + x0 as usize) * 4..(row + x1 as usize) * 4]
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|pixel| pixel[3])
             })
         })
@@ -241,7 +243,8 @@ fn build(
                 };
                 let v = normal.cross(u);
                 let p = center + normal * (step * 0.5);
-                let mut points = Vec::with_capacity(4);
+                let mut points = [Vec3::ZERO; 4];
+                let mut len = 0;
                 for d in [-u - v, u - v, u + v, v - u] {
                     let point = p + d * (step * 0.5);
                     if alignment == 0
@@ -253,12 +256,13 @@ fn build(
                     {
                         continue;
                     }
-                    points.push(transform(point));
+                    points[len] = transform(point);
+                    len += 1;
                 }
-                if points.len() < 3 {
+                if len < 3 {
                     continue;
                 }
-                let p = [points[0], points[1], points[2], *points.last().unwrap()];
+                let p = [points[0], points[1], points[2], points[len - 1]];
                 let [x, y] = s.pixel;
                 let uv = [[x + 1, y], [x, y], [x, y + 1], [x + 1, y + 1]]
                     .map(|[u, v]| Vec2::new(u as f32, v as f32) / size);
