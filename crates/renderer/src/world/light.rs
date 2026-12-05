@@ -1,11 +1,12 @@
 use super::{Cell, DIRECTIONS};
 use anyhow::{Result, ensure};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 
 #[derive(Default)]
 pub(super) struct LightField {
     opaque: HashSet<Cell>,
+    barriers: HashMap<[i32; 2], BTreeMap<i32, u8>>,
     top: HashMap<[i32; 2], i32>,
     block: HashMap<Cell, u8>,
     sky_chunks: Mutex<HashMap<Cell, Box<[u8; 4096]>>>,
@@ -14,10 +15,35 @@ pub(super) struct LightField {
 impl LightField {
     pub fn add_opaque(&mut self, [x, y, z]: Cell) {
         self.opaque.insert([x, y, z]);
+        self.filter_skylight([x, y, z]);
+    }
+
+    /// A light-dampening block ends the direct full-strength sky column;
+    /// translucent cells can still receive and propagate indirect skylight.
+    pub fn filter_skylight(&mut self, [x, y, z]: Cell) {
         self.top
             .entry([x, z])
             .and_modify(|top| *top = (*top).max(y))
             .or_insert(y);
+    }
+
+    pub fn add_barriers(&mut self, [x, y, z]: Cell, mask: u8) {
+        self.barriers.entry([x, z]).or_default().insert(y, mask);
+        // A top cap stops direct sky from entering this cell; a bottom cap
+        // stops it on the way out, towards the cell below.
+        if mask & 2 != 0 {
+            self.filter_skylight([x, y, z]);
+        } else if mask & 1 != 0 {
+            self.filter_skylight([x, y - 1, z]);
+        }
+    }
+
+    fn barrier_at(&self, [x, y, z]: Cell) -> u8 {
+        self.barriers
+            .get(&[x, z])
+            .and_then(|column| column.get(&y))
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn propagate(&mut self, sources: Vec<(Cell, u8)>, max_cells: usize) -> Result<()> {
@@ -33,8 +59,14 @@ impl LightField {
             if level <= 1 || self.block[&cell] > level {
                 continue;
             }
-            for delta in DIRECTIONS {
+            let barrier = self.barrier_at(cell);
+            for (d, delta) in DIRECTIONS.into_iter().enumerate() {
                 let next = std::array::from_fn(|i| cell[i] + delta[i]);
+                if barrier & (1 << d) != 0
+                    || (!self.barriers.is_empty() && self.barrier_at(next) & (1 << (d ^ 1)) != 0)
+                {
+                    continue;
+                }
                 if self.opaque.contains(&next)
                     || self.block.get(&next).copied().unwrap_or(0) >= level - 1
                 {
@@ -81,6 +113,7 @@ impl LightField {
         const LAYER: usize = SIDE * SIDE;
         const BLOCKED: u8 = 255;
         let mut field = vec![BLOCKED; SIDE * LAYER];
+        let mut masks = vec![0u8; SIDE * LAYER];
         let [ox, oy, oz] = chunk.map(|c| c * 16 - 16);
         let mut shadow = Vec::new();
         for z in 1..SIDE - 1 {
@@ -88,6 +121,11 @@ impl LightField {
                 let wx = ox + x as i32;
                 let wz = oz + z as i32;
                 let top = self.top.get(&[wx, wz]).copied().unwrap_or(i32::MIN);
+                if let Some(column) = self.barriers.get(&[wx, wz]) {
+                    for (&wy, &mask) in column.range((oy + 1)..(oy + SIDE as i32 - 1)) {
+                        masks[(wy - oy) as usize * LAYER + z * SIDE + x] = mask;
+                    }
+                }
                 for y in 1..SIDE - 1 {
                     let i = y * LAYER + z * SIDE + x;
                     let wy = oy + y as i32;
@@ -100,10 +138,17 @@ impl LightField {
                 }
             }
         }
-        let neighbors = |i: usize| [i + 1, i - 1, i + SIDE, i - SIDE, i + LAYER, i - LAYER];
+        let neighbors = |i: usize| [i - LAYER, i + LAYER, i - SIDE, i + SIDE, i - 1, i + 1];
+        let open = |i: usize, j: usize, d: usize| {
+            masks[i] & (1 << d) == 0 && masks[j] & (1 << (d ^ 1)) == 0
+        };
         let mut queue = VecDeque::new();
         for i in shadow {
-            if neighbors(i).iter().any(|&j| field[j] == 15) {
+            if neighbors(i)
+                .into_iter()
+                .enumerate()
+                .any(|(d, j)| field[j] == 15 && open(i, j, d))
+            {
                 field[i] = 14;
                 queue.push_back(i);
             }
@@ -113,8 +158,8 @@ impl LightField {
             if next == 0 {
                 continue;
             }
-            for j in neighbors(i) {
-                if field[j] < next {
+            for (d, j) in neighbors(i).into_iter().enumerate() {
+                if field[j] < next && open(i, j, d) {
                     field[j] = next;
                     queue.push_back(j);
                 }

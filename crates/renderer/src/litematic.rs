@@ -20,12 +20,20 @@ pub struct BlockState {
 }
 
 #[derive(Debug)]
+pub struct SchematicEntity {
+    pub position: [f64; 3],
+    pub data: Compound,
+}
+
+#[derive(Debug)]
 pub struct Litematic {
     /// Inclusive block coordinates, relative to the schematic origin.
     pub min: [i32; 3],
     pub max: [i32; 3],
     states: Vec<BlockState>,
     blocks: HashMap<[i32; 3], usize>,
+    block_entities: HashMap<[i32; 3], Compound>,
+    entities: Vec<SchematicEntity>,
 }
 
 impl Litematic {
@@ -45,6 +53,14 @@ impl Litematic {
 
     pub fn block(&self, pos: [i32; 3]) -> Option<&BlockState> {
         self.blocks.get(&pos).map(|&id| &self.states[id])
+    }
+
+    pub fn block_entities(&self) -> impl Iterator<Item = ([i32; 3], &Compound)> {
+        self.block_entities.iter().map(|(&pos, data)| (pos, data))
+    }
+
+    pub fn entities(&self) -> &[SchematicEntity] {
+        &self.entities
     }
 
     fn decode(reader: impl Read) -> Result<Self> {
@@ -73,6 +89,8 @@ impl Litematic {
             max: [i32::MIN; 3],
             states: Vec::new(),
             blocks: HashMap::new(),
+            block_entities: HashMap::new(),
+            entities: Vec::new(),
         };
         let mut remaining = MAX_REGION_CELLS;
         for (name, value) in regions {
@@ -164,15 +182,79 @@ impl Litematic {
                     min[1] + (i / dims[0] / dims[2]) as i32,
                     min[2] + (i / dims[0] % dims[2]) as i32,
                 ];
-                self.blocks.insert(pos, *id);
+                if self.blocks.insert(pos, *id).is_some() {
+                    self.block_entities.remove(&pos);
+                }
                 ensure!(
                     self.blocks.len() <= MAX_SOLID_BLOCKS,
                     "Schematic exceeds the 2 million solid-block limit"
                 );
             }
         }
+        // Litematica saves block entities in block-array space (minimum corner),
+        // but entities relative to Position (the originally selected corner).
+        if let Some(Value::List(List::Compound(entries))) = region.remove("TileEntities") {
+            for mut data in entries {
+                let Some(local) = integer_position(&data) else {
+                    continue;
+                };
+                if !(0..3).all(|axis| local[axis] >= 0 && (local[axis] as usize) < dims[axis]) {
+                    continue;
+                }
+                let position = std::array::from_fn(|axis| min[axis] + local[axis]);
+                if let Some(Value::Compound(inner)) = data.remove("TileNBT") {
+                    data = inner;
+                }
+                if self.blocks.contains_key(&position) {
+                    self.block_entities.insert(position, data);
+                }
+            }
+        }
+        if let Some(Value::List(List::Compound(entries))) = region.remove("Entities") {
+            for mut data in entries {
+                let local = if let Some(Value::Compound(inner)) = data.remove("EntityData") {
+                    let coords = ["dx", "dy", "dz"].map(|key| match data.get(key) {
+                        Some(Value::Double(value)) => Some(*value),
+                        _ => None,
+                    });
+                    data = inner;
+                    match coords {
+                        [Some(x), Some(y), Some(z)] => Some([x, y, z]),
+                        _ => None,
+                    }
+                } else {
+                    match data.get("Pos") {
+                        Some(Value::List(List::Double(coords))) => {
+                            coords.as_slice().try_into().ok()
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(local) = local {
+                    let position: [f64; 3] = std::array::from_fn(|i| f64::from(pos[i]) + local[i]);
+                    if position
+                        .iter()
+                        .all(|v| v.is_finite() && v.abs() <= 30_000_001.)
+                    {
+                        self.entities.push(SchematicEntity { position, data });
+                    }
+                }
+            }
+        }
         Ok(())
     }
+}
+
+fn integer_position(data: &Compound) -> Option<[i32; 3]> {
+    let [
+        Some(Value::Int(x)),
+        Some(Value::Int(y)),
+        Some(Value::Int(z)),
+    ] = ["x", "y", "z"].map(|key| data.get(key))
+    else {
+        return None;
+    };
+    Some([*x, *y, *z])
 }
 
 fn vector(parent: &Compound, field: &str) -> Result<[i32; 3]> {
@@ -249,6 +331,43 @@ mod tests {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
         valence_nbt::to_binary(&root, &mut encoder, "").unwrap();
         encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn tile_entities_and_entities_use_their_own_signed_coordinate_spaces() {
+        let mut r = region([12, -5, 40], [-2, 2, 1], vec![9]);
+        let tile = compound! { "id" => "minecraft:sign", "Text1" => "West" };
+        r.insert(
+            "TileEntities",
+            List::Compound(vec![
+                compound! { "x" => 0, "y" => 0, "z" => 0, "TileNBT" => tile },
+                compound! { "x" => 1, "y" => 0, "z" => 0, "id" => "minecraft:chest" },
+            ]),
+        );
+        r.insert(
+            "Entities",
+            List::Compound(vec![
+                compound! { "id" => "minecraft:pig", "Pos" => List::Double(vec![-0.75, 0.5, 0.5]) },
+                compound! { "dx" => -0.25_f64, "dy" => 1_f64, "dz" => 0.25_f64,
+                "EntityData" => compound! {"id" => "minecraft:armor_stand"} },
+            ]),
+        );
+        let scene = Litematic::from_bytes(&schematic(compound! {"r" => r})).unwrap();
+        let tiles: BTreeMap<_, _> = scene.block_entities().collect();
+        assert_eq!(
+            tiles[&[11, -5, 40]].get("Text1"),
+            Some(&Value::String("West".into()))
+        );
+        assert_eq!(
+            tiles[&[12, -5, 40]].get("id"),
+            Some(&Value::String("minecraft:chest".into()))
+        );
+        assert_eq!(scene.entities()[0].position, [11.25, -4.5, 40.5]);
+        assert_eq!(scene.entities()[1].position, [11.75, -4., 40.25]);
+        assert_eq!(
+            scene.entities()[1].data.get("id"),
+            Some(&Value::String("minecraft:armor_stand".into()))
+        );
     }
 
     #[test]

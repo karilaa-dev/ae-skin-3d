@@ -11,6 +11,19 @@ pub(super) struct SceneAssets {
     loading: bool,
 }
 
+impl SceneAssets {
+    pub(super) fn loaded_custom_mesh(&self, scene: &SceneId) -> Option<&Arc<WorldMesh>> {
+        if self.loading || !scene.supports_placement() {
+            return None;
+        }
+        self.meshes.get(scene)
+    }
+
+    pub(super) fn can_place_skin(&self, scene: &SceneId) -> bool {
+        self.loaded_custom_mesh(scene).is_some()
+    }
+}
+
 pub(super) struct SceneSetup {
     mesh: Option<Arc<WorldMesh>>,
     feet: [f32; 3],
@@ -52,6 +65,7 @@ impl EditorWindow {
     }
 
     pub(super) fn close_scenes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.scene_rename = None;
         self.scenes_open = false;
         self.menu = None;
         self.focus.focus(window, cx);
@@ -59,7 +73,11 @@ impl EditorWindow {
     }
 
     pub(super) fn can_place_from_scenes(&self) -> bool {
-        self.scenes_open && !self.scene_assets.loading && self.view_model_id().is_some()
+        self.scenes_open
+            && self.view_model_id().is_some()
+            && self
+                .scene_assets
+                .can_place_skin(&self.app.settings.active_scene())
     }
 
     pub(super) fn place_from_scenes(
@@ -104,7 +122,7 @@ impl EditorWindow {
             return;
         }
         let id = self.app.settings.active_scene();
-        if id != SceneId::Studio && !self.scene_assets.meshes.contains_key(&id) {
+        if !self.scene_assets.can_place_skin(&id) {
             return;
         }
         let (old_feet, old_rotation) = self.placement_transform();
@@ -128,6 +146,7 @@ impl EditorWindow {
     }
 
     pub(crate) fn select_scene(&mut self, id: SceneId, cx: &mut Context<Self>) {
+        self.exit_walkthrough(cx);
         if id != SceneId::Studio && !self.scene_assets.meshes.contains_key(&id) {
             self.load_scene(id, false, cx);
         } else {
@@ -140,6 +159,7 @@ impl EditorWindow {
     fn activate_loaded_scene(&mut self, id: &SceneId, imported: bool, cx: &mut Context<Self>) {
         let switching = self.app.settings.active_scene() != *id;
         if switching || imported {
+            self.exit_walkthrough(cx);
             self.viewport.end_placement_gesture();
             self.placement_anchor = None;
             self.placement_inspector = None;
@@ -241,5 +261,26 @@ impl EditorWindow {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Arc, SceneAssets, SceneId, WorldMesh};
+
+    #[test]
+    fn placement_requires_a_loaded_imported_scene() {
+        let mut assets = SceneAssets::default();
+        let imported = SceneId::Custom("house.litematic".into());
+        assert!(!assets.can_place_skin(&imported));
+        let mesh = Arc::new(WorldMesh::superflat());
+        for builtin in [SceneId::Studio, SceneId::Superflat, SceneId::Plains] {
+            assets.meshes.insert(builtin.clone(), mesh.clone());
+            assert!(!assets.can_place_skin(&builtin));
+        }
+        assets.meshes.insert(imported.clone(), mesh);
+        assert!(assets.can_place_skin(&imported));
+        assets.loading = true;
+        assert!(!assets.can_place_skin(&imported));
     }
 }

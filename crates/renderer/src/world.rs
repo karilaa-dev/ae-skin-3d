@@ -1,8 +1,14 @@
 //! Block geometry and lighting in Minecraft coordinates (X east, Y up, Z south).
+mod collision;
+pub use collision::PlayerMove;
+mod entities;
 mod light;
 mod materials;
+mod objects;
 mod raycast;
+mod signs;
 pub(crate) use raycast::{RayPurpose, intersects_box};
+mod smooth;
 mod superflat;
 use crate::litematic::{BlockState, Litematic};
 use anyhow::{Result, ensure};
@@ -10,8 +16,10 @@ use glam::{Vec2, Vec3};
 use image::RgbaImage;
 use light::LightField;
 use materials::{LIBRARY, Material};
+pub use smooth::CornerLight;
 use std::collections::HashMap;
 
+const MAX_FACES: usize = 320_000;
 type Cell = [i32; 3];
 const DIRECTIONS: [Cell; 6] = [
     [0, -1, 0],
@@ -27,6 +35,8 @@ pub struct WorldQuad {
     pub uv: [Vec2; 4],
     pub normal: Vec3,
     pub tint: [f32; 3],
+    pub shade: f32,
+    pub smooth: [CornerLight; 4],
     pub sky_light: u8,
     pub block_light: u8,
     pub translucent: bool,
@@ -34,7 +44,21 @@ pub struct WorldQuad {
     pub tiled: bool,
 }
 
+impl WorldQuad {
+    pub fn directional_shade(normal: Vec3) -> f32 {
+        let n = normal.abs();
+        if n.y >= n.z && n.y >= n.x {
+            if normal.y < 0. { 0.5 } else { 1.0 }
+        } else if n.z >= n.x {
+            0.8
+        } else {
+            0.6
+        }
+    }
+}
+
 pub struct WorldChunk {
+    pub(super) is_entity: bool,
     pub min: Vec3,
     pub max: Vec3,
     pub quads: Vec<WorldQuad>,
@@ -43,16 +67,17 @@ pub struct WorldChunk {
 pub struct WorldMesh {
     pub chunks: Vec<WorldChunk>,
     light: SceneLight,
+    collision: collision::CollisionSpace,
     spawn: [f32; 3],
 }
 
 enum SceneLight {
-    Blocks(LightField),
+    Blocks(Box<LightField>),
     Superflat,
 }
 
 pub fn world_atlas() -> &'static RgbaImage {
-    &materials::ATLAS
+    &materials::ATLAS.image
 }
 
 impl WorldMesh {
@@ -75,7 +100,14 @@ impl WorldMesh {
         let midpoint = |axis: usize| {
             0.5 * (f64::from(schematic.min[axis]) + f64::from(schematic.max[axis]) + 1.)
         };
-        Self::build(cells, &materials, [midpoint(0), midpoint(2)], false)
+        let mut mesh = Self::build(cells, &materials, [midpoint(0), midpoint(2)], false)?;
+        signs::append(&mut mesh, schematic)?;
+        entities::append(&mut mesh, schematic)?;
+        ensure!(
+            !mesh.chunks.is_empty(),
+            "The schematic contains no visible blocks or supported entities"
+        );
+        Ok(mesh)
     }
 
     pub fn plains() -> Self {
@@ -108,14 +140,24 @@ impl WorldMesh {
         let mut sources = Vec::new();
         for (&p, &id) in &cells {
             let m = &materials[id];
-            if m.opaque {
+            if m.dampening == 15 {
                 light.add_opaque(p)
+            } else if m.dampening != 0 {
+                light.filter_skylight(p)
+            }
+            if m.barriers != 0 {
+                light.add_barriers(p, m.barriers);
             }
             if m.emission > 0 {
                 sources.push((p, m.emission))
             }
         }
         light.propagate(sources, 2_000_000)?;
+        let lighter = smooth::BlockLighter {
+            field: &light,
+            cells: &cells,
+            materials,
+        };
         let mut chunks: HashMap<Cell, WorldChunk> = HashMap::new();
         let mut count = 0;
         let mut best = f64::INFINITY;
@@ -135,6 +177,8 @@ impl WorldMesh {
             if m.opaque && hidden.into_iter().all(|v| v) {
                 continue;
             }
+            let mut face_cache: smooth::FaceCache = [None; 12];
+            let mut ambient = None;
             for variants in &m.choices {
                 let weight = variants.iter().map(|pair| pair.1).sum::<u32>().max(1);
                 let mut selection = random % weight;
@@ -150,7 +194,9 @@ impl WorldMesh {
                     })
                     .expect("nonempty weighted model list");
                 random = random.rotate_left(13) ^ 0x9e3779b9;
-                for face in &LIBRARY.models[model_id].faces {
+                let model = &LIBRARY.models[model_id];
+                let use_ao = *ambient.get_or_insert(m.emission == 0 && model.ambient_occlusion);
+                for face in &model.faces {
                     if face.cull.is_some_and(|d| hidden[d]) {
                         continue;
                     }
@@ -161,15 +207,42 @@ impl WorldMesh {
                     }
                     count += 1;
                     ensure!(
-                        count <= 320_000,
+                        count <= MAX_FACES,
                         "Schematic exceeds the limit of 320,000 visible block faces"
                     );
                     let p = face.p.map(|v| v + origin);
-                    let surface = face.cull.map_or(cell, |d| neighbor[d]);
-                    let (sky_light, block_light) = light.sample(surface);
+                    let cubic = face.boundary || (face.planar && m.full_shape);
+                    let surface = face.cull.map_or(
+                        if cubic {
+                            neighbor[face.direction]
+                        } else {
+                            cell
+                        },
+                        |d| neighbor[d],
+                    );
+                    let (sky_light, local_block) = if m.fullbright {
+                        (15, 15)
+                    } else {
+                        light.sample(surface)
+                    };
+                    let block_light = local_block
+                        .max(m.emission)
+                        .saturating_add(face.emission)
+                        .min(15);
+                    let smooth = if use_ao {
+                        lighter
+                            .face(cell, face, cubic, &mut face_cache)
+                            .map(|mut c| {
+                                c.block = c.block.saturating_add(face.emission * 16).min(240);
+                                c
+                            })
+                    } else {
+                        [CornerLight::flat(sky_light, block_light); 4]
+                    };
                     let chunk = chunks
                         .entry(cell.map(|v| v.div_euclid(16)))
                         .or_insert_with(|| WorldChunk {
+                            is_entity: false,
                             min: Vec3::splat(f32::INFINITY),
                             max: Vec3::splat(f32::NEG_INFINITY),
                             quads: Vec::new(),
@@ -192,21 +265,26 @@ impl WorldMesh {
                         uv: face.uv,
                         normal: face.normal,
                         tint: if face.tinted { m.tint } else { [1.; 3] },
+                        shade: face.shade,
+                        smooth,
                         sky_light,
-                        block_light: block_light.max(m.emission),
+                        block_light,
                         translucent: face.translucent,
                         tiled: false,
                     });
                 }
             }
         }
-        ensure!(count > 0, "The schematic contains no visible block faces");
         // Stable draw order matters for coplanar cutouts and repeatable previews.
         let mut chunks: Vec<_> = chunks.into_iter().collect();
         chunks.sort_unstable_by_key(|(key, _)| *key);
         Ok(Self {
             chunks: chunks.into_iter().map(|(_, chunk)| chunk).collect(),
-            light: SceneLight::Blocks(light),
+            collision: collision::CollisionSpace::blocks(
+                cells,
+                materials.iter().map(|m| m.physics).collect(),
+            ),
+            light: SceneLight::Blocks(Box::new(light)),
             spawn,
         })
     }

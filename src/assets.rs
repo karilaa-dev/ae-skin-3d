@@ -199,7 +199,7 @@ pub(crate) fn icon_path(key: &str, set: IconSet) -> &'static str {
         "folder-plus" => "icons/folder-plus.svg",
         "rename" => "icons/text-cursor-input.svg",
         "move" => "icons/folder-input.svg",
-        "surface" => "icons/footprints.svg",
+        "surface" | "walk" => "icons/footprints.svg",
         "move-axis" => "icons/move.svg",
         "rotate-axis" => "icons/rotate-ccw.svg",
         "clone" => "icons/copy.svg",

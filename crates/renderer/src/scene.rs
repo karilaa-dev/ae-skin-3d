@@ -3,7 +3,7 @@ use crate::{
     model::Quad,
     world::{RayPurpose, WorldMesh, intersects_box},
 };
-use glam::{EulerRot, Mat4, Quat, Vec2, Vec3};
+use glam::{EulerRot, Mat3, Mat4, Quat, Vec2, Vec3};
 use image::RgbaImage;
 use std::sync::{Arc, OnceLock};
 
@@ -23,12 +23,14 @@ pub enum Transparency {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Options {
     pub lighting: bool,
+    pub smooth_lighting: bool,
     pub level: u8,
-    pub angle: f32,
     pub surroundings: bool,
     pub layers: bool,
     pub fast_layers: bool,
     pub first_person: Option<Hand>,
+    /// Vertical world FOV in degrees. The first-person hand has a separate HUD projection.
+    pub first_person_fov: u8,
     pub background: [f32; 4],
     pub resolution_percent: u16,
     pub grass: bool,
@@ -44,12 +46,13 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             lighting: true,
+            smooth_lighting: true,
             level: 15,
-            angle: 0.,
             surroundings: true,
             layers: false,
             fast_layers: true,
             first_person: None,
+            first_person_fov: 70,
             background: [135. / 255., 206. / 255., 235. / 255., 1.],
             resolution_percent: 100,
             grass: true,
@@ -73,6 +76,8 @@ pub(crate) fn daylight(level: u8) -> f32 {
 pub struct Camera {
     yaw: f32,
     pitch: f32,
+    look: Vec2,
+    walk: Option<crate::WalkView>,
     distance: f32,
     offset: Vec2,
 }
@@ -82,6 +87,8 @@ impl Default for Camera {
         Self {
             yaw: 0.,
             pitch: 0.,
+            look: Vec2::ZERO,
+            walk: None,
             distance: 80.,
             offset: Vec2::ZERO,
         }
@@ -99,6 +106,37 @@ impl Camera {
     pub fn orbit_drag(&mut self, viewport_width: f32, dx: f32, dy: f32) {
         let radians = (200. / viewport_width.max(1.)).to_radians();
         self.orbit(dx * radians * 100., dy * radians * 100.);
+    }
+
+    /// Java Edition's default mouse sensitivity turns 0.15 degrees per mouse count.
+    pub fn look_drag(&mut self, dx: f32, dy: f32) {
+        turn_head(&mut self.look, dx, dy);
+    }
+
+    /// Resolve the saved player's facing and editor mouselook into an upright
+    /// Java camera heading for entering a walkthrough.
+    pub fn first_person_heading(&self, player_rotation: [f32; 3]) -> [f32; 2] {
+        let (sin_yaw, cos_yaw) = self.look.x.sin_cos();
+        let (sin_pitch, cos_pitch) = self.look.y.sin_cos();
+        let body = orientation(player_rotation);
+        let dir = body * Vec3::new(-sin_yaw * cos_pitch, -sin_pitch, cos_yaw * cos_pitch);
+        let yaw = if dir.x.hypot(dir.z) < 1e-5 {
+            let left = body * Vec3::new(cos_yaw, 0., sin_yaw);
+            left.z.atan2(left.x)
+        } else {
+            (-dir.x).atan2(dir.z)
+        };
+        [yaw, -dir.y.clamp(-1., 1.).asin()]
+    }
+
+    /// Attach the temporary walkthrough pose to a copy of the edit camera.
+    pub fn with_walk_view(mut self, view: crate::WalkView) -> Self {
+        self.walk = Some(view);
+        self
+    }
+
+    pub fn reset_look(&mut self) {
+        self.look = Vec2::ZERO;
     }
 
     pub fn reset_scene(&mut self, combined: bool) {
@@ -128,6 +166,13 @@ impl Camera {
     }
 }
 
+pub(crate) fn turn_head(look: &mut Vec2, dx: f32, dy: f32) {
+    let radians = 0.15_f32.to_radians();
+    look.x = (look.x + dx * radians) % std::f32::consts::TAU;
+    let vertical = std::f32::consts::FRAC_PI_2;
+    look.y = (look.y + dy * radians).clamp(-vertical, vertical);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hit {
     pub pixel: [u32; 2],
@@ -139,6 +184,7 @@ pub struct Hit {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Face {
     pub quad: Quad,
+    pub normal: Vec3,
     pub part: usize,
     // Main atlas, accessory atlas, or repeating grass texture.
     pub texture: usize,
@@ -249,7 +295,7 @@ pub struct Scene<'a> {
     pub(crate) options: &'a Options,
     pub(crate) world: Option<PlacedWorld<'a>>,
     feet: Vec3,
-    pub(crate) rotation: Quat,
+    rotation: Quat,
     bounds: OnceLock<(Vec3, f32)>,
     fixed_anchor: Option<Vec3>,
     pub(crate) accessory: Option<(&'a Model, &'a RgbaImage, f32)>,
@@ -362,6 +408,11 @@ impl<'a> Scene<'a> {
     }
 
     pub(crate) fn player_eye(&self) -> Vec3 {
+        if let Some(walk) = self.camera.walk
+            && self.hand().is_some()
+        {
+            return Vec3::from_array(walk.feet.map(|n| n as f32)) + Vec3::Y * 1.62;
+        }
         self.feet + self.rotation * (Vec3::Y * 1.62)
     }
 
@@ -373,9 +424,8 @@ impl<'a> Scene<'a> {
 
     pub(crate) fn hand(&self) -> Option<Hand> {
         self.options.first_person.filter(|_| {
-            self.model.is_player()
-                && u64::from(self.image.width()) * u64::from(self.model.texture_size[1])
-                    == u64::from(self.image.height()) * u64::from(self.model.texture_size[0])
+            self.model
+                .supports_first_person(self.image.dimensions().into())
         })
     }
 
@@ -496,10 +546,16 @@ impl<'a> Scene<'a> {
 
     pub(crate) fn model_from_world(&self) -> Mat4 {
         if self.hand().is_some() {
+            let (look, body) = self
+                .camera
+                .walk
+                .map_or((self.camera.look, self.rotation), |walk| {
+                    (Vec2::new(walk.yaw, walk.pitch), Quat::IDENTITY)
+                });
             return Mat4::from_scale(Vec3::splat(16.))
-                * Mat4::from_rotation_x(self.camera.pitch)
-                * Mat4::from_rotation_y(self.camera.yaw)
-                * Mat4::from_quat(self.rotation.conjugate())
+                * Mat4::from_rotation_x(look.y)
+                * Mat4::from_rotation_y(std::f32::consts::PI + look.x)
+                * Mat4::from_quat(body.conjugate())
                 * Mat4::from_translation(-self.player_eye());
         }
         let (_, ground) = self.bounds();
@@ -508,13 +564,27 @@ impl<'a> Scene<'a> {
             * Mat4::from_translation(-Vec3::from_array(self.camera_anchor()))
     }
 
-    pub(crate) fn world_to_clip(&self, size: [u32; 2]) -> Mat4 {
-        self.vp(size) * self.model_from_world()
+    /// Entity shaders receive world-space normals independently of the view
+    /// matrix. The hand is authored in eye space, so undo the current look.
+    pub(crate) fn normal_to_world(&self) -> Mat3 {
+        (Mat3::from_mat4(self.model_from_world()) / PIXELS_PER_BLOCK).transpose()
     }
 
-    pub(crate) fn projection(&self, [w, h]: [u32; 2]) -> Mat4 {
+    pub(crate) fn world_to_clip(&self, size: [u32; 2]) -> Mat4 {
+        self.world_projection(size) * self.view() * self.model_from_world()
+    }
+
+    pub(crate) fn world_projection(&self, size: [u32; 2]) -> Mat4 {
+        let fov = f32::from(self.options.first_person_fov.clamp(30, 110));
+        self.projection(
+            size,
+            fov * self.camera.walk.map_or(1., |walk| walk.fov_multiplier),
+        )
+    }
+
+    fn projection(&self, [w, h]: [u32; 2], first_person_fov: f32) -> Mat4 {
         let (fov, near): (f32, f32) = if self.hand().is_some() {
-            (70., 0.8)
+            (first_person_fov, 0.8)
         } else {
             (45., 8.)
         };
@@ -531,27 +601,34 @@ impl<'a> Scene<'a> {
     }
 
     pub(crate) fn vp(&self, size: [u32; 2]) -> Mat4 {
-        self.projection(size) * self.view()
+        // Camera.calculateHudFov and GameRenderer use 70 degrees for the idle hand.
+        // Skin rendering and picking share this projection at every world FOV.
+        self.projection(size, 70.) * self.view()
     }
 
     pub(crate) fn faces(&self) -> Vec<Face> {
         let mut faces = Vec::new();
         let hand = self.hand();
         let anchor = Vec3::from_array(self.camera_anchor());
-        if hand.is_none() && self.world.is_none() && self.options.grass {
+        if self.world.is_none() && self.options.grass {
             // Keep the classic grass at world Y=0 and its texture aligned when
             // orbiting a player who moved away from the original origin.
-            let y = self.bounds().1 + anchor.y * PIXELS_PER_BLOCK + 0.25;
+            let y = if hand.is_some() {
+                -0.25 / PIXELS_PER_BLOCK
+            } else {
+                self.bounds().1 + anchor.y * PIXELS_PER_BLOCK + 0.25
+            };
             let grass_uv = Vec2::new(anchor.x, -anchor.z).fract();
             faces.push(Face {
                 quad: Quad {
-                    p: [
-                        [-512., y, -512.],
-                        [512., y, -512.],
-                        [512., y, 512.],
-                        [-512., y, 512.],
-                    ]
-                    .map(Vec3::from_array),
+                    p: [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]].map(|[x, z]| {
+                        if hand.is_some() {
+                            // First-person grass uses block coordinates and the world's FOV.
+                            Vec3::new(anchor.x + 32. * x, y, anchor.z - 32. * z)
+                        } else {
+                            Vec3::new(512. * x, y, 512. * z)
+                        }
+                    }),
                     uv: [
                         [0., 0.],
                         [63.99995, 0.],
@@ -560,6 +637,7 @@ impl<'a> Scene<'a> {
                     ]
                     .map(|uv| Vec2::from_array(uv) + grass_uv),
                 },
+                normal: Vec3::NEG_Y,
                 part: 0,
                 texture: 2,
                 solid: true,
@@ -590,6 +668,7 @@ impl<'a> Scene<'a> {
                     == dims[1] as u64 * model.texture_size[0] as u64;
                 let prototype = Face {
                     quad: part.faces[0],
+                    normal: Vec3::ZERO,
                     part: index,
                     texture,
                     solid,
@@ -609,7 +688,6 @@ impl<'a> Scene<'a> {
                     && model.is_player()
                     && aspect_matches
                     && self.options.layers
-                    && hand.is_none()
                     && layers::enabled(part, self.options)
                     && image.width() != 0
                     && image.height() != 0;
@@ -619,6 +697,7 @@ impl<'a> Scene<'a> {
                 for quad in &part.faces {
                     faces.push(Face {
                         quad: quad.transformed(pose),
+                        normal: pose.transform_vector3(quad.normal()),
                         bounds: quad.bounds(dims),
                         pick_only: use_layers,
                         ..prototype
@@ -639,6 +718,7 @@ impl<'a> Scene<'a> {
             // emitted geometry so editing a transform also moves cached voxels.
             for face in &mut faces[player_start..] {
                 face.quad = face.quad.transformed(transform);
+                face.normal = transform.transform_vector3(face.normal);
             }
         }
         faces
@@ -767,7 +847,7 @@ impl<'a> Scene<'a> {
             if mesh.faces[0].texture == 2 {
                 // The classic ground is a top-facing rectangle; its box
                 // intersection already restricts the hit to the finite quad.
-                if dir.y > 0. {
+                if self.hand().is_none() && dir.y > 0. {
                     nearest = (mesh.min.y - start.y) / dir.y;
                     selected = None;
                 }
@@ -876,6 +956,100 @@ mod tests {
     use image::{Rgba, RgbaImage};
 
     #[test]
+    fn first_person_requires_the_players_texture_aspect_after_a_resize() {
+        let camera = Camera::default();
+        let options = Options {
+            first_person: Some(Hand::Right),
+            ..Default::default()
+        };
+        for (model, size, supported) in [
+            ("Players/Steve", [64, 48], false),
+            ("Players/Steve", [128, 128], true),
+            ("Players/Steve (Minimal)", [128, 64], true),
+            ("Mobs/Pig", [64, 32], false),
+        ] {
+            let model = Model::builtin(model).unwrap();
+            let image = RgbaImage::new(size[0], size[1]);
+            assert_eq!(model.supports_first_person(size), supported);
+            assert_eq!(
+                Scene::new(&model, &image, &camera, &options)
+                    .hand()
+                    .is_some(),
+                supported
+            );
+        }
+    }
+
+    #[test]
+    fn first_person_look_and_world_fov_leave_hand_picking_and_orbit_independent() {
+        let model = Model::builtin("Players/Steve").unwrap();
+        let texture = model.default_texture().unwrap();
+        let mut camera = Camera::default();
+        camera.snap("back");
+        let orbit = camera.angles();
+        let mut options = Options {
+            first_person: Some(Hand::Right),
+            ..Default::default()
+        };
+        let size = [400, 400];
+        let initial = Scene::new(&model, &texture, &camera, &options);
+        let hand = initial.vp(size);
+        let hits = initial.pick_path(size, [100., 385.], [380., 385.], false);
+        assert!(hits.iter().any(Option::is_some));
+        let eye = initial.player_eye();
+        assert!(
+            initial
+                .world_to_clip(size)
+                .project_point3(eye + Vec3::Z * 2.)
+                .truncate()
+                .length()
+                < 1e-5
+        );
+        let normal_scale = initial.world_projection(size).y_axis.y;
+
+        camera.look_drag(-600., 0.);
+        options.first_person_fov = 110;
+        let turned = Scene::new(&model, &texture, &camera, &options);
+        assert!(
+            turned
+                .world_to_clip(size)
+                .project_point3(eye + Vec3::X * 2.)
+                .truncate()
+                .length()
+                < 1e-5
+        );
+        assert!(turned.world_projection(size).y_axis.y < normal_scale);
+        assert_eq!(turned.vp(size), hand);
+        assert_eq!(
+            turned.pick_path(size, [100., 385.], [380., 385.], false),
+            hits
+        );
+
+        camera.look_drag(0., 100_000.);
+        let down = Scene::new(&model, &texture, &camera, &options);
+        assert!(
+            down.world_to_clip(size)
+                .project_point3(eye - Vec3::Y)
+                .truncate()
+                .length()
+                < 1e-5
+        );
+        camera.reset_look();
+        assert_eq!(camera.angles(), orbit);
+        options.first_person_fov = 30;
+        let reset = Scene::new(&model, &texture, &camera, &options);
+        assert!(
+            reset
+                .world_to_clip(size)
+                .project_point3(eye + Vec3::Z * 2.)
+                .truncate()
+                .length()
+                < 1e-5
+        );
+        assert!(reset.world_projection(size).y_axis.y > normal_scale);
+    }
+
+    #[test]
     fn placement_moves_cached_layers_and_cape_together_around_the_feet() {
         let model = Model::builtin("Players/Steve").unwrap();
         let cape = Model::builtin("Players/Cape").unwrap();
@@ -906,6 +1080,11 @@ mod tests {
         );
         let rotation = super::orientation(angles);
         for (source, result) in base_faces.iter().zip(&moved_faces) {
+            if source.texture != 2 {
+                let original = base.normal_to_world() * source.normal;
+                let placed = changed.normal_to_world() * result.normal;
+                assert!(placed.distance(rotation * original) < 1e-4);
+            }
             for (p, q) in source.quad.p.iter().zip(result.quad.p) {
                 let original = world_from_model.transform_point3(*p);
                 let expected = if source.texture == 2 {
@@ -1032,6 +1211,48 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn custom_voxel_walls_and_fast_exterior_use_the_mods_normal_transforms() {
+        let model = Model::builtin("Players/Steve").unwrap();
+        let camera = Camera::default();
+        let mut image = RgbaImage::new(64, 64);
+        let index = model
+            .parts
+            .iter()
+            .position(|part| part.kind == "ChestArmor")
+            .unwrap();
+        let part = &model.parts[index];
+        for quad in &part.faces {
+            let [x0, y0, x1, y1] = quad.bounds([64, 64]);
+            image.put_pixel((x0 + x1) / 2, (y0 + y1) / 2, Rgba([255; 4]));
+        }
+        for fast_layers in [false, true] {
+            let options = Options {
+                layers: true,
+                fast_layers,
+                body_width: 1.08,
+                pixel_scale: 1.17,
+                ..Options::default()
+            };
+            let faces = Scene::new(&model, &image, &camera, &options).faces();
+            let mut exterior_count = 0;
+            let mut wall_count = 0;
+            for face in faces.iter().filter(|f| f.part == index && f.masked) {
+                let n = face.quad.normal();
+                let expected = if face.source_pixel.is_some() {
+                    wall_count += 1;
+                    n / Vec3::new(options.body_width, 1.035, options.pixel_scale)
+                } else {
+                    exterior_count += 1;
+                    n
+                };
+                assert!(face.normal.distance(expected) < 1e-4);
+            }
+            assert_eq!(exterior_count, if fast_layers { 6 } else { 0 });
+            assert_eq!(wall_count, if fast_layers { 24 } else { 30 });
         }
     }
 

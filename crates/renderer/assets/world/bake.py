@@ -63,10 +63,16 @@ def tile(name):
 def model(name):
     path = "models/" + name
     if ROOT + path + ".json" not in jar.NameToInfo:
-        return {}, []
+        return {}, [], True
     data = json_asset(path)
-    textures, elements = model(clean(data["parent"])) if "parent" in data else ({}, [])
-    return {**textures, **data.get("textures", {})}, data.get("elements", elements)
+    textures, elements, ambient = (
+        model(clean(data["parent"])) if "parent" in data else ({}, [], True)
+    )
+    return (
+        {**textures, **data.get("textures", {})},
+        data.get("elements", elements),
+        data.get("ambientocclusion", ambient),
+    )
 
 
 def tex(textures, key):
@@ -168,8 +174,9 @@ models, model_ids = [], {}
 
 @cache
 def bake(name, x=0, y=0, uvlock=False):
-    textures, elements = model(name)
+    textures, elements, ambient = model(name)
     if not elements:
+        ambient = False
         # Fluids and block entities have no baked item/block faces in the vanilla model.
         # Preserve their occupied space with the particle material.
         if name.split("/")[-1] in CHEST_SKINS:
@@ -191,11 +198,15 @@ def bake(name, x=0, y=0, uvlock=False):
             elements = [element]
     baked = bytearray()
     solid = False
+    cube_shape = False
     for e in elements:
         a, b = e["from"], e["to"]
         vertices = list(itertools.product(*zip(a, b)))
         rot = e.get("rotation", {})
         full = a == [0, 0, 0] and b == [16, 16, 16] and len(e["faces"]) == 6 and not rot
+        cube_shape |= full
+        override = e.get("shade_direction_override")
+        shade = 1 + direction(faces.index(override), x, y) if override else 0
         for dir_name, face in e["faces"].items():
             d = faces.index(dir_name)
             p = [vertices[i] for i in corners[d]]
@@ -244,10 +255,23 @@ def bake(name, x=0, y=0, uvlock=False):
             )
             vals = [round(c * 256) for v in p + uv for c in v]
             baked += struct.pack(
-                "<20hHbB", *vals, tile_id, cull, int(face.get("tintindex", -1) >= 0)
+                "<20hHbB",
+                *vals,
+                tile_id,
+                cull,
+                int(face.get("tintindex", -1) >= 0)
+                | (shade << 1)
+                | (e.get("light_emission", 0) << 4),
             )
         solid |= full
-    record = struct.pack("<HB", len(baked) // 44, int(solid)) + baked
+    record = (
+        struct.pack(
+            "<HB",
+            len(baked) // 44,
+            int(solid) | (int(ambient) << 1) | (int(cube_shape) << 2),
+        )
+        + baked
+    )
     record = bytes(record)
     if record not in model_ids:
         model_ids[record] = len(models)

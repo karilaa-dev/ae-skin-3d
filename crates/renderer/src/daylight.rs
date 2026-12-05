@@ -7,6 +7,10 @@ use std::f32::consts::TAU;
 const DAY: u16 = 24_000;
 const NOON: u16 = 6_000;
 
+/// Scene terrain fades out at eight chunks. The client uses that same render
+/// distance to choose the atmospheric fog color and the end of sky fog.
+pub(crate) const FOG_END_BLOCKS: f32 = 128.0;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OverworldLight {
     /// Plains sky at the zenith and Overworld fog at the horizon, in sRGB.
@@ -58,6 +62,19 @@ impl OverworldLight {
         };
         result.light_color = result.lightmap(15, 0);
         result
+    }
+
+    /// Clear-weather AtmosphericFogEnvironment color at our render distance.
+    /// The camera's horizontal alignment with sunrise or sunset tints even
+    /// distant terrain, while the separate sunrise fan only covers the sky.
+    pub(crate) fn fog_color(&self, camera_forward_x: f32) -> [f32; 3] {
+        let toward_sun = (camera_forward_x * self.sun_direction[0].signum()).max(0.0);
+        let tint = toward_sun * self.sunset[3];
+        let fog_weight = (0.25 + 0.75 * FOG_END_BLOCKS / 512.0).powf(0.25);
+        std::array::from_fn(|i| {
+            let fog = self.horizon[i] + tint * (self.sunset[i] - self.horizon[i]);
+            self.sky[i] + fog_weight * (fog - self.sky[i])
+        })
     }
 
     /// The vanilla lightmap at the given raw sky and block light levels.
@@ -165,6 +182,39 @@ const SUNSET: &[(u16, u32)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn day_and_noon_share_the_lightmap_but_move_the_sun_from_east_to_zenith() {
+        let day = OverworldLight::at(1000);
+        let noon = OverworldLight::at(6000);
+        // day.json holds the sky color from tick 133 through 11867 and the
+        // lightmap color/factor from 730 through 11270. Both presets lie inside.
+        assert_eq!(day.sky, noon.sky);
+        assert_eq!(day.fog_color(1.0), noon.fog_color(1.0));
+        assert_eq!(day.sky_level, 15);
+        assert_eq!((day.sunset[3], day.stars), (0.0, 0.0));
+        for sky in 0..=15 {
+            for block in 0..=15 {
+                assert_eq!(day.lightmap(sky, block), noon.lightmap(sky, block));
+            }
+        }
+        // The vanilla cubic orbit reaches 297.54568 degrees at tick 1000.
+        assert!((day.sun_direction[0] - 0.886642).abs() < 0.00001);
+        assert!((day.sun_direction[1] - 0.462456).abs() < 0.00001);
+        assert_eq!(day.sun_direction[2], 0.0);
+        assert_eq!(noon.sun_direction, [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn clear_weather_fog_uses_view_distance_and_sunset_facing() {
+        let noon = OverworldLight::at(6000);
+        let rgb = noon.fog_color(0.0).map(|v| (v * 255.0).round() as u8);
+        assert_eq!(rgb, [179, 207, 255]);
+        let dusk = OverworldLight::at(12732);
+        let west = dusk.fog_color(-1.0);
+        let east = dusk.fog_color(1.0);
+        assert!(west[0] > east[0] && west[2] < east[2]);
+    }
 
     #[test]
     fn changes_sky_light_and_orbit_at_vanilla_times() {

@@ -221,6 +221,11 @@ impl EditorWindow {
                         cx,
                         |s, v| s.first_person_left_hand = v,
                     ))
+                    .child(self.preference_row(
+                        "First-person field of view",
+                        self.parameter_control(Parameter::SettingsFov, window, cx),
+                        cx,
+                    ))
                     .child(self.flag(
                         "Continue camera drag at viewport edges",
                         s.infinite_mouse,
@@ -246,7 +251,13 @@ impl EditorWindow {
                     cx,
                     Settings::set_minecraft_lighting,
                 ));
-                if s.minecraft_lighting && s.scene.has_time() {
+                body = body.child(self.flag(
+                    "Smooth lighting",
+                    s.smooth_lighting,
+                    cx,
+                    |s, enabled| s.smooth_lighting = enabled,
+                ));
+                if s.scene_time_visible() {
                     body = body.child(self.flag(
                         "Lock lighting to scene",
                         s.scene_light_locked,
@@ -268,22 +279,7 @@ impl EditorWindow {
                                 cx,
                                 |s, enabled| s.light_surroundings = enabled,
                             ))
-                        })
-                        .when(
-                            s.scene.has_time()
-                                || s.view_mode == mcskin_storage::ViewMode::FirstPerson,
-                            |body| {
-                                body.child(self.preference_row(
-                                    if s.scene.has_time() {
-                                        "Lighting angle"
-                                    } else {
-                                        "First-person light angle"
-                                    },
-                                    self.parameter_control(Parameter::SettingsAngle, window, cx),
-                                    cx,
-                                ))
-                            },
-                        );
+                        });
                 }
             }
             Page::Layers => {

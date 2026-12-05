@@ -23,6 +23,8 @@ mod tabs;
 mod theme;
 pub(crate) use theme::choice_button;
 mod viewport;
+mod walk_pointer;
+mod walkthrough;
 
 use crate::{panels::PanelState, session::Session};
 use anyhow::Result;
@@ -72,6 +74,8 @@ pub(crate) fn open_editor(
 enum Menu {
     #[cfg(target_os = "macos")]
     Application,
+    #[cfg(target_os = "macos")]
+    Scenes,
     File,
     Edit,
     Skin,
@@ -101,8 +105,11 @@ pub(crate) struct EditorWindow {
     watch: crate::watch::LibraryWatch,
     observed_model_notice: Option<i64>,
     viewport: Viewport,
+    walkthrough: Option<walkthrough::Walkthrough>,
+    walk_pointer_cache: walk_pointer::WalkPointerCache,
     scene_assets: scene_assets::SceneAssets,
     scenes_open: bool,
+    scene_rename: Option<scenes::SceneRename>,
     placement_tool: Option<PlacementTool>,
     placement_anchor: Option<[f32; 3]>,
     placement_inspector: Option<PlacementInspector>,
@@ -129,7 +136,7 @@ pub(crate) struct EditorWindow {
     sidebar_rows_zoom: u16,
     color_height: Option<Rems>,
     color_auto_height: Option<Pixels>,
-    _zoom_subscription: Subscription,
+    _keystroke_subscription: Subscription,
     closing: bool,
     pub(crate) updates: crate::updates::Updates,
     color: color::ColorPanel,
@@ -146,8 +153,8 @@ impl EditorWindow {
         let watch = crate::watch::LibraryWatch::start(&app, cx);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        let zoom_listener = cx.listener(Self::interface_zoom_key);
-        let zoom_subscription = cx.intercept_keystrokes(zoom_listener);
+        let key_listener = cx.listener(Self::intercept_editor_key);
+        let key_subscription = cx.intercept_keystrokes(key_listener);
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             weak.update(cx, |this, cx| this.confirm_close(window, cx))
@@ -185,8 +192,11 @@ impl EditorWindow {
             watch,
             observed_model_notice: None,
             viewport: Viewport::new(cx),
+            walkthrough: None,
+            walk_pointer_cache: Default::default(),
             scene_assets: Default::default(),
             scenes_open: false,
+            scene_rename: None,
             placement_tool: None,
             placement_anchor: None,
             placement_inspector: None,
@@ -213,7 +223,7 @@ impl EditorWindow {
             sidebar_rows_zoom,
             color_height: None,
             color_auto_height: None,
-            _zoom_subscription: zoom_subscription,
+            _keystroke_subscription: key_subscription,
             closing: false,
             updates: Default::default(),
             color: Default::default(),
@@ -245,6 +255,7 @@ impl EditorWindow {
     }
 
     fn confirm_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.exit_walkthrough(cx);
         self.app.editor.end();
         if !self.app.has_dirty() {
             let r = self.app.persist_settings();
@@ -529,7 +540,9 @@ impl EditorWindow {
 
 impl Render for EditorWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.view_mode() == ViewMode::FirstPerson && self.view_is_player() != Some(true) {
+        if self.view_mode() == ViewMode::FirstPerson
+            && self.view_supports_first_person() != Some(true)
+        {
             self.app.settings.view_mode = ViewMode::Perspective;
             let r = self.app.persist_settings();
             self.report(r);
@@ -679,6 +692,9 @@ impl Render for EditorWindow {
             .key_context("SkinEditor")
             .track_focus(&self.focus)
             .on_modifiers_changed(cx.listener(|this, e: &ModifiersChangedEvent, w, cx| {
+                if this.walkthrough_active() {
+                    return;
+                }
                 if this.options.shift != e.modifiers.shift {
                     this.options.shift = e.modifiers.shift;
                     cx.notify();
@@ -689,6 +705,7 @@ impl Render for EditorWindow {
             }))
             .capture_key_down(cx.listener(Self::application_shortcut))
             .on_key_down(cx.listener(Self::key_down))
+            .capture_key_up(cx.listener(Self::walkthrough_key_up))
             .when(cfg!(not(target_os = "macos")), |root| {
                 root.child(self.menu_bar(view.width < ui_size(420.).to_pixels(rem), cx))
             })
@@ -718,6 +735,9 @@ impl Render for EditorWindow {
         }
         if self.shortcuts.open {
             root = root.child(self.shortcut_dialog(cx));
+        }
+        if self.walkthrough_active() {
+            root = root.child(self.walkthrough_overlay(cx));
         }
         root
     }

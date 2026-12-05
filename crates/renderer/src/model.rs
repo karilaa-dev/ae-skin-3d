@@ -206,6 +206,14 @@ impl Model {
         )
     }
 
+    pub fn supports_first_person(&self, [width, height]: [u32; 2]) -> bool {
+        self.is_player()
+            && width > 0
+            && height > 0
+            && u64::from(width) * u64::from(self.texture_size[1])
+                == u64::from(height) * u64::from(self.texture_size[0])
+    }
+
     /// Texture-sheet labels use the model-space directions from the original editor.
     pub fn uv_faces(&self, size: [u32; 2]) -> Vec<(String, [u32; 4])> {
         let mut faces = Vec::new();
