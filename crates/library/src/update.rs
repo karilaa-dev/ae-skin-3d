@@ -1,14 +1,17 @@
-//! Portable executable and macOS app bundle updates. Only artifacts published by the Rust
-//! repository for this platform can enter the replacement workflow.
+//! Verified release downloads for the Windows executable and macOS app bundle.
 
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 mod bundle;
+#[cfg(target_os = "macos")]
+mod macos_handoff;
+#[cfg(any(windows, all(test, target_os = "linux")))]
+mod windows;
 
 use std::{
     ffi::OsStr,
     fs::{self, File},
-    io::{self, Read, Write},
-    path::{Component, Path, PathBuf},
+    io::{self, Write},
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -54,8 +57,8 @@ fn running_executable() -> io::Result<PathBuf> {
 
 #[cfg(target_os = "linux")]
 fn appimage_executable(executable: PathBuf, appdir: &Path, image: &Path) -> io::Result<PathBuf> {
-    // An AppImage can also launch external programs that inherit its environment.
-    // Only its own bundled editor should replace (or relaunch) the outer image.
+    // An older updater can launch this AppImage and wait for a startup acknowledgement.
+    // Only its bundled editor should acknowledge startup on behalf of the outer image.
     if appdir
         .join("usr/bin/ae-skin-3d")
         .canonicalize()
@@ -128,11 +131,11 @@ impl UpdateAsset {
     }
 
     /// Save the verified macOS disk image for manual installation in Finder.
-    pub async fn save_bundle(&self, dest: &Path) -> Result<()> {
+    pub async fn save_bundle(&self, dest: &Path, progress: impl FnMut(u8)) -> Result<()> {
         ensure!(self.is_bundle(), "Expected a macOS disk image");
         let parent = dest.parent().context("Missing destination directory")?;
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        self.download_verified(file.as_file_mut()).await?;
+        self.download_verified(file.as_file_mut(), progress).await?;
         #[cfg(target_os = "macos")]
         bundle::inspect(file.path(), None)?;
         file.persist_noclobber(dest)
@@ -140,7 +143,7 @@ impl UpdateAsset {
         Ok(())
     }
 
-    async fn download_verified(&self, out: &mut File) -> Result<()> {
+    async fn download_verified(&self, out: &mut File, mut progress: impl FnMut(u8)) -> Result<()> {
         let client = Client::builder()
             .https_only(true)
             .user_agent(concat!("ae-skin-3d/", env!("CARGO_PKG_VERSION")))
@@ -170,11 +173,17 @@ impl UpdateAsset {
         }
         let mut digest = Sha256::new();
         let mut count = 0u64;
+        let mut last_percent = 0;
         while let Some(bytes) = response.chunk().await? {
             count += bytes.len() as u64;
             ensure!(count <= self.size, "Download exceeds its expected size");
             out.write_all(&bytes)?;
             digest.update(bytes);
+            let percent = (count * 100 / self.size) as u8;
+            if percent != last_percent {
+                progress(percent);
+                last_percent = percent;
+            }
         }
         ensure!(
             self.size == count && format!("{:x}", digest.finalize()) == self.digest,
@@ -186,7 +195,11 @@ impl UpdateAsset {
 
     /// A failed download removes its staging directory. Existing installations
     /// are touched only after the UI hands off a prepared update.
-    pub async fn stage(&self) -> Result<PreparedUpdate> {
+    pub async fn stage(&self, progress: impl FnMut(u8)) -> Result<PreparedUpdate> {
+        ensure!(
+            cfg!(any(windows, target_os = "macos")),
+            "Download the new version from the release page"
+        );
         let executable = running_executable()?;
         let installed = if self.is_bundle() {
             bundle_root(&executable)
@@ -203,62 +216,71 @@ impl UpdateAsset {
             .tempdir_in(parent)
             .context("The application directory is not writable")?;
         let payload = job.path().join(PAYLOAD);
-        self.download_verified(&mut File::create_new(&payload)?)
+        self.download_verified(&mut File::create_new(&payload)?, progress)
             .await?;
-        if self.is_bundle() {
-            #[cfg(target_os = "macos")]
+        #[cfg(target_os = "macos")]
+        let job = tokio::task::spawn_blocking(move || -> Result<TempDir> {
             bundle::inspect(&payload, None)?;
-            #[cfg(not(target_os = "macos"))]
-            bail!("App bundle updates require macOS");
-        } else {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = executable.metadata()?.permissions().mode() & 0o777;
-                fs::set_permissions(&payload, fs::Permissions::from_mode(mode))?;
-            }
-        }
+            fs::copy(executable, job.path().join(HELPER))?;
+            Ok(job)
+        })
+        .await
+        .context("The update verification task stopped")??;
+        #[cfg(not(target_os = "macos"))]
         fs::copy(&executable, job.path().join(HELPER))?;
+        let mut helper = Command::new(job.path().join(HELPER));
+        helper
+            .env_remove(READY_VARIABLE)
+            .arg("--mcskin-apply-update")
+            .arg(installed.file_name().context("Missing executable name")?)
+            .arg(&self.digest)
+            .arg(&self.name)
+            .stdin(Stdio::piped());
+        #[cfg(target_os = "macos")]
+        let pending = macos_handoff::PendingHelper::start(
+            spawn_editor(&mut helper).context("Could not start the update helper")?,
+            job.path(),
+        )
+        .await?;
         Ok(PreparedUpdate {
+            #[cfg(target_os = "macos")]
+            pending,
+            #[cfg(not(target_os = "macos"))]
+            helper,
             job,
-            installed,
-            sha256: self.digest.clone(),
         })
     }
 }
 
 pub struct PreparedUpdate {
+    #[cfg(target_os = "macos")]
+    pending: macos_handoff::PendingHelper,
+    #[cfg(not(target_os = "macos"))]
+    helper: Command,
     job: TempDir,
-    installed: PathBuf,
-    sha256: String,
 }
 
 impl PreparedUpdate {
     /// The caller keeps this pipe alive until it exits. EOF signals that the
     /// helper can replace the old editor. Windows may briefly retain the image.
     pub fn handoff(self) -> Result<ChildStdin> {
-        let mut child = spawn_editor(
-            Command::new(self.job.path().join(HELPER))
-                .env_remove(READY_VARIABLE)
-                .arg("--mcskin-apply-update")
-                .arg(
-                    self.installed
-                        .file_name()
-                        .context("Missing executable name")?,
-                )
-                .arg(&self.sha256)
-                .stdin(Stdio::piped()),
-        )
-        .context("Could not start the update helper")?;
-        let pipe = child
-            .stdin
-            .take()
-            .context("Update helper pipe unavailable")?;
+        #[cfg(target_os = "macos")]
+        let pipe = self.pending.commit()?;
+        #[cfg(not(target_os = "macos"))]
+        let pipe = {
+            let mut helper = self.helper;
+            spawn_editor(&mut helper)
+                .context("Could not start the update helper")?
+                .stdin
+                .take()
+                .context("Update helper pipe unavailable")?
+        };
         let _ = self.job.keep();
         Ok(pipe)
     }
 }
 
+#[cfg(any(windows, target_os = "macos", all(test, target_os = "linux")))]
 fn checksum(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
     let mut sha = Sha256::new();
@@ -275,32 +297,23 @@ fn is_job(path: &Path, parent: &Path) -> bool {
         && path.canonicalize().is_ok_and(|resolved| resolved == path)
 }
 
-fn replace_with_retry(source: &Path, target: &Path) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        match fs::rename(source, target) {
-            Ok(()) => return Ok(()),
-            Err(err)
-                if cfg!(windows)
-                    && matches!(err.raw_os_error(), Some(5 | 32 | 33))
-                    && Instant::now() < deadline =>
-            {
-                thread::sleep(Duration::from_millis(150))
-            }
-            Err(err) => return Err(err.into()),
-        }
+/// Apply the staged update from the copied helper before starting the new editor.
+pub fn apply_staged_update(name: &OsStr, digest: &str, asset_name: &OsStr) -> Result<()> {
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (name, digest, asset_name);
+        bail!("Download the new version from the release page");
     }
+    #[cfg(any(windows, target_os = "macos"))]
+    apply_native_update(name, digest, asset_name)
 }
 
-/// Called before GUI startup, exclusively in the copied helper.
-pub fn apply_staged_update(name: &OsStr, digest: &str) -> Result<()> {
-    let name = Path::new(name);
+#[cfg(any(windows, target_os = "macos"))]
+fn apply_native_update(name: &OsStr, digest: &str, asset_name: &OsStr) -> Result<()> {
     ensure!(
-        matches!(
-            name.components().collect::<Vec<_>>().as_slice(),
-            [Component::Normal(_)]
-        ),
-        "Expected a single executable name"
+        Path::new(name).file_name() == Some(name)
+            && Path::new(asset_name).file_name() == Some(asset_name),
+        "Expected a single filename"
     );
     let helper = running_executable()?;
     let job = helper.parent().context("Missing update stage")?;
@@ -310,8 +323,12 @@ pub fn apply_staged_update(name: &OsStr, digest: &str) -> Result<()> {
         "Invalid update helper directory"
     );
     let installed = parent.join(name);
+    #[cfg(target_os = "macos")]
+    if !macos_handoff::wait_for_commit(job)? {
+        return Ok(());
+    }
     // Wait for parent EOF. Acquiring the shared install lock protects concurrent instances.
-    io::copy(&mut io::stdin().lock().take(1), &mut io::sink())?;
+    io::copy(&mut io::stdin().lock(), &mut io::sink())?;
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -320,31 +337,15 @@ pub fn apply_staged_update(name: &OsStr, digest: &str) -> Result<()> {
         .open(parent.join(".mcskin3d-update.lock"))?;
     lock.try_lock().context("Another update is in progress")?;
     #[cfg(target_os = "macos")]
-    if installed.is_dir() && installed.extension() == Some(OsStr::new("app")) {
-        return bundle::install(job, &installed, &helper, digest);
+    {
+        ensure!(
+            installed.is_dir() && installed.extension() == Some(OsStr::new("app")),
+            "Expected a macOS application bundle"
+        );
+        bundle::install(job, &installed, &helper, digest)
     }
-    install_and_restart(job, &installed, &helper, digest)
-}
-
-fn install_and_restart(job: &Path, installed: &Path, helper: &Path, digest: &str) -> Result<()> {
-    let payload = job.join(PAYLOAD);
-    let backup = job.join(BACKUP);
-    ensure!(
-        payload.canonicalize()? == payload && installed.canonicalize()? == installed,
-        "Installation path changed"
-    );
-    ensure!(
-        checksum(helper)? == checksum(installed)?,
-        "Installed editor changed during the download"
-    );
-    ensure!(checksum(&payload)? == digest, "Update verification failed");
-    fs::copy(installed, &backup)?;
-    File::options().write(true).open(&backup)?.sync_all()?;
-    replace_with_retry(&payload, installed)?;
-
-    launch_checked(job, installed, &backup, || {
-        replace_with_retry(&backup, installed)
-    })
+    #[cfg(windows)]
+    windows::install(job, &installed, &helper, digest, asset_name)
 }
 
 /// On Unix, another thread can fork while a replacement is being written. Its child
@@ -366,19 +367,26 @@ fn spawn_editor(command: &mut Command) -> io::Result<Child> {
     }
 }
 
+#[cfg(any(windows, target_os = "macos", all(test, target_os = "linux")))]
 fn launch_checked(
     job: &Path,
-    installed: &Path,
+    updated: &Path,
+    original: &Path,
     backup: &Path,
     restore: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let restored = || -> Result<()> {
-        restore().context("Restore the previous application from the update directory")?;
-        spawn_editor(&mut Command::new(installed))
+        restore().with_context(|| {
+            format!(
+                "Could not restore the previous application from {}",
+                backup.display()
+            )
+        })?;
+        spawn_editor(&mut Command::new(original))
             .context("The previous editor was restored but could not restart")?;
         Ok(())
     };
-    let mut child = match spawn_editor(Command::new(installed).env(READY_VARIABLE, job)) {
+    let mut child = match spawn_editor(Command::new(updated).env(READY_VARIABLE, job)) {
         Ok(child) => child,
         Err(error) => {
             restored()?;
@@ -471,7 +479,7 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn appimage_updates_target_the_installed_image_and_its_staged_copy() -> Result<()> {
+    fn legacy_appimage_handoff_resolves_the_outer_image() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
         let appdir = root.join("mounted");
@@ -563,7 +571,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, target_os = "linux"))]
 mod restart_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
@@ -574,7 +582,6 @@ mod restart_tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
     fn transient_open_writer_does_not_cause_rollback() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("editor");
@@ -597,43 +604,5 @@ mod restart_tests {
                     .success()
             );
         });
-    }
-
-    #[test]
-    fn install_verification_and_rollback_use_real_child_processes() {
-        let root = tempfile::tempdir().unwrap();
-        let root = root.path().canonicalize().unwrap();
-        let installed = root.join("editor");
-        let original = "#!/bin/sh\ntouch \"${0%/*}/original-started\"\n";
-        executable(&installed, original);
-        let job = Builder::new().prefix(PREFIX).tempdir_in(&root).unwrap();
-        let helper = job.path().join(HELPER);
-        fs::copy(&installed, &helper).unwrap();
-        let payload = job.path().join(PAYLOAD);
-        executable(&payload, "#!/bin/sh\nexit 44\n");
-        let digest = checksum(&payload).unwrap();
-        assert!(install_and_restart(job.path(), &installed, &helper, "wrong").is_err());
-        assert_eq!(fs::read_to_string(&installed).unwrap(), original);
-        let error = install_and_restart(job.path(), &installed, &helper, &digest).unwrap_err();
-        assert!(error.to_string().contains("rolled back"), "{error:#}");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !root.join("original-started").is_file() {
-            assert!(
-                Instant::now() < deadline,
-                "The restored editor did not start"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(fs::read_to_string(&installed).unwrap(), original);
-        let healthy = "#!/bin/sh\ntouch \"$MCSKIN3D_UPDATE_JOB/started\"\n";
-        executable(&payload, healthy);
-        let digest = checksum(&payload).unwrap();
-        install_and_restart(job.path(), &installed, &helper, &digest).unwrap();
-        assert_eq!(fs::read_to_string(&installed).unwrap(), healthy);
-        assert_eq!(
-            fs::read_to_string(job.path().join(BACKUP)).unwrap(),
-            original
-        );
-        assert!(job.path().join(CLEANUP).is_file());
     }
 }

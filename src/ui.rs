@@ -23,6 +23,7 @@ mod viewport;
 
 use crate::{panels::PanelState, session::Session};
 use anyhow::Result;
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::{ActiveTheme, Theme as KitTheme, ThemeMode, WindowExt as _};
 use gpui_kit::{prelude::*, *};
@@ -574,7 +575,24 @@ impl Render for EditorWindow {
                         .child(message.clone()),
                 )
             })
-            .child(div().flex_1().truncate().child(self.app.status.clone()))
+            .when_some(self.updates.download_percent, |bar, percent| {
+                let label = if percent == 100 {
+                    "Preparing update…".to_owned()
+                } else {
+                    format!("Downloading update… {percent}%")
+                };
+                bar.child(
+                    Progress::new("update-progress")
+                        .accessibility_label("Update progress")
+                        .value(f32::from(percent))
+                        .loading(percent == 100)
+                        .w(ui_size(96.)),
+                )
+                .child(div().flex_1().truncate().child(label))
+            })
+            .when(self.updates.download_percent.is_none(), |bar| {
+                bar.child(div().flex_1().truncate().child(self.app.status.clone()))
+            })
             .when(self.app.settings.render_benchmark, |row| {
                 row.child(self.viewport.timing(mode))
             })

@@ -10,6 +10,7 @@ members = ["crates/editor", "crates/library", "crates/renderer", "crates/storage
 resolver = "3"
 
 [dependencies]
+data-url = "0.3"
 dunce = "1"
 url = "2"
 arboard = { version = "3.7", features = ["wayland-data-control"] }
@@ -63,5 +64,5 @@ x11rb = "0.13"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSCell", "NSEvent", "NSImage", "NSMenu", "NSMenuItem", "NSResponder"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSData", "NSGeometry", "NSString"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSCell", "NSEvent", "NSGraphics", "NSImage", "NSMenu", "NSMenuItem", "NSProgressIndicator", "NSResponder", "NSRunningApplication", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSData", "NSDate", "NSGeometry", "NSRunLoop", "NSString"] }

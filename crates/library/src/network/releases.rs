@@ -38,6 +38,11 @@ pub struct Release {
 }
 
 impl Release {
+    pub fn notes(&self) -> Option<&str> {
+        (self.channel != Channel::Nightly && !self.body.trim().is_empty())
+            .then_some(self.body.as_str())
+    }
+
     pub fn is_newer_than(&self, current: CurrentBuild<'_>) -> bool {
         if self.channel == Channel::Nightly {
             return self
@@ -203,7 +208,7 @@ impl GitHubRelease {
                     .filter(|line| build_marker(line).is_none())
                     .collect::<Vec<_>>()
                     .join("\n")
-                    .trim()
+                    .trim_matches('\n')
                     .to_owned();
             }
             let display = if version_key(&tag).is_some() {
@@ -491,10 +496,10 @@ mod tests {
     fn named_previews_compare_by_build_or_publication_and_keep_their_tag() {
         let named = || release("visual-preview", true, 15);
         let mut ci = named();
-        ci.body = Some("<!-- ae-skin-build-run: 72 -->\n\nPreview release notes".into());
+        ci.body = Some("<!-- ae-skin-build-run: 72 -->\n\n    code sample\n\n**Preview**".into());
         let ci = ci.release(Channel::PreRelease).unwrap();
         assert_eq!(ci.version, "visual-preview");
-        assert_eq!(ci.body, "Preview release notes");
+        assert_eq!(ci.notes(), Some("    code sample\n\n**Preview**"));
         assert!(ci.is_newer_than(CurrentBuild {
             run: Some(71),
             ..LOCAL
@@ -599,6 +604,7 @@ mod tests {
             asset("nightly", &filename),
         ];
         let selected = gh.release(Channel::Nightly).unwrap();
+        assert_eq!(selected.notes(), None);
         assert_eq!(selected.asset.unwrap().name, filename);
         assert!(nightly_build("Nightly", "unpublished assets").is_none());
         assert!(nightly_build("Nightly 82.1 · 2026-02-31", "").is_none());

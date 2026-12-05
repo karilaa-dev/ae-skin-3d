@@ -81,7 +81,25 @@ impl Network {
     }
 }
 
-async fn response_bytes(mut response: reqwest::Response) -> Result<Vec<u8>> {
+/// Fetch an image embedded in release notes, including redirected GitHub attachments.
+pub async fn release_image(url: Url) -> Result<Vec<u8>> {
+    let response = Client::builder()
+        .https_only(true)
+        .redirect(Policy::limited(5))
+        .user_agent(concat!("ae-skin-3d/", env!("CARGO_PKG_VERSION")))
+        .timeout(REQUEST_TIMEOUT)
+        .build()?
+        .get(url)
+        .send()
+        .await?;
+    bounded_response_bytes(response, 8 << 20).await
+}
+
+async fn response_bytes(response: reqwest::Response) -> Result<Vec<u8>> {
+    bounded_response_bytes(response, MAX_RESPONSE).await
+}
+
+async fn bounded_response_bytes(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
     ensure!(
         response.status().is_success() && response.status() != reqwest::StatusCode::NO_CONTENT,
         "Service returned HTTP {}",
@@ -89,17 +107,14 @@ async fn response_bytes(mut response: reqwest::Response) -> Result<Vec<u8>> {
     );
     let initial = match response.content_length() {
         Some(size) => {
-            ensure!(size <= MAX_RESPONSE as u64, "Response is too large");
+            ensure!(size <= limit as u64, "Response is too large");
             size as usize
         }
         None => 0,
     };
     let mut bytes = Vec::with_capacity(initial);
     while let Some(chunk) = response.chunk().await? {
-        ensure!(
-            chunk.len() <= MAX_RESPONSE - bytes.len(),
-            "Response is too large"
-        );
+        ensure!(chunk.len() <= limit - bytes.len(), "Response is too large");
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)

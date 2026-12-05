@@ -1,14 +1,17 @@
-use std::process::ChildStdin;
+mod popup;
+
+use std::{path::PathBuf, process::ChildStdin};
 
 use anyhow::{Context as _, Result, ensure};
 use gpui::{Context, PromptLevel, Window};
-use mcskin_library::{CurrentBuild, PreparedUpdate, Release};
+use mcskin_library::{CurrentBuild, PreparedUpdate, Release, UpdateAsset};
 
 use crate::{network, ui::EditorWindow};
 
 #[derive(Default)]
 pub(crate) struct Updates {
     busy: bool,
+    pub(crate) download_percent: Option<u8>,
     shutdown_pipe: Option<ChildStdin>,
 }
 
@@ -41,10 +44,18 @@ pub(crate) fn handle_helper_mode() -> Result<bool> {
         .next()
         .and_then(|s| s.into_string().ok())
         .context("Missing update digest")?;
+    let asset_name = args.next().context("Missing update filename")?;
     ensure!(args.next().is_none(), "Unexpected update helper arguments");
-    mcskin_library::apply_staged_update(&name, &digest)?;
+    let install = move || mcskin_library::apply_staged_update(&name, &digest, &asset_name);
+    #[cfg(target_os = "macos")]
+    macos_progress::during_install(install)?;
+    #[cfg(not(target_os = "macos"))]
+    install()?;
     Ok(true)
 }
+
+#[cfg(target_os = "macos")]
+mod macos_progress;
 
 pub(crate) fn startup_ready() {
     mcskin_library::acknowledge_update_startup();
@@ -102,45 +113,44 @@ pub(crate) fn check(manual: bool, window: &mut Window, cx: &mut Context<EditorWi
 }
 
 fn offer(
-    release: Release,
+    mut release: Release,
     this: &mut EditorWindow,
     window: &mut Window,
     cx: &mut Context<EditorWindow>,
 ) {
     this.updates.busy = true;
     this.app.status = format!("AE Skin 3D {} is available", release.version);
-    let has_asset = release.asset.is_some();
-    let manual_bundle = release
-        .asset
+    let auto_update = cfg!(any(windows, target_os = "macos"));
+    let asset = release.asset.take().filter(|_| auto_update);
+    let manual_bundle = asset
         .as_ref()
         .is_some_and(|a| a.is_bundle() && !a.can_install_bundle());
-    let action = if manual_bundle {
-        "Download disk image…"
-    } else if has_asset {
-        "Update and restart"
+    let (action, message) = if !auto_update {
+        (
+            "Open release page",
+            Some("Download the new version from the release page."),
+        )
+    } else if manual_bundle {
+        (
+            "Download disk image…",
+            Some("Open the downloaded disk image and drag the app to Applications."),
+        )
+    } else if asset.is_some() {
+        ("Update and restart", None)
     } else {
-        "Open release page"
+        ("Open release page", None)
     };
-    let note = if release.body.is_empty() {
-        "A new version is available."
-    } else {
-        release.body.as_str()
-    };
-    let reply = window.prompt(
-        PromptLevel::Info,
-        &release.name,
-        Some(note),
-        &[action, "Skip this version", "Later"],
-        cx,
-    );
+    let reply = popup::prompt(&release, action, message, window, cx);
     cx.spawn_in(window, async move |weak, cx| {
         let answer = reply.await.unwrap_or(2);
         let _ = weak.update_in(cx, |this, window, cx| {
             this.updates.busy = false;
             match answer {
-                0 if manual_bundle => save_bundle(release, this, window, cx),
-                0 if has_asset => download(release, this, window, cx),
-                0 => cx.open_url(&release.url),
+                0 => match asset {
+                    Some(asset) if manual_bundle => choose_bundle_path(asset, this, window, cx),
+                    Some(asset) => download(asset, None, this, window, cx),
+                    None => cx.open_url(&release.url),
+                },
                 1 => {
                     this.app.settings.skipped_update_version = Some(release.skip_id());
                     this.persist_ui(cx);
@@ -153,41 +163,23 @@ fn offer(
     .detach();
 }
 
-fn save_bundle(
-    release: Release,
+fn choose_bundle_path(
+    asset: UpdateAsset,
     this: &mut EditorWindow,
     window: &mut Window,
     cx: &mut Context<EditorWindow>,
 ) {
-    let Some(asset) = release.asset else { return };
     this.updates.busy = true;
     let directory = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
+        .map(PathBuf::from)
         .unwrap_or_else(|| this.app.primary_library().to_owned());
     let picker = cx.prompt_for_new_path(&directory, Some(&asset.name));
     cx.spawn_in(window, async move |weak, cx| {
-        let result = async {
-            let Some(path) = picker.await.context("File picker closed")?? else {
-                return Ok(None);
-            };
-            let dest = path.clone();
-            network::runtime()?
-                .spawn(async move { asset.save_bundle(&dest).await })
-                .await
-                .context("Update download task stopped")??;
-            Ok(Some(path))
-        }
-        .await;
-        let _ = weak.update_in(cx, |this, _, cx| {
+        let result = picker.await.context("File picker closed").flatten();
+        let _ = weak.update_in(cx, |this, window, cx| {
             this.updates.busy = false;
             match result {
-                Ok(Some(path)) => {
-                    this.app.status = format!(
-                        "Disk image saved to {}. Quit AE Skin 3D, open the disk image, and drag the app to Applications.",
-                        path.display()
-                    );
-                    cx.reveal_path(&path);
-                }
+                Ok(Some(path)) => download(asset, Some(path), this, window, cx),
                 Ok(None) => {}
                 Err(error) => this.report(Err(error)),
             }
@@ -197,26 +189,63 @@ fn save_bundle(
     .detach();
 }
 
+enum Downloaded {
+    Bundle(PathBuf),
+    Update(PreparedUpdate),
+}
+
 fn download(
-    release: Release,
+    asset: UpdateAsset,
+    save_to: Option<PathBuf>,
     this: &mut EditorWindow,
     window: &mut Window,
     cx: &mut Context<EditorWindow>,
 ) {
-    let Some(asset) = release.asset else { return };
+    let rt = match network::runtime() {
+        Ok(rt) => rt,
+        Err(error) => {
+            this.report(Err(error));
+            return;
+        }
+    };
     this.updates.busy = true;
-    this.app.status = format!("Downloading and verifying AE Skin 3D {}…", release.version);
-    cx.spawn_in(window, async move |weak, cx| {
-        let result = network::runtime().map(|rt| rt.spawn(async move { asset.stage().await }));
-        let result = match result {
-            Ok(task) => task.await.context("Update download task stopped").flatten(),
-            Err(error) => Err(error),
+    this.updates.download_percent = Some(0);
+    let (tx, rx) = async_channel::unbounded();
+    let task = rt.spawn(async move {
+        let progress = move |percent| {
+            let _ = tx.try_send(percent);
         };
+        match save_to {
+            Some(path) => {
+                asset.save_bundle(&path, progress).await?;
+                Ok(Downloaded::Bundle(path))
+            }
+            None => asset.stage(progress).await.map(Downloaded::Update),
+        }
+    });
+    cx.spawn_in(window, async move |weak, cx| {
+        while let Ok(percent) = rx.recv().await {
+            let _ = weak.update_in(cx, |this, _, cx| {
+                this.updates.download_percent = Some(percent);
+                cx.notify();
+            });
+        }
+        let result = task.await.context("Update download task stopped").flatten();
         let _ = weak.update_in(cx, |this, window, cx| {
             match result {
-                Ok(stage) => restart(stage, this, window, cx),
+                Ok(Downloaded::Update(stage)) => restart(stage, this, window, cx),
+                Ok(Downloaded::Bundle(path)) => {
+                    this.updates.busy = false;
+                    this.updates.download_percent = None;
+                    this.app.status = format!(
+                        "Disk image saved to {}. Quit AE Skin 3D, open the disk image, and drag the app to Applications.",
+                        path.display()
+                    );
+                    cx.reveal_path(&path);
+                }
                 Err(error) => {
                     this.updates.busy = false;
+                    this.updates.download_percent = None;
                     this.report(Err(error));
                 }
             }
@@ -276,6 +305,7 @@ fn restart(
                 Err(error) => Some(error),
             };
             this.updates.busy = false;
+            this.updates.download_percent = None;
             if let Some(error) = err {
                 this.report(Err(error));
             }
@@ -293,6 +323,7 @@ fn handoff(stage: PreparedUpdate, this: &mut EditorWindow, cx: &mut Context<Edit
         }
         Err(error) => {
             this.updates.busy = false;
+            this.updates.download_percent = None;
             this.report(Err(error));
         }
     }

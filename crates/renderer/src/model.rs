@@ -81,13 +81,12 @@ impl Model {
             .is_some_and(|e| e.eq_ignore_ascii_case("tcn"))
         {
             let mut archive = zip::ZipArchive::new(file)?;
-            let name = archive
+            let index = archive
                 .file_names()
-                .find(|n| n.to_lowercase().ends_with(".xml"))
-                .context("Techne archive has no XML model")?
-                .to_owned();
+                .position(|name| name.is_ok_and(|name| name.to_ascii_lowercase().ends_with(".xml")))
+                .context("Techne archive has no XML model")?;
             archive
-                .by_name(&name)?
+                .by_index(index)?
                 .take(MAX_XML_BYTES + 1)
                 .read_to_string(&mut xml)?;
         } else {
