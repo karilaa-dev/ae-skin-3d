@@ -8,6 +8,8 @@ use gpui_kit::{
     component::{Disableable as _, Sizable as _, WindowExt as _, popover::Popover, switch::Switch},
 };
 use mcskin_editor::{ResizeMode, Tool};
+mod placement;
+pub(super) use placement::PLACEMENT_TOOLS;
 
 #[derive(Clone, PartialEq)]
 pub(super) enum Action {
@@ -25,6 +27,8 @@ pub(super) enum Action {
     Quit,
     InterfaceZoom(shortcuts::Zoom),
     Settings,
+    OpenScenes,
+    SceneSettings(mcskin_storage::SceneId),
     Download,
     Capes,
     Update,
@@ -32,6 +36,9 @@ pub(super) enum Action {
     Licenses,
     HelpLink(&'static str),
     Mode(ViewMode),
+    FinishPlacement,
+    Place(PlacementTool),
+    TimePreset(u16),
     Tool(Option<Tool>),
     Grid,
     Grass,
@@ -151,10 +158,10 @@ impl EditorWindow {
             | LanguageEditor | Shortcuts | Settings | Download | Capes | Update | AutoUpdate
             | HelpLink(_) | Licenses | Menu(_) | PartPanel | Incremental | SwatchEdit
             | SwatchAdd | SwatchRemove | ResizeExact | Capture(_) | CustomModel | BrushFile
-            | PaletteFile(_) => false,
+            | PaletteFile(_) | OpenScenes | SceneSettings(_) => false,
             Tool(_) | SavedBrush(_) | CircleBrush(_) | BrushPreset(_) | Brush(_)
             | EffectMode(_) | Swap => self.viewport.has_hover(),
-            Reset => self.app.settings.view_mode != ViewMode::FirstPerson,
+            Reset => self.view_mode() != ViewMode::FirstPerson,
             _ => true,
         };
         let result: Result<()> = (|| {
@@ -179,6 +186,8 @@ impl EditorWindow {
                 LanguageEditor => crate::language_editor::open(cx)?,
                 Shortcuts => self.shortcuts.open = true,
                 Settings => self.panels.show_settings = true,
+                OpenScenes => self.open_scenes(w, cx),
+                SceneSettings(scene) => self.open_scene_settings_for(scene, cx),
                 Download => self.panels.show_download = true,
                 Capes => self.panels.show_capes = true,
                 Update => crate::updates::check(true, w, cx),
@@ -192,7 +201,7 @@ impl EditorWindow {
                         Guide => s.texture_overlay ^= true,
                         Ghost => s.ghost ^= true,
                         Checker => s.checkerboard ^= true,
-                        Lighting => s.minecraft_lighting ^= true,
+                        Lighting => s.set_minecraft_lighting(!s.minecraft_lighting),
                         Layers => s.skin_layers_3d ^= true,
                         Surroundings => s.light_surroundings ^= true,
                         _ => unreachable!(),
@@ -230,10 +239,32 @@ impl EditorWindow {
                     self.open_menu(m);
                 }
                 Mode(mode) => {
-                    self.app.settings.view_mode = mode;
-                    settings = true;
+                    if !self.placement_active() || mode != ViewMode::Perspective {
+                        if self.placement_active() {
+                            self.set_placement_tool(None, cx);
+                        }
+                        self.app.settings.view_mode = mode;
+                        settings = true;
+                    }
                 }
-                Tool(tool) => self.select_tool(tool),
+                FinishPlacement => self.set_placement_tool(None, cx),
+                Place(tool) => {
+                    if self.placement_active() {
+                        self.set_placement_tool(Some(tool), cx);
+                    }
+                }
+                TimePreset(time) => {
+                    if self.app.settings.scene.has_time() {
+                        self.app.settings.scene_time = time;
+                        settings = true;
+                    }
+                }
+                Tool(tool) => {
+                    if self.placement_active() {
+                        self.set_placement_tool(None, cx);
+                    }
+                    self.select_tool(tool);
+                }
                 Overlay(name) => {
                     self.app.settings.texture_overlay = true;
                     self.app.settings.overlay = name;
@@ -250,8 +281,10 @@ impl EditorWindow {
                 ClearCape => self.app.clear_cape()?,
                 Elytra(enabled) => self.elytra = enabled,
                 Reset => {
-                    if self.app.settings.view_mode != ViewMode::FirstPerson {
-                        self.viewport.reset(self.app.combined)
+                    if self.placement_active() {
+                        self.frame_scene_player();
+                    } else if self.view_mode() != ViewMode::FirstPerson {
+                        self.viewport.reset(self.app.combined);
                     }
                 }
                 Model(target) => {
@@ -504,11 +537,15 @@ impl EditorWindow {
 
     pub(super) fn action_disabled(&self, action: &Action) -> bool {
         match action {
+            Action::Place(_) | Action::FinishPlacement => !self.placement_active(),
             Action::Undo | Action::Menu(Menu::Undo) => !self.app.editor.can_undo(),
             Action::Redo | Action::Menu(Menu::Redo) => !self.app.editor.can_redo(),
             Action::PartPanel => self.view_is_player().is_none(),
-            Action::Reset => self.app.settings.view_mode == ViewMode::FirstPerson,
-            Action::Surroundings => !self.app.settings.minecraft_lighting,
+            Action::Reset => self.view_mode() == ViewMode::FirstPerson,
+            Action::Grass => self.app.settings.scene.has_time(),
+            Action::Surroundings => {
+                !self.app.settings.minecraft_lighting || self.app.settings.scene.has_time()
+            }
             Action::Save => self.app.skin().is_none_or(|f| f.read_only),
             Action::SaveAll => !self.app.has_dirty(),
             Action::SwatchRemove => self.selected_swatch.is_none(),
@@ -707,7 +744,7 @@ impl EditorWindow {
     /// The view modes as one segmented control, with or without their names.
     /// Inside a pill the track is dropped.
     pub(super) fn view_mode_group(&self, labels: bool, track: bool, cx: &Context<Self>) -> Div {
-        let mode = self.app.settings.view_mode;
+        let mode = self.view_mode();
         let choices = VIEW_MODES.map(|(key, label, m)| (label, Some(key), Action::Mode(m)));
         let selected = VIEW_MODES.iter().position(|&(_, _, m)| m == mode);
         self.choice_group("view-modes", &choices, selected, track, labels, cx)
@@ -731,6 +768,19 @@ impl EditorWindow {
     }
 
     pub(super) fn toolbar(&self, room: f32, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(tool) = self.placement_tool {
+            return div()
+                .id("placement-toolbar")
+                .flex()
+                .items_center()
+                .min_h(ui_size(44.))
+                .px(ui_size(10.))
+                .py(ui_size(5.))
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(self.placement_controls(tool, room - 20., true, cx))
+                .into_any_element();
+        }
         // Widths in unzoomed pixels: padding, save, divider, history, divider, tools.
         const TOOLS_END: f32 = 10. + 62. + 17. + 94. + 17. + 286.;
         const MODES: f32 = 4. * 30. + 3. * 2. + 4.;
@@ -741,7 +791,7 @@ impl EditorWindow {
         let fold_modes = fold_toggles && room < TOOLS_END + MODES + END + ICON_BUTTON;
         // At the narrowest windows the bar wraps rather than scroll the menus away.
         let wrap = fold_modes && room < TOOLS_END + 45. + END + ICON_BUTTON;
-        let mode = self.app.settings.view_mode;
+        let mode = self.view_mode();
         let theme = cx.theme();
         let modes = if fold_modes {
             let (key, label, _) = VIEW_MODES
@@ -898,7 +948,7 @@ impl EditorWindow {
                 .bg(theme.border)
                 .into_any_element(),
         ];
-        if let Some(hint) = tool_hint(tool, self.app.settings.view_mode) {
+        if let Some(hint) = tool_hint(tool, self.view_mode()) {
             items.push(
                 div()
                     .min_w_0()
@@ -1003,7 +1053,7 @@ impl EditorWindow {
                 label.split(" (").next().unwrap_or(label).len()
             });
         let mut width = LABEL_ICON + 6. + name as f32 * 7.5 + 8. + 1.;
-        if tool_hint(tool, self.app.settings.view_mode).is_some() {
+        if tool_hint(tool, self.view_mode()).is_some() {
             return width + 8. + 120.;
         }
         let tool = self.options.tool;
@@ -1025,8 +1075,11 @@ impl EditorWindow {
 
     pub(super) fn lighting_visible(&self) -> bool {
         let s = &self.app.settings;
-        s.view_mode != ViewMode::Texture
-            && (s.minecraft_lighting || s.view_mode == ViewMode::FirstPerson)
+        !self.placement_active()
+            && self.view_mode() != ViewMode::Texture
+            && (s.minecraft_lighting
+                || s.scene.has_time()
+                || self.view_mode() == ViewMode::FirstPerson)
     }
 
     /// Which hand the first-person view shows. Inside a pill the track is dropped.
@@ -1094,7 +1147,7 @@ impl EditorWindow {
 
     /// Lighting settings in one row: brightness, the first-person angle and surroundings.
     fn lighting_row(&self, w: &Window, cx: &Context<Self>) -> Div {
-        let first_person = self.app.settings.view_mode == ViewMode::FirstPerson;
+        let first_person = self.view_mode() == ViewMode::FirstPerson;
         div()
             .flex()
             .flex_shrink_0()
@@ -1148,11 +1201,15 @@ impl EditorWindow {
                 .when(!open, |chip| chip.bg(theme.background.opacity(0.94)))
         })
         .child(self.glyph("brightness", theme.foreground, 14.))
-        .child(s.light_level.to_string())
+        .child(if s.scene.has_time() {
+            sliders::clock_time(s.scene_time)
+        } else {
+            s.light_level.to_string()
+        })
         .when(!chip, |button| {
             button.child(self.glyph("chevron-down", theme.muted_foreground, 12.))
         });
-        let first_person = s.view_mode == ViewMode::FirstPerson;
+        let first_person = self.view_mode() == ViewMode::FirstPerson;
         let lighting_disabled = !s.minecraft_lighting;
         let surroundings = div()
             .flex()
@@ -1192,11 +1249,41 @@ impl EditorWindow {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(self.app.tr("Lighting")),
                         )
-                        .child(self.aligned_slider(Parameter::Brightness, 76., w, cx))
-                        .when(first_person, |col| {
-                            col.child(self.aligned_slider(Parameter::Angle, 76., w, cx))
+                        .when(s.scene.has_time(), |col| {
+                            col.child(self.quick_scene_time_control(w, cx))
                         })
-                        .child(surroundings)
+                        .when(s.scene.has_time() && s.minecraft_lighting, |col| {
+                            let label = self.app.tr("Lock lighting to scene");
+                            col.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(label.clone())
+                                    .child(
+                                        Switch::new("lock-scene-light")
+                                            .small()
+                                            .checked(s.scene_light_locked)
+                                            .accessibility_label(label)
+                                            .on_change(cx.listener(|this, locked, _, cx| {
+                                                this.app.settings.scene_light_locked = *locked;
+                                                this.persist(cx);
+                                            })),
+                                    ),
+                            )
+                        })
+                        .when(
+                            !s.scene.has_time()
+                                || (s.minecraft_lighting && !s.scene_lighting_locked()),
+                            |col| {
+                                col.child(self.aligned_slider(Parameter::Brightness, 76., w, cx))
+                                    .when(first_person || s.scene.has_time(), |col| {
+                                        col.child(self.aligned_slider(Parameter::Angle, 76., w, cx))
+                                    })
+                            },
+                        )
+                        .when(!s.scene.has_time(), |col| col.child(surroundings))
                         .when(first_person && !chip, |col| {
                             col.child(
                                 div()
@@ -1222,6 +1309,9 @@ impl EditorWindow {
         modal_open: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.placement_active() {
+            return div().into_any_element();
+        }
         // Widths in unzoomed pixels, each with the gap in front of it.
         const DIVIDER: f32 = 8. + 9.;
         const LIGHTING: f32 = 8. + (15. + 6. + sliders::PARAMETER_CONTROL_W) + 8. + 107.;
@@ -1230,7 +1320,7 @@ impl EditorWindow {
         const HAND: f32 = 8. + 166.;
         let rem = w.rem_size();
         let s = &self.app.settings;
-        let first_person = s.view_mode == ViewMode::FirstPerson;
+        let first_person = self.view_mode() == ViewMode::FirstPerson;
         let lighting = self.lighting_visible();
         let model_width = self.model_button_width(true) + 8. + ICON_BUTTON;
         let full_scene = model_width
@@ -1240,11 +1330,13 @@ impl EditorWindow {
                 0.
             }
             + if first_person { HAND } else { 0. };
-        let compact_scene = model_width + if lighting { DIVIDER + CHIP } else { 0. };
+        let chip = CHIP + if s.scene.has_time() { 24. } else { 0. };
+        let compact_scene = model_width + if lighting { DIVIDER + chip } else { 0. };
         // Padding, and the gap between the tool settings and the scene.
         let available = room - 20. - 8.;
         // Fold lighting into a popover first, then drop the brush shape labels.
-        let fold_lighting = self.tool_settings_width(false) + full_scene > available;
+        let fold_lighting =
+            s.scene.has_time() || self.tool_settings_width(false) + full_scene > available;
         let compact_tool =
             fold_lighting && self.tool_settings_width(false) + compact_scene > available;
         // Then the model menu drops its name. When even that does not fit, the
@@ -1412,6 +1504,14 @@ impl EditorWindow {
                     .aria_expanded(open)
                     .on_click(self.on_action(Action::Menu(m), cx)),
             );
+            #[cfg(not(target_os = "macos"))]
+            if m == Menu::Skin {
+                bar = bar.child(
+                    button("Scenes", self.scenes_open)
+                        .aria_toggled(chrome::toggled(self.scenes_open))
+                        .on_click(self.on_action(Action::OpenScenes, cx)),
+                );
+            }
             #[cfg(not(target_os = "macos"))]
             if m == Menu::Tools {
                 bar = bar.child(
@@ -1588,6 +1688,8 @@ impl EditorWindow {
                     use self::Action::*;
                     match &action {
                         Model(model_picker::Target::Model(_))
+                        | Place(_)
+                        | TimePreset(_)
                         | Mode(_)
                         | BrushPreset(_)
                         | SavedBrush(_) => Some(Role::MenuItemRadio),

@@ -19,10 +19,12 @@ pub(crate) enum Parameter {
     GridOpacity,
     SettingsBrightness,
     SettingsAngle,
+    SceneTime,
+    QuickSceneTime,
 }
 
 use Parameter::*;
-const PARAMETERS: [Parameter; 11] = [
+const PARAMETERS: [Parameter; 13] = [
     Brightness,
     Angle,
     Spread,
@@ -34,8 +36,16 @@ const PARAMETERS: [Parameter; 11] = [
     GridOpacity,
     SettingsBrightness,
     SettingsAngle,
+    SceneTime,
+    QuickSceneTime,
 ];
 pub(super) const DEFAULT_SPREAD: f32 = 0.;
+pub(super) const TIME_PRESETS: [(&str, u16); 4] = [
+    ("Day", 1_000),
+    ("Noon", 6_000),
+    ("Night", 13_000),
+    ("Midnight", 18_000),
+];
 /// Unzoomed pixel budget inside every parameter `number_input` (fits `-90°`, `200%`, `16px`, `255`).
 pub(super) const PARAMETER_TEXT_W: f32 = 48.;
 /// Unzoomed width of a bare slider + editable number input (`116 + 6 + 104`).
@@ -58,7 +68,8 @@ impl Parameter {
             LabelSize => "Label size",
             GridOpacity => "Grid opacity",
             SettingsBrightness => "Light level",
-            SettingsAngle => "First-person light angle",
+            SettingsAngle => "Lighting angle",
+            SceneTime | QuickSceneTime => "Time of day (ticks)",
         }
     }
 
@@ -70,12 +81,13 @@ impl Parameter {
             OutlineThickness | LabelSize => (1, 16),
             GridOpacity => (0, 255),
             Spread | Strength | Threshold => (0, 100),
+            SceneTime | QuickSceneTime => (0, 23_999),
         }
     }
 
     fn unit(self) -> &'static str {
         match self {
-            Brightness | SettingsBrightness | GridOpacity => "",
+            Brightness | SettingsBrightness | GridOpacity | SceneTime | QuickSceneTime => "",
             Angle | SettingsAngle => "°",
             OutlineThickness => "px",
             LabelSize => "×",
@@ -87,6 +99,7 @@ impl Parameter {
         let fraction = match self {
             Brightness | SettingsBrightness => return settings.light_level.into(),
             Angle | SettingsAngle => return settings.light_angle,
+            SceneTime | QuickSceneTime => return settings.scene_time as i16,
             RenderResolution => return settings.preview_resolution as i16,
             OutlineThickness => return settings.guide_line_size.into(),
             LabelSize => return settings.guide_text_size.into(),
@@ -152,12 +165,7 @@ impl ParameterControls {
                         let raw = input.read(cx).value();
                         if let Some(value) = parse_value(&raw) {
                             let value = value.clamp(i32::from(min), i32::from(max)) as i16;
-                            if parameter.value(
-                                &editor.app.settings,
-                                editor.options.tool,
-                                editor.spread,
-                            ) != value
-                            {
+                            if editor.parameter_value(parameter) != value {
                                 editor.commit_parameter(parameter, value, cx);
                             }
                         }
@@ -202,10 +210,19 @@ impl ParameterControls {
 }
 
 impl EditorWindow {
+    fn parameter_value(&self, parameter: Parameter) -> i16 {
+        if parameter == SceneTime
+            && let Some(id) = &self.panels.scene_settings_target
+        {
+            return self.app.settings.scene_options(id).time as i16;
+        }
+        parameter.value(&self.app.settings, self.options.tool, self.spread)
+    }
+
     pub(super) fn sync_parameters(&self, w: &mut Window, cx: &mut Context<Self>) {
         for (parameter, control) in PARAMETERS.iter().zip(&self.parameter_controls.0) {
             let ParameterControl { slider, input, .. } = control;
-            let value = parameter.value(&self.app.settings, self.options.tool, self.spread);
+            let value = self.parameter_value(*parameter);
             if slider.read(cx).value().end() != f32::from(value) {
                 slider.update(cx, |s, cx| s.set_value(f32::from(value), w, cx));
             }
@@ -225,6 +242,14 @@ impl EditorWindow {
             Spread => self.spread = fraction,
             Brightness | SettingsBrightness => s.light_level = value as u8,
             Angle | SettingsAngle => s.light_angle = value,
+            SceneTime => {
+                if let Some(id) = &self.panels.scene_settings_target {
+                    let mut options = s.scene_options(id);
+                    options.time = value as u16;
+                    s.set_scene_options(id, options);
+                }
+            }
+            QuickSceneTime => s.scene_time = value as u16,
             RenderResolution => s.preview_resolution = value as u16,
             OutlineThickness => s.guide_line_size = value as u8,
             LabelSize => s.guide_text_size = value as u8,
@@ -251,7 +276,11 @@ impl EditorWindow {
     }
 
     fn notify_parameter(&mut self, parameter: Parameter, persist: bool, cx: &mut Context<Self>) {
-        let ui_only = matches!(parameter, Strength | Threshold) && !self.viewport.has_hover();
+        let inactive_scene = parameter == SceneTime
+            && self.panels.scene_settings_target.as_ref()
+                != Some(&self.app.settings.active_scene());
+        let ui_only = inactive_scene
+            || matches!(parameter, Strength | Threshold) && !self.viewport.has_hover();
         match (persist && parameter != Spread, ui_only) {
             (true, true) => self.persist_ui(cx),
             (true, false) => self.persist(cx),
@@ -270,6 +299,55 @@ impl EditorWindow {
             .flex_shrink_0()
             .whitespace_nowrap()
             .child(self.app.tr(parameter.label()))
+    }
+
+    pub(crate) fn scene_time_control(&self, w: &Window, cx: &Context<Self>) -> AnyElement {
+        self.time_control(SceneTime, w, cx)
+    }
+
+    pub(super) fn quick_scene_time_control(&self, w: &Window, cx: &Context<Self>) -> AnyElement {
+        self.time_control(QuickSceneTime, w, cx)
+    }
+
+    fn time_control(&self, parameter: Parameter, w: &Window, cx: &Context<Self>) -> AnyElement {
+        div()
+            .w(ui_size(PARAMETER_CONTROL_W))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(self.app.tr(parameter.label()))
+                    .child(clock_time(self.parameter_value(parameter) as u16)),
+            )
+            .child(self.slider(parameter, false, w, cx))
+            .child(self.time_presets(parameter, cx))
+            .into_any_element()
+    }
+
+    pub(super) fn time_presets(&self, parameter: Parameter, cx: &Context<Self>) -> Div {
+        let id = match parameter {
+            SceneTime => "scene-time-preset",
+            QuickSceneTime => "lighting-time-preset",
+            _ => unreachable!("time presets are only used on scene clocks"),
+        };
+        let current = self.parameter_value(parameter) as u16;
+        chrome::segmented(true, cx).children(TIME_PRESETS.iter().enumerate().map(
+            |(index, &(label, ticks))| {
+                let label = SharedString::from(self.app.tr(label));
+                chrome::segment((id, index), current == ticks, false, true, cx)
+                    .px(ui_size(5.))
+                    .accessibility_label(label.clone())
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.commit_parameter(parameter, ticks as i16, cx)
+                    }))
+            },
+        ))
     }
 
     pub(super) fn slider(
@@ -341,11 +419,12 @@ impl EditorWindow {
         let label = SharedString::from(self.app.tr(parameter.label()));
         let unit = parameter.unit();
         let (min, max) = parameter.range();
-        let value = parameter.value(&self.app.settings, self.options.tool, self.spread);
+        let value = self.parameter_value(parameter);
         let disabled = matches!(
             parameter,
             Angle | Brightness | SettingsAngle | SettingsBrightness
-        ) && !self.app.settings.minecraft_lighting;
+        ) && (!self.app.settings.minecraft_lighting
+            || self.app.settings.scene_lighting_locked());
         let track_focus = control.track_focus.clone();
         row.flex()
             .min_w_0()
@@ -407,11 +486,31 @@ impl EditorWindow {
     }
 }
 
+/// Minecraft's day begins at 06:00 and advances one hour per 1,000 ticks.
+pub(super) fn clock_time(ticks: u16) -> String {
+    let minutes = (u32::from(ticks) * 60 / 1_000 + 6 * 60) % (24 * 60);
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{PARAMETER_TEXT_W, PARAMETERS, parse_value};
     use crate::ui::chrome;
     use gpui_kit::px;
+
+    #[test]
+    fn clock_matches_minecraft_time() {
+        for (ticks, clock) in [
+            (0, "06:00"),
+            (6_000, "12:00"),
+            (12_500, "18:30"),
+            (17_999, "23:59"),
+            (18_000, "00:00"),
+            (23_999, "05:59"),
+        ] {
+            assert_eq!(super::clock_time(ticks), clock);
+        }
+    }
 
     #[test]
     fn parse_value_strips_units_and_whitespace() {

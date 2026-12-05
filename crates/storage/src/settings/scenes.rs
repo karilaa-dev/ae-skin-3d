@@ -1,0 +1,246 @@
+use super::{SceneKind, Settings, native_paths};
+use serde::{Deserialize, Serialize};
+use std::{collections::HashSet, path::PathBuf};
+
+#[derive(Debug, Clone, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneId {
+    Studio,
+    Plains,
+    Superflat,
+    Custom(#[serde(with = "native_paths::single")] PathBuf),
+}
+
+impl SceneId {
+    pub fn kind(&self) -> SceneKind {
+        match self {
+            Self::Studio => SceneKind::Studio,
+            Self::Plains => SceneKind::Plains,
+            Self::Superflat => SceneKind::Superflat,
+            Self::Custom(_) => SceneKind::Litematica,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SceneOptions {
+    pub time: u16,
+    pub position: [f32; 3],
+    /// Explicit placement can point at the origin even when the world's spawn is elsewhere.
+    pub position_set: bool,
+    /// Rotation about the skin's X, Y and Z axes, in degrees.
+    pub rotation: [f32; 3],
+    pub light_locked: bool,
+}
+
+impl Default for SceneOptions {
+    fn default() -> Self {
+        Self {
+            time: 6_000,
+            position: [0.; 3],
+            position_set: false,
+            rotation: [0.; 3],
+            light_locked: true,
+        }
+    }
+}
+
+impl SceneOptions {
+    pub fn resolved_position(&self, spawn: [f32; 3]) -> [f32; 3] {
+        if self.position_set || self.position != [0.; 3] {
+            self.position
+        } else {
+            spawn
+        }
+    }
+
+    pub fn set_position(&mut self, position: [f32; 3]) {
+        self.position = position;
+        self.position_set = true;
+    }
+
+    fn normalized(self, id: &SceneId) -> Self {
+        let finite = |v: f32| if v.is_finite() { v } else { 0. };
+        Self {
+            time: self.time % 24_000,
+            position: self.position.map(finite),
+            rotation: self.rotation.map(finite),
+            position_set: self.position_set || matches!(id, SceneId::Custom(_)),
+            ..self
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct SceneEntry {
+    id: SceneId,
+    /// The active scene's options live in the top-level fields used by the viewport and quick controls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    options: Option<SceneOptions>,
+}
+
+impl Settings {
+    pub fn active_scene(&self) -> SceneId {
+        match self.scene {
+            SceneKind::Studio => SceneId::Studio,
+            SceneKind::Plains => SceneId::Plains,
+            SceneKind::Superflat => SceneId::Superflat,
+            SceneKind::Litematica => self
+                .litematic_path
+                .clone()
+                .map_or(SceneId::Studio, SceneId::Custom),
+        }
+    }
+
+    pub fn custom_scene_paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.scene_catalog
+            .iter()
+            .filter_map(|entry| match &entry.id {
+                SceneId::Custom(path) => Some(path),
+                _ => None,
+            })
+    }
+
+    pub fn register_custom_scene(&mut self, path: PathBuf, spawn: [f32; 3]) {
+        let id = SceneId::Custom(path);
+        if !self.scene_catalog.iter().any(|entry| entry.id == id) {
+            let options = SceneOptions {
+                position: spawn,
+                position_set: true,
+                ..Default::default()
+            }
+            .normalized(&id);
+            self.scene_catalog.push(SceneEntry {
+                id,
+                options: Some(options),
+            });
+        }
+    }
+
+    pub fn scene_options(&self, id: &SceneId) -> SceneOptions {
+        if *id == self.active_scene() {
+            self.active_options()
+        } else {
+            self.scene_catalog
+                .iter()
+                .find(|entry| &entry.id == id)
+                .and_then(|entry| entry.options)
+                .unwrap_or_default()
+        }
+    }
+
+    pub fn set_scene_options(&mut self, id: &SceneId, options: SceneOptions) {
+        let options = options.normalized(id);
+        if *id == self.active_scene() {
+            self.apply_options(options);
+        } else if let Some(entry) = self.scene_catalog.iter_mut().find(|entry| &entry.id == id) {
+            entry.options = Some(options);
+        }
+    }
+
+    pub fn activate_scene(&mut self, id: &SceneId) {
+        let previous = self.active_scene();
+        if previous == *id {
+            return;
+        }
+        let next = if let Some(entry) = self.scene_catalog.iter_mut().find(|entry| &entry.id == id)
+        {
+            entry.options.take().unwrap_or_default()
+        } else {
+            return;
+        };
+        let saved = self.active_options();
+        if let Some(entry) = self
+            .scene_catalog
+            .iter_mut()
+            .find(|entry| entry.id == previous)
+        {
+            entry.options = Some(saved);
+        }
+        self.scene = id.kind();
+        if let SceneId::Custom(path) = id {
+            self.litematic_path = Some(path.clone());
+        }
+        self.apply_options(next);
+    }
+
+    fn active_options(&self) -> SceneOptions {
+        SceneOptions {
+            time: self.scene_time,
+            position: self.scene_position,
+            position_set: self.scene_position_set,
+            rotation: self.scene_rotation,
+            light_locked: self.scene_light_locked,
+        }
+    }
+
+    fn apply_options(&mut self, options: SceneOptions) {
+        self.scene_time = options.time;
+        self.scene_position = options.position;
+        self.scene_position_set = options.position_set;
+        self.scene_rotation = options.rotation;
+        self.scene_light_locked = options.light_locked;
+    }
+
+    pub(super) fn builtin_scenes(options: SceneOptions) -> Vec<SceneEntry> {
+        [SceneId::Studio, SceneId::Plains, SceneId::Superflat]
+            .map(|id| SceneEntry {
+                options: (id != SceneId::Studio).then_some(options),
+                id,
+            })
+            .into()
+    }
+
+    pub(super) fn restore_scene_catalog(&mut self) {
+        let active = self.active_scene();
+        let mut current = self.active_options().normalized(&active);
+        self.scene = active.kind();
+        if self.scene_catalog.is_empty() {
+            // The old format shared one clock across all environments and kept the last
+            // schematic's placement even after returning to the studio or a built-in scene.
+            self.scene_catalog = Self::builtin_scenes(SceneOptions {
+                position: [0.; 3],
+                position_set: false,
+                ..current
+            });
+            if let Some(path) = &self.litematic_path {
+                self.scene_catalog.push(SceneEntry {
+                    id: SceneId::Custom(path.clone()),
+                    options: Some(SceneOptions {
+                        position_set: true,
+                        ..current
+                    }),
+                });
+            }
+            if self.litematic_path.is_some() && !matches!(active, SceneId::Custom(_)) {
+                current.position = [0.; 3];
+                current.position_set = false;
+            }
+        }
+        self.apply_options(current);
+        let mut ids = HashSet::new();
+        self.scene_catalog.retain_mut(|entry| {
+            if !ids.insert(entry.id.clone()) {
+                return false;
+            }
+            entry.options = if entry.id == active {
+                None
+            } else {
+                entry.options.map(|options| options.normalized(&entry.id))
+            };
+            true
+        });
+        for id in [SceneId::Studio, SceneId::Plains, SceneId::Superflat] {
+            if !ids.contains(&id) {
+                self.scene_catalog.push(SceneEntry { id, options: None });
+            }
+        }
+        if matches!(active, SceneId::Custom(_)) && !ids.contains(&active) {
+            self.scene_catalog.push(SceneEntry {
+                id: active,
+                options: None,
+            });
+        }
+    }
+}

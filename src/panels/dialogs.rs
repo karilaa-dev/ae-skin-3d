@@ -29,12 +29,14 @@ impl EditorWindow {
         cx.notify();
     }
 
-    fn close_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.flush_preferences(cx);
         let from_explorer = self.panels.dialog.is_some();
         self.panels.show_settings = false;
         self.panels.show_capes = false;
         self.panels.show_download = false;
+        self.panels.scene_settings_target = None;
+        self.finish_scene_placement();
         self.panels.dialog = None;
         self.panels.move_return = None;
         self.panels.dialog_error.clear();
@@ -160,6 +162,16 @@ impl EditorWindow {
             self.file_dialog(dialog, cx)
         } else if self.panels.show_settings {
             ("Settings".into(), 665., self.settings(window, cx))
+        } else if let Some(id) = self.panels.scene_settings_target.clone() {
+            (
+                format!(
+                    "{} · {}",
+                    self.app.tr("Scene settings"),
+                    self.scene_name(&id)
+                ),
+                500.,
+                self.scene_settings(&id, window, cx),
+            )
         } else if self.panels.show_capes {
             ("Official capes".into(), 665., self.cape_catalog(window, cx))
         } else if self.panels.show_download {
@@ -191,8 +203,11 @@ impl EditorWindow {
             .flex()
             .items_center()
             .justify_between()
+            .gap_2()
             .child(
                 div()
+                    .min_w_0()
+                    .truncate()
                     .text_lg()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(self.app.tr(&title)),
