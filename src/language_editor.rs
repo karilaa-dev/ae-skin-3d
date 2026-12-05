@@ -418,7 +418,7 @@ impl Render for CatalogWindow {
             .p_3()
             .gap_2()
             .child(toolbar)
-            .child(Input::new(&self.search))
+            .child(crate::ui::chrome::field(Input::new(&self.search)))
             .child(rows)
             .child(self.selected.clone())
             .child(
@@ -426,7 +426,7 @@ impl Render for CatalogWindow {
                     .text_color(cx.theme().muted_foreground)
                     .child(self.base.get(&self.selected).cloned().unwrap_or_default()),
             )
-            .child(Input::new(&self.edit))
+            .child(crate::ui::chrome::field(Input::new(&self.edit)))
             .child(self.status.clone())
     }
 }

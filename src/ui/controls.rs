@@ -5,7 +5,7 @@ use super::{
 };
 use gpui_kit::{
     base::{A11yDisabledExt as _, Button as HitRegion},
-    component::{WindowExt as _, popover::Popover},
+    component::{Disableable as _, Sizable as _, WindowExt as _, popover::Popover, switch::Switch},
 };
 use mcskin_editor::{ResizeMode, Tool};
 
@@ -867,7 +867,12 @@ impl EditorWindow {
 
     /// The selected tool's name and settings, or a hint for tools without settings.
     /// `compact` drops the brush shape and slider labels, which stay in tooltips.
-    pub(super) fn tool_settings(&self, compact: bool, cx: &Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn tool_settings(
+        &self,
+        compact: bool,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
         let tool = (!self.camera_tool).then_some(self.options.tool);
         let (key, label, _) = TOOLS
             .iter()
@@ -978,9 +983,9 @@ impl EditorWindow {
         }
         match tool {
             Tool::DodgeBurn | Tool::DarkenLighten | Tool::Noise => {
-                items.push(self.slider(Parameter::Strength, !compact, cx));
+                items.push(self.slider(Parameter::Strength, !compact, w, cx));
             }
-            Tool::Fill => items.push(self.slider(Parameter::Threshold, !compact, cx)),
+            Tool::Fill => items.push(self.slider(Parameter::Threshold, !compact, w, cx)),
             _ => {}
         }
         items
@@ -989,7 +994,7 @@ impl EditorWindow {
     /// Estimated width of `tool_settings` with the gaps between its items, in
     /// unzoomed pixels.
     pub(super) fn tool_settings_width(&self, compact: bool) -> f32 {
-        let slider = 8. + if compact { 168. } else { 228. };
+        let slider = 8. + sliders::PARAMETER_CONTROL_W + if compact { 0. } else { 70. };
         let tool = (!self.camera_tool).then_some(self.options.tool);
         let name = TOOLS
             .iter()
@@ -1012,9 +1017,8 @@ impl EditorWindow {
             width += 8. + 98.;
         }
         match tool {
-            Tool::DodgeBurn | Tool::DarkenLighten => width + slider + 100. + 8. + 138.,
-            Tool::Noise => width + slider + 100.,
-            Tool::Fill => width + slider,
+            Tool::DodgeBurn | Tool::DarkenLighten => width + slider + 8. + 138.,
+            Tool::Noise | Tool::Fill => width + slider,
             _ => width,
         }
     }
@@ -1089,16 +1093,16 @@ impl EditorWindow {
     }
 
     /// Lighting settings in one row: brightness, the first-person angle and surroundings.
-    fn lighting_row(&self, cx: &Context<Self>) -> Div {
+    fn lighting_row(&self, w: &Window, cx: &Context<Self>) -> Div {
         let first_person = self.app.settings.view_mode == ViewMode::FirstPerson;
         div()
             .flex()
             .flex_shrink_0()
             .items_center()
             .gap_2()
-            .child(self.parameter_with_icon(Parameter::Brightness, "brightness", cx))
+            .child(self.parameter_with_icon(Parameter::Brightness, "brightness", w, cx))
             .when(first_person, |row| {
-                row.child(self.slider(Parameter::Angle, true, cx))
+                row.child(self.slider(Parameter::Angle, true, w, cx))
             })
             .child(self.surroundings_control(cx))
     }
@@ -1111,6 +1115,7 @@ impl EditorWindow {
         id: &'static str,
         anchor: Anchor,
         chip: bool,
+        w: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let s = &self.app.settings;
@@ -1124,8 +1129,13 @@ impl EditorWindow {
             false,
             cx,
         )
-        .pl(ui_size(8.))
-        .pr(ui_size(if chip { 10. } else { 6. }))
+        .map(|button| {
+            if chip {
+                button.px(ui_size(9.)).gap(ui_size(5.))
+            } else {
+                button.pl(ui_size(8.)).pr(ui_size(6.))
+            }
+        })
         .aria_expanded(open)
         .accessibility_label(label.clone())
         .tooltip(chrome::tip(label))
@@ -1143,6 +1153,25 @@ impl EditorWindow {
             button.child(self.glyph("chevron-down", theme.muted_foreground, 12.))
         });
         let first_person = s.view_mode == ViewMode::FirstPerson;
+        let lighting_disabled = !s.minecraft_lighting;
+        let surroundings = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .h(ui_size(chrome::CONTROL))
+            .when(lighting_disabled, |row| row.opacity(0.5))
+            .child(self.app.tr("Surroundings"))
+            .child(
+                Switch::new("surround-popover")
+                    .small()
+                    .checked(s.light_surroundings)
+                    .disabled(lighting_disabled)
+                    .accessibility_label(self.app.tr("Surroundings"))
+                    .on_change(cx.listener(|this, _, w, cx| {
+                        this.act(Action::Surroundings, w, cx);
+                    })),
+            );
         Popover::new(id)
             .anchor(anchor)
             .open(open)
@@ -1157,20 +1186,27 @@ impl EditorWindow {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .p_1()
                         .text_size(ui_size(chrome::TEXT))
                         .child(
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(self.app.tr("Lighting")),
                         )
-                        .child(self.aligned_slider(Parameter::Brightness, 76., cx))
+                        .child(self.aligned_slider(Parameter::Brightness, 76., w, cx))
                         .when(first_person, |col| {
-                            col.child(self.aligned_slider(Parameter::Angle, 76., cx))
+                            col.child(self.aligned_slider(Parameter::Angle, 76., w, cx))
                         })
-                        .child(div().flex().child(self.surroundings_control(cx)))
+                        .child(surroundings)
                         .when(first_person && !chip, |col| {
-                            col.child(div().flex().child(self.first_person_hand(true, cx)))
+                            col.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(self.app.tr("Hand"))
+                                    .child(self.first_person_hand(true, cx)),
+                            )
                         }),
                 )
             })
@@ -1182,16 +1218,17 @@ impl EditorWindow {
     pub(super) fn parameters(
         &self,
         room: f32,
-        rem: Pixels,
+        w: &Window,
         modal_open: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         // Widths in unzoomed pixels, each with the gap in front of it.
         const DIVIDER: f32 = 8. + 9.;
-        const LIGHTING: f32 = 8. + 163. + 8. + 107.;
-        const ANGLE: f32 = 8. + 196.;
+        const LIGHTING: f32 = 8. + (15. + 6. + sliders::PARAMETER_CONTROL_W) + 8. + 107.;
+        const ANGLE: f32 = 8. + (38. + 6. + sliders::PARAMETER_CONTROL_W);
         const CHIP: f32 = 8. + 68.;
         const HAND: f32 = 8. + 166.;
+        let rem = w.rem_size();
         let s = &self.app.settings;
         let first_person = s.view_mode == ViewMode::FirstPerson;
         let lighting = self.lighting_visible();
@@ -1233,6 +1270,7 @@ impl EditorWindow {
                     "lighting-settings",
                     Anchor::TopRight,
                     false,
+                    w,
                     cx,
                 ));
             } else if first_person {
@@ -1243,7 +1281,7 @@ impl EditorWindow {
                 scene = scene.child(self.first_person_hand(true, cx));
             }
             if lighting {
-                scene = scene.child(self.lighting_row(cx));
+                scene = scene.child(self.lighting_row(w, cx));
             }
         }
         div()
@@ -1264,7 +1302,7 @@ impl EditorWindow {
             })
             .border_b_1()
             .border_color(cx.theme().border)
-            .children(self.tool_settings(compact_tool, cx))
+            .children(self.tool_settings(compact_tool, w, cx))
             // Holds the scene controls to the right, also when they wrap.
             .child(
                 div()
@@ -1277,7 +1315,7 @@ impl EditorWindow {
             .into_any_element()
     }
 
-    pub(super) fn accessories(&self, compact: bool, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn accessories(&self, compact: bool, w: &Window, cx: &Context<Self>) -> AnyElement {
         let slot_name = |slot: Option<u64>, default: &str| {
             slot.and_then(|id| self.app.documents.get(&id))
                 .and_then(|s| s.path.file_stem())
@@ -1341,7 +1379,7 @@ impl EditorWindow {
                 cx,
             ));
         if self.elytra {
-            row = row.child(self.slider(Parameter::Spread, true, cx));
+            row = row.child(self.slider(Parameter::Spread, true, w, cx));
         }
         row.into_any_element()
     }

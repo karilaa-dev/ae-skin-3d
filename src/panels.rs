@@ -166,6 +166,10 @@ impl PanelState {
     pub(crate) fn modal_open(&self) -> bool {
         self.show_settings || self.show_capes || self.show_download || self.dialog.is_some()
     }
+
+    pub(crate) fn focus_modal(&self, window: &mut Window, cx: &mut App) {
+        self.modal_focus.focus(window, cx);
+    }
 }
 
 #[derive(Clone)]

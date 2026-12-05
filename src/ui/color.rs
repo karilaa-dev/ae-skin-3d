@@ -606,6 +606,9 @@ impl EditorWindow {
             .when(surface != Surface::Field || square, |el| {
                 el.border_1().border_color(cx.theme().border)
             })
+            .when(surface != Surface::Field, |el| {
+                el.tooltip(chrome::tip("Double-click to reset".into()))
+            })
             .overflow_hidden()
             .on_mouse_down(
                 MouseButton::Left,
@@ -857,6 +860,7 @@ impl EditorWindow {
             .flex_col()
             .gap(ui_size(CHANNEL_GAP))
             .flex_shrink_0();
+        let channel_width = ui_size(38.).to_pixels(w.rem_size()) + px(10.);
         for (i, (label, name)) in names.into_iter().enumerate() {
             channels = channels.child(
                 div()
@@ -871,9 +875,13 @@ impl EditorWindow {
                             .child(label),
                     )
                     .child(self.picker_surface(Surface::Channel(i), None, cx))
-                    .child(div().w(ui_size(48.)).child(
-                        chrome::dense_field(Input::new(&self.color.fields[i])).aria_label(name),
-                    )),
+                    .child(
+                        div().flex_shrink_0().w(channel_width).child(
+                            chrome::dense_field(Input::new(&self.color.fields[i]))
+                                .text_align(TextAlign::Center)
+                                .aria_label(name),
+                        ),
+                    ),
             );
         }
         panel
@@ -1393,10 +1401,19 @@ impl EditorWindow {
                     div()
                         .flex()
                         .items_center()
-                        .gap_1()
-                        .px_1()
+                        .gap(ui_size(6.))
+                        .h(ui_size(chrome::CONTROL))
+                        .px(ui_size(8.))
+                        .rounded(ui_size(chrome::RADIUS))
+                        .bg(chrome::pressed_fill(cx.theme()))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .child(self.glyph("check", cx.theme().foreground, 14.))
-                        .child(self.app.settings.swatch_palette.clone()),
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(self.app.settings.swatch_palette.clone()),
+                        ),
                 );
             for (i, name) in self.app.settings.saved_palettes.keys().enumerate() {
                 let choice = name.clone();

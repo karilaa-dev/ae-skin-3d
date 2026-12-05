@@ -168,7 +168,10 @@ impl EditorWindow {
                 .flex()
                 .flex_col()
                 .gap_3()
-                .child(Input::new(&self.panels.username).aria_label("Minecraft username"))
+                .child(
+                    chrome::field(Input::new(&self.panels.username))
+                        .aria_label("Minecraft username"),
+                )
                 .child(
                     Button::new("fetch")
                         .label(if busy {
@@ -243,14 +246,14 @@ impl EditorWindow {
                         .text_color(cx.theme().muted_foreground)
                         .child(dir.display().to_string()),
                 )
-                .child(Input::new(&self.panels.name).aria_label("Folder name"))
+                .child(chrome::field(Input::new(&self.panels.name)).aria_label("Folder name"))
                 .child(confirm.label("Create folder"))
                 .into_any_element(),
             ),
             FileDialog::Rename(path) => (
                 format!("Rename {}", entry_name(&path)),
                 410.,
-                body.child(Input::new(&self.panels.name).aria_label("New name"))
+                body.child(chrome::field(Input::new(&self.panels.name)).aria_label("New name"))
                     .child(confirm.label("Rename"))
                     .into_any_element(),
             ),
@@ -382,7 +385,10 @@ impl EditorWindow {
                     460.,
                     body.child(path_row)
                         .child(destinations)
-                        .child(Input::new(&self.panels.name).aria_label("Destination name"))
+                        .child(
+                            chrome::field(Input::new(&self.panels.name))
+                                .aria_label("Destination name"),
+                        )
                         .child(footer)
                         .into_any_element(),
                 )
@@ -558,7 +564,7 @@ impl EditorWindow {
             .min_h_0()
             .gap_3()
             .child(
-                Input::new(&self.panels.cape_search)
+                chrome::field(Input::new(&self.panels.cape_search))
                     .aria_label("Search official capes")
                     .cleanable(true),
             )

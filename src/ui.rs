@@ -15,6 +15,7 @@ mod parts;
 mod sheet;
 mod shortcuts;
 mod sliders;
+pub(crate) use sliders::Parameter;
 mod tabs;
 mod theme;
 pub(crate) use theme::choice_button;
@@ -440,7 +441,7 @@ impl Render for EditorWindow {
             workspace = workspace.child(self.pane(viewport::Pane::Sheet, cx));
         }
         if floating {
-            workspace = workspace.children(self.floating_controls(room, rem, modal_open, cx));
+            workspace = workspace.children(self.floating_controls(room, window, modal_open, cx));
         }
         let mut tools = div()
             .id("editor-tool-rows")
@@ -455,10 +456,10 @@ impl Render for EditorWindow {
         if !floating {
             tools = tools
                 .child(self.toolbar(room, cx))
-                .child(self.parameters(room, rem, modal_open, cx));
+                .child(self.parameters(room, window, modal_open, cx));
         }
         if self.app.combined {
-            tools = tools.child(self.accessories(compact, cx));
+            tools = tools.child(self.accessories(compact, window, cx));
         }
         let main = div()
             .flex()

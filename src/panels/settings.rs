@@ -1,8 +1,8 @@
 use super::*;
+use crate::ui::Parameter;
 use gpui_kit::component::color_picker::{
     ColorPicker, ColorPickerEvent, ColorPickerState, ColorSelect,
 };
-use gpui_kit::component::input::NumberInput;
 use gpui_kit::component::switch::Switch;
 use mcskin_storage::{EditorLayout, IconSet, Settings, Theme, Transparency, UpdateChannel};
 
@@ -51,25 +51,26 @@ impl EditorWindow {
             (Page::Lighting, "lighting", "Lighting"),
             (Page::Library, "library", "Library"),
         ] {
+            let active = self.panels.page == page;
             nav = nav.child(
-                crate::ui::choice_button(format!("settings-{key}"), self.panels.page == page)
-                    .justify_start()
-                    .child(icon(
-                        key,
-                        IconSet::Lucid,
-                        if self.panels.page == page {
-                            cx.theme().button_primary_foreground
-                        } else {
-                            cx.theme().foreground
-                        },
-                        15.,
-                    ))
-                    .child(self.app.tr(label))
-                    .accessibility_label(self.app.tr(label))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.panels.page = page;
-                        cx.notify();
-                    })),
+                chrome::button(
+                    format!("settings-{key}"),
+                    chrome::Look::Ghost,
+                    active,
+                    false,
+                    cx,
+                )
+                .w_full()
+                .justify_start()
+                .when(active, |b| b.font_weight(FontWeight::MEDIUM))
+                .child(icon(key, IconSet::Lucid, cx.theme().foreground, 15.))
+                .child(self.app.tr(label))
+                .accessibility_label(self.app.tr(label))
+                .aria_toggled(chrome::toggled(active))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.panels.page = page;
+                    cx.notify();
+                })),
             );
         }
         let mut body = div()
@@ -127,6 +128,7 @@ impl EditorWindow {
                     )
                     .child(
                         Button::new("custom-shortcuts")
+                            .small()
                             .label("Keyboard shortcuts…")
                             .on_click(cx.listener(|this, _, w, cx| this.open_shortcuts(w, cx))),
                     );
@@ -165,29 +167,20 @@ impl EditorWindow {
                     ));
                 }
                 body = body
-                    .child(self.stepper(
+                    .child(self.preference_row(
                         "Outline thickness",
-                        s.guide_line_size.into(),
-                        (1, 16, 1),
-                        " px",
+                        self.parameter_control(Parameter::OutlineThickness, window, cx),
                         cx,
-                        |s, v| s.guide_line_size = v as u8,
                     ))
-                    .child(self.stepper(
+                    .child(self.preference_row(
                         "Label size",
-                        s.guide_text_size.into(),
-                        (1, 16, 1),
-                        "×",
+                        self.parameter_control(Parameter::LabelSize, window, cx),
                         cx,
-                        |s, v| s.guide_text_size = v as u8,
                     ))
-                    .child(self.stepper(
+                    .child(self.preference_row(
                         "Grid opacity",
-                        s.grid_color[3].into(),
-                        (0, 255, 1),
-                        "",
+                        self.parameter_control(Parameter::GridOpacity, window, cx),
                         cx,
-                        |s, v| s.grid_color[3] = v as u8,
                     ));
                 body = body
                     .child(
@@ -220,7 +213,7 @@ impl EditorWindow {
                     ))
                     .child(self.choice_of(
                         "First-person hand",
-                        [(false, "Right"), (true, "Left")],
+                        [(true, "Left"), (false, "Right")],
                         s.first_person_left_hand,
                         cx,
                         |s, v| s.first_person_left_hand = v,
@@ -233,7 +226,7 @@ impl EditorWindow {
                     ))
                     .child(self.preference_row(
                         "3D render resolution",
-                        self.render_resolution_control(cx),
+                        self.parameter_control(Parameter::RenderResolution, window, cx),
                         cx,
                     ))
                     .child(self.flag(
@@ -252,13 +245,10 @@ impl EditorWindow {
                 ));
                 if s.minecraft_lighting {
                     body = body
-                        .child(self.stepper(
+                        .child(self.preference_row(
                             "Light level",
-                            s.light_level.into(),
-                            (0, 15, 1),
-                            "",
+                            self.parameter_control(Parameter::SettingsBrightness, window, cx),
                             cx,
-                            |s, level| s.light_level = level as u8,
                         ))
                         .child(self.flag(
                             "Apply light level to the sky and grass",
@@ -269,13 +259,10 @@ impl EditorWindow {
                         .when(
                             s.view_mode == mcskin_storage::ViewMode::FirstPerson,
                             |body| {
-                                body.child(self.stepper(
+                                body.child(self.preference_row(
                                     "First-person light angle",
-                                    s.light_angle.into(),
-                                    (-90, 90, 5),
-                                    "°",
+                                    self.parameter_control(Parameter::SettingsAngle, window, cx),
                                     cx,
-                                    |s, angle| s.light_angle = angle as i16,
                                 ))
                             },
                         );
@@ -288,11 +275,17 @@ impl EditorWindow {
                     cx,
                     |s, v| s.skin_layers_3d = v,
                 ));
-                for &(label, _, _) in SCALES {
-                    let input = NumberInput::new(&self.panels.scale_inputs[label])
-                        .small()
-                        .w(ui_size(116.))
-                        .accessibility_label(label);
+                let scale_values = [s.pixel_scale, s.head_scale, s.body_width];
+                for (&(label, max, _), value) in SCALES.iter().zip(scale_values) {
+                    let input = chrome::number_input(
+                        &self.panels.scale_inputs[label],
+                        (self.app.tr(label).into(), ""),
+                        56.,
+                        (value <= 1.001 + 1e-4, value >= max - 1e-4),
+                        false,
+                        window,
+                        cx,
+                    );
                     body = body.child(self.preference_row(label, input, cx));
                 }
                 let mut parts = div().flex().flex_wrap().gap_2();
@@ -384,6 +377,7 @@ impl EditorWindow {
                 body = body
                     .child(
                         Button::new("add-library")
+                            .small()
                             .label("Add skin folder…")
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.pick_library_paths(None, cx)),
@@ -391,6 +385,7 @@ impl EditorWindow {
                     )
                     .child(
                         Button::new("legacy-install")
+                            .small()
                             .label("Import MCSkin3D installation…")
                             .on_click(cx.listener(|this, _, _, cx| this.select_legacy_install(cx))),
                     );
@@ -400,7 +395,7 @@ impl EditorWindow {
             .flex()
             .gap_3()
             .min_h_0()
-            .h(ui_size(356.))
+            .h(ui_size(404.))
             .max_h(relative(0.8))
             .child(nav)
             .child(body)
@@ -438,10 +433,9 @@ impl EditorWindow {
             let value = *field(&mut self.app.settings);
             if let Some(input) = self.panels.scale_inputs.get(label) {
                 let state = input.read(cx);
-                if !state.focus_handle(cx).is_focused(window)
-                    && state.value().parse::<f32>().ok() != Some(value)
-                {
-                    input.update(cx, |s, cx| s.set_value(format!("{value:.3}"), window, cx));
+                let text = format!("{value:.3}");
+                if !state.focus_handle(cx).is_focused(window) && state.value().as_str() != text {
+                    input.update(cx, |s, cx| s.set_value(text, window, cx));
                 }
             } else {
                 let input = cx.new(|cx| {
@@ -451,19 +445,38 @@ impl EditorWindow {
                         .min(1.001)
                         .max(f64::from(max))
                 });
-                let subscription =
-                    cx.subscribe(&input, move |this, input, event: &InputEvent, cx| {
-                        if !matches!(event, InputEvent::Change | InputEvent::Blur) {
-                            return;
+                let subscription = cx.subscribe_in(
+                    &input,
+                    window,
+                    move |this, input, event: &InputEvent, w, cx| {
+                        let parsed = input.read(cx).value().trim().parse::<f32>().ok();
+                        match event {
+                            InputEvent::Change => {
+                                if let Some(v) = parsed
+                                    && (1.001..=max).contains(&v)
+                                    && *field(&mut this.app.settings) != v
+                                {
+                                    *field(&mut this.app.settings) = v;
+                                    this.save_preferences(cx);
+                                }
+                            }
+                            InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                                if let Some(v) = parsed {
+                                    let clamped = v.clamp(1.001, max);
+                                    if *field(&mut this.app.settings) != clamped {
+                                        *field(&mut this.app.settings) = clamped;
+                                        this.save_preferences(cx);
+                                    }
+                                }
+                                if matches!(event, InputEvent::PressEnter { .. }) {
+                                    this.panels.modal_focus.focus(w, cx);
+                                }
+                                cx.notify();
+                            }
+                            _ => {}
                         }
-                        if let Ok(v) = input.read(cx).value().parse::<f32>()
-                            && (1.001..=max).contains(&v)
-                            && *field(&mut this.app.settings) != v
-                        {
-                            *field(&mut this.app.settings) = v;
-                            this.save_preferences(cx);
-                        }
-                    });
+                    },
+                );
                 self.panels._subscriptions.push(subscription);
                 self.panels.scale_inputs.insert(label, input);
             }
@@ -597,6 +610,7 @@ impl EditorWindow {
             .justify_between()
             .gap_2()
             .min_h(ui_size(36.))
+            .py(ui_size(4.))
             .border_b_1()
             .border_color(cx.theme().border)
             .child(div().flex_1().min_w_0().child(self.app.tr(label)))
@@ -643,46 +657,6 @@ impl EditorWindow {
                 this.save_preferences(cx);
             }));
         self.preference_row(label, switch, cx)
-    }
-
-    fn stepper(
-        &self,
-        label: &'static str,
-        value: i32,
-        (min, max, step): (i32, i32, i32),
-        unit: &str,
-        cx: &Context<Self>,
-        change: fn(&mut Settings, i32),
-    ) -> AnyElement {
-        let button = |add: bool| {
-            let delta = if add { step } else { -step };
-            let name = if add { "Increase" } else { "Decrease" };
-            Button::new(format!("{name}-{label}"))
-                .small()
-                .label(if add { "+" } else { "−" })
-                .tooltip(format!("{name} {label}"))
-                .disabled((add && value >= max) || (!add && value <= min))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    change(&mut this.app.settings, (value + delta).clamp(min, max));
-                    this.save_preferences(cx);
-                }))
-        };
-        self.preference_row(
-            label,
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(button(false))
-                .child(
-                    div()
-                        .min_w(ui_size(44.))
-                        .text_center()
-                        .child(format!("{value}{unit}")),
-                )
-                .child(button(true)),
-            cx,
-        )
     }
 }
 

@@ -495,7 +495,12 @@ impl EditorWindow {
             .max_w(relative(0.9))
             .h(relative(0.8))
             .gap_2()
-            .child(div().text_lg().child("Keyboard shortcuts"))
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Keyboard shortcuts"),
+            )
             .child(list)
             .child(div().text_sm().child(message.to_string()))
             .child(

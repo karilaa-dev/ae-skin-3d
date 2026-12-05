@@ -3,8 +3,16 @@
 //! pressed, focus and disabled states.
 use super::*;
 use gpui_kit::{
-    base::Button as HitRegion,
-    component::{Sizable as _, input::Input, tooltip::Tooltip},
+    base::{
+        Button as HitRegion, NumberInput as BaseNumberInput, Slider as BaseSlider, SliderIndicator,
+        SliderThumb, SliderTrack,
+    },
+    component::{
+        Sizable as _,
+        input::{Input, InputState},
+        slider::SliderState,
+        tooltip::Tooltip,
+    },
 };
 
 /// Square icon buttons in bars and floating pills.
@@ -21,6 +29,16 @@ pub(crate) const SMALL_TEXT: f32 = 12.;
 pub(crate) const ICON: f32 = 16.;
 /// Icons beside a label, which sit a little smaller than icons on their own.
 pub(crate) const LABEL_ICON: f32 = 15.;
+/// Horizontal slider width, including symmetrical end clearance for its thumb.
+pub(crate) const SLIDER_WIDTH: f32 = 116.;
+const SLIDER_TRACK_H: f32 = 6.;
+const SLIDER_THUMB: f32 = 14.;
+/// End padding around the inner rail: thumb radius (7) + 2px ring clearance on both ends.
+const SLIDER_END_PAD: f32 = SLIDER_THUMB / 2. + 2.;
+/// Width of a `−` or `+` step button inside `number_input`, in unzoomed pixels.
+pub(crate) const NUMBER_STEP_W: f32 = 22.;
+/// Fixed border (2), inner horizontal padding (8), and suffix gap (2) inside `number_input`.
+pub(crate) const NUMBER_INPUT_CHROME_PX: f32 = 12.;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Look {
@@ -229,6 +247,191 @@ pub(crate) fn dense_field(input: Input) -> Input {
         .h(ui_size(CONTROL - 4.))
         .text_size(ui_size(TEXT))
         .rounded(ui_size(RADIUS - 1.))
+}
+
+/// Outer width for `number_input`, keeping `text_width` unzoomed pixels free for digits and unit.
+pub(crate) fn number_input_width(text_width: f32, rem: Pixels) -> Pixels {
+    ui_size(NUMBER_STEP_W * 2. + text_width).to_pixels(rem) + px(NUMBER_INPUT_CHROME_PX)
+}
+
+/// A horizontal slider with symmetrical end clearance and zoom-accurate thumb alignment.
+pub(crate) fn slider(
+    state: &Entity<SliderState>,
+    focus: &FocusHandle,
+    label: SharedString,
+    disabled: bool,
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement {
+    let pct = state.read(cx).percentage().end.clamp(0., 1.);
+    let focused = !disabled && focus.is_focused(window);
+    let theme = cx.theme();
+    let bar = theme.slider_bar;
+    let ring = theme.ring;
+    let thumb_border = if disabled {
+        theme.muted_foreground.opacity(0.4)
+    } else {
+        bar.opacity(0.65)
+    };
+    let handle = focus.clone().tab_index(0).tab_stop(!disabled);
+    BaseSlider::new(state)
+        .disabled(disabled)
+        .accessibility_label(label)
+        .when(!disabled || focus.is_focused(window), |s| {
+            s.track_focus(&handle)
+        })
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .w(ui_size(SLIDER_WIDTH))
+        .h(ui_size(CONTROL))
+        .child(
+            SliderTrack::new(state)
+                .disabled(disabled)
+                .flex()
+                .items_center()
+                .size_full()
+                .px(ui_size(SLIDER_END_PAD))
+                .when(!disabled, |track| track.cursor_pointer())
+                .child(
+                    SliderIndicator::new(state)
+                        .relative()
+                        .w_full()
+                        .h(ui_size(SLIDER_TRACK_H))
+                        .rounded_full()
+                        .bg(bar.opacity(0.22))
+                        .child(
+                            div()
+                                .absolute()
+                                .h_full()
+                                .left(relative(0.))
+                                .right(relative(1. - pct))
+                                .rounded_full()
+                                .bg(bar),
+                        )
+                        .child(
+                            SliderThumb::new(state)
+                                .disabled(disabled)
+                                .absolute()
+                                .top(ui_size((SLIDER_TRACK_H - SLIDER_THUMB) / 2.))
+                                .left(relative(pct))
+                                .ml(ui_size(-SLIDER_THUMB / 2.))
+                                .size(ui_size(SLIDER_THUMB))
+                                .rounded_full()
+                                .bg(theme.slider_thumb)
+                                .border_1()
+                                .border_color(thumb_border)
+                                .when(!disabled, |thumb| {
+                                    thumb.cursor_pointer().hover(move |s| {
+                                        s.shadow(outline_shadow(ring.opacity(0.35), 2.))
+                                    })
+                                })
+                                .when(focused, |thumb| thumb.shadow(outline_shadow(ring, 2.))),
+                        ),
+                ),
+        )
+}
+
+/// An editable numeric spinbutton matching `chrome` height, corners, and step icons.
+pub(crate) fn number_input(
+    state: &Entity<InputState>,
+    (label, unit): (SharedString, &'static str),
+    text_width: f32,
+    (at_min, at_max): (bool, bool),
+    disabled: bool,
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement {
+    let focused = !disabled && state.read(cx).focus_handle(cx).is_focused(window);
+    let theme = cx.theme();
+    let hover = hover_fill(theme);
+    let pressed = pressed_fill(theme);
+    let fg = theme.foreground;
+    let muted = theme.muted_foreground;
+    let bg = if disabled {
+        theme.input.opacity(0.2)
+    } else {
+        theme.input_background()
+    };
+    let border = if focused {
+        theme.ring
+    } else if disabled {
+        theme.input.opacity(0.5)
+    } else {
+        theme.input
+    };
+    let step_btn =
+        move |button: HitRegion, key: &'static str, action: &'static str, limit: bool| {
+            let inactive = disabled || limit;
+            let color = if inactive { fg.opacity(0.35) } else { fg };
+            let r = ui_size(RADIUS - 1.);
+            let button = button
+                .accessibility_label(action)
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(ui_size(NUMBER_STEP_W))
+                .h_full()
+                .px_0()
+                .child(crate::assets::icon(
+                    key,
+                    mcskin_storage::IconSet::Lucid,
+                    color,
+                    13.,
+                ));
+            let button = if key == "minus" {
+                button.rounded_tl(r).rounded_bl(r)
+            } else {
+                button.rounded_tr(r).rounded_br(r)
+            };
+            button.when(!inactive, |b| {
+                b.cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .active(move |s| s.bg(pressed))
+            })
+        };
+    let gap = if unit == "px" { px(2.) } else { px(1.) };
+    let input = Input::new(state)
+        .xsmall()
+        .appearance(false)
+        .h(ui_size(CONTROL - 2.))
+        .px(px(4.))
+        .gap(gap)
+        .text_size(ui_size(TEXT))
+        .disabled(disabled)
+        .rounded_none()
+        .text_align(if unit.is_empty() {
+            TextAlign::Center
+        } else {
+            TextAlign::Right
+        })
+        .when(!unit.is_empty(), |input| {
+            input.suffix(
+                div()
+                    .flex_shrink_0()
+                    .pr(ui_size(4.))
+                    .text_color(muted)
+                    .child(unit),
+            )
+        });
+    div()
+        .flex_shrink_0()
+        .w(number_input_width(text_width, window.rem_size()))
+        .h(ui_size(CONTROL))
+        .rounded(ui_size(RADIUS))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .when(focused, |el| el.shadow(focus_ring(theme.ring)))
+        .child(
+            BaseNumberInput::new(state)
+                .disabled(disabled)
+                .accessibility_label(label)
+                .size_full()
+                .decrement_button(move |b| step_btn(b, "minus", "Decrement", at_min))
+                .input(input)
+                .increment_button(move |b| step_btn(b, "plus", "Increment", at_max)),
+        )
 }
 
 /// A thin rule between groups. Bars give it room with a horizontal margin.
