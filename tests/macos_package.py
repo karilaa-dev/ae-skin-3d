@@ -15,8 +15,10 @@ import time
 def await_helper_window(helper, marker):
     deadline = time.monotonic() + 20
     while not marker.exists():
-        if helper.poll() is not None or time.monotonic() >= deadline:
-            raise RuntimeError("The helper did not acknowledge its progress window")
+        if helper.poll() is not None:
+            raise RuntimeError(f"The helper exited with status {helper.returncode} before opening its progress window")
+        if time.monotonic() >= deadline:
+            raise TimeoutError("The helper did not acknowledge its progress window within 20 seconds")
         time.sleep(0.05)
     marker.unlink()
 
@@ -26,8 +28,10 @@ def update_editor(app, dmg):
     original_inode = app.stat().st_ino
     with tempfile.TemporaryDirectory(prefix=".mcskin3d-update-", dir=directory) as job:
         job = Path(job)
-        helper = job / "helper"
-        shutil.copy2(app / "Contents/MacOS/ae-skin-3d", helper)
+        helper_app = job / "helper.app"
+        subprocess.run(["/usr/bin/ditto", app, helper_app], check=True)
+        subprocess.run(["/usr/bin/codesign", "--verify", "--strict", helper_app], check=True)
+        helper = helper_app / "Contents/MacOS/ae-skin-3d"
         shutil.copyfile(dmg, job / "download")
         with dmg.open("rb") as release:
             digest = hashlib.file_digest(release, "sha256").hexdigest()

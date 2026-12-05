@@ -218,21 +218,29 @@ impl UpdateAsset {
         let payload = job.path().join(PAYLOAD);
         self.download_verified(&mut File::create_new(&payload)?, progress)
             .await?;
+        let installed_name = installed
+            .file_name()
+            .context("Missing executable name")?
+            .to_owned();
         #[cfg(target_os = "macos")]
-        let job = tokio::task::spawn_blocking(move || -> Result<TempDir> {
+        let (job, helper_path) = tokio::task::spawn_blocking(move || -> Result<_> {
             bundle::inspect(&payload, None)?;
-            fs::copy(executable, job.path().join(HELPER))?;
-            Ok(job)
+            let helper = bundle::stage_helper(&installed, job.path())?;
+            Ok((job, helper))
         })
         .await
         .context("The update verification task stopped")??;
         #[cfg(not(target_os = "macos"))]
-        fs::copy(&executable, job.path().join(HELPER))?;
-        let mut helper = Command::new(job.path().join(HELPER));
+        let helper_path = {
+            let path = job.path().join(HELPER);
+            fs::copy(&executable, &path)?;
+            path
+        };
+        let mut helper = Command::new(helper_path);
         helper
             .env_remove(READY_VARIABLE)
             .arg("--mcskin-apply-update")
-            .arg(installed.file_name().context("Missing executable name")?)
+            .arg(installed_name)
             .arg(&self.digest)
             .arg(&self.name)
             .stdin(Stdio::piped());
@@ -316,12 +324,15 @@ fn apply_native_update(name: &OsStr, digest: &str, asset_name: &OsStr) -> Result
         "Expected a single filename"
     );
     let helper = running_executable()?;
-    let job = helper.parent().context("Missing update stage")?;
+    #[cfg(target_os = "macos")]
+    let job = bundle::helper_job(&helper).context("Invalid update helper bundle")?;
+    #[cfg(windows)]
+    let job = helper
+        .parent()
+        .filter(|_| helper.file_name() == Some(OsStr::new(HELPER)))
+        .context("Invalid update helper executable")?;
     let parent = job.parent().context("Missing application directory")?;
-    ensure!(
-        is_job(job, parent) && helper.file_name() == Some(OsStr::new(HELPER)),
-        "Invalid update helper directory"
-    );
+    ensure!(is_job(job, parent), "Invalid update helper directory");
     let installed = parent.join(name);
     #[cfg(target_os = "macos")]
     if !macos_handoff::wait_for_commit(job)? {

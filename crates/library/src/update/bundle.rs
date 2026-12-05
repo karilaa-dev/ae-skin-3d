@@ -4,6 +4,7 @@ use std::{fs, io, path::Path, process::Command};
 
 #[cfg(target_os = "macos")]
 const DISK_APP: &str = "MCSkin3D.app";
+const HELPER_APP: &str = "helper.app";
 const EXECUTABLE: &str = "Contents/MacOS/ae-skin-3d";
 const INFO: &str = "Contents/Info.plist";
 const ICON: &str = "Contents/Resources/MCSkin3D.icns";
@@ -83,6 +84,37 @@ fn verify_signature(app: &Path) -> Result<()> {
     )
 }
 
+#[cfg(target_os = "macos")]
+fn copy_verified(source: &Path, destination: &Path) -> Result<()> {
+    fs::create_dir(destination)?;
+    run(
+        Command::new("/usr/bin/ditto").arg(source).arg(destination),
+        "Copying the app bundle",
+    )?;
+    verify_signature(destination)
+}
+
+// A Developer ID signature seals the main executable together with its Info.plist
+// and resources. Launch the old editor in its copied, intact bundle.
+#[cfg(target_os = "macos")]
+pub(super) fn stage_helper(installed: &Path, job: &Path) -> Result<std::path::PathBuf> {
+    let app = job.join(HELPER_APP);
+    validate_app(installed)?;
+    copy_verified(installed, &app)?;
+    let helper = app.join(EXECUTABLE);
+    ensure!(
+        checksum(&helper)? == checksum(&installed.join(EXECUTABLE))?,
+        "The installed editor changed while staging the update helper"
+    );
+    Ok(helper)
+}
+
+pub(super) fn helper_job(helper: &Path) -> Option<&Path> {
+    let app = super::bundle_root(helper)?;
+    let job = app.parent()?;
+    (app == job.join(HELPER_APP) && helper == app.join(EXECUTABLE)).then_some(job)
+}
+
 /// Mount just long enough to inspect or stage the app. Never use the image's Applications link.
 #[cfg(target_os = "macos")]
 pub(super) fn inspect(image: &Path, destination: Option<&Path>) -> Result<()> {
@@ -106,12 +138,7 @@ pub(super) fn inspect(image: &Path, destination: Option<&Path>) -> Result<()> {
         validate_app(&source)?;
         verify_signature(&source)?;
         if let Some(dest) = destination {
-            fs::create_dir(dest)?;
-            run(
-                Command::new("/usr/bin/ditto").arg(source).arg(dest),
-                "Copying the app from the update disk image",
-            )?;
-            verify_signature(dest)?;
+            copy_verified(&source, dest)?;
         }
         Ok(())
     })();
@@ -158,14 +185,29 @@ fn exchange(a: &Path, b: &Path) -> Result<()> {
 pub(super) fn clean_backup(job: &Path) -> Result<()> {
     let previous = job.join(BACKUP_APP);
     let executable = previous.join(EXECUTABLE);
+    let app = job.join(HELPER_APP);
+    let legacy = job.join(HELPER);
+    let helper = match fs::symlink_metadata(&app) {
+        Ok(_) => {
+            ensure!(!legacy.try_exists()?, "Ambiguous update helpers");
+            validate_app(&app)?;
+            app.join(EXECUTABLE)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => legacy.clone(),
+        Err(err) => return Err(err.into()),
+    };
     ensure!(
         previous.canonicalize()? == previous
             && executable.canonicalize()? == executable
-            && checksum(&executable)? == checksum(&job.join(HELPER))?,
+            && helper.canonicalize()? == helper
+            && checksum(&executable)? == checksum(&helper)?,
         "Unrecognized backup app"
     );
     fs::remove_dir_all(previous)?;
     fs::remove_file(job.join(PAYLOAD))?;
+    if helper != legacy {
+        fs::remove_dir_all(app)?;
+    }
     Ok(())
 }
 
@@ -189,11 +231,13 @@ fn install_with(
     ensure!(
         installed.canonicalize()? == installed
             && binary.canonicalize()? == binary
+            && helper.canonicalize()? == helper
+            && helper_job(helper) == Some(job)
             && archive.canonicalize()? == archive,
         "Installation path changed"
     );
     ensure!(
-        checksum(&binary)? == checksum(helper)? && helper.file_name() == Some(HELPER.as_ref()),
+        checksum(&binary)? == checksum(helper)?,
         "Installed editor changed during download"
     );
     let prepare = (|| {
@@ -266,6 +310,28 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn recognizes_only_the_bundled_helper_and_cleans_legacy_jobs() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let job = root.path().canonicalize()?;
+        let legacy = job.join(HELPER);
+        fs::write(&legacy, HEALTHY)?;
+        let app = job.join(HELPER_APP);
+        let bin = app.join(EXECUTABLE);
+        assert_eq!(helper_job(&bin), Some(job.as_path()));
+        assert!(helper_job(&legacy).is_none());
+        assert!(helper_job(&bin.with_file_name("other")).is_none());
+        assert!(helper_job(&job.join("other.app").join(EXECUTABLE)).is_none());
+        stage_fixture(&legacy, &job.join(BACKUP_APP))?;
+        fs::write(job.join(PAYLOAD), b"image")?;
+        symlink(job.join(BACKUP_APP), &app)?;
+        assert!(clean_backup(&job).is_err());
+        fs::remove_file(&app)?;
+        clean_backup(&job)?;
+        assert!(!job.join(BACKUP_APP).exists() && !job.join(PAYLOAD).exists());
+        Ok(())
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "set MCSKIN3D_TEST_MAC_DMG to a packaged disk image"]
@@ -279,6 +345,8 @@ mod tests {
         let app = root.path().join("editor.app");
         inspect(&payload, Some(&app))?;
         assert!(app.join(EXECUTABLE).is_file());
+        let helper = stage_helper(&app, root.path())?;
+        assert_eq!(helper_job(&helper), Some(root.path()));
         assert!(!root.path().join("Applications").exists());
         Ok(())
     }
@@ -317,8 +385,8 @@ mod tests {
         // for its exit, restores the entire previous bundle and launches its executable.
         let bad = Builder::new().prefix(PREFIX).tempdir_in(&parent)?;
         let job = bad.path();
-        let helper = job.join(HELPER);
-        fs::copy(&bin, &helper)?;
+        let helper = job.join(HELPER_APP).join(EXECUTABLE);
+        stage_fixture(&bin, &job.join(HELPER_APP))?;
         let payload = job.join(PAYLOAD);
         fs::write(&payload,b"#!/bin/sh\necho 'bad configuration' > \"$MCSKIN3D_UPDATE_JOB/startup-error\"\nexit 19\n")?;
         let failed = install_with(
@@ -338,8 +406,8 @@ mod tests {
         assert_eq!(fs::read(resources.join("old-resource"))?, b"old version");
         let good = Builder::new().prefix(PREFIX).tempdir_in(&parent)?;
         let job = good.path();
-        let helper = job.join(HELPER);
-        fs::copy(&bin, &helper)?;
+        let helper = job.join(HELPER_APP).join(EXECUTABLE);
+        stage_fixture(&bin, &job.join(HELPER_APP))?;
         let payload = job.join(PAYLOAD);
         fs::write(&payload, HEALTHY)?;
         assert!(install_with(job, &installed, &helper, "wrong", stage_fixture).is_err());
@@ -363,6 +431,7 @@ mod tests {
         assert_eq!(fs::read(&sibling)?, b"keep");
         clean_backup(job)?;
         assert!(!job.join(PAYLOAD).exists() && !job.join(BACKUP_APP).exists());
+        assert!(!job.join(HELPER_APP).exists());
         assert_eq!(fs::read(installed.join(ICON))?, b"icon");
         Ok(())
     }
