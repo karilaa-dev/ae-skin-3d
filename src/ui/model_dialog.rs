@@ -232,19 +232,21 @@ impl EditorWindow {
                 mode,
                 ..
             } => (|| {
-                let width = width
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .parse()
-                    .context("Enter a positive integer for width")?;
-                let height = height
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .parse()
-                    .context("Enter a positive integer for height")?;
-                self.app.apply_resize(*id, width, height, *mode, None)
+                let dim = |field: &Entity<InputState>, axis| {
+                    field
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .parse()
+                        .with_context(|| format!("Enter a positive integer for {axis}"))
+                };
+                self.app.apply_resize(
+                    *id,
+                    dim(width, "width")?,
+                    dim(height, "height")?,
+                    *mode,
+                    None,
+                )
             })(),
         };
         match result {
@@ -266,169 +268,187 @@ impl EditorWindow {
     pub(super) fn model_overlay(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let dialog = self.model_dialog.as_ref()?;
         let mut body = div().flex().flex_col().gap_2().w_full().min_h_0();
-        let (title, action) =
-            match &dialog.form {
-                Form::New {
-                    model,
-                    model_folder,
-                    folder,
-                    name,
-                    filter,
-                    dimensions,
-                    use_base,
-                } => {
-                    let query = filter.read(cx).value();
-                    let mut rows = div()
-                        .id("new-skin-models")
-                        .role(Role::ListBox)
-                        .aria_label("Models")
-                        .flex()
-                        .flex_col()
-                        .h(ui_size(154.))
-                        .overflow_y_scroll()
-                        .border_1()
-                        .rounded_sm()
-                        .border_color(cx.theme().border);
-                    for (index, (label, target)) in
-                        model_picker::entries(&self.app.model_ids(), model_folder, query.trim())
-                            .into_iter()
-                            .enumerate()
-                    {
-                        let selected = target.is_selected(Some(model));
-                        rows = rows.child(
-                            div()
-                                .id(("new-model", index))
-                                .role(Role::ListBoxOption)
-                                .aria_label(label.clone())
-                                .aria_selected(selected)
-                                .focusable()
-                                .tab_stop(true)
-                                .focus_visible(|r| r.bg(cx.theme().muted))
-                                .cursor_pointer()
-                                .px_2()
-                                .py_1()
-                                .when(selected, |r| {
-                                    r.bg(cx.theme().accent)
-                                        .text_color(cx.theme().accent_foreground)
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                })
-                                .when(!selected, |r| r.hover(|r| r.bg(cx.theme().muted)))
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(crate::assets::icon(
-                                    target.icon(),
-                                    mcskin_storage::IconSet::Lucid,
-                                    cx.theme().foreground,
-                                    15.,
+        let (title, action) = match &dialog.form {
+            Form::New {
+                model,
+                model_folder,
+                folder,
+                name,
+                filter,
+                dimensions,
+                use_base,
+            } => {
+                let query = filter.read(cx).value();
+                let mut rows = div()
+                    .id("new-skin-models")
+                    .role(Role::ListBox)
+                    .aria_label("Models")
+                    .flex()
+                    .flex_col()
+                    .h(ui_size(154.))
+                    .overflow_y_scroll()
+                    .border_1()
+                    .rounded_sm()
+                    .border_color(cx.theme().border);
+                for (index, (label, target)) in
+                    model_picker::entries(&self.app.model_ids(), model_folder, query.trim())
+                        .into_iter()
+                        .enumerate()
+                {
+                    let selected = target.is_selected(Some(model));
+                    rows = rows.child(
+                        div()
+                            .id(("new-model", index))
+                            .role(Role::ListBoxOption)
+                            .aria_label(label.clone())
+                            .aria_selected(selected)
+                            .focusable()
+                            .tab_stop(true)
+                            .focus_visible(|r| r.bg(cx.theme().muted))
+                            .cursor_pointer()
+                            .px_2()
+                            .py_1()
+                            .when(selected, |r| {
+                                r.bg(cx.theme().accent)
+                                    .text_color(cx.theme().accent_foreground)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .when(!selected, |r| r.hover(|r| r.bg(cx.theme().muted)))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(crate::assets::icon(
+                                target.icon(),
+                                mcskin_storage::IconSet::Lucid,
+                                cx.theme().foreground,
+                                15.,
+                            ))
+                            .child(div().flex_1().min_w_0().truncate().child(label))
+                            .when(selected, |row| {
+                                row.child(crate::assets::icon(
+                                    "check",
+                                    self.app.settings.icons,
+                                    cx.theme().primary,
+                                    12.,
                                 ))
-                                .child(div().flex_1().min_w_0().truncate().child(label))
-                                .when(selected, |row| {
-                                    row.child(crate::assets::icon(
-                                        "check",
-                                        self.app.settings.icons,
-                                        cx.theme().primary,
-                                        12.,
-                                    ))
-                                })
-                                .on_click(cx.listener(move |this, _, w, cx| {
-                                    this.browse_new_model(target.clone(), w, cx)
-                                })),
-                        );
-                    }
-                    body = body
-                        .child(
-                            div()
-                                .truncate()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(folder.display().to_string()),
-                        )
-                        .child("Skin name")
-                        .child(Input::new(name).small().aria_label("Skin name"))
-                        .child(format!(
-                            "Model · {model} · {} × {}",
-                            dimensions[0], dimensions[1]
-                        ))
-                        .child(
-                            Input::new(filter)
-                                .small()
-                                .cleanable(true)
-                                .aria_label("Filter models"),
-                        )
-                        .child(rows)
-                        .child(
-                            div()
-                                .flex()
-                                .gap_1()
-                                .child(
-                                    choice_button("template-base", *use_base)
-                                        .small()
-                                        .label("Model texture")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_texture_base(true, cx)
-                                        })),
-                                )
-                                .child(
-                                    choice_button("template-guide", !*use_base)
-                                        .small()
-                                        .label("UV face guide")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_texture_base(false, cx)
-                                        })),
-                                ),
-                        );
-                    ("New skin", "Create skin")
+                            })
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.browse_new_model(target.clone(), w, cx)
+                            })),
+                    );
                 }
-                Form::Resize {
-                    original,
-                    width,
-                    height,
-                    mode,
-                    ..
-                } => {
-                    body = body
-                        .child(format!(
-                            "Current texture · {} × {} pixels",
-                            original.0, original.1
-                        ))
-                        .child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .child(
-                                    div().flex_1().child("Width").child(
-                                        Input::new(width).small().aria_label("Texture width"),
+                body = body
+                    .child(
+                        div()
+                            .truncate()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(folder.display().to_string()),
+                    )
+                    .child("Skin name")
+                    .child(chrome::field(Input::new(name)).aria_label("Skin name"))
+                    .child(format!(
+                        "Model · {model} · {} × {}",
+                        dimensions[0], dimensions[1]
+                    ))
+                    .child(
+                        chrome::field(Input::new(filter))
+                            .cleanable(true)
+                            .aria_label("Filter models"),
+                    )
+                    .child(rows)
+                    .child(
+                        div().flex().gap_1().children(
+                            [
+                                ("template-base", "Model texture", true),
+                                ("template-guide", "UV face guide", false),
+                            ]
+                            .map(|(id, label, base)| {
+                                choice_button(id, *use_base == base)
+                                    .small()
+                                    .label(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(ModelDialog {
+                                            form: Form::New { use_base, .. },
+                                            ..
+                                        }) = &mut this.model_dialog
+                                        {
+                                            *use_base = base;
+                                            cx.notify();
+                                        }
+                                    }))
+                            }),
+                        ),
+                    );
+                ("New skin", "Create skin")
+            }
+            Form::Resize {
+                original,
+                width,
+                height,
+                mode,
+                ..
+            } => {
+                body = body
+                    .child(format!(
+                        "Current texture · {} × {} pixels",
+                        original.0, original.1
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child("Width")
+                                    .child(
+                                        chrome::field(Input::new(width))
+                                            .aria_label("Texture width"),
                                     ),
-                                )
-                                .child(div().flex_1().child("Height").child(
-                                    Input::new(height).small().aria_label("Texture height"),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap_1()
-                                .child(
-                                    choice_button("resize-scale", *mode == ResizeMode::Scale)
-                                        .small()
-                                        .label("Scale pixels")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_resize_mode(ResizeMode::Scale, cx)
-                                        })),
-                                )
-                                .child(
-                                    choice_button("resize-canvas", *mode == ResizeMode::Canvas)
-                                        .small()
-                                        .label("Crop or pad canvas")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_resize_mode(ResizeMode::Canvas, cx)
-                                        })),
-                                ),
-                        )
-                        .child("Resizing saves the texture. You can undo the resize.");
-                    ("Resize texture", "Resize and save")
-                }
-            };
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child("Height")
+                                    .child(
+                                        chrome::field(Input::new(height))
+                                            .aria_label("Texture height"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div().flex().gap_1().children(
+                            [
+                                ("resize-scale", "Scale pixels", ResizeMode::Scale),
+                                ("resize-canvas", "Crop or pad canvas", ResizeMode::Canvas),
+                            ]
+                            .map(|(id, label, target)| {
+                                choice_button(id, *mode == target)
+                                    .small()
+                                    .label(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(ModelDialog {
+                                            form: Form::Resize { mode, .. },
+                                            ..
+                                        }) = &mut this.model_dialog
+                                        {
+                                            *mode = target;
+                                            cx.notify();
+                                        }
+                                    }))
+                            }),
+                        ),
+                    )
+                    .child("Resizing saves the texture. You can undo the resize.");
+                ("Resize texture", "Resize and save")
+            }
+        };
         if !dialog.error.is_empty() {
             body = body.child(
                 div()
@@ -436,27 +456,15 @@ impl EditorWindow {
                     .child(dialog.error.clone()),
             );
         }
-        let panel = div()
-            .id("model-dialog")
-            .occlude()
-            .flex()
-            .flex_col()
+        let panel = chrome::modal_card("model-dialog", cx)
             .gap_3()
-            .p_4()
             .max_h(relative(0.96))
             .w(ui_size(400.))
             .max_w(relative(0.96))
-            .rounded_md()
-            .shadow_lg()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().background)
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| {
                 if e.keystroke.key == "escape" {
-                    this.model_dialog = None;
-                    this.focus.focus(w, cx);
+                    this.close_model_dialog(w, cx);
                     cx.stop_propagation();
-                    cx.notify();
                 }
             }))
             .child(
@@ -475,11 +483,7 @@ impl EditorWindow {
                         Button::new("cancel-model")
                             .small()
                             .label("Cancel")
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                this.model_dialog = None;
-                                this.focus.focus(w, cx);
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(|this, _, w, cx| this.close_model_dialog(w, cx))),
                     )
                     .child(
                         Button::new("accept-model")
@@ -492,37 +496,15 @@ impl EditorWindow {
                     ),
             );
         Some(
-            div()
-                .absolute()
-                .inset_0()
-                .occlude()
-                .bg(rgba(0x00000066))
-                .flex()
-                .items_center()
-                .justify_center()
+            chrome::modal_scrim("model-scrim")
                 .child(panel)
                 .into_any_element(),
         )
     }
 
-    fn set_texture_base(&mut self, base: bool, cx: &mut Context<Self>) {
-        if let Some(ModelDialog {
-            form: Form::New { use_base, .. },
-            ..
-        }) = &mut self.model_dialog
-        {
-            *use_base = base;
-            cx.notify();
-        }
-    }
-    fn set_resize_mode(&mut self, new: ResizeMode, cx: &mut Context<Self>) {
-        if let Some(ModelDialog {
-            form: Form::Resize { mode, .. },
-            ..
-        }) = &mut self.model_dialog
-        {
-            *mode = new;
-            cx.notify();
-        }
+    fn close_model_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.model_dialog = None;
+        self.focus.focus(w, cx);
+        cx.notify();
     }
 }

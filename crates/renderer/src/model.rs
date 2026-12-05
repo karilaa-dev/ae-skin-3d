@@ -114,7 +114,7 @@ impl Model {
         for model in doc.descendants().filter(|n| n.has_tag_name("Model")) {
             let dims = numbers::<2>(field(model, "TextureSize").context("Missing texture size")?)?;
             ensure!(
-                dims.iter().all(|&x| x >= 1.0 && x <= 16384.0),
+                dims.iter().all(|x| (1.0..=16384.0).contains(x)),
                 "Invalid texture size"
             );
             if texture_size.is_none() {

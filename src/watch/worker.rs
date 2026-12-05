@@ -206,6 +206,7 @@ pub(super) fn run(
                         })
                         .collect();
                     reset = true;
+                    break;
                 }
                 Command::Event(Ok(event)) => {
                     reset |= event.need_rescan() || event.paths.is_empty();

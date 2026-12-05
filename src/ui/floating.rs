@@ -20,10 +20,11 @@ impl EditorWindow {
     pub(super) fn floating_controls(
         &self,
         room: f32,
-        rem: Pixels,
+        w: &Window,
         modal_open: bool,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
+        let rem = w.rem_size();
         let unit = |value: f32| rem * (value / 16.);
         let mode = self.app.settings.view_mode;
         let first_person = mode == ViewMode::FirstPerson;
@@ -121,7 +122,7 @@ impl EditorWindow {
             .py(ui_size(4.))
             .px(ui_size(10.))
             .min_h(ui_size(PILL))
-            .children(self.tool_settings(compact, cx));
+            .children(self.tool_settings(compact, w, cx));
         let dock = chrome::pill("floating-tools", cx)
             .max_w_full()
             .overflow_x_scroll()
@@ -155,13 +156,13 @@ impl EditorWindow {
             .flex_col()
             // Scrolls when a short canvas cannot fit the whole column.
             .max_h_full()
-            .overflow_y_scroll();
-        for (key, label, action) in &DISPLAY_TOGGLES {
-            if texture && matches!(action, Action::Layers | Action::Lighting) {
-                continue;
-            }
-            display = display.child(self.display_toggle(key, label, action.clone(), cx));
-        }
+            .overflow_y_scroll()
+            .children(
+                DISPLAY_TOGGLES
+                    .iter()
+                    .filter(|(_, _, a)| !texture || !matches!(a, Action::Layers | Action::Lighting))
+                    .map(|(k, l, a)| self.display_toggle(k, l, a.clone(), cx)),
+            );
         if !texture {
             display = display
                 .child(
@@ -204,7 +205,13 @@ impl EditorWindow {
                     .absolute()
                     .right(ui_size(INSET + COLUMN + 6.))
                     .top(column_top + unit(1. + 3. + ICON_BUTTON + 2. - 1.))
-                    .child(self.lighting_popover("floating-lighting", Anchor::TopRight, true, cx))
+                    .child(self.lighting_popover(
+                        "floating-lighting",
+                        Anchor::TopRight,
+                        true,
+                        w,
+                        cx,
+                    ))
                     .into_any_element(),
             );
         }

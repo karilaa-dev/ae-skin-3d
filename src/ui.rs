@@ -15,6 +15,7 @@ mod parts;
 mod sheet;
 mod shortcuts;
 mod sliders;
+pub(crate) use sliders::Parameter;
 mod tabs;
 mod theme;
 pub(crate) use theme::choice_button;
@@ -103,6 +104,8 @@ pub(crate) struct EditorWindow {
     hidden: BTreeSet<String>,
     #[cfg(target_os = "macos")]
     native_menu: navigation::NativeMenu,
+    last_window_edited: Option<bool>,
+    last_window_title: String,
     menu: Option<Menu>,
     model_folder: String,
     menu_anchor: Point<Pixels>,
@@ -180,6 +183,8 @@ impl EditorWindow {
             hidden: BTreeSet::new(),
             #[cfg(target_os = "macos")]
             native_menu: Default::default(),
+            last_window_edited: None,
+            last_window_title: String::new(),
             menu: None,
             model_folder: String::new(),
             menu_anchor: point(px(4.), px(29.)),
@@ -216,6 +221,11 @@ impl EditorWindow {
         cx.notify();
     }
 
+    /// Trigger a UI redraw without invalidating the cached 3D/2D viewport frames.
+    pub(crate) fn ui_changed(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+    }
+
     fn confirm_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.app.editor.end();
         if !self.app.has_dirty() {
@@ -238,19 +248,12 @@ impl EditorWindow {
             let answer = reply.await.unwrap_or(2);
             let _ = this.update_in(cx, |this, w, cx| {
                 this.closing = false;
-                if answer == 0 {
-                    match this.app.save_all() {
-                        Ok(()) => {
-                            let r = this.app.persist_settings();
-                            this.report(r);
-                            w.remove_window()
-                        }
-                        Err(e) => {
-                            this.app.status = format!("{e:#}");
-                            cx.notify();
-                        }
-                    }
-                } else if answer == 1 {
+                if answer == 0
+                    && let Err(e) = this.app.save_all()
+                {
+                    this.app.status = format!("{e:#}");
+                    cx.notify();
+                } else if answer <= 1 {
                     let r = this.app.persist_settings();
                     this.report(r);
                     w.remove_window();
@@ -267,6 +270,12 @@ impl EditorWindow {
         self.changed(cx);
     }
 
+    pub(crate) fn persist_ui(&mut self, cx: &mut Context<Self>) {
+        let result = self.app.persist_settings();
+        self.report(result);
+        self.ui_changed(cx);
+    }
+
     fn title(&self) -> String {
         self.app
             .skin()
@@ -275,34 +284,45 @@ impl EditorWindow {
             .unwrap_or_else(|| "AE Skin 3D".into())
     }
 
-    fn choose_file(&mut self, import: bool, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some(if import { "Import skins" } else { "Open skins" }.into()),
-        });
+    pub(crate) fn prompt_paths(
+        &self,
+        options: PathPromptOptions,
+        cx: &mut Context<Self>,
+        apply: impl FnOnce(&mut Self, Vec<PathBuf>) -> Result<()> + 'static,
+    ) {
+        let picker = cx.prompt_for_paths(options);
         cx.spawn(async move |this, cx| {
-            let result: Result<Option<Vec<PathBuf>>> = async { Ok(paths.await??) }.await;
+            let result: Result<Option<Vec<PathBuf>>> = async { picker.await? }.await;
             let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(Some(paths)) => {
-                        for path in paths {
-                            let r = if import {
-                                this.app.import(&path)
-                            } else {
-                                this.app.load_path(&path)
-                            };
-                            this.report(r);
-                        }
-                    }
-                    Err(e) => this.report(Err(e)),
-                    _ => {}
-                }
+                let r = result.and_then(|paths| paths.map_or(Ok(()), |p| apply(this, p)));
+                this.report(r);
                 this.changed(cx);
             });
         })
         .detach();
+    }
+
+    fn choose_file(&mut self, import: bool, cx: &mut Context<Self>) {
+        self.prompt_paths(
+            PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: true,
+                prompt: Some(if import { "Import skins" } else { "Open skins" }.into()),
+            },
+            cx,
+            move |this, paths| {
+                for path in paths {
+                    let r = if import {
+                        this.app.import(&path)
+                    } else {
+                        this.app.load_path(&path)
+                    };
+                    this.report(r);
+                }
+                Ok(())
+            },
+        );
     }
 }
 
@@ -352,11 +372,18 @@ impl Render for EditorWindow {
             theme::apply_theme(&self.app.settings, Some(window), cx);
         }
         let dirty = self.app.active.is_some_and(|id| self.app.dirty(id));
-        window.set_window_edited(dirty);
-        if self.app.skin().is_some() {
-            window.set_window_title(&format!("{} — AE Skin 3D", self.title()));
+        if self.last_window_edited != Some(dirty) {
+            self.last_window_edited = Some(dirty);
+            window.set_window_edited(dirty);
+        }
+        let title = if self.app.skin().is_some() {
+            format!("{} — AE Skin 3D", self.title())
         } else {
-            window.set_window_title("AE Skin 3D");
+            "AE Skin 3D".into()
+        };
+        if self.last_window_title != title {
+            window.set_window_title(&title);
+            self.last_window_title = title;
         }
         #[cfg(target_os = "macos")]
         {
@@ -414,7 +441,7 @@ impl Render for EditorWindow {
             workspace = workspace.child(self.pane(viewport::Pane::Sheet, cx));
         }
         if floating {
-            workspace = workspace.children(self.floating_controls(room, rem, modal_open, cx));
+            workspace = workspace.children(self.floating_controls(room, window, modal_open, cx));
         }
         let mut tools = div()
             .id("editor-tool-rows")
@@ -429,10 +456,10 @@ impl Render for EditorWindow {
         if !floating {
             tools = tools
                 .child(self.toolbar(room, cx))
-                .child(self.parameters(room, rem, modal_open, cx));
+                .child(self.parameters(room, window, modal_open, cx));
         }
         if self.app.combined {
-            tools = tools.child(self.accessories(compact, cx));
+            tools = tools.child(self.accessories(compact, window, cx));
         }
         let main = div()
             .flex()
@@ -462,14 +489,12 @@ impl Render for EditorWindow {
             .clamp(color_min, color_max);
         let zoom = self.app.settings.interface_zoom;
         let resizing_rows = self.sidebar_rows.read(cx).is_resizing();
-        if self.sidebar_rows_zoom != zoom {
-            self.sidebar_rows_zoom = zoom;
-            self.color_auto_height = Some(color_px);
-            self.sidebar_rows.update(cx, |s, _| s.clear());
-        } else if self.color_height.is_none()
-            && !resizing_rows
-            && self.color_auto_height != Some(color_px)
+        if self.sidebar_rows_zoom != zoom
+            || (self.color_height.is_none()
+                && !resizing_rows
+                && self.color_auto_height != Some(color_px))
         {
+            self.sidebar_rows_zoom = zoom;
             self.color_auto_height = Some(color_px);
             self.sidebar_rows.update(cx, |s, _| s.clear());
         }
@@ -488,14 +513,17 @@ impl Render for EditorWindow {
                     .on_resize(
                         cx.listener(move |this, state: &Entity<ResizableState>, w, cx| {
                             if let Some(&height) = state.read(cx).sizes().get(1) {
-                                if height >= color_max - px(4.) {
-                                    this.color_height = None;
+                                let next = if height >= color_max - px(4.) {
                                     // Force the next render to snap the panel to its full height.
                                     this.color_auto_height = None;
+                                    None
                                 } else {
-                                    this.color_height = Some(Rems::from_pixels(height, w));
+                                    Some(Rems::from_pixels(height, w))
+                                };
+                                if this.color_height != next {
+                                    this.color_height = next;
+                                    cx.notify();
                                 }
-                                cx.notify();
                             }
                         }),
                     )

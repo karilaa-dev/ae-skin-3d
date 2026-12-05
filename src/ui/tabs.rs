@@ -42,7 +42,8 @@ impl EditorWindow {
                 (dirty, "unsaved changes"),
             ] {
                 if show {
-                    description.push_str(&format!(", {}", self.app.tr(state)));
+                    description.push_str(", ");
+                    description.push_str(&self.app.tr(state));
                 }
             }
             let group = SharedString::from(format!("document-tab-{id}"));
@@ -212,28 +213,23 @@ impl EditorWindow {
                         }),
                 );
             }
+            let session_item = |label, apply: fn(&mut crate::session::Session, DocId)| {
+                let owner = owner.clone();
+                PopupMenuItem::new(session.tr(label)).on_click(move |_, _, cx| {
+                    let _ = owner.update(cx, |this, cx| {
+                        apply(&mut this.app, id);
+                        cx.notify();
+                    });
+                })
+            };
             menu = menu.separator();
             if session.preview_tab() == Some(id) {
-                let owner = owner.clone();
-                menu = menu.item(PopupMenuItem::new(session.tr("Keep Open")).on_click(
-                    move |_, _, cx| {
-                        let _ = owner.update(cx, |this, cx| {
-                            this.app.keep_tab(id);
-                            cx.notify();
-                        });
-                    },
-                ));
+                menu = menu.item(session_item("Keep Open", crate::session::Session::keep_tab));
             }
-            let owner = owner.clone();
-            menu.item(
-                PopupMenuItem::new(session.tr(if doc.pinned { "Unpin Tab" } else { "Pin Tab" }))
-                    .on_click(move |_, _, cx| {
-                        let _ = owner.update(cx, |this, cx| {
-                            this.app.toggle_pin(id);
-                            cx.notify();
-                        });
-                    }),
-            )
+            menu.item(session_item(
+                if doc.pinned { "Unpin Tab" } else { "Pin Tab" },
+                crate::session::Session::toggle_pin,
+            ))
         }
     }
 

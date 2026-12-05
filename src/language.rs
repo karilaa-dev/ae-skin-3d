@@ -9,8 +9,10 @@ pub(crate) fn catalog(data: &[u8]) -> Result<Strings> {
     let text = if let Some(bytes) = data.strip_prefix(&[0xff, 0xfe]) {
         ensure!(bytes.len() % 2 == 0, "Incomplete UTF-16 language catalog");
         let units: Vec<_> = bytes
-            .chunks_exact(2)
-            .map(|s| u16::from_le_bytes([s[0], s[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&s| u16::from_le_bytes(s))
             .collect();
         String::from_utf16(&units)?
     } else {
@@ -67,11 +69,13 @@ pub(crate) fn save_catalog(path: &Path, strings: &Strings) -> Result<()> {
         text.push_str(&value.replace('\r', "\\r").replace('\n', "\\n"));
         text.push_str("\r\n");
     }
-    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
-    file.write_all(&[0xff, 0xfe])?;
+    let mut encoded = Vec::with_capacity(2 + text.len() * 2);
+    encoded.extend_from_slice(&[0xff, 0xfe]);
     for unit in text.encode_utf16() {
-        file.write_all(&unit.to_le_bytes())?;
+        encoded.extend_from_slice(&unit.to_le_bytes());
     }
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    file.write_all(&encoded)?;
     file.as_file().sync_all()?;
     file.persist(path)?;
     Ok(())

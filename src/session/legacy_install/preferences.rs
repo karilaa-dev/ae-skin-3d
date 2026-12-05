@@ -13,54 +13,7 @@ impl<'a> Legacy<'a> {
                 continue;
             }
             if global && let Some((key, value)) = line.split_once('=') {
-                let key = key.trim();
-                if matches!(
-                    key,
-                    "SkinDirectories"
-                        | "LastSkin"
-                        | "LanguageFile"
-                        | "LastBackground"
-                        | "Grass"
-                        | "Ghost"
-                        | "AutoUpdate"
-                        | "GridEnabled"
-                        | "TextureOverlay"
-                        | "AlphaCheckerboard"
-                        | "UseTextureBases"
-                        | "UseSquareColorPicker"
-                        | "SkinLayers3D"
-                        | "SkinLayerFastRender"
-                        | "MinecraftLighting"
-                        | "PreviewLightSurroundings"
-                        | "FirstPersonLeftHand"
-                        | "RenderBenchmark"
-                        | "InfiniteMouse"
-                        | "PencilIncremental"
-                        | "DodgeBurnIncremental"
-                        | "DarkenLightenIncremental"
-                        | "NoiseSaturation"
-                        | "FloodFillThreshold"
-                        | "DodgeBurnExposure"
-                        | "DarkenLightenExposure"
-                        | "SkinLayerPixelSize"
-                        | "SkinLayerHeadSize"
-                        | "SkinLayerBodyWidth"
-                        | "SkinLayerParts"
-                        | "PreviewResolution"
-                        | "PreviewLightLevel"
-                        | "PreviewLightAngle"
-                        | "BackgroundColor"
-                        | "DynamicOverlayLineColor"
-                        | "DynamicOverlayTextColor"
-                        | "DynamicOverlayGridColor"
-                        | "DynamicOverlayLineSize"
-                        | "DynamicOverlayTextSize"
-                        | "ShortcutKeys"
-                        | "TreeViewHeight"
-                        | "Transparency"
-                ) {
-                    prefs.insert(key, value.trim());
-                }
+                prefs.insert(key.trim(), value.trim());
             }
         }
         Self(prefs)
@@ -100,29 +53,24 @@ impl<'a> Legacy<'a> {
             self.number("TreeViewHeight")
                 .map(|n| n.clamp(12, 32766) as u16)
         );
-        let unit = |key| {
+        let float = |key, min, max| {
             self.get(key)?
                 .replace(',', ".")
                 .parse::<f32>()
                 .ok()
                 .filter(|n| n.is_finite())
-                .map(|n| n.clamp(0.0, 1.0))
+                .map(|n| n.clamp(min, max))
         };
-        merge!(noise_saturation, unit("NoiseSaturation"));
-        merge!(flood_fill_threshold, unit("FloodFillThreshold"));
-        merge!(dodge_burn_exposure, unit("DodgeBurnExposure"));
-        merge!(darken_lighten_exposure, unit("DarkenLightenExposure"));
-        let scale = |key, max| {
-            self.get(key)?
-                .replace(',', ".")
-                .parse::<f32>()
-                .ok()
-                .filter(|x| x.is_finite())
-                .map(|x| x.clamp(1.001, max))
-        };
-        merge!(pixel_scale, scale("SkinLayerPixelSize", 1.4));
-        merge!(head_scale, scale("SkinLayerHeadSize", 1.25));
-        merge!(body_width, scale("SkinLayerBodyWidth", 1.4));
+        merge!(noise_saturation, float("NoiseSaturation", 0.0, 1.0));
+        merge!(flood_fill_threshold, float("FloodFillThreshold", 0.0, 1.0));
+        merge!(dodge_burn_exposure, float("DodgeBurnExposure", 0.0, 1.0));
+        merge!(
+            darken_lighten_exposure,
+            float("DarkenLightenExposure", 0.0, 1.0)
+        );
+        merge!(pixel_scale, float("SkinLayerPixelSize", 1.001, 1.4));
+        merge!(head_scale, float("SkinLayerHeadSize", 1.001, 1.25));
+        merge!(body_width, float("SkinLayerBodyWidth", 1.001, 1.4));
         merge!(
             layer_parts,
             self.number("SkinLayerParts").map(|x| (x & 63) as u8)

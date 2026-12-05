@@ -1,4 +1,4 @@
-use image::{Rgba, RgbaImage};
+use image::RgbaImage;
 use mcskin_editor::DocId;
 use std::sync::OnceLock;
 
@@ -34,20 +34,35 @@ impl Sheet {
     }
 }
 
+pub(super) fn to_bgra([r, g, b, a]: [u8; 4]) -> [u8; 4] {
+    [b, g, r, a]
+}
+
 pub(super) fn background(
     [w, h]: [u32; 2],
     color: [u8; 4],
     checker: Option<[[u8; 4]; 2]>,
 ) -> RgbaImage {
-    match checker {
-        Some(colors) => RgbaImage::from_fn(w, h, |x, y| {
-            Rgba(colors[(((x / 8) ^ (y / 8)) & 1) as usize])
-        }),
-        None => RgbaImage::from_pixel(w, h, Rgba(color)),
+    let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+    if let Some(colors) = checker {
+        let row_bytes = w as usize * 4;
+        let rows = [0usize, 1].map(|parity| {
+            let mut row = vec![0u8; row_bytes];
+            for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *px = colors[((x >> 3) ^ parity) & 1];
+            }
+            row
+        });
+        for (y, dst) in buf.chunks_exact_mut(row_bytes).enumerate() {
+            dst.copy_from_slice(&rows[(y >> 3) & 1]);
+        }
+    } else {
+        buf.as_chunks_mut::<4>().0.fill(color);
     }
+    RgbaImage::from_raw(w, h, buf).expect("background size")
 }
 
-pub(super) fn composite(
+pub(super) fn composite_bgra(
     target: &mut RgbaImage,
     sheet: Sheet,
     image: &RgbaImage,
@@ -55,27 +70,40 @@ pub(super) fn composite(
 ) {
     let [x, y, w, h] = sheet.rect;
     let [dx, dy] = [sheet.dims[0] as f32 / w, sheet.dims[1] as f32 / h];
-    let right = ((x + w).ceil() as u32).min(target.width());
-    let bottom = ((y + h).ceil() as u32).min(target.height());
-    for py in (y.floor() as u32)..bottom {
-        for px in (x.floor() as u32)..right {
-            let pos = [px as f32 + 0.5, py as f32 + 0.5];
-            let Some([u, v]) = sheet.pixel(pos) else {
+    let grid = grid.map(to_bgra);
+    let (tw, th) = target.dimensions();
+    let (src_w, src) = (image.width() as usize, image.as_raw().as_chunks::<4>().0);
+    let dst = target.as_chunks_mut::<4>().0;
+    let (x0, y0) = (x.floor().max(0.) as u32, y.floor().max(0.) as u32);
+    let (right, bottom) = (
+        ((x + w).ceil() as u32).min(tw),
+        ((y + h).ceil() as u32).min(th),
+    );
+    for py in y0..bottom {
+        let vf = (py as f32 + 0.5 - y) * dy;
+        if !(0.0..sheet.dims[1] as f32).contains(&vf) {
+            continue;
+        }
+        let grid_y = grid.is_some() && vf.fract() < dy;
+        let (src_row, dst_row) = (vf as usize * src_w, py as usize * tw as usize);
+        for px in x0..right {
+            let uf = (px as f32 + 0.5 - x) * dx;
+            if !(0.0..sheet.dims[0] as f32).contains(&uf) {
                 continue;
-            };
-            let c = image.get_pixel(u, v);
-            let out = target.get_pixel_mut(px, py);
-            let alpha = c[3] as u32;
-            if alpha == 255 {
-                *out = *c;
-            } else if alpha > 0 {
+            }
+            let c = to_bgra(src[src_row + uf as usize]);
+            let out = &mut dst[dst_row + px as usize];
+            let a = u32::from(c[3]);
+            if a == 255 {
+                *out = c;
+            } else if a > 0 {
                 for i in 0..3 {
-                    out[i] = ((c[i] as u32 * alpha + out[i] as u32 * (255 - alpha)) / 255) as u8;
+                    out[i] = ((u32::from(c[i]) * a + u32::from(out[i]) * (255 - a)) / 255) as u8;
                 }
                 out[3] = 255;
             }
             if let Some(color) = grid
-                && (((pos[0] - x) * dx).fract() < dx || ((pos[1] - y) * dy).fract() < dy)
+                && (grid_y || uf.fract() < dx)
             {
                 blend(out, color);
             }
@@ -83,12 +111,13 @@ pub(super) fn composite(
     }
 }
 
-fn blend(pixel: &mut Rgba<u8>, color: [u8; 4]) {
+fn blend(pixel: &mut [u8; 4], color: [u8; 4]) {
     let alpha = u32::from(color[3]);
+    let inv = 255 - alpha;
     for channel in 0..3 {
         pixel[channel] =
-            ((u32::from(color[channel]) * alpha + u32::from(pixel[channel]) * (255 - alpha) + 127)
-                / 255) as u8;
+            ((u32::from(color[channel]) * alpha + u32::from(pixel[channel]) * inv + 127) / 255)
+                as u8;
     }
 }
 
@@ -98,17 +127,16 @@ pub(super) fn line_rect(image: &mut RgbaImage, [x, y, r, b]: [i32; 4], color: [u
     let width = i32::from(width);
     for row in y.max(0)..=bottom {
         let left = x.max(0);
-        if row < y + width || row > b - width {
-            for col in left..=right {
-                blend(image.get_pixel_mut(col as u32, row as u32), color);
-            }
+        let spans = if row < y + width || row > b - width {
+            [left..right + 1, 0..0]
         } else {
-            for col in left..=(x + width - 1).min(right) {
-                blend(image.get_pixel_mut(col as u32, row as u32), color);
-            }
-            for col in (r - width + 1).max(x + width).max(left)..=right {
-                blend(image.get_pixel_mut(col as u32, row as u32), color);
-            }
+            [
+                left..(x + width).min(right + 1),
+                (r - width + 1).max(x + width).max(left)..right + 1,
+            ]
+        };
+        for col in spans.into_iter().flatten() {
+            blend(&mut image.get_pixel_mut(col as u32, row as u32).0, color);
         }
     }
 }
@@ -122,9 +150,8 @@ pub(super) fn label(
 ) {
     static FONT: OnceLock<RgbaImage> = OnceLock::new();
     let font = FONT.get_or_init(|| {
-        image::load_from_memory(include_bytes!("../../assets/tinyfont.png"))
+        mcskin_editor::decode_png(include_bytes!("../../assets/tinyfont.png"))
             .expect("embedded UV font")
-            .into_rgba8()
     });
     let scale = i32::from(scale);
     let start = l + 2 * scale;
@@ -156,7 +183,7 @@ pub(super) fn label(
                         for px in (left + offset).max(0)
                             ..(left + offset + scale).min(image.width() as i32)
                         {
-                            blend(image.get_pixel_mut(px as u32, py as u32), ink);
+                            blend(&mut image.get_pixel_mut(px as u32, py as u32).0, ink);
                         }
                     }
                 }
@@ -166,44 +193,25 @@ pub(super) fn label(
     }
 }
 
-pub(super) const OVERLAYS: &[(&str, &[u8])] = &[
-    (
-        "Default white.png",
-        include_bytes!("../../assets/Overlays/Default white.png"),
-    ),
-    (
-        "Default.png",
-        include_bytes!("../../assets/Overlays/Default.png"),
-    ),
-    (
-        "No text white.png",
-        include_bytes!("../../assets/Overlays/No text white.png"),
-    ),
-    (
-        "No text.png",
-        include_bytes!("../../assets/Overlays/No text.png"),
-    ),
-    (
-        "Ponyblacktransparent.png",
-        include_bytes!("../../assets/Overlays/Ponyblacktransparent.png"),
-    ),
-    (
-        "Ponyoverlay.png",
-        include_bytes!("../../assets/Overlays/Ponyoverlay.png"),
-    ),
-    (
-        "Ponywhitetransparent.png",
-        include_bytes!("../../assets/Overlays/Ponywhitetransparent.png"),
-    ),
-    (
-        "ponysolidblack.png",
-        include_bytes!("../../assets/Overlays/ponysolidblack.png"),
-    ),
-    (
-        "ponysolidwhite.png",
-        include_bytes!("../../assets/Overlays/ponysolidwhite.png"),
-    ),
-];
+macro_rules! overlays {
+    ($($name:literal),* $(,)?) => {
+        pub(super) const OVERLAYS: &[(&str, &[u8])] = &[$(
+            ($name, include_bytes!(concat!("../../assets/Overlays/", $name))),
+        )*];
+    };
+}
+
+overlays!(
+    "Default white.png",
+    "Default.png",
+    "No text white.png",
+    "No text.png",
+    "Ponyblacktransparent.png",
+    "Ponyoverlay.png",
+    "Ponywhitetransparent.png",
+    "ponysolidblack.png",
+    "ponysolidwhite.png",
+);
 
 #[cfg(test)]
 mod tests {
@@ -228,19 +236,19 @@ mod tests {
     #[test]
     fn translucent_grid_and_guide_colors_leave_interior_pixels_intact() {
         let mut target = background([8, 8], [0, 0, 0, 255], None);
-        let texture = RgbaImage::from_pixel(2, 2, Rgba([50, 120, 200, 255]));
+        let texture = RgbaImage::from_pixel(2, 2, image::Rgba([50, 120, 200, 255]));
         let sheet = Sheet {
             id: 1,
             dims: [2, 2],
             rect: [0., 0., 8., 8.],
         };
-        composite(&mut target, sheet, &texture, Some([250, 120, 0, 128]));
-        assert_eq!(target.get_pixel(4, 2).0, [150, 120, 100, 255]);
-        assert_eq!(target.get_pixel(1, 1), texture.get_pixel(0, 0));
+        composite_bgra(&mut target, sheet, &texture, Some([250, 120, 0, 128]));
+        assert_eq!(target.get_pixel(4, 2).0, to_bgra([150, 120, 100, 255]));
+        assert_eq!(target.get_pixel(1, 1).0, to_bgra(texture.get_pixel(0, 0).0));
 
         line_rect(&mut target, [-1, 1, 6, 6], [0, 200, 40, 255], 2);
         assert_eq!(target.get_pixel(0, 3).0, [0, 200, 40, 255]);
         assert_eq!(target.get_pixel(5, 3).0, [0, 200, 40, 255]);
-        assert_eq!(target.get_pixel(3, 3), texture.get_pixel(0, 0));
+        assert_eq!(target.get_pixel(3, 3).0, to_bgra(texture.get_pixel(0, 0).0));
     }
 }
