@@ -4220,6 +4220,7 @@ dependencies = [
  "image",
  "pollster",
  "roxmltree 0.21.2",
+ "sha2 0.10.9",
  "wgpu",
  "zip",
 ]
