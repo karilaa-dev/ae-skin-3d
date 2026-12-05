@@ -1,10 +1,13 @@
-use crate::{Scene, scene::daylight};
+mod world;
+
+use crate::{Scene, daylight::OverworldLight, scene::daylight, world::world_atlas};
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use image::RgbaImage;
 use std::ops::Range;
 use wgpu::*;
+use world::WorldRenderer;
 
 const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
 const DEPTH: TextureFormat = TextureFormat::Depth32Float;
@@ -24,6 +27,7 @@ struct Uniforms {
     vp: [[f32; 4]; 4],
     lights: [[f32; 4]; 2],
     environment: [f32; 4],
+    skin_light: [f32; 4],
 }
 
 fn extent([width, height]: [u32; 2]) -> Extent3d {
@@ -134,7 +138,8 @@ pub struct Renderer {
     uniform_bind: BindGroup,
     pipelines: [RenderPipeline; 2],
     targets: Option<Targets>,
-    textures: [Option<Atlas>; 3],
+    textures: [Option<Atlas>; 5],
+    world: WorldRenderer,
     vertices: Option<Buffer>,
 }
 
@@ -274,6 +279,7 @@ impl Renderer {
         });
         let pipelines =
             [false, true].map(|back_faces| Self::pipeline(&device, &layout, &shader, back_faces));
+        let world = WorldRenderer::new(&device, &layout, &uniform_layout);
         let mut renderer = Self {
             device,
             queue,
@@ -286,7 +292,8 @@ impl Renderer {
             uniform_bind,
             pipelines,
             targets: None,
-            textures: [None, None, None],
+            textures: [None, None, None, None, None],
+            world,
             vertices: None,
         };
         let grass = image::DynamicImage::from_decoder(image::codecs::png::PngDecoder::new(
@@ -472,22 +479,52 @@ impl Renderer {
             self.targets = Some(Targets::new(self, gpu_size, size));
         }
 
-        let ambient = daylight(opts.level);
+        let mut ambient = daylight(opts.level);
+        let mut skin_light = [1.; 4];
+        if let Some(world) = &scene.world {
+            if self.textures[3].is_none() {
+                let sky = image::load_from_memory_with_format(
+                    include_bytes!("../assets/world-sky.png"),
+                    image::ImageFormat::Png,
+                )?
+                .into_rgba8();
+                self.upload(4, &sky)?;
+                self.upload(3, world_atlas())?;
+            }
+            let light = OverworldLight::at(world.ticks);
+            self.world.upload(&self.device, &self.queue, world.mesh)?;
+            self.world.prepare(&self.queue, scene, &light, size, bgra);
+            if world.locked {
+                let (sky, block) = world.mesh.light_at(scene.player_eye().to_array());
+                skin_light = Vec3::from_array(light.lightmap(sky, block))
+                    .extend(1.)
+                    .to_array();
+                ambient = 1.;
+            }
+        }
         let background_light = if opts.lighting && opts.surroundings {
             ambient
         } else {
             1.
         };
-        let angle = if scene.hand().is_some() {
+        let angle = if scene.world.as_ref().is_some_and(|w| w.locked) {
+            Mat4::IDENTITY
+        } else if scene.hand().is_some() || scene.world.is_some() {
             Mat4::from_rotation_y(opts.angle.to_radians())
         } else {
             Mat4::IDENTITY
+        };
+        let angle = if scene.hand().is_some() {
+            Mat4::from_quat(scene.rotation.conjugate()) * angle
+        } else {
+            angle
         };
         let lights = [Vec3::new(0.2, 1., -0.7), Vec3::new(-0.2, 1., 0.7)]
             .map(|v| angle.transform_vector3(v.normalize()).extend(0.).to_array());
         let uniforms = Uniforms {
             vp: scene.vp(size).to_cols_array_2d(),
             lights,
+            skin_light,
             environment: [
                 ambient,
                 if scene.hand().is_some() { 1. } else { -1. },
@@ -586,14 +623,52 @@ impl Renderer {
             b: ((if bgra { r } else { b }) * background_light) as f64,
             a: a as f64,
         };
-        {
+        if scene.world.is_some() {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("Draw character"),
+                label: Some("Draw Overworld"),
                 color_attachments: &[Some(color_attachment(&targets.color_view, clear))],
                 depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
                     view: &targets.depth,
                     depth_ops: Some(Operations {
                         load: LoadOp::Clear(1.),
+                        store: StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            self.world.draw(
+                &mut pass,
+                &self.textures[3].as_ref().unwrap().bind,
+                &self.textures[4].as_ref().unwrap().bind,
+            );
+            if scene.hand().is_some() {
+                self.world
+                    .draw_translucent(&mut pass, &self.textures[3].as_ref().unwrap().bind);
+            }
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("Draw character"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    ops: Operations {
+                        load: if scene.world.is_some() {
+                            LoadOp::Load
+                        } else {
+                            LoadOp::Clear(clear)
+                        },
+                        store: StoreOp::Store,
+                    },
+                    ..color_attachment(&targets.color_view, clear)
+                })],
+                depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                    view: &targets.depth,
+                    depth_ops: Some(Operations {
+                        load: if scene.world.is_some() && scene.hand().is_none() {
+                            LoadOp::Load
+                        } else {
+                            LoadOp::Clear(1.)
+                        },
                         store: StoreOp::Discard,
                     }),
                     stencil_ops: None,
@@ -607,6 +682,10 @@ impl Renderer {
                 pass.set_pipeline(&self.pipelines[usize::from(back_faces)]);
                 pass.set_bind_group(1, &self.textures[slot].as_ref().unwrap().bind, &[]);
                 pass.draw(range, 0..1);
+            }
+            if scene.world.is_some() && scene.hand().is_none() {
+                self.world
+                    .draw_translucent(&mut pass, &self.textures[3].as_ref().unwrap().bind);
             }
         }
         let output = if let Some(blit) = &targets.blit {

@@ -1,9 +1,10 @@
 //! The application menu uses the same commands, icons, state, and key bindings on every platform.
 use super::{
-    controls::{Action, TOOLS},
+    controls::{Action, PLACEMENT_TOOLS, TOOLS},
     *,
 };
-use mcskin_storage::IconSet;
+use mcskin_storage::{IconSet, SceneId};
+use std::{collections::HashMap, path::Path};
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -74,6 +75,8 @@ impl Action {
             New | QuickNew => "new",
             Open => "open",
             Import | CustomModel | PaletteFile(false) => "import",
+            OpenScenes => "grass",
+            SceneSettings(_) => "settings",
             Download => "download",
             Save => "save",
             SaveAll => "save-all",
@@ -88,6 +91,12 @@ impl Action {
             SwatchEdit => "palette",
             ResizeExact => "resize",
             Mode(ViewMode::Perspective) => "view-3d",
+            FinishPlacement => "check",
+            Place(tool) => PLACEMENT_TOOLS
+                .iter()
+                .find(|(_, _, t)| t == tool)
+                .map_or("surface", |&(icon, _, _)| icon),
+            TimePreset(_) => "brightness",
             Menu(super::Menu::Model) => active_model.map_or("model", model_picker::model_icon),
             Mode(ViewMode::Texture) => "view-2d",
             Mode(ViewMode::Hybrid) => "hybrid",
@@ -123,14 +132,82 @@ impl Action {
     }
 }
 
+fn scene_file_stem(path: &Path) -> String {
+    path.file_stem()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Choose the shortest parent path that distinguishes two imports with the same name.
+pub(super) fn custom_scene_labels<'a>(
+    paths: impl Iterator<Item = &'a PathBuf>,
+) -> Vec<(&'a PathBuf, String)> {
+    let scenes: Vec<_> = paths.map(|path| (path, scene_file_stem(path))).collect();
+    let mut duplicates: HashMap<&str, Vec<&Path>> = HashMap::new();
+    for (path, name) in &scenes {
+        duplicates.entry(name).or_default().push(path);
+    }
+    scenes
+        .iter()
+        .map(|&(path, ref name)| {
+            let others = &duplicates[name.as_str()];
+            let label = if others.len() == 1 {
+                name.clone()
+            } else {
+                let parent = path.parent().unwrap_or(Path::new(""));
+                if others
+                    .iter()
+                    .any(|other| *other != path && other.parent() == Some(parent))
+                {
+                    path.display().to_string()
+                } else {
+                    let suffix = parent
+                        .ancestors()
+                        .skip(1)
+                        .filter_map(|ancestor| parent.strip_prefix(ancestor).ok())
+                        .find(|suffix| {
+                            others.iter().all(|other| {
+                                *other == path
+                                    || !other.parent().is_some_and(|dir| dir.ends_with(suffix))
+                            })
+                        })
+                        .unwrap_or(parent);
+                    format!("{name} · {}", suffix.display())
+                }
+            };
+            (path, label)
+        })
+        .collect()
+}
+
 impl EditorWindow {
+    pub(crate) fn scene_name(&self, scene: &SceneId) -> String {
+        self.app.tr(match scene {
+            SceneId::Studio => "Classic editor",
+            SceneId::Superflat => "Superflat",
+            SceneId::Plains => "Vanilla plains",
+            SceneId::Custom(path) => {
+                return custom_scene_labels(self.app.settings.custom_scene_paths())
+                    .into_iter()
+                    .find(|(candidate, _)| *candidate == path)
+                    .map_or_else(|| scene_file_stem(path), |(_, name)| name);
+            }
+        })
+    }
+
     pub(super) fn menu_entry(&self, label: String, action: Action) -> MenuEntry {
         use Action::*;
         let s = &self.app.settings;
         let active_model = self.app.skin().map(|skin| skin.model.as_str());
         let checked = match &action {
-            Mode(mode) => s.view_mode == *mode,
-            Tool(tool) => *tool == (!self.camera_tool).then_some(self.options.tool),
+            Mode(mode) => self.view_mode() == *mode,
+            Place(tool) => self.placement_tool == Some(*tool),
+            TimePreset(time) => s.scene_time == *time,
+            Tool(tool) => {
+                !self.placement_active()
+                    && *tool == (!self.camera_tool).then_some(self.options.tool)
+            }
             Model(target) => target.is_selected(active_model),
             AutoUpdate => s.auto_update,
             PartPanel => self.layers_open,
@@ -178,7 +255,11 @@ impl EditorWindow {
         let groups = match menu {
             #[cfg(target_os = "macos")]
             super::Menu::Application => vec![
-                vec![("Settings…", Settings), ("Keyboard shortcuts…", Shortcuts)],
+                vec![
+                    ("Settings…", Settings),
+                    ("Scenes…", OpenScenes),
+                    ("Keyboard shortcuts…", Shortcuts),
+                ],
                 vec![("Quit AE Skin 3D", Quit)],
             ],
             super::Menu::File => vec![
@@ -255,16 +336,45 @@ impl EditorWindow {
                     ("Raised outer layer", Layers),
                 ],
             ],
-            super::Menu::Tools => vec![
-                TOOLS
-                    .iter()
-                    .map(|(_, label, tool)| {
-                        (label.split(" (").next().unwrap_or(label), Tool(*tool))
-                    })
-                    .collect(),
-                vec![("Brush presets…", Menu(super::Menu::Brushes))],
-                vec![("Language editor…", LanguageEditor)],
-            ],
+            super::Menu::Tools => {
+                let mut groups = Vec::new();
+                if self.placement_active() {
+                    groups.push(
+                        PLACEMENT_TOOLS
+                            .into_iter()
+                            .map(|(_, label, tool)| (label, Place(tool)))
+                            .collect(),
+                    );
+                } else {
+                    groups.push(
+                        TOOLS
+                            .iter()
+                            .map(|(_, label, tool)| {
+                                (label.split(" (").next().unwrap_or(label), Tool(*tool))
+                            })
+                            .collect(),
+                    );
+                    groups.push(vec![("Brush presets…", Menu(super::Menu::Brushes))]);
+                }
+                if self.app.settings.scene.has_time() {
+                    let mut clock = vec![(
+                        "Time of day…",
+                        SceneSettings(self.app.settings.active_scene()),
+                    )];
+                    clock.extend(
+                        sliders::TIME_PRESETS
+                            .into_iter()
+                            .map(|(name, ticks)| (name, TimePreset(ticks))),
+                    );
+                    groups.push(clock);
+                }
+                groups.push(if self.placement_active() {
+                    vec![("Done", FinishPlacement)]
+                } else {
+                    vec![("Language editor…", LanguageEditor)]
+                });
+                groups
+            }
             super::Menu::Help => vec![
                 vec![
                     ("Check for updates", Update),
@@ -296,5 +406,40 @@ impl EditorWindow {
                 })
                 .collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::custom_scene_labels;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn imported_scene_labels_distinguish_matching_names_and_keep_their_ids() {
+        let paths = [
+            PathBuf::from("north")
+                .join("builds")
+                .join("house.litematic"),
+            PathBuf::from("south")
+                .join("builds")
+                .join("house.litematic"),
+            PathBuf::from("castle.litematic"),
+        ];
+        let names = custom_scene_labels(paths.iter());
+        assert_eq!(
+            names[0],
+            (
+                &paths[0],
+                format!("house · {}", Path::new("north").join("builds").display())
+            )
+        );
+        assert_eq!(
+            names[1],
+            (
+                &paths[1],
+                format!("house · {}", Path::new("south").join("builds").display())
+            )
+        );
+        assert_eq!(names[2], (&paths[2], String::from("castle")));
     }
 }

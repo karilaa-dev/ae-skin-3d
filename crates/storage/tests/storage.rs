@@ -1,6 +1,9 @@
 use anyhow::Result;
 use image::{Rgba, RgbaImage};
-use mcskin_storage::{EditorLayout, IconSet, MetadataDb, Settings, Theme, UpdateChannel};
+use mcskin_storage::{
+    EditorLayout, IconSet, MetadataDb, SceneId, SceneKind, SceneOptions, Settings, Theme,
+    UpdateChannel,
+};
 use sha2::{Digest, Sha256};
 use std::{ffi::OsStr, fs, path::Path, time::UNIX_EPOCH};
 use tempfile::tempdir;
@@ -169,6 +172,203 @@ fn detect_scaled_arm_markers_on_first_use_and_honor_explicit_model() -> Result<(
     png.extend(chunk(b"tEXt", b"ModelChecked\x001"));
     fs::write(&path, png)?;
     assert_eq!(db.resolve(&path)?, "Players/Alex");
+    Ok(())
+}
+
+#[test]
+fn scene_light_lock_and_manual_values_survive_switches_and_restart() -> Result<()> {
+    let tmp = tempdir()?;
+    let path = tmp.path().join("settings.json");
+    fs::write(&path, br#"{"light_level":6,"light_angle":30}"#)?;
+    let mut s = Settings::load(&path)?;
+    assert_eq!(s.scene, SceneKind::Studio);
+    assert!(!s.scene_lighting_locked());
+    let village = tmp.path().join("Village.litematic");
+    s.register_custom_scene(village.clone(), [0.; 3]);
+    s.activate_scene(&SceneId::Custom(village));
+    assert!(s.scene_lighting_locked());
+    s.scene_light_locked = false;
+    s.scene_time = 18_000;
+    s.scene_position = [-7.5, 64., 9.25];
+    s.save(&path)?;
+    let mut restored = Settings::load(&path)?;
+    assert_eq!(restored.litematic_path, s.litematic_path);
+    assert_eq!(restored.scene_position, s.scene_position);
+    assert_eq!(restored.scene_time, 18_000);
+    assert!(!restored.scene_lighting_locked());
+    restored.set_minecraft_lighting(false);
+    restored.set_minecraft_lighting(true);
+    assert!(restored.scene_lighting_locked());
+    restored.activate_scene(&SceneId::Studio);
+    assert!(!restored.scene_lighting_locked());
+    assert_eq!((restored.light_level, restored.light_angle), (6, 30));
+    Ok(())
+}
+
+#[test]
+fn scenes_keep_independent_settings_and_import_order_across_restarts() -> Result<()> {
+    let tmp = tempdir()?;
+    let file = tmp.path().join("settings.json");
+    let mut s = Settings::default();
+    let a = tmp.path().join("first").join("Village.litematic");
+    let b = tmp.path().join("second").join("Village.litematic");
+    let first = SceneId::Custom(a.clone());
+    let second = SceneId::Custom(b.clone());
+    s.register_custom_scene(a.clone(), [1., 8., 3.]);
+    s.register_custom_scene(b.clone(), [-10., 80., 3.]);
+    s.activate_scene(&first);
+    assert_eq!(s.scene_position, [1., 8., 3.]);
+    s.scene_time = 14_200;
+    s.scene_light_locked = false;
+    s.scene_position = [-1.5, 22., -3.];
+    s.register_custom_scene(a.clone(), [99.; 3]);
+    let first_options = s.scene_options(&first);
+    let second_options = SceneOptions {
+        time: 18_000,
+        position: [-12., 68., 3.],
+        position_set: true,
+        ..Default::default()
+    };
+    s.set_scene_options(&second, second_options);
+    s.set_scene_options(
+        &SceneId::Plains,
+        SceneOptions {
+            time: 900,
+            ..Default::default()
+        },
+    );
+    assert_eq!(s.active_scene(), first);
+    assert_eq!(s.scene_time, 14_200);
+    s.save(&file)?;
+    let mut s = Settings::load(&file)?;
+    assert_eq!(s.custom_scene_paths().collect::<Vec<_>>(), [&a, &b]);
+    assert_eq!(s.active_scene(), first);
+    assert_eq!(s.scene_options(&first), first_options);
+    assert_eq!(s.scene_options(&second), second_options);
+    s.activate_scene(&SceneId::Plains);
+    assert_eq!(s.scene_time, 900);
+    s.activate_scene(&SceneId::Superflat);
+    assert_eq!(s.scene_time, 6_000);
+    s.activate_scene(&second);
+    assert_eq!(s.scene_position, second_options.position);
+    s.activate_scene(&first);
+    assert!(!s.scene_lighting_locked());
+    assert_eq!(s.scene_time, first_options.time);
+    assert_eq!(s.scene_position, first_options.position);
+    let edited = SceneOptions {
+        time: 1_500,
+        ..first_options
+    };
+    s.set_scene_options(&first, edited);
+    assert_eq!(s.scene_time, edited.time);
+    assert_eq!(s.scene_options(&second), second_options);
+    Ok(())
+}
+
+#[test]
+fn migrates_previous_schematic_even_when_another_scene_is_active() -> Result<()> {
+    let tmp = tempdir()?;
+    let file = tmp.path().join("settings.json");
+    let path = tmp.path().join("house.litematic");
+    let house = SceneId::Custom(path.clone());
+    for (kind, active) in [
+        ("litematica", house.clone()),
+        ("studio", SceneId::Studio),
+        ("plains", SceneId::Plains),
+    ] {
+        fs::write(
+            &file,
+            serde_json::to_vec(&serde_json::json!({
+                "scene": kind, "scene_time": 30_500, "scene_position": [0.5, 24, 2.5],
+                "scene_light_locked": false, "litematic_path": path
+            }))?,
+        )?;
+        let mut s = Settings::load(&file)?;
+        assert_eq!(s.active_scene(), active);
+        assert_eq!(s.custom_scene_paths().collect::<Vec<_>>(), [&path]);
+        s.activate_scene(&house);
+        assert_eq!(s.scene_time, 6_500);
+        assert_eq!(s.scene_position, [0.5, 24., 2.5]);
+        assert!(!s.scene_light_locked);
+        s.activate_scene(&SceneId::Superflat);
+        s.scene_time = 400;
+        s.save(&file)?;
+        let s = Settings::load(&file)?;
+        assert_eq!(s.scene_options(&house).time, 6_500);
+        assert_eq!(s.scene_time, 400);
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_placements_distinguish_builtin_spawn_from_schematic_origin() -> Result<()> {
+    let tmp = tempdir()?;
+    let file = tmp.path().join("settings.json");
+    let path = tmp.path().join("origin.litematic");
+    fs::write(
+        &file,
+        serde_json::to_vec(&serde_json::json!({
+            "scene": "plains", "scene_position": [0, 0, 0], "litematic_path": path,
+            "scene_catalog": [
+                {"id":"plains"},
+                {"id":"superflat", "options":{"position":[2.5, -7, 0]}},
+                {"id":{"custom":path}, "options":{"position":[0,0,0]}}
+            ]
+        }))?,
+    )?;
+    let spawn = [10., 64., 10.];
+    let s = Settings::load(&file)?;
+    assert_eq!(
+        s.scene_options(&SceneId::Plains).resolved_position(spawn),
+        spawn
+    );
+    assert_eq!(s.scene_options(&SceneId::Plains).rotation, [0.; 3]);
+    assert_eq!(
+        s.scene_options(&SceneId::Superflat)
+            .resolved_position(spawn),
+        [2.5, -7., 0.]
+    );
+    assert_eq!(
+        s.scene_options(&SceneId::Custom(path))
+            .resolved_position(spawn),
+        [0.; 3]
+    );
+    Ok(())
+}
+
+#[test]
+fn each_environment_retains_explicit_origin_and_three_axis_rotation() -> Result<()> {
+    let tmp = tempdir()?;
+    let file = tmp.path().join("settings.json");
+    let mut s = Settings::default();
+    let studio_position = [1.5, -2.75, 0.25];
+    let mut studio = s.scene_options(&SceneId::Studio);
+    studio.set_position(studio_position);
+    studio.rotation = [25., -110.5, 7.5];
+    s.set_scene_options(&SceneId::Studio, studio);
+    let mut plains = s.scene_options(&SceneId::Plains);
+    plains.set_position([0.; 3]);
+    plains.rotation = [-90., 0., 90.];
+    s.set_scene_options(&SceneId::Plains, plains);
+    s.activate_scene(&SceneId::Superflat);
+    let spawn = [-3.5, 64., 5.5];
+    assert_eq!(
+        s.scene_options(&SceneId::Superflat)
+            .resolved_position(spawn),
+        spawn
+    );
+    s.activate_scene(&SceneId::Plains);
+    s.save(&file)?;
+    let mut s = Settings::load(&file)?;
+    assert_eq!(s.active_scene(), SceneId::Plains);
+    assert_eq!(
+        s.scene_options(&SceneId::Plains).resolved_position(spawn),
+        [0.; 3]
+    );
+    assert_eq!(s.scene_rotation, plains.rotation);
+    s.activate_scene(&SceneId::Studio);
+    assert_eq!(s.scene_position, studio_position);
+    assert_eq!(s.scene_rotation, studio.rotation);
     Ok(())
 }
 
@@ -361,10 +561,15 @@ fn check_renamed_skin_paths(folder: &OsStr, original: &OsStr, renamed: &OsStr) -
     assert_eq!(db.resolve(&b)?, "Custom/Creature");
     let mut preferences = Settings::default();
     preferences.skin_directories.push(library.clone());
+    let schematic = library.join("City.litematic");
+    preferences.register_custom_scene(schematic.clone(), [0.; 3]);
+    preferences.activate_scene(&SceneId::Custom(schematic.clone()));
     preferences.last_skin = Some(b.clone());
     let path = root.path().join("settings.json");
     preferences.save(&path)?;
     let read = Settings::load(&path)?;
+    assert_eq!(read.custom_scene_paths().collect::<Vec<_>>(), [&schematic]);
+    assert_eq!(read.active_scene(), SceneId::Custom(schematic));
     assert_eq!(read.skin_directories, vec![library]);
     assert_eq!(read.last_skin, Some(b));
     Ok(())

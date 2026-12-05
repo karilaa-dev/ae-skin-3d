@@ -370,6 +370,13 @@ impl EditorWindow {
             cx.stop_propagation();
             return;
         }
+        if self.scenes_open {
+            if k.key == "escape" && !self.panels.modal_open() && !w.has_active_dialog(cx) {
+                self.close_scenes(w, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         let editor_focused = self.focus.is_focused(w)
             || self.parameter_controls.track_focused(w, cx)
             || self.panels.explorer_focused(w)
@@ -414,7 +421,7 @@ impl EditorWindow {
             Command::Run(action) => self.act(action, w, cx),
             Command::SwatchZoom(grow) => self.zoom_swatches(grow, cx),
             Command::CycleView => self.act(
-                Action::Mode(match self.app.settings.view_mode {
+                Action::Mode(match self.view_mode() {
                     ViewMode::Perspective => ViewMode::Texture,
                     ViewMode::Texture => ViewMode::Hybrid,
                     _ => ViewMode::Perspective,

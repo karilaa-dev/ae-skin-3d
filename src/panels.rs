@@ -4,6 +4,7 @@ mod menu;
 #[cfg(any(target_os = "linux", windows))]
 mod native_drag;
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu};
+mod scene;
 mod settings;
 mod thumbnails;
 use thumbnails::Thumbnail;
@@ -19,7 +20,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::*, *};
 use mcskin_library::Entry;
-use mcskin_storage::IconSet;
+use mcskin_storage::{IconSet, SceneId};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -46,6 +47,8 @@ pub(crate) struct PanelState {
     pub show_settings: bool,
     pub show_capes: bool,
     pub show_download: bool,
+    pub(crate) scene_settings_target: Option<SceneId>,
+    scene_position_inputs: Option<scene::PositionInputs>,
     page: Page,
     color_inputs:
         HashMap<&'static str, Entity<gpui_kit::component::color_picker::ColorPickerState>>,
@@ -120,6 +123,8 @@ impl PanelState {
             show_settings: false,
             show_capes: false,
             show_download: false,
+            scene_settings_target: None,
+            scene_position_inputs: None,
             page: Page::Appearance,
             color_inputs: HashMap::new(),
             scale_inputs: HashMap::new(),
@@ -164,7 +169,11 @@ impl PanelState {
     }
 
     pub(crate) fn modal_open(&self) -> bool {
-        self.show_settings || self.show_capes || self.show_download || self.dialog.is_some()
+        self.show_settings
+            || self.show_capes
+            || self.show_download
+            || self.scene_settings_target.is_some()
+            || self.dialog.is_some()
     }
 
     pub(crate) fn focus_modal(&self, window: &mut Window, cx: &mut App) {
