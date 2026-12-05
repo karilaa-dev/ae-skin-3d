@@ -30,7 +30,7 @@ if ! security find-certificate -a -Z "$keychain" | grep -Fi "$g2_sha256" >/dev/n
     security import "$scratch/g2.cer" -k "$keychain"
 fi
 # codesign uses the user search list to complete the certificate chain.
-# Each Avrea job runs in its own ephemeral VM.
+# GitHub provides a fresh macOS VM for each signing job.
 search_list=()
 while IFS= read -r item; do
     search_list+=("$item")
