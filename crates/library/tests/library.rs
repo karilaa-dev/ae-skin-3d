@@ -1,6 +1,9 @@
 use mcskin_library::*;
 use sha2::{Digest, Sha256};
-use std::{fs, io::ErrorKind};
+use std::{collections::BTreeSet, fs, io::ErrorKind};
+
+#[path = "../cape_catalog.rs"]
+mod cape_catalog;
 
 #[test]
 fn tree_and_moves_preserve_files_at_colliding_destinations() {
@@ -70,16 +73,119 @@ fn links_inside_library_cannot_move_or_overwrite_outside_files() {
 
 #[test]
 fn every_official_reference_matches_the_forks_catalog() {
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/OfficialCapes");
+    let pngs: BTreeSet<_> = fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+        })
+        .collect();
+    let embedded: BTreeSet<_> = OFFICIAL_CAPES
+        .iter()
+        .map(|cape| directory.join(format!("{}.png", cape.id)))
+        .collect();
     assert_eq!(OFFICIAL_CAPES.len(), 51);
-    for cape in OFFICIAL_CAPES {
-        assert_eq!(format!("{:x}", Sha256::digest(cape.png)), cape.sha256);
-        assert!(image::load_from_memory(cape.png).is_ok());
+    assert_eq!(embedded, pngs);
+    let manifest = include_str!("../assets/OfficialCapes/catalog.xml");
+    let xml = roxmltree::Document::parse(manifest).unwrap();
+    let ordered = cape_catalog::gallery_order(&xml).unwrap();
+    assert_eq!(ordered.len(), OFFICIAL_CAPES.len());
+    for (row, cape) in ordered.into_iter().zip(OFFICIAL_CAPES) {
+        assert_eq!(row.attribute("id"), Some(cape.id));
+        assert_eq!(row.attribute("name"), Some(cape.name));
+        assert_eq!(row.attribute("released"), Some(cape.released));
+        assert_eq!(row.attribute("sha256"), Some(cape.sha256));
+        assert_eq!(
+            format!("{:x}", Sha256::digest(cape.png)),
+            cape.sha256,
+            "{}",
+            cape.id
+        );
+        let image = image::load_from_memory_with_format(cape.png, image::ImageFormat::Png).unwrap();
+        assert_eq!(
+            u64::from(image.width()),
+            2 * u64::from(image.height()),
+            "cape atlas {}",
+            cape.id
+        );
+        for key in ["source", "reference"] {
+            let id = cape.id;
+            let url = row
+                .attribute(key)
+                .and_then(|text| reqwest::Url::parse(text).ok())
+                .unwrap_or_else(|| panic!("cape {id} needs a {key} URL"));
+            assert!(
+                matches!(url.scheme(), "http" | "https") && url.has_host(),
+                "cape {id}: {key}={url}"
+            );
+        }
     }
-    assert!(
-        OFFICIAL_CAPES
-            .windows(2)
-            .all(|c| c[0].released >= c[1].released)
+}
+
+#[test]
+fn release_precision_is_preserved_and_same_day_capes_sort_by_name() {
+    let xml = roxmltree::Document::parse(
+        r#"<capes>
+        <cape name="Zed" released="2024-01-01"/>
+        <cape name="Later" released="2024-02-29"/>
+        <cape name="Early" released="2023-12-31"/>
+        <cape name="Leap century" released="2000-02-29"/>
+        <cape name="Alpha" released="2024"/>
+        <cape name="Beta" released="2024-01-01"/>
+    </capes>"#,
+    )
+    .unwrap();
+    let rows: Vec<_> = cape_catalog::gallery_order(&xml)
+        .unwrap()
+        .into_iter()
+        .map(|cape| {
+            (
+                cape.attribute("name").unwrap(),
+                cape.attribute("released").unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("Later", "2024-02-29"),
+            ("Alpha", "2024"),
+            ("Beta", "2024-01-01"),
+            ("Zed", "2024-01-01"),
+            ("Early", "2023-12-31"),
+            ("Leap century", "2000-02-29")
+        ]
     );
+}
+
+#[test]
+fn catalog_requires_real_dates_with_documented_precision() {
+    for invalid in [
+        "",
+        "0000",
+        "202",
+        "20244",
+        "2024-2-29",
+        "2024-02",
+        "2023-02-29",
+        "1900-02-29",
+        "2024-04-31",
+        "2024-00-01",
+        "2024-01-00",
+        "2024-01-01Z",
+        " 2024",
+        "２０２４",
+    ] {
+        let manifest = format!(r#"<cape id="example" name="Sample" released="{invalid}"/>"#);
+        let xml = roxmltree::Document::parse(&manifest).unwrap();
+        let error = cape_catalog::gallery_order(&xml).unwrap_err();
+        assert!(error.contains("example") && error.contains(&format!("{invalid:?}")));
+    }
+    let missing = roxmltree::Document::parse(r#"<cape id="example" name="Sample"/>"#).unwrap();
+    let error = cape_catalog::gallery_order(&missing).unwrap_err();
+    assert!(error.contains("example") && error.contains("release"));
 }
 
 #[test]

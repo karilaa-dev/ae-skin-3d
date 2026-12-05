@@ -1,5 +1,6 @@
-use image::{Rgba, RgbaImage};
+use image::{Rgb, RgbImage, Rgba, RgbaImage};
 use mcskin_renderer::{Camera, Hand, Model, Options, Renderer, Scene};
+use sha2::{Digest, Sha256};
 
 #[test]
 fn all_factory_models_keep_their_geometry_and_textures() {
@@ -238,6 +239,27 @@ fn first_person_layers_lighting_and_elytra_use_their_own_transforms() {
     assert!(poses.windows(2).all(|pair| pair[0] != pair[1]));
 }
 
+fn reference_png(png: &[u8]) -> RgbImage {
+    image::load_from_memory(png).unwrap().to_rgb8()
+}
+
+fn front_reference() -> RgbImage {
+    // The published RGB fingerprint excludes the orientation cube at the right.
+    let mut frame = RgbImage::from_pixel(800, 575, Rgb([135, 206, 235]));
+    let model = reference_png(include_bytes!("fixtures/steve-front-v2.1.0.0.png"));
+    image::imageops::replace(&mut frame, &model, 392, 141);
+    frame
+}
+
+#[test]
+fn front_reference_matches_the_original_opentk_capture() {
+    let digest = Sha256::digest(front_reference().as_raw());
+    assert_eq!(
+        format!("{digest:x}"),
+        "155d11b59a2c8a4d22f70e08be83db202c109dd41bd110b2f337f0987e0e9b3a"
+    );
+}
+
 /// Original OpenTK screenshots include the entire model plus a two-pixel sky
 /// margin, clipped to the viewport edge for the first-person hand crops.
 #[test]
@@ -246,14 +268,13 @@ fn steve_matches_the_forks_camera_and_first_person_views() {
     let model = Model::builtin("Players/Steve").unwrap();
     let texture = model.default_texture().unwrap();
     let mut renderer = pollster::block_on(Renderer::new()).unwrap();
-    let mut compare = |image: &[u8],
+    let mut compare = |reference: RgbImage,
                        [left, top]: [u32; 2],
                        size,
                        camera: &Camera,
                        hand,
                        input: &RgbaImage,
                        layers| {
-        let reference = image::load_from_memory(image).unwrap().to_rgb8();
         let options = Options {
             grass: false,
             first_person: hand,
@@ -281,8 +302,8 @@ fn steve_matches_the_forks_camera_and_first_person_views() {
     let mut orbit = Camera::default();
     orbit.orbit_drag(930., 130., 48.);
     compare(
-        include_bytes!("fixtures/steve-front-v2.1.0.0.png"),
-        [392, 141],
+        front_reference(),
+        [0, 0],
         [930, 575],
         &front,
         None,
@@ -290,7 +311,7 @@ fn steve_matches_the_forks_camera_and_first_person_views() {
         false,
     );
     compare(
-        include_bytes!("fixtures/steve-orbit-v2.1.0.0.png"),
+        reference_png(include_bytes!("fixtures/steve-orbit-v2.1.0.0.png")),
         [391, 144],
         [930, 575],
         &orbit,
@@ -299,7 +320,7 @@ fn steve_matches_the_forks_camera_and_first_person_views() {
         false,
     );
     compare(
-        include_bytes!("fixtures/steve-left-v2.1.0.0.png"),
+        reference_png(include_bytes!("fixtures/steve-left-v2.1.0.0.png")),
         [38, 414],
         [930, 591],
         &front,
@@ -308,7 +329,7 @@ fn steve_matches_the_forks_camera_and_first_person_views() {
         false,
     );
     compare(
-        include_bytes!("fixtures/steve-right-v2.1.0.0.png"),
+        reference_png(include_bytes!("fixtures/steve-right-v2.1.0.0.png")),
         [678, 414],
         [930, 591],
         &front,
@@ -320,7 +341,7 @@ fn steve_matches_the_forks_camera_and_first_person_views() {
         .unwrap()
         .to_rgba8();
     compare(
-        include_bytes!("fixtures/steve-raised-v2.1.0.0.png"),
+        reference_png(include_bytes!("fixtures/steve-raised-v2.1.0.0.png")),
         [386, 136],
         [930, 575],
         &orbit,

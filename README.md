@@ -97,6 +97,10 @@ ae-skin-3d "/path/to/skin.png"
 
 Already have a portable C# MCSkin3D setup? Open **Settings → Library** and click **Import MCSkin3D installation…** (select the folder containing `settings.ini`) to bring over compatible preferences, models, palettes, and skin libraries.
 
+The editor reads model assignments from legacy PNGs and, on Windows, the original MCSkin3D model cache. Import skins before moving them if you rely on that cache. If you move several identical skins with different models at once, you may need to reselect their models.
+
+To back up your library or move it to another machine, quit the editor and copy your skin folders, `settings.json` from its configuration directory, and `library.sqlite3` from its application-data directory.
+
 ---
 
 ## Using the editor
@@ -199,7 +203,7 @@ All shortcuts can be viewed and customized in **Keyboard shortcuts…** (**AE Sk
 
 ## Build from source
 
-Install [stable Rust](https://www.rust-lang.org/tools/install) and your platform's native build tools. A single workspace lockfile is shared by all four crates and the desktop application.
+Install [stable Rust](https://www.rust-lang.org/tools/install) and your platform's native build tools.
 
 | Platform | Prerequisites |
 | --- | --- |
@@ -224,80 +228,21 @@ cargo test --locked -p mcskin-renderer --test viewport -- --ignored
 
 ---
 
-## Technical & maintainer notes
+## Release signing setup
 
-<details>
-<summary>Local data, model tracking, and MCSkin3D compatibility</summary>
+In the repository's [deployment environments](https://github.com/karilaa-dev/ae-skin-3d/settings/environments), restrict `windows` to branch `main` and tags matching `v[0-9]*`. Set `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, and `AZURE_SUBSCRIPTION_ID` there. Store Apple signing credentials in `macos-signing` and allow all branches and pull requests in `linux`. The [desktop workflow](.github/workflows/desktop.yml) defines the required variables and secrets.
 
-AE Skin 3D stores preferences and metadata in standard platform application-data directories:
-
-- `settings.json` stores editor preferences.
-- `library.sqlite3` tracks skin identities and assigned models.
-- Configured skin folders are watched for filesystem changes and indexed on a background thread.
-
-**Legacy MCSkin3D compatibility**: On first index or open, the editor reads MCSkin3D's `Model` and `ModelChecked` tags, including legacy chunks appended after the PNG `IEND` marker. On Windows it also reads the fork's local read-only model-choice cache while the original file path and revision are available. Assigning a model updates SQLite immediately without rewriting the file; saving writes a clean RGBA PNG. Existing skins with legacy tags can be imported unmodified.
-
-**File identity & backups**: Within a filesystem, the database tracks skins by native file identity. Across filesystems, it matches using the original encoding and decoded pixel content (including dimensions). Two existing copies can have independent model assignments; if multiple missing, identical files had conflicting assignments, a newly discovered path may require choosing the model manually. To move your preferences and model assignments to another machine, back up `settings.json` and `library.sqlite3` alongside your skin folders.
-
-</details>
-
-<details>
-<summary>Architecture, testing, and rendering verification</summary>
-
-**Tech stack**:
-
-- **UI**: GPUI Kit 0.12 on Zed's GPUI engine (pinned `gpui-pre` snapshot), supplying themed controls, inputs, and assets.
-- **Rendering & imaging**: `wgpu`/WGSL and `glam` with nearest-neighbor atlas sampling; Rust `image` and `png` crates for texture I/O.
-- **Networking**: `reqwest` on a dedicated Tokio runtime off the UI event loop.
-
-**Test coverage**: Automated tests cover editor history, skin and cape workflows, legacy PNG/cache migration, model identity, filesystem operations, palette formats, native updater integrity and recovery, bundled reference assets, and wgpu framebuffer/picking rendering. Desktop integration checks exercise painting, saving, and undo in live GPUI windows on Linux (X11 and Wayland), including external rename tracking while open, and Windows x64 test executables and GPU checks have been verified under Wine.
-
-**Rendering parity with MCSkin3D v2.1.0.0**: The fork's Windows v2.1.0.0 release (OpenTK under Wine) and the Rust renderer (Vulkan with Mesa lavapipe) produced identical RGB values for all 28,158 visible Steve pixels in the front-view reference frame (built-in Steve texture, default zoom, 930 × 575 viewport, sky-blue background, Minecraft lighting at 15, surroundings enabled, grass/ghosting/3D layers disabled, 100% resolution, helmet transparency). The leftmost 800 columns contain the entire model and exclude the orientation cube; the lit crop's SHA-256 over top-to-bottom RGB bytes is `155d11b59a2c8a4d22f70e08be83db202c109dd41bd110b2f337f0987e0e9b3a`. Exact matches were also verified with lighting disabled, after orbiting 130 px right and 48 px down (29,378 model pixels), in 930 × 591 first-person view (27,323 left-hand / 27,322 right-hand pixels), and on a striped test skin with 3D layers enabled (30,150 front / 31,366 orbited pixels). The ignored GPU viewport tests enforce the front, orbit, hand, and raised-layer crops. Other models and graphics drivers still need direct comparison.
-
-</details>
-
-<details>
-<summary>CI pipelines, releases, and signing environment setup</summary>
-
-**Builds & releases**:
-
-- **Linux x64**: Built as an AppImage on GitHub's Ubuntu 24.04 runner with desktop editing tests executed against the packaged app.
-- **Windows x64** builds run on GitHub's `windows-2025` runner. Nightlies and version-tag releases are signed via Azure Artifact Signing, and CI verifies the Authenticode signature and timestamp before publishing. Other builds produce an unsigned executable.
-- **macOS ARM64** builds run on GitHub's `macos-26` runner and produce a DMG with an Applications shortcut. Pushes and manual runs sign and notarize the app and DMG immediately after the build passes. Pull requests produce ad-hoc-signed test builds. CI mounts the DMG, copies the app out, verifies its signature, and opens the editor window.
-- **Rolling nightlies**: Each successful build of `main` updates the `nightly` release (e.g., `ae-skin-3d-windows-x86_64-nightly-83.2-2026-12-01.exe` encoding platform, run, attempt, and UTC date).
-- **Versioned releases**: Pushing a tag matching the version in `Cargo.toml` publishes tested downloads and SHA-256 checksums (e.g., `v0.2.0-beta.1` as a pre-release, `v0.2.0` as a stable release).
-
-**GitHub Actions environment setup** ([Repository environments](https://github.com/karilaa-dev/ae-skin-3d/settings/environments)):
-
-| Environment | Configuration |
-| --- | --- |
-| `windows` | Set `AZURE_CLIENT_ID` (Entra application's client ID), `AZURE_TENANT_ID` (directory ID), and `AZURE_SUBSCRIPTION_ID` (subscription containing the signing account) as environment variables or secrets (variables take precedence). Under **Deployment branches and tags**, restrict to branch `main` and tag pattern `v[0-9]*`. |
-| `macos-signing` | Uses the existing environment with its Apple signing and notarization credentials. |
-| `linux` | Leave open to pull requests and branches so native builds and desktop tests can run (no credentials required). |
-
-**Windows Azure Artifact Signing (OIDC)**:
-
-In Microsoft Entra, add a federated credential under **Certificates & secrets → Federated credentials** using **Other issuer** ([GitHub OIDC subject formats](https://docs.github.com/en/actions/reference/security/oidc#immutable-subject-claims)):
-
-| Field | Value |
-| --- | --- |
-| Issuer | `https://token.actions.githubusercontent.com` |
-| Subject | `repo:karilaa-dev@27882744/ae-skin-3d@1478838641:environment:windows` |
-| Audience | `api://AzureADTokenExchange` |
-
-Grant the service principal signing access to `furryllc-production` using the **Object ID** from **Enterprise applications** ([Profile role assignment](https://learn.microsoft.com/en-us/azure/artifact-signing/tutorial-assign-roles)):
+For a new Windows signing identity, set `AZURE_CLIENT_ID` to the Entra application ID, `AZURE_SUBSCRIPTION_ID` to the signing subscription, and `RESOURCE_GROUP` to the signing account's resource group. Run these commands from the repository root with an Azure CLI account authorized to configure the application and role assignment.
 
 ```sh
+az ad app federated-credential create --id "$AZURE_CLIENT_ID" \
+  --parameters @packaging/windows-signing-credential.json
 az role assignment create \
-  --assignee-object-id '<service-principal-object-id>' \
+  --assignee-object-id "$(az ad sp show --id "$AZURE_CLIENT_ID" --query id -o tsv)" \
   --assignee-principal-type ServicePrincipal \
   --role 'Artifact Signing Certificate Profile Signer' \
-  --scope '/subscriptions/<subscription-id>/resourceGroups/<resource-group>/providers/Microsoft.CodeSigning/codeSigningAccounts/furryllc-signing/certificateProfiles/furryllc-production'
+  --scope "/subscriptions/$AZURE_SUBSCRIPTION_ID/resourceGroups/$RESOURCE_GROUP/providers/Microsoft.CodeSigning/codeSigningAccounts/furryllc-signing/certificateProfiles/furryllc-production"
 ```
-
-GitHub exchanges its OIDC token for a short-lived Azure credential while the signing key remains in Azure.
-
-</details>
 
 ---
 
