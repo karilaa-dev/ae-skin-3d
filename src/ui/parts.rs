@@ -92,7 +92,7 @@ impl EditorWindow {
             return trigger.into_any_element();
         }
         let inset = ui_size(super::floating::INSET).to_pixels(rem);
-        let canvas = self.viewport.canvas_bounds(self.app.settings.view_mode);
+        let canvas = self.viewport.canvas_bounds(self.view_mode());
         let bounds = canvas.inset(inset);
         // Leave room below the trigger even when a short canvas needs a scrolling palette.
         let trigger_height = if floating {

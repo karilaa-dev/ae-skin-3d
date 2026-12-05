@@ -12,6 +12,9 @@ mod model_dialog;
 mod model_picker;
 mod navigation;
 mod parts;
+mod placement;
+mod scene_assets;
+mod scenes;
 mod sheet;
 mod shortcuts;
 mod sliders;
@@ -29,6 +32,8 @@ use gpui_kit::component::{ActiveTheme, Theme as KitTheme, ThemeMode, WindowExt a
 use gpui_kit::{prelude::*, *};
 use mcskin_editor::{Brush, PaintOptions};
 use mcskin_storage::{EditorLayout, Theme, ViewMode};
+use placement::PlacementInspector;
+pub(crate) use placement::PlacementTool;
 use std::{collections::BTreeSet, path::PathBuf};
 use viewport::Viewport;
 
@@ -96,6 +101,11 @@ pub(crate) struct EditorWindow {
     watch: crate::watch::LibraryWatch,
     observed_model_notice: Option<i64>,
     viewport: Viewport,
+    scene_assets: scene_assets::SceneAssets,
+    scenes_open: bool,
+    placement_tool: Option<PlacementTool>,
+    placement_anchor: Option<[f32; 3]>,
+    placement_inspector: Option<PlacementInspector>,
     camera_tool: bool,
     circle: bool,
     custom_brush: Option<PathBuf>,
@@ -163,7 +173,7 @@ impl EditorWindow {
         let sidebar_rows = cx.new(|_| ResizableState::default());
         cx.observe(&sidebar_rows, |_, _, cx| cx.notify()).detach();
         crate::updates::check(false, window, cx);
-        Self {
+        let mut editor = Self {
             app,
             panels,
             options,
@@ -175,6 +185,11 @@ impl EditorWindow {
             watch,
             observed_model_notice: None,
             viewport: Viewport::new(cx),
+            scene_assets: Default::default(),
+            scenes_open: false,
+            placement_tool: None,
+            placement_anchor: None,
+            placement_inspector: None,
             camera_tool: true,
             circle,
             custom_brush: None,
@@ -208,7 +223,9 @@ impl EditorWindow {
             applied_appearance,
             model_dialog: None,
             shortcuts: Default::default(),
-        }
+        };
+        editor.restore_scene(cx);
+        editor
     }
 
     pub(crate) fn report(&mut self, result: Result<()>) {
@@ -325,13 +342,194 @@ impl EditorWindow {
             },
         );
     }
+    fn skin_sidebar(
+        &mut self,
+        sidebar_px: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let explorer = self.explorer(window, cx);
+        let colors = self.colors(window, cx);
+        let rem = window.rem_size();
+        let (color_min_raw, color_full) = self.color_panel_bounds(sidebar_px, window);
+        let measured_sidebar_h = self.sidebar_rows.read(cx).container_size();
+        let sidebar_h = if measured_sidebar_h > px(0.) {
+            measured_sidebar_h
+        } else {
+            let chrome_h = if cfg!(target_os = "macos") { 26. } else { 58. };
+            (window.viewport_size().height - ui_size(chrome_h).to_pixels(rem)).max(px(0.))
+        };
+        let explorer_min = ui_size(100.).to_pixels(rem).min(sidebar_h * 0.35);
+        let color_max = color_full.min((sidebar_h - explorer_min).max(px(0.)));
+        let color_min = color_min_raw.min(color_max);
+        let color_px = self
+            .color_height
+            .map(|h| h.to_pixels(rem))
+            .unwrap_or(color_max)
+            .clamp(color_min, color_max);
+        let zoom = self.app.settings.interface_zoom;
+        let resizing_rows = self.sidebar_rows.read(cx).is_resizing();
+        if self.sidebar_rows_zoom != zoom
+            || (self.color_height.is_none()
+                && !resizing_rows
+                && self.color_auto_height != Some(color_px))
+        {
+            self.sidebar_rows_zoom = zoom;
+            self.color_auto_height = Some(color_px);
+            self.sidebar_rows.update(cx, |s, _| s.clear());
+        }
+        div()
+            .when(self.app.settings.theme == Theme::Gray, |sidebar| {
+                sidebar.bg(cx.theme().sidebar)
+            })
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h_0()
+            .overflow_hidden()
+            .child(
+                v_resizable("sidebar-rows")
+                    .with_state(&self.sidebar_rows)
+                    .on_resize(
+                        cx.listener(move |this, state: &Entity<ResizableState>, w, cx| {
+                            if let Some(&height) = state.read(cx).sizes().get(1) {
+                                let next = if height >= color_max - px(4.) {
+                                    // Force the next render to snap the panel to its full height.
+                                    this.color_auto_height = None;
+                                    None
+                                } else {
+                                    Some(Rems::from_pixels(height, w))
+                                };
+                                if this.color_height != next {
+                                    this.color_height = next;
+                                    cx.notify();
+                                }
+                            }
+                        }),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size_range(explorer_min..Pixels::MAX)
+                            .child(
+                                div()
+                                    .id("explorer-panel")
+                                    .flex()
+                                    .flex_col()
+                                    .size_full()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .child(explorer),
+                            ),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size(color_px)
+                            .size_range(color_min..color_max)
+                            .fixed()
+                            .child(colors),
+                    ),
+            )
+            .into_any_element()
+    }
+    fn editor_workspace(
+        &mut self,
+        modal_open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (AnyElement, Pixels) {
+        let rem = window.rem_size();
+        let view = window.viewport_size();
+        let compact = view.height < ui_size(560.).to_pixels(rem);
+        let mode = self.view_mode();
+        let floating = self.app.settings.layout == EditorLayout::Floating;
+        // Reserve working room for the canvas on small screens and at high zoom.
+        let sidebar_max = ui_size(520.)
+            .to_pixels(rem)
+            .min((view.width - ui_size(400.).to_pixels(rem)).max(view.width * 0.43));
+        let sidebar_min = ui_size(201.).to_pixels(rem).min(view.width * 0.30);
+        let sidebar_px = self
+            .sidebar_width
+            .to_pixels(rem)
+            .clamp(sidebar_min, sidebar_max);
+        // The toolbars fold their groups by the room they have, measured in
+        // unzoomed interface pixels so the same groups fold at every zoom level.
+        let room = f32::from(view.width - sidebar_px) / f32::from(rem) * 16.;
+        let mut workspace = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden();
+        if mode != ViewMode::Texture {
+            workspace = workspace.child(self.pane(viewport::Pane::Model, cx));
+        }
+        if mode == ViewMode::Texture || mode == ViewMode::Hybrid {
+            workspace = workspace.child(self.pane(viewport::Pane::Sheet, cx));
+        }
+        if floating {
+            workspace = workspace.children(self.floating_controls(room, window, modal_open, cx));
+        }
+        let mut tools = div()
+            .id("editor-tool-rows")
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .min_w_0()
+            .when(compact, |tools| {
+                tools.max_h(relative(0.73)).overflow_y_scroll()
+            })
+            .when(!self.placement_active(), |tools| {
+                tools.child(self.tab_bar(floating, cx))
+            });
+        if !floating {
+            tools = tools
+                .child(self.toolbar(room, cx))
+                .child(self.parameters(room, window, modal_open, cx));
+        }
+        if self.app.combined && !self.placement_active() {
+            tools = tools.child(self.accessories(compact, window, cx));
+        }
+        let main = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .child(tools)
+            .child(workspace);
+        let sidebar = if self.placement_active() {
+            self.transform_inspector(window, cx)
+        } else {
+            self.skin_sidebar(sidebar_px, window, cx)
+        };
+        let layout = div().flex().flex_1().min_h_0().overflow_hidden().child(
+            h_resizable((
+                "editor-columns",
+                usize::from(self.app.settings.interface_zoom),
+            ))
+            .on_resize(cx.listener(|this, state: &Entity<ResizableState>, w, cx| {
+                if let Some(width) = state.read(cx).sizes().first() {
+                    this.sidebar_width = Rems::from_pixels(*width, w);
+                    cx.notify();
+                }
+            }))
+            .child(
+                resizable_panel()
+                    .size(sidebar_px)
+                    .size_range(sidebar_min..sidebar_max)
+                    .fixed()
+                    .child(sidebar),
+            )
+            .child(resizable_panel().child(main.h_full())),
+        );
+        (layout.into_any_element(), sidebar_px)
+    }
 }
 
 impl Render for EditorWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.app.settings.view_mode == ViewMode::FirstPerson
-            && self.view_is_player() != Some(true)
-        {
+        if self.view_mode() == ViewMode::FirstPerson && self.view_is_player() != Some(true) {
             self.app.settings.view_mode = ViewMode::Perspective;
             let r = self.app.persist_settings();
             self.report(r);
@@ -339,7 +537,7 @@ impl Render for EditorWindow {
         }
         self.sync_parameters(window, cx);
         // A lighting popover hidden with its button must not reopen when the button returns.
-        if !self.lighting_visible() {
+        if self.scenes_open || !self.lighting_visible() {
             self.lighting_open = false;
         }
         if let Some((id, _)) = &self.app.model_notice
@@ -398,7 +596,7 @@ impl Render for EditorWindow {
             theme.border,
             theme.muted_foreground,
         );
-        let mode = self.app.settings.view_mode;
+        let mode = self.view_mode();
         let dims = self
             .app
             .image()
@@ -406,7 +604,6 @@ impl Render for EditorWindow {
             .unwrap_or_default();
         let rem = window.rem_size();
         let view = window.viewport_size();
-        let compact = view.height < ui_size(560.).to_pixels(rem);
         let modal_open = self.panels.modal_open()
             || self.shortcuts.open
             || self.model_dialog.is_some()
@@ -415,141 +612,15 @@ impl Render for EditorWindow {
         if modal_open {
             self.lighting_open = false;
         }
-        let floating = self.app.settings.layout == EditorLayout::Floating;
-        // Reserve working room for the canvas on small screens and at high zoom.
-        let sidebar_max = ui_size(520.)
-            .to_pixels(rem)
-            .min((view.width - ui_size(400.).to_pixels(rem)).max(view.width * 0.43));
-        let sidebar_min = ui_size(201.).to_pixels(rem).min(view.width * 0.30);
-        let sidebar_px = self
-            .sidebar_width
-            .to_pixels(rem)
-            .clamp(sidebar_min, sidebar_max);
-        // The toolbars fold their groups by the room they have, measured in
-        // unzoomed interface pixels so the same groups fold at every zoom level.
-        let room = f32::from(view.width - sidebar_px) / f32::from(rem) * 16.;
-        let mut workspace = div()
-            .relative()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .overflow_hidden();
-        if mode != ViewMode::Texture {
-            workspace = workspace.child(self.pane(viewport::Pane::Model, cx));
-        }
-        if mode == ViewMode::Texture || mode == ViewMode::Hybrid {
-            workspace = workspace.child(self.pane(viewport::Pane::Sheet, cx));
-        }
-        if floating {
-            workspace = workspace.children(self.floating_controls(room, window, modal_open, cx));
-        }
-        let mut tools = div()
-            .id("editor-tool-rows")
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .min_w_0()
-            .when(compact, |tools| {
-                tools.max_h(relative(0.73)).overflow_y_scroll()
-            })
-            .child(self.tab_bar(floating, cx));
-        if !floating {
-            tools = tools
-                .child(self.toolbar(room, cx))
-                .child(self.parameters(room, window, modal_open, cx));
-        }
-        if self.app.combined {
-            tools = tools.child(self.accessories(compact, window, cx));
-        }
-        let main = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .overflow_hidden()
-            .child(tools)
-            .child(workspace);
-        let explorer = self.explorer(window, cx);
-        let colors = self.colors(window, cx);
-        let (color_min_raw, color_full) = self.color_panel_bounds(sidebar_px, window);
-        let measured_sidebar_h = self.sidebar_rows.read(cx).container_size();
-        let sidebar_h = if measured_sidebar_h > px(0.) {
-            measured_sidebar_h
+        let (content, palette_width) = if self.scenes_open {
+            (self.scenes_page(window, cx), None)
         } else {
-            let chrome_h = if cfg!(target_os = "macos") { 26. } else { 58. };
-            (view.height - ui_size(chrome_h).to_pixels(rem)).max(px(0.))
+            let (workspace, width) = self.editor_workspace(modal_open, window, cx);
+            (
+                workspace,
+                (!modal_open && !self.placement_active()).then_some(width),
+            )
         };
-        let explorer_min = ui_size(100.).to_pixels(rem).min(sidebar_h * 0.35);
-        let color_max = color_full.min((sidebar_h - explorer_min).max(px(0.)));
-        let color_min = color_min_raw.min(color_max);
-        let color_px = self
-            .color_height
-            .map(|h| h.to_pixels(rem))
-            .unwrap_or(color_max)
-            .clamp(color_min, color_max);
-        let zoom = self.app.settings.interface_zoom;
-        let resizing_rows = self.sidebar_rows.read(cx).is_resizing();
-        if self.sidebar_rows_zoom != zoom
-            || (self.color_height.is_none()
-                && !resizing_rows
-                && self.color_auto_height != Some(color_px))
-        {
-            self.sidebar_rows_zoom = zoom;
-            self.color_auto_height = Some(color_px);
-            self.sidebar_rows.update(cx, |s, _| s.clear());
-        }
-        let sidebar = div()
-            .when(self.app.settings.theme == Theme::Gray, |sidebar| {
-                sidebar.bg(cx.theme().sidebar)
-            })
-            .flex()
-            .flex_col()
-            .size_full()
-            .min_h_0()
-            .overflow_hidden()
-            .child(
-                v_resizable("sidebar-rows")
-                    .with_state(&self.sidebar_rows)
-                    .on_resize(
-                        cx.listener(move |this, state: &Entity<ResizableState>, w, cx| {
-                            if let Some(&height) = state.read(cx).sizes().get(1) {
-                                let next = if height >= color_max - px(4.) {
-                                    // Force the next render to snap the panel to its full height.
-                                    this.color_auto_height = None;
-                                    None
-                                } else {
-                                    Some(Rems::from_pixels(height, w))
-                                };
-                                if this.color_height != next {
-                                    this.color_height = next;
-                                    cx.notify();
-                                }
-                            }
-                        }),
-                    )
-                    .child(
-                        resizable_panel()
-                            .size_range(explorer_min..Pixels::MAX)
-                            .child(
-                                div()
-                                    .id("explorer-panel")
-                                    .flex()
-                                    .flex_col()
-                                    .size_full()
-                                    .min_h_0()
-                                    .overflow_y_scroll()
-                                    .child(explorer),
-                            ),
-                    )
-                    .child(
-                        resizable_panel()
-                            .size(color_px)
-                            .size_range(color_min..color_max)
-                            .fixed()
-                            .child(colors),
-                    ),
-            );
         let status = div()
             .when(self.app.settings.theme == Theme::Gray, |bar| {
                 bar.bg(cx.theme().status_bar)
@@ -612,38 +683,19 @@ impl Render for EditorWindow {
                     this.options.shift = e.modifiers.shift;
                     cx.notify();
                 }
-                this.refresh_brush_modifiers(e.modifiers, w, cx);
+                if !this.scenes_open {
+                    this.refresh_brush_modifiers(e.modifiers, w, cx);
+                }
             }))
             .capture_key_down(cx.listener(Self::application_shortcut))
             .on_key_down(cx.listener(Self::key_down))
             .when(cfg!(not(target_os = "macos")), |root| {
                 root.child(self.menu_bar(view.width < ui_size(420.).to_pixels(rem), cx))
             })
-            .child(
-                div().flex().flex_1().min_h_0().overflow_hidden().child(
-                    h_resizable((
-                        "editor-columns",
-                        usize::from(self.app.settings.interface_zoom),
-                    ))
-                    .on_resize(cx.listener(|this, state: &Entity<ResizableState>, w, cx| {
-                        if let Some(width) = state.read(cx).sizes().first() {
-                            this.sidebar_width = Rems::from_pixels(*width, w);
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        resizable_panel()
-                            .size(sidebar_px)
-                            .size_range(sidebar_min..sidebar_max)
-                            .fixed()
-                            .child(sidebar),
-                    )
-                    .child(resizable_panel().child(main.h_full())),
-                ),
-            )
+            .child(content)
             .child(status)
-            .when(!modal_open, |root| {
-                root.children(self.palette_drawer(sidebar_px, window, cx))
+            .when_some(palette_width, |root, width| {
+                root.children(self.palette_drawer(width, window, cx))
             });
         #[cfg(target_os = "macos")]
         {

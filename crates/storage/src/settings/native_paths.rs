@@ -28,6 +28,15 @@ impl Name {
     }
 }
 
+pub(super) mod single {
+    use super::*;
+    pub(crate) fn serialize<S: Serializer>(path: &Path, s: S) -> Result<S::Ok, S::Error> {
+        Name::from_path(path).serialize(s)
+    }
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<PathBuf, D::Error> {
+        Ok(Name::deserialize(d)?.into_path())
+    }
+}
 pub(super) mod optional {
     use super::*;
     pub(crate) fn serialize<S: Serializer>(

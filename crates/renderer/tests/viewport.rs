@@ -350,3 +350,104 @@ fn steve_matches_the_forks_camera_and_first_person_views() {
         true,
     );
 }
+
+#[test]
+#[ignore = "requires a graphics adapter"]
+fn timed_world_shares_camera_depth_and_light_with_skin() {
+    use mcskin_renderer::WorldMesh;
+    use std::sync::Arc;
+
+    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+    let mut model = Model::builtin("Players/Steve").unwrap();
+    for part in &mut model.parts {
+        part.visible = !part.overlay;
+    }
+    let texture = RgbaImage::from_pixel(64, 64, Rgba([200, 200, 200, 255]));
+    let camera = Camera::default();
+    let options = Options::default();
+    let mesh = Arc::new(WorldMesh::plains());
+    let size = [160, 180];
+    let spawn = [0.5, 0., 0.5];
+    let scene = |feet, ticks, locked| {
+        Scene::new(&model, &texture, &camera, &options).with_world(&mesh, feet, ticks, locked)
+    };
+    let noon = scene(spawn, 6000, true);
+    assert!(noon.pick(size, [80., 90.]).is_some());
+    let day = renderer.render(&noon, size).unwrap();
+    let night = renderer.render(&scene(spawn, 18000, true), size).unwrap();
+    assert_ne!(day.get_pixel(0, 0), night.get_pixel(0, 0));
+    assert!(day.get_pixel(80, 90)[0] > night.get_pixel(80, 90)[0]);
+    let independent = renderer.render(&scene(spawn, 18000, false), size).unwrap();
+    assert_eq!(night.get_pixel(0, 0), independent.get_pixel(0, 0));
+    assert_eq!(day.get_pixel(80, 90), independent.get_pixel(80, 90));
+
+    let underground = scene([0.5, -1.8, 0.5], 6000, true);
+    let mut above = camera;
+    above.snap("Top");
+    let hidden = Scene::new(&model, &texture, &above, &options).with_world(
+        &mesh,
+        [0.5, -2.5, 0.5],
+        6000,
+        true,
+    );
+    assert!(hidden.pick(size, [80., 90.]).is_none());
+    let moved = renderer.render(&underground, size).unwrap();
+    assert_ne!(moved, day);
+}
+
+#[test]
+#[ignore = "requires a graphics adapter"]
+fn oriented_skin_and_paint_picker_share_the_fixed_world_camera() {
+    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+    let mut model = Model::builtin("Players/Steve").unwrap();
+    for part in &mut model.parts {
+        part.visible = !part.overlay;
+    }
+    let texture = RgbaImage::from_fn(64, 64, |x, y| Rgba([x as u8 * 3, y as u8 * 3, 205, 255]));
+    let camera = Camera::default();
+    let options = Options {
+        lighting: false,
+        ..Options::default()
+    };
+    let world = std::sync::Arc::new(mcskin_renderer::WorldMesh::superflat());
+    let size = [212, 200];
+    let spawn = world.spawn();
+    let initial =
+        Scene::new(&model, &texture, &camera, &options).with_world(&world, spawn, 6000, true);
+    let anchor = initial.camera_anchor();
+    let scene = Scene::new(&model, &texture, &camera, &options)
+        .with_world(&world, spawn, 6000, true)
+        .with_player_transform(
+            [spawn[0] + 0.8, 0.3, spawn[2]],
+            [12., 54., -8.],
+            Some(anchor),
+        );
+    let frame = renderer.render(&scene, size).unwrap();
+    let initial_frame = renderer.render(&initial, size).unwrap();
+    assert_ne!(frame, initial_frame);
+    // Outside the body the stationary camera renders exactly the same world.
+    assert_eq!(frame.get_pixel(15, 20), initial_frame.get_pixel(15, 20));
+    assert_eq!(frame.get_pixel(15, 190), initial_frame.get_pixel(15, 190));
+    let mut checked = 0;
+    for y in (15..180).step_by(3) {
+        for x in (15..192).step_by(3) {
+            let pos = [x as f32 + 0.5, y as f32 + 0.5];
+            if let Some(hit) = scene.pick(size, pos) {
+                let samples = scene.pick_path(
+                    size,
+                    [pos[0] - 0.5, pos[1] - 0.5],
+                    [pos[0] + 0.5, pos[1] + 0.5],
+                    false,
+                );
+                if samples.iter().all(|h| *h == Some(hit)) {
+                    assert_eq!(
+                        frame.get_pixel(x, y),
+                        texture.get_pixel(hit.pixel[0], hit.pixel[1])
+                    );
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert!(checked > 60, "only {checked} visible interior texels");
+}

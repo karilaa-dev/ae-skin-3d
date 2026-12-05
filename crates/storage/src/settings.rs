@@ -1,4 +1,6 @@
 mod native_paths;
+mod scenes;
+pub use scenes::{SceneId, SceneOptions};
 
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
@@ -91,6 +93,22 @@ pub enum ViewMode {
     FirstPerson,
 }
 
+#[derive(Debug, Clone, Copy, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneKind {
+    #[default]
+    Studio,
+    Plains,
+    Superflat,
+    Litematica,
+}
+
+impl SceneKind {
+    pub fn has_time(self) -> bool {
+        self != Self::Studio
+    }
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Transparency {
@@ -143,6 +161,18 @@ pub struct Settings {
     pub checkerboard: bool,
     pub checkerboard_colors: [[u8; 4]; 2],
     pub minecraft_lighting: bool,
+    pub scene: SceneKind,
+    #[serde(default)]
+    scene_catalog: Vec<scenes::SceneEntry>,
+    /// Minecraft ticks since sunrise, in a 24,000-tick day.
+    pub scene_time: u16,
+    pub scene_light_locked: bool,
+    /// Feet position in the active scene's block coordinates.
+    pub scene_position: [f32; 3],
+    scene_position_set: bool,
+    pub scene_rotation: [f32; 3],
+    #[serde(with = "native_paths::optional")]
+    pub litematic_path: Option<PathBuf>,
     pub light_level: u8,
     pub light_angle: i16,
     pub light_surroundings: bool,
@@ -211,6 +241,14 @@ impl Default for Settings {
             checkerboard: true,
             checkerboard_colors: [[127, 127, 127, 255], [80, 80, 80, 255]],
             minecraft_lighting: true,
+            scene: SceneKind::Studio,
+            scene_catalog: Self::builtin_scenes(SceneOptions::default()),
+            scene_time: 6000,
+            scene_light_locked: true,
+            scene_position: [0.; 3],
+            scene_position_set: false,
+            scene_rotation: [0.; 3],
+            litematic_path: None,
             light_level: 15,
             light_angle: 0,
             light_surroundings: true,
@@ -240,6 +278,17 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn set_minecraft_lighting(&mut self, enabled: bool) {
+        if enabled && !self.minecraft_lighting && self.scene.has_time() {
+            self.scene_light_locked = true;
+        }
+        self.minecraft_lighting = enabled;
+    }
+
+    pub fn scene_lighting_locked(&self) -> bool {
+        self.scene.has_time() && self.minecraft_lighting && self.scene_light_locked
+    }
+
     /// Follow the installed build until the user explicitly chooses a channel.
     pub fn update_channel(&self) -> UpdateChannel {
         self.update_channel.unwrap_or_else(UpdateChannel::installed)
@@ -262,6 +311,7 @@ impl Settings {
         settings.other.remove("layer_distance");
         settings.other.remove("multisamples");
         settings.light_level = settings.light_level.min(15);
+        settings.restore_scene_catalog();
         settings.light_angle %= 180;
         if settings.light_angle > 90 {
             settings.light_angle -= 180;

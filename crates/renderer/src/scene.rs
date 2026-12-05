@@ -1,6 +1,11 @@
-use crate::{Model, Part, layers, model::Quad};
-use glam::{Mat4, Vec2, Vec3};
+use crate::{
+    Model, Part, layers,
+    model::Quad,
+    world::{RayPurpose, WorldMesh, intersects_box},
+};
+use glam::{EulerRot, Mat4, Quat, Vec2, Vec3};
 use image::RgbaImage;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hand {
@@ -156,7 +161,7 @@ impl<'a> PickMesh<'a> {
     fn prepare(faces: &'a [Face]) -> Vec<Self> {
         faces
             .chunk_by(|a, b| a.texture == b.texture && a.part == b.part)
-            .filter(|mesh| mesh[0].texture != 2 && !mesh[0].ghost)
+            .filter(|mesh| !mesh[0].ghost)
             .map(|faces| {
                 let mut min = Vec3::splat(f32::INFINITY);
                 let mut max = Vec3::splat(f32::NEG_INFINITY);
@@ -169,26 +174,72 @@ impl<'a> PickMesh<'a> {
             .collect()
     }
     fn intersects(&self, from: Vec3, dir: Vec3, limit: f32) -> bool {
-        let mut enter = 0_f32;
-        let mut exit = limit;
-        for i in 0..3 {
-            if dir[i].abs() < 1e-10 {
-                if from[i] < self.min[i] || from[i] > self.max[i] {
-                    return false;
-                }
-            } else {
-                let inv = 1.0 / dir[i];
-                let a = (self.min[i] - from[i]) * inv;
-                let b = (self.max[i] - from[i]) * inv;
-                enter = enter.max(a.min(b));
-                exit = exit.min(a.max(b));
-                if enter > exit {
-                    return false;
-                }
-            }
-        }
-        true
+        intersects_box(self.min, self.max, from, dir, limit)
     }
+}
+
+pub(crate) struct PlacedWorld<'a> {
+    pub mesh: &'a Arc<WorldMesh>,
+    pub ticks: u16,
+    pub locked: bool,
+}
+
+impl PlacedWorld<'_> {
+    fn intersections(
+        &self,
+        from: Vec3,
+        segment: Vec3,
+        both_sides: bool,
+    ) -> impl Iterator<Item = f32> + '_ {
+        self.mesh
+            .ray_hits(
+                from,
+                segment,
+                if both_sides {
+                    RayPurpose::Framing
+                } else {
+                    RayPurpose::Painting
+                },
+            )
+            .map(|(t, _)| t)
+    }
+}
+
+// A Minecraft block is 16 model pixels. Techne's model Y and Z axes point
+// opposite their corresponding Minecraft world axes.
+const MODEL_AXES: Vec3 = Vec3::new(1., -1., -1.);
+const PIXELS_PER_BLOCK: f32 = 16.;
+
+fn orientation([x, y, z]: [f32; 3]) -> Quat {
+    Quat::from_euler(
+        EulerRot::ZYX,
+        z.to_radians(),
+        y.to_radians(),
+        x.to_radians(),
+    )
+}
+
+/// Compose a world-space gizmo rotation with XYZ Euler angles, in degrees.
+pub fn rotate_world_axis(rotation: [f32; 3], axis: usize, degrees: f32) -> [f32; 3] {
+    if degrees == 0. {
+        return rotation;
+    }
+    let direction = match axis {
+        0 => Vec3::X,
+        1 => Vec3::Y,
+        2 => Vec3::Z,
+        _ => return rotation,
+    };
+    if rotation[axis + 1..].iter().all(|angle| angle % 360. == 0.) {
+        // For an aligned world ring keep the other two displayed angles and
+        // allow a continuous turn past ±90° in the middle Euler component.
+        let mut result = rotation;
+        result[axis] += degrees;
+        return result;
+    }
+    let rotated = Quat::from_axis_angle(direction, degrees.to_radians()) * orientation(rotation);
+    let (z, y, x) = rotated.to_euler(EulerRot::ZYX);
+    [x, y, z].map(f32::to_degrees)
 }
 
 pub struct Scene<'a> {
@@ -196,6 +247,11 @@ pub struct Scene<'a> {
     pub(crate) image: &'a RgbaImage,
     pub(crate) camera: &'a Camera,
     pub(crate) options: &'a Options,
+    pub(crate) world: Option<PlacedWorld<'a>>,
+    feet: Vec3,
+    pub(crate) rotation: Quat,
+    bounds: OnceLock<(Vec3, f32)>,
+    fixed_anchor: Option<Vec3>,
     pub(crate) accessory: Option<(&'a Model, &'a RgbaImage, f32)>,
 }
 
@@ -251,11 +307,67 @@ impl<'a> Scene<'a> {
             camera,
             options,
             accessory: None,
+            world: None,
+            feet: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            bounds: OnceLock::new(),
+            fixed_anchor: None,
         }
+    }
+
+    /// Place the model's feet at a Minecraft block coordinate. The editor's
+    /// orbit target follows the model so painting and camera controls stay local.
+    pub fn with_world(
+        mut self,
+        mesh: &'a Arc<WorldMesh>,
+        feet: [f32; 3],
+        ticks: u16,
+        locked: bool,
+    ) -> Self {
+        self.feet = Vec3::from_array(feet);
+        self.world = Some(PlacedWorld {
+            mesh,
+            ticks,
+            locked,
+        });
+        self
+    }
+
+    /// Set absolute block coordinates and right-handed Euler angles in degrees.
+    /// Rotate X, then Y, then Z about the feet. During placement, retain the
+    /// anchor captured from the starting scene so only the player moves.
+    pub fn with_player_transform(
+        mut self,
+        feet: [f32; 3],
+        rotation: [f32; 3],
+        camera_anchor: Option<[f32; 3]>,
+    ) -> Self {
+        self.feet = Vec3::from_array(feet);
+        self.rotation = orientation(rotation);
+        self.fixed_anchor = camera_anchor.map(Vec3::from_array);
+        self
+    }
+
+    /// The orbit anchor to preserve while manipulating the player in the viewport.
+    pub fn camera_anchor(&self) -> [f32; 3] {
+        if let Some(anchor) = self.fixed_anchor {
+            return anchor.to_array();
+        }
+        if self.rotation == Quat::IDENTITY || self.hand().is_some() {
+            return self.feet.to_array();
+        }
+        let (center, ground) = self.bounds();
+        let upright = (center - Vec3::Y * ground) * MODEL_AXES / PIXELS_PER_BLOCK;
+        (self.feet + (self.rotation * upright - upright)).to_array()
+    }
+
+    pub(crate) fn player_eye(&self) -> Vec3 {
+        self.feet + self.rotation * (Vec3::Y * 1.62)
     }
 
     pub fn with_accessory(mut self, model: &'a Model, image: &'a RgbaImage, spread: f32) -> Self {
         self.accessory = Some((model, image, spread.clamp(0., 1.)));
+        self.bounds.take();
         self
     }
 
@@ -290,6 +402,10 @@ impl<'a> Scene<'a> {
     }
 
     fn bounds(&self) -> (Vec3, f32) {
+        *self.bounds.get_or_init(|| self.compute_bounds())
+    }
+
+    fn compute_bounds(&self) -> (Vec3, f32) {
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = Vec3::splat(f32::NEG_INFINITY);
         let mut ground = f32::NEG_INFINITY;
@@ -317,6 +433,56 @@ impl<'a> Scene<'a> {
         )
     }
 
+    /// Frame a newly placed player once, leaving subsequent orbit and zoom free.
+    pub fn placement_camera(&self, combined: bool) -> Camera {
+        let mut camera = Camera::default();
+        camera.reset_scene(combined);
+        let Some(world) = &self.world else {
+            return camera;
+        };
+        if self.hand().is_some() {
+            return camera;
+        }
+
+        let (center, ground) = self.bounds();
+        let target = self.feet
+            + self.rotation * ((center - Vec3::Y * ground) * MODEL_AXES / PIXELS_PER_BLOCK);
+        let desired = camera.distance / 16.;
+        let margin = 0.2;
+        let reach = desired + margin;
+        let height = ((ground - center.y) / PIXELS_PER_BLOCK).clamp(0., 1.);
+        let mut best = 0.;
+        // Try the default front view first, then neighbouring directions at the
+        // usual zoom. The best available clearance wins in an enclosed room.
+        for degrees in [0.0_f32, 45., -45., 90., -90., 135., -135., 180.] {
+            let yaw = degrees.to_radians();
+            let (sin, cos) = yaw.sin_cos();
+            let direction = Vec3::new(-sin, 0., cos);
+            let eye = target + direction * reach;
+            // Check the torso plus two samples across the visible model. A
+            // small gap in a cutout wall should not hide the rest of the skin.
+            let offset = height * (0.24 * Vec3::new(cos, 0., sin) + 0.6 * Vec3::Y);
+            let mut clearance = desired;
+            for from in [target, target + offset, target - offset] {
+                if let Some(t) = world.intersections(from, eye - from, true).reduce(f32::min) {
+                    clearance = clearance.min((reach * t - margin).max(0.));
+                    if clearance <= best {
+                        break;
+                    }
+                }
+            }
+            if clearance > best {
+                best = clearance;
+                camera.yaw = yaw;
+                camera.distance = (best * 16.).max(2.);
+                if clearance == desired {
+                    break;
+                }
+            }
+        }
+        camera
+    }
+
     pub(crate) fn view(&self) -> Mat4 {
         if self.hand().is_some() {
             return Mat4::IDENTITY;
@@ -328,7 +494,25 @@ impl<'a> Scene<'a> {
             * Mat4::from_translation(-self.bounds().0)
     }
 
-    pub(crate) fn vp(&self, [w, h]: [u32; 2]) -> Mat4 {
+    pub(crate) fn model_from_world(&self) -> Mat4 {
+        if self.hand().is_some() {
+            return Mat4::from_scale(Vec3::splat(16.))
+                * Mat4::from_rotation_x(self.camera.pitch)
+                * Mat4::from_rotation_y(self.camera.yaw)
+                * Mat4::from_quat(self.rotation.conjugate())
+                * Mat4::from_translation(-self.player_eye());
+        }
+        let (_, ground) = self.bounds();
+        translation(0., ground, 0.)
+            * Mat4::from_scale(MODEL_AXES * PIXELS_PER_BLOCK)
+            * Mat4::from_translation(-Vec3::from_array(self.camera_anchor()))
+    }
+
+    pub(crate) fn world_to_clip(&self, size: [u32; 2]) -> Mat4 {
+        self.vp(size) * self.model_from_world()
+    }
+
+    pub(crate) fn projection(&self, [w, h]: [u32; 2]) -> Mat4 {
         let (fov, near): (f32, f32) = if self.hand().is_some() {
             (70., 0.8)
         } else {
@@ -338,15 +522,27 @@ impl<'a> Scene<'a> {
             fov.to_radians(),
             w.max(1) as f32 / h.max(1) as f32,
             near,
-            512.,
-        ) * self.view()
+            if self.world.is_some() {
+                16. * 160.
+            } else {
+                512.
+            },
+        )
+    }
+
+    pub(crate) fn vp(&self, size: [u32; 2]) -> Mat4 {
+        self.projection(size) * self.view()
     }
 
     pub(crate) fn faces(&self) -> Vec<Face> {
         let mut faces = Vec::new();
         let hand = self.hand();
-        if hand.is_none() && self.options.grass {
-            let y = self.bounds().1 + 0.25;
+        let anchor = Vec3::from_array(self.camera_anchor());
+        if hand.is_none() && self.world.is_none() && self.options.grass {
+            // Keep the classic grass at world Y=0 and its texture aligned when
+            // orbiting a player who moved away from the original origin.
+            let y = self.bounds().1 + anchor.y * PIXELS_PER_BLOCK + 0.25;
+            let grass_uv = Vec2::new(anchor.x, -anchor.z).fract();
             faces.push(Face {
                 quad: Quad {
                     p: [
@@ -362,7 +558,7 @@ impl<'a> Scene<'a> {
                         [63.99995, 63.99995],
                         [0., 63.99995],
                     ]
-                    .map(Vec2::from_array),
+                    .map(|uv| Vec2::from_array(uv) + grass_uv),
                 },
                 part: 0,
                 texture: 2,
@@ -375,6 +571,7 @@ impl<'a> Scene<'a> {
                 bounds: [0; 4],
             });
         }
+        let player_start = faces.len();
         for (texture, (model, image, spread)) in self.objects().enumerate() {
             let dims = [image.width(), image.height()];
             for (index, part) in model.parts.iter().enumerate() {
@@ -399,7 +596,8 @@ impl<'a> Scene<'a> {
                     ghost: !part.visible,
                     shaded: self.options.lighting
                         && aspect_matches
-                        && (model.is_player()
+                        && (self.world.is_some()
+                            || model.is_player()
                             || model.id == "Players/Cape"
                             || model.id == "Items/Elytra"),
                     pick_only: false,
@@ -426,6 +624,21 @@ impl<'a> Scene<'a> {
                         ..prototype
                     });
                 }
+            }
+        }
+        let shift = (self.feet - anchor) * MODEL_AXES * PIXELS_PER_BLOCK;
+        if hand.is_none() && (shift != Vec3::ZERO || self.rotation != Quat::IDENTITY) {
+            let pivot = Vec3::Y * self.bounds().1;
+            let axes = Mat4::from_scale(MODEL_AXES);
+            let transform = Mat4::from_translation(pivot + shift)
+                * axes
+                * Mat4::from_quat(self.rotation)
+                * axes
+                * Mat4::from_translation(-pivot);
+            // Part-local layer geometry is cached; apply the placement to the
+            // emitted geometry so editing a transform also moves cached voxels.
+            for face in &mut faces[player_start..] {
+                face.quad = face.quad.transformed(transform);
             }
         }
         faces
@@ -484,6 +697,7 @@ impl<'a> Scene<'a> {
             xy,
             self.vp(size).inverse(),
             &PickMesh::prepare(&faces),
+            self.pick_transform(),
             editing_accessory,
         )
     }
@@ -497,6 +711,7 @@ impl<'a> Scene<'a> {
         editing_accessory: bool,
     ) -> Vec<Option<Hit>> {
         let inv = self.vp(size).inverse();
+        let transform = self.pick_transform();
         let faces = self.faces();
         let meshes = PickMesh::prepare(&faces);
         let from = Vec2::from_array(from);
@@ -505,12 +720,26 @@ impl<'a> Scene<'a> {
         let mut hits = Vec::new();
         for i in 0..=steps {
             let xy = from.lerp(to, i as f32 / steps.max(1) as f32);
-            let hit = self.pick_ray(size, xy.to_array(), inv, &meshes, editing_accessory);
+            let hit = self.pick_ray(
+                size,
+                xy.to_array(),
+                inv,
+                &meshes,
+                transform,
+                editing_accessory,
+            );
             if hits.last() != Some(&hit) {
                 hits.push(hit);
             }
         }
         hits
+    }
+
+    fn pick_transform(&self) -> Option<Mat4> {
+        self.world
+            .as_ref()
+            .filter(|_| self.hand().is_none())
+            .map(|_| self.model_from_world().inverse())
     }
 
     fn pick_ray(
@@ -519,6 +748,7 @@ impl<'a> Scene<'a> {
         [x, y]: [f32; 2],
         inv: Mat4,
         meshes: &[PickMesh<'_>],
+        world_transform: Option<Mat4>,
         editing_accessory: bool,
     ) -> Option<Hit> {
         if w == 0 || h == 0 || x < 0. || y < 0. || x >= w as f32 || y >= h as f32 {
@@ -532,6 +762,15 @@ impl<'a> Scene<'a> {
         let mut selected = None;
         for mesh in meshes {
             if !mesh.intersects(start, dir, nearest) {
+                continue;
+            }
+            if mesh.faces[0].texture == 2 {
+                // The classic ground is a top-facing rectangle; its box
+                // intersection already restricts the hit to the finite quad.
+                if dir.y > 0. {
+                    nearest = (mesh.min.y - start.y) / dir.y;
+                    selected = None;
+                }
                 continue;
             }
             let accessory = mesh.faces[0].texture == 1;
@@ -611,7 +850,20 @@ impl<'a> Scene<'a> {
                 selected = Some(hit);
             }
         }
-        selected.filter(|h| h.accessory == editing_accessory)
+        let hit = selected.filter(|h| h.accessory == editing_accessory)?;
+        if let (Some(world), Some(transform)) = (&self.world, world_transform)
+            && world
+                .intersections(
+                    transform.transform_point3(start),
+                    transform.transform_vector3(dir * nearest),
+                    false,
+                )
+                .next()
+                .is_some()
+        {
+            return None;
+        }
+        Some(hit)
     }
 }
 
@@ -622,6 +874,95 @@ mod tests {
     use crate::Model;
     use glam::Vec3;
     use image::{Rgba, RgbaImage};
+
+    #[test]
+    fn placement_moves_cached_layers_and_cape_together_around_the_feet() {
+        let model = Model::builtin("Players/Steve").unwrap();
+        let cape = Model::builtin("Players/Cape").unwrap();
+        let texture = RgbaImage::from_pixel(64, 64, Rgba([255; 4]));
+        let cape_texture = cape.default_texture().unwrap();
+        let camera = Camera::default();
+        let options = Options {
+            layers: true,
+            ..Options::default()
+        };
+        let original = || {
+            Scene::new(&model, &texture, &camera, &options).with_accessory(&cape, &cape_texture, 0.)
+        };
+        let base = original();
+        let feet = Vec3::new(2., 0.5, -1.);
+        let angles = [23., 90., -12.];
+        let changed =
+            original().with_player_transform(feet.to_array(), angles, Some(base.camera_anchor()));
+        let base_faces = base.faces();
+        let moved_faces = changed.faces();
+        let world_from_model = base.model_from_world().inverse();
+        assert!(base_faces.iter().any(|f| f.masked));
+        assert!(base_faces.iter().any(|f| f.texture == 1));
+        assert_eq!(base_faces.len(), moved_faces.len());
+        assert_eq!(
+            base.world_to_clip([320, 240]),
+            changed.world_to_clip([320, 240])
+        );
+        let rotation = super::orientation(angles);
+        for (source, result) in base_faces.iter().zip(&moved_faces) {
+            for (p, q) in source.quad.p.iter().zip(result.quad.p) {
+                let original = world_from_model.transform_point3(*p);
+                let expected = if source.texture == 2 {
+                    original
+                } else {
+                    feet + rotation * original
+                };
+                assert!(world_from_model.transform_point3(q).distance(expected) < 1e-4);
+            }
+        }
+
+        // Reopening a rotated player for placement preserves the orbit target.
+        let free = original().with_player_transform(feet.to_array(), angles, None);
+        let fixed =
+            original().with_player_transform(feet.to_array(), angles, Some(free.camera_anchor()));
+        assert_eq!(
+            free.world_to_clip([320, 240]),
+            fixed.world_to_clip([320, 240])
+        );
+        assert_eq!(free.player_eye(), feet + rotation * (Vec3::Y * 1.62));
+    }
+
+    #[test]
+    fn classic_grass_blocks_painting_a_skin_placed_underneath_it() {
+        let model = Model::builtin("Players/Steve").unwrap();
+        let texture = model.default_texture().unwrap();
+        let mut camera = Camera::default();
+        camera.snap("top");
+        let pick = |grass| {
+            let options = Options {
+                grass,
+                ..Options::default()
+            };
+            Scene::new(&model, &texture, &camera, &options)
+                .with_player_transform([0., -3., 0.], [0.; 3], Some([0.; 3]))
+                .pick([200, 200], [100., 100.])
+        };
+        assert!(pick(true).is_none());
+        assert!(pick(false).is_some());
+    }
+
+    #[test]
+    fn ring_rotation_composes_around_the_world_axis() {
+        let start = [25., -65., 32.];
+        let delta = 48.0_f32;
+        for (axis, normal) in [Vec3::X, Vec3::Y, Vec3::Z].into_iter().enumerate() {
+            let result = super::orientation(super::rotate_world_axis(start, axis, delta));
+            let expected =
+                glam::Quat::from_axis_angle(normal, delta.to_radians()) * super::orientation(start);
+            assert!((result * Vec3::Y).distance(expected * Vec3::Y) < 1e-5);
+            assert!((result * Vec3::X).distance(expected * Vec3::X) < 1e-5);
+        }
+        assert_eq!(
+            super::rotate_world_axis([0., 80., 0.], 1, 30.),
+            [0., 110., 0.]
+        );
+    }
 
     #[test]
     fn fingertip_positions_and_top_camera_match_reference_frames() {

@@ -24,9 +24,26 @@ impl EditorWindow {
         modal_open: bool,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
+        if let Some(tool) = self.placement_tool {
+            return vec![
+                div()
+                    .absolute()
+                    .bottom(ui_size(INSET))
+                    .left(ui_size(INSET))
+                    .right(ui_size(INSET))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        chrome::pill("floating-placement", cx).max_w_full().child(
+                            self.placement_controls(tool, room - 2. * INSET - 8., false, cx),
+                        ),
+                    )
+                    .into_any_element(),
+            ];
+        }
         let rem = w.rem_size();
         let unit = |value: f32| rem * (value / 16.);
-        let mode = self.app.settings.view_mode;
+        let mode = self.view_mode();
         let first_person = mode == ViewMode::FirstPerson;
         let texture = mode == ViewMode::Texture;
         let mut controls = Vec::new();

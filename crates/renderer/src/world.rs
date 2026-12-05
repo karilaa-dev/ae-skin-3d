@@ -1,0 +1,446 @@
+//! Block geometry and lighting in Minecraft coordinates (X east, Y up, Z south).
+mod light;
+mod materials;
+mod raycast;
+pub(crate) use raycast::{RayPurpose, intersects_box};
+mod superflat;
+use crate::litematic::{BlockState, Litematic};
+use anyhow::{Result, ensure};
+use glam::{Vec2, Vec3};
+use image::RgbaImage;
+use light::LightField;
+use materials::{LIBRARY, Material};
+use std::collections::HashMap;
+
+type Cell = [i32; 3];
+const DIRECTIONS: [Cell; 6] = [
+    [0, -1, 0],
+    [0, 1, 0],
+    [0, 0, -1],
+    [0, 0, 1],
+    [-1, 0, 0],
+    [1, 0, 0],
+];
+
+pub struct WorldQuad {
+    pub p: [Vec3; 4],
+    pub uv: [Vec2; 4],
+    pub normal: Vec3,
+    pub tint: [f32; 3],
+    pub sky_light: u8,
+    pub block_light: u8,
+    pub translucent: bool,
+    /// Tile this face once per world block when several flat surfaces are merged.
+    pub tiled: bool,
+}
+
+pub struct WorldChunk {
+    pub min: Vec3,
+    pub max: Vec3,
+    pub quads: Vec<WorldQuad>,
+}
+
+pub struct WorldMesh {
+    pub chunks: Vec<WorldChunk>,
+    light: SceneLight,
+    spawn: [f32; 3],
+}
+
+enum SceneLight {
+    Blocks(LightField),
+    Superflat,
+}
+
+pub fn world_atlas() -> &'static RgbaImage {
+    &materials::ATLAS
+}
+
+impl WorldMesh {
+    pub fn from_litematic(schematic: &Litematic) -> Result<Self> {
+        let mut materials = Vec::new();
+        let mut palette_ids = HashMap::new();
+        let cells = schematic
+            .blocks()
+            .map(|(p, state)| {
+                let id = *palette_ids
+                    .entry(std::ptr::from_ref(state))
+                    .or_insert_with(|| {
+                        materials.push(Material::new(state));
+                        materials.len() - 1
+                    });
+                (p, id)
+            })
+            .collect();
+        // Use the midpoint of the declared region bounds even with signed offsets.
+        let midpoint = |axis: usize| {
+            0.5 * (f64::from(schematic.min[axis]) + f64::from(schematic.max[axis]) + 1.)
+        };
+        Self::build(cells, &materials, [midpoint(0), midpoint(2)], false)
+    }
+
+    pub fn plains() -> Self {
+        let (cells, materials) = plains_blocks();
+        Self::build(cells, &materials, [0.5, 0.5], true).expect("built-in plains fit scene limits")
+    }
+
+    pub fn spawn(&self) -> [f32; 3] {
+        self.spawn
+    }
+
+    pub fn light_at(&self, p: [f32; 3]) -> (u8, u8) {
+        // A schematic is limited to Minecraft’s ±30,000,000 world coordinates.
+        // Beyond the light propagation halo, a farther sample is identical.
+        match &self.light {
+            SceneLight::Blocks(field) => {
+                field.sample(p.map(|v| v.floor().clamp(-30_000_032., 30_000_032.) as i32))
+            }
+            SceneLight::Superflat => superflat::light_at(p),
+        }
+    }
+
+    fn build(
+        cells: HashMap<Cell, usize>,
+        materials: &[Material],
+        center: [f64; 2],
+        plains: bool,
+    ) -> Result<Self> {
+        let mut light = LightField::default();
+        let mut sources = Vec::new();
+        for (&p, &id) in &cells {
+            let m = &materials[id];
+            if m.opaque {
+                light.add_opaque(p)
+            }
+            if m.emission > 0 {
+                sources.push((p, m.emission))
+            }
+        }
+        light.propagate(sources, 2_000_000)?;
+        let mut chunks: HashMap<Cell, WorldChunk> = HashMap::new();
+        let mut count = 0;
+        let mut best = f64::INFINITY;
+        let mut spawn = [center[0] as f32, 0., center[1] as f32];
+        for (&cell, &id) in &cells {
+            let mut random = position_seed(cell);
+            let [x, y, z] = cell;
+            let origin = Vec3::new(x as f32, y as f32, z as f32);
+            let m = &materials[id];
+            let neighbor = DIRECTIONS.map(|d| std::array::from_fn(|i| cell[i] + d[i]));
+            let hidden = neighbor.map(|n| {
+                cells.get(&n).is_some_and(|&other| {
+                    materials[other].opaque
+                        || (m.merge.is_some() && materials[other].merge == m.merge)
+                })
+            });
+            if m.opaque && hidden.into_iter().all(|v| v) {
+                continue;
+            }
+            for variants in &m.choices {
+                let weight = variants.iter().map(|pair| pair.1).sum::<u32>().max(1);
+                let mut selection = random % weight;
+                let model_id = variants
+                    .iter()
+                    .find_map(|&(id, weight)| {
+                        if selection < weight {
+                            Some(id)
+                        } else {
+                            selection -= weight;
+                            None
+                        }
+                    })
+                    .expect("nonempty weighted model list");
+                random = random.rotate_left(13) ^ 0x9e3779b9;
+                for face in &LIBRARY.models[model_id].faces {
+                    if face.cull.is_some_and(|d| hidden[d]) {
+                        continue;
+                    }
+                    // The plains continue below the visible surface, without
+                    // drawing a floating platform underside around the horizon.
+                    if plains && y <= -3 && face.cull != Some(1) {
+                        continue;
+                    }
+                    count += 1;
+                    ensure!(
+                        count <= 320_000,
+                        "Schematic exceeds the limit of 320,000 visible block faces"
+                    );
+                    let p = face.p.map(|v| v + origin);
+                    let surface = face.cull.map_or(cell, |d| neighbor[d]);
+                    let (sky_light, block_light) = light.sample(surface);
+                    let chunk = chunks
+                        .entry(cell.map(|v| v.div_euclid(16)))
+                        .or_insert_with(|| WorldChunk {
+                            min: Vec3::splat(f32::INFINITY),
+                            max: Vec3::splat(f32::NEG_INFINITY),
+                            quads: Vec::new(),
+                        });
+                    for point in p {
+                        chunk.min = chunk.min.min(point);
+                        chunk.max = chunk.max.max(point)
+                    }
+                    if face.normal.y > 0.99 && !face.translucent {
+                        let midpoint = (p[0] + p[2]) * 0.5;
+                        let distance = (f64::from(midpoint.x) - center[0]).powi(2)
+                            + (f64::from(midpoint.z) - center[1]).powi(2);
+                        if distance < best || (distance == best && midpoint.y > spawn[1]) {
+                            best = distance;
+                            spawn = midpoint.to_array();
+                        }
+                    }
+                    chunk.quads.push(WorldQuad {
+                        p,
+                        uv: face.uv,
+                        normal: face.normal,
+                        tint: if face.tinted { m.tint } else { [1.; 3] },
+                        sky_light,
+                        block_light: block_light.max(m.emission),
+                        translucent: face.translucent,
+                        tiled: false,
+                    });
+                }
+            }
+        }
+        ensure!(count > 0, "The schematic contains no visible block faces");
+        // Stable draw order matters for coplanar cutouts and repeatable previews.
+        let mut chunks: Vec<_> = chunks.into_iter().collect();
+        chunks.sort_unstable_by_key(|(key, _)| *key);
+        Ok(Self {
+            chunks: chunks.into_iter().map(|(_, chunk)| chunk).collect(),
+            light: SceneLight::Blocks(light),
+            spawn,
+        })
+    }
+}
+
+fn position_seed([x, y, z]: Cell) -> u32 {
+    let n = (x as u32).wrapping_mul(0x1f1f1f1f)
+        ^ (z as u32).wrapping_mul(0x4b1d5b39)
+        ^ (y as u32).wrapping_mul(0x632be5ab);
+    let n = (n ^ (n >> 16)).wrapping_mul(0x85ebca6b);
+    n ^ (n >> 13)
+}
+
+fn plains_blocks() -> (HashMap<Cell, usize>, Vec<Material>) {
+    let palette = [
+        "grass_block",
+        "dirt",
+        "oak_log",
+        "oak_leaves",
+        "short_grass",
+        "dandelion",
+        "poppy",
+        "cornflower",
+        "oxeye_daisy",
+    ];
+    let materials = palette
+        .into_iter()
+        .map(|name| {
+            let properties = match name {
+                "grass_block" => [("snowy", "false")].as_slice(),
+                "oak_log" => [("axis", "y")].as_slice(),
+                _ => &[],
+            }
+            .iter()
+            .map(|&(k, v)| (k.into(), v.into()))
+            .collect();
+            Material::new(&BlockState {
+                name: format!("minecraft:{name}"),
+                properties,
+            })
+        })
+        .collect();
+    let mut cells = HashMap::new();
+    let height = |x: i32, z: i32| {
+        let (x, z) = (x as f32, z as f32);
+        let edge = ((x.hypot(z) - 5.) / 17.).clamp(0., 1.);
+        let hill = (1.9 * (x * 0.12 + z * 0.09).sin()
+            + 1.4 * (x * 0.06 - z * 0.16).sin()
+            + 0.8 * (x * 0.23).cos()
+            + 1.35)
+            * edge;
+        hill.round() as i32
+    };
+    for z in -48..=48 {
+        for x in -48..=48 {
+            let top = height(x, z) - 1;
+            for y in -4..=top {
+                cells.insert([x, y, z], if y == top { 0 } else { 1 });
+            }
+            let seed = position_seed([x, 0, z]);
+            if x * x + z * z > 49 && seed.is_multiple_of(8) {
+                let plant = if (seed / 8).is_multiple_of(7) {
+                    5 + (seed / 56 % 4) as usize
+                } else {
+                    4
+                };
+                cells.insert([x, top + 1, z], plant);
+            }
+        }
+    }
+    // Oaks frame the clearing without concealing the model in the default view.
+    for (x, z) in [
+        (-8, 12),
+        (13, 18),
+        (17, -10),
+        (-17, -14),
+        (5, -23),
+        (-27, 6),
+        (31, 4),
+        (-22, 26),
+        (8, 32),
+        (28, -24),
+    ] {
+        let y = height(x, z);
+        let trunk = 4 + (position_seed([x, y, z]) % 3) as i32;
+        for h in 0..trunk {
+            cells.insert([x, y + h, z], 2);
+        }
+        for h in trunk - 2..=trunk + 1 {
+            let r: i32 = if h >= trunk { 1 } else { 2 };
+            for dx in -r..=r {
+                for dz in -r..=r {
+                    let p = [x + dx, y + h, z + dz];
+                    if dx.abs() == r
+                        && dz.abs() == r
+                        && (h == trunk + 1 || position_seed(p).is_multiple_of(3))
+                    {
+                        continue;
+                    }
+                    cells.entry(p).or_insert(3);
+                }
+            }
+        }
+    }
+    (cells, materials)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn material(name: &str, properties: &[(&str, &str)]) -> Material {
+        Material::new(&BlockState {
+            name: format!("minecraft:{name}"),
+            properties: properties
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect(),
+        })
+    }
+
+    #[test]
+    fn placement_frames_the_player_inside_walls_and_keeps_open_views() {
+        use crate::{Camera, Model, Options, Scene};
+        use std::sync::Arc;
+
+        let model = Model::builtin("Players/Steve").unwrap();
+        let texture = model.default_texture().unwrap();
+        let camera = Camera::default();
+        let options = Options::default();
+        let mut cells = HashMap::new();
+        for x in -2..=2 {
+            for y in 0..4 {
+                cells.insert([x, y, 2], 0);
+            }
+        }
+        let world = Arc::new(
+            WorldMesh::build(cells.clone(), &[material("stone", &[])], [0.5, 0.5], false).unwrap(),
+        );
+        let feet = [0.5, 0., 0.5];
+        let scene =
+            Scene::new(&model, &texture, &camera, &options).with_world(&world, feet, 6000, true);
+        assert!(scene.pick([200, 200], [100., 100.]).is_none());
+        let fitted = scene.placement_camera(false);
+        assert_ne!(fitted.angles(), camera.angles()); // A side view fits at the original zoom.
+        let visible =
+            Scene::new(&model, &texture, &fitted, &options).with_world(&world, feet, 6000, true);
+        assert!(visible.pick([200, 200], [100., 100.]).is_some());
+
+        let open = Scene::new(&model, &texture, &camera, &options).with_world(
+            &world,
+            [20., 0., 20.],
+            6000,
+            true,
+        );
+        assert_eq!(open.placement_camera(false), camera);
+
+        // Enclose all eight directions, forcing the camera closer than normal.
+        for i in -2..=2 {
+            for y in 0..4 {
+                for cell in [[i, y, -2], [-2, y, i], [2, y, i]] {
+                    cells.insert(cell, 0);
+                }
+            }
+        }
+        let room = Arc::new(
+            WorldMesh::build(cells, &[material("stone", &[])], [0.5, 0.5], false).unwrap(),
+        );
+        let scene =
+            Scene::new(&model, &texture, &camera, &options).with_world(&room, feet, 6000, true);
+        let fitted = scene.placement_camera(false);
+        let visible =
+            Scene::new(&model, &texture, &fitted, &options).with_world(&room, feet, 6000, true);
+        assert!(visible.pick([200, 200], [100., 100.]).is_some());
+    }
+
+    #[test]
+    fn adjacent_cubes_share_no_hidden_geometry_and_spawn_at_surface() {
+        let mesh = WorldMesh::build(
+            HashMap::from([([-2, 3, -1], 0), ([-1, 3, -1], 0)]),
+            &[material("stone", &[])],
+            [-1.5, -0.5],
+            false,
+        )
+        .unwrap();
+        assert_eq!(mesh.chunks.iter().map(|c| c.quads.len()).sum::<usize>(), 10);
+        assert_eq!(mesh.spawn(), [-1.5, 4., -0.5]);
+        assert_eq!(mesh.light_at([-1.5, 3.5, -0.5]), (0, 0));
+        assert_eq!(mesh.light_at(mesh.spawn()), (15, 0));
+        assert_eq!(mesh.light_at([-1.5, f32::MIN, -0.5]), (14, 0));
+    }
+
+    #[test]
+    fn materials_respect_half_slabs_and_torch_light() {
+        let mesh = WorldMesh::build(
+            HashMap::from([([0, 0, 0], 0), ([1, 0, 0], 1)]),
+            &[
+                material("oak_slab", &[("type", "bottom")]),
+                material("torch", &[]),
+            ],
+            [0.5, 0.5],
+            false,
+        )
+        .unwrap();
+        assert_eq!(mesh.spawn(), [0.5, 0.5, 0.5]);
+        assert_eq!(mesh.light_at([2.5, 0., 0.5]), (15, 13));
+        assert_eq!(mesh.light_at([1.5, 0., 0.5]), (15, 14));
+        let water = material("water", &[]);
+        assert!(
+            LIBRARY.models[water.choices[0][0].0]
+                .faces
+                .iter()
+                .all(|f| f.translucent)
+        );
+    }
+
+    #[test]
+    fn fully_enclosed_air_has_no_skylight_until_wall_is_opened() {
+        let chamber_light = |open: bool| {
+            let mut field = LightField::default();
+            for wall in DIRECTIONS {
+                if !open || wall != [1, 0, 0] {
+                    field.add_opaque(wall);
+                }
+            }
+            field.sample([0, 0, 0])
+        };
+        assert_eq!(chamber_light(false), (0, 0));
+        assert_eq!(chamber_light(true), (14, 0));
+    }
+
+    #[test]
+    fn light_propagation_stops_at_the_budget() {
+        let mut field = LightField::default();
+        assert!(field.propagate(vec![([0; 3], 15)], 16).is_err());
+    }
+}

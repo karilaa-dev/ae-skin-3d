@@ -5,5 +5,6 @@ mod settings;
 
 pub use database::MetadataDb;
 pub use settings::{
-    AppPaths, EditorLayout, IconSet, Settings, Theme, Transparency, UpdateChannel, ViewMode,
+    AppPaths, EditorLayout, IconSet, SceneId, SceneKind, SceneOptions, Settings, Theme,
+    Transparency, UpdateChannel, ViewMode,
 };

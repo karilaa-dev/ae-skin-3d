@@ -189,11 +189,14 @@ impl EditorWindow {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(self.app.tr("3D viewport")),
                     )
-                    .child(
-                        self.flag("Show grass beneath the model", s.grass, cx, |s, enabled| {
-                            s.grass = enabled
-                        }),
-                    )
+                    .when(!s.scene.has_time(), |body| {
+                        body.child(self.flag(
+                            "Show grass beneath the model",
+                            s.grass,
+                            cx,
+                            |s, enabled| s.grass = enabled,
+                        ))
+                    })
                     .child(self.flag(
                         "Show hidden parts translucently",
                         s.ghost,
@@ -241,26 +244,41 @@ impl EditorWindow {
                     "Minecraft lighting",
                     s.minecraft_lighting,
                     cx,
-                    |s, enabled| s.minecraft_lighting = enabled,
+                    Settings::set_minecraft_lighting,
                 ));
-                if s.minecraft_lighting {
+                if s.minecraft_lighting && s.scene.has_time() {
+                    body = body.child(self.flag(
+                        "Lock lighting to scene",
+                        s.scene_light_locked,
+                        cx,
+                        |s, locked| s.scene_light_locked = locked,
+                    ));
+                }
+                if s.minecraft_lighting && !s.scene_lighting_locked() {
                     body = body
                         .child(self.preference_row(
                             "Light level",
                             self.parameter_control(Parameter::SettingsBrightness, window, cx),
                             cx,
                         ))
-                        .child(self.flag(
-                            "Apply light level to the sky and grass",
-                            s.light_surroundings,
-                            cx,
-                            |s, enabled| s.light_surroundings = enabled,
-                        ))
+                        .when(!s.scene.has_time(), |body| {
+                            body.child(self.flag(
+                                "Apply light level to the sky and grass",
+                                s.light_surroundings,
+                                cx,
+                                |s, enabled| s.light_surroundings = enabled,
+                            ))
+                        })
                         .when(
-                            s.view_mode == mcskin_storage::ViewMode::FirstPerson,
+                            s.scene.has_time()
+                                || s.view_mode == mcskin_storage::ViewMode::FirstPerson,
                             |body| {
                                 body.child(self.preference_row(
-                                    "First-person light angle",
+                                    if s.scene.has_time() {
+                                        "Lighting angle"
+                                    } else {
+                                        "First-person light angle"
+                                    },
                                     self.parameter_control(Parameter::SettingsAngle, window, cx),
                                     cx,
                                 ))
@@ -481,8 +499,16 @@ impl EditorWindow {
         self.changed(cx);
     }
 
-    fn save_preferences_debounced(&mut self, cx: &mut Context<Self>) {
-        self.changed(cx);
+    pub(crate) fn save_preferences_debounced(
+        &mut self,
+        redraw_viewport: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if redraw_viewport {
+            self.changed(cx);
+        } else {
+            self.ui_changed(cx);
+        }
         self.panels.save_settings_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(200))
@@ -582,7 +608,7 @@ impl EditorWindow {
             move |this, _, event: &ColorPickerEvent, cx| {
                 let ColorPickerEvent::Change(color) = event;
                 change(&mut this.app.settings, *color);
-                this.save_preferences_debounced(cx);
+                this.save_preferences_debounced(true, cx);
             },
         ));
         self.panels.color_inputs.insert(name, picker.clone());
