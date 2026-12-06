@@ -12,6 +12,8 @@ mod x11;
 use anyhow::Result;
 use gpui::Window;
 
+type PointerInput = ([f32; 2], bool);
+
 #[derive(Default)]
 pub(super) struct WalkPointerCache {
     #[cfg(target_os = "linux")]
@@ -73,17 +75,17 @@ impl WalkPointer {
         None
     }
 
-    /// Accumulated physical movement since the previous frame, right/down positive.
-    pub(super) fn delta(&mut self) -> Result<[f32; 2]> {
+    /// Physical movement (right/down positive) and a left press during the grab.
+    pub(super) fn input(&mut self) -> Result<PointerInput> {
         match self {
             #[cfg(target_os = "linux")]
-            Self::X11(c) => c.delta(),
+            Self::X11(c) => c.input(),
             #[cfg(target_os = "linux")]
-            Self::Wayland(c) => c.delta(),
+            Self::Wayland(c) => c.input(),
             #[cfg(target_os = "macos")]
-            Self::Mac(c) => Ok(c.delta()),
+            Self::Mac(c) => Ok(c.input()),
             #[cfg(windows)]
-            Self::Win(c) => c.delta(),
+            Self::Win(c) => c.input(),
         }
     }
 }

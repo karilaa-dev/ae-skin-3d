@@ -7,6 +7,7 @@ use crate::session::Session;
 use crate::ui::{
     CloseWindow, EditorWindow, OpenSettings, QuitApplication,
     controls::Action,
+    lifecycle::NativeSceneCommand,
     model_picker::{self, Target},
 };
 use gpui::{AssetSource, Context, Keystroke, Menu, MenuItem, OperatingSystem, Window, point, px};
@@ -102,6 +103,10 @@ impl NativeMenu {
                             Action::Menu(crate::ui::Menu::Model) => MenuItem::submenu(
                                 Menu::new(label).items(models.iter().map(ModelNode::menu_item)),
                             ),
+                            Action::OpenScenes => MenuItem::action(label, NativeSceneCommand(None)),
+                            Action::SelectScene(id) => {
+                                MenuItem::action(label, NativeSceneCommand(Some(id.clone())))
+                            }
                             Action::Settings => MenuItem::action(label, OpenSettings),
                             Action::Close => MenuItem::action(label, CloseWindow),
                             Action::Quit => MenuItem::action(label, QuitApplication),
@@ -120,16 +125,29 @@ impl NativeMenu {
                     .as_ref()
                     .and_then(|bar| bar.itemAtIndex(index as isize))
                     .and_then(|item| item.submenu());
-                for entry in section.items.iter().flatten() {
-                    let item = menu
-                        .as_ref()
-                        .and_then(|m| m.itemWithTitle(&NSString::from_str(&entry.label)));
-                    if matches!(entry.action, Action::Menu(crate::ui::Menu::Model))
-                        && let Some(menu) = item.as_ref().and_then(|item| item.submenu())
-                    {
-                        ModelNode::collect_items(&models, &menu, &mut self.model_items);
+                let mut row = 0;
+                for (group, entries) in section.items.iter().enumerate() {
+                    // Scenes are user-named, so look up native rows by position.
+                    // Other menus can have items inserted by AppKit (e.g. Help).
+                    if group > 0 {
+                        row += 1;
                     }
-                    self.items.push(item.map(NativeItem::new));
+                    for entry in entries {
+                        let item = menu.as_ref().and_then(|m| {
+                            if matches!(entry.action, Action::SelectScene(_) | Action::OpenScenes) {
+                                m.itemAtIndex(row)
+                            } else {
+                                m.itemWithTitle(&NSString::from_str(&entry.label))
+                            }
+                        });
+                        row += 1;
+                        if matches!(entry.action, Action::Menu(crate::ui::Menu::Model))
+                            && let Some(menu) = item.as_ref().and_then(|item| item.submenu())
+                        {
+                            ModelNode::collect_items(&models, &menu, &mut self.model_items);
+                        }
+                        self.items.push(item.map(NativeItem::new));
+                    }
                 }
             }
         }

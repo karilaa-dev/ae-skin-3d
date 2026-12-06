@@ -14,4 +14,6 @@ pub use scene::{Camera, Hand, Hit, Options, Scene, Transparency, rotate_world_ax
 pub use walk::{WalkController, WalkInput, WalkView};
 pub use world::WorldMesh;
 
-pub use placement::{PlacementGizmo, PlacementHandle, PlacementRay, PlacementView, SurfaceHit};
+pub use placement::{
+    PlacementGizmo, PlacementHandle, PlacementMotion, PlacementRay, PlacementView, SurfaceHit,
+};

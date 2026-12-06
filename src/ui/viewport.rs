@@ -11,7 +11,7 @@ use anyhow::{Context as _, ensure};
 use image::{Frame, RgbaImage};
 use mcskin_editor::{DocId, encode_png};
 use mcskin_renderer::{Camera, Hand, Model, Options, Renderer, Scene};
-use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
+use std::{cell::RefCell, collections::BTreeMap, sync::Arc, time::Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Pane {
@@ -42,6 +42,43 @@ struct Drag {
     start: [f32; 2],
     velocity: [f32; 2],
     moved_at: std::time::Instant,
+}
+
+/// LivingEntity.SwingState advances an empty-hand WHACK over six 20 Hz ticks.
+/// Render between tick values, including the wrap when a late click restarts it.
+#[derive(Clone, Copy)]
+struct ArmSwing {
+    start: Instant,
+    from: f32,
+}
+
+impl ArmSwing {
+    fn start(previous: Option<Self>, now: Instant) -> Option<Self> {
+        let mut from = 0.;
+        if let Some(swing) = previous {
+            let ticks = now.duration_since(swing.start).as_secs_f32() * 20.;
+            if ticks < 3. {
+                return None;
+            }
+            if ticks < 7. {
+                from = (ticks.floor() / 6.).min(1.);
+            }
+        }
+        Some(Self { start: now, from })
+    }
+
+    fn phase(self, now: Instant) -> Option<f32> {
+        let ticks = now.duration_since(self.start).as_secs_f32() * 20.;
+        if ticks < 1. {
+            Some(if self.from == 0. {
+                0.
+            } else {
+                self.from + (1. - self.from) * ticks
+            })
+        } else {
+            (ticks < 7.).then_some((ticks - 1.) / 6.)
+        }
+    }
 }
 
 #[derive(Default)]
@@ -122,6 +159,7 @@ struct HoverHit {
 
 #[derive(Default)]
 pub(super) struct Viewport {
+    swing: Option<ArmSwing>,
     clipboard: Option<arboard::Clipboard>,
     hover: Option<HoverHit>,
     stamp_cursor: Option<(Pane, u64)>,
@@ -145,6 +183,9 @@ pub(super) struct Viewport {
 }
 
 impl Viewport {
+    pub(super) fn clear_swing(&mut self) {
+        self.swing = None;
+    }
     /// The visible canvas in window coordinates, including both panes in hybrid view.
     pub(super) fn canvas_bounds(&self, mode: ViewMode) -> Bounds<Pixels> {
         let [model, sheet] = &self.surfaces;
@@ -200,6 +241,7 @@ impl Viewport {
         .join("    ")
     }
     pub fn reset(&mut self, combined: bool) {
+        self.clear_swing();
         self.camera.reset_scene(combined);
         self.zoom = 1.;
         self.pan = [0.; 2];
@@ -237,7 +279,11 @@ impl EditorWindow {
             self.anchor_placement_camera();
         }
         let combined = self.app.combined;
-        if let Some(camera) = self.with_scene(|scene| scene.placement_camera(combined)) {
+        let mut options = self.render_options();
+        options.first_person = None;
+        if let Some(camera) =
+            self.with_scene_options(options, |scene| scene.placement_camera(combined))
+        {
             self.viewport.camera = camera;
         } else {
             self.viewport.camera.reset_scene(combined);
@@ -317,6 +363,11 @@ impl EditorWindow {
                 },
             ),
             first_person_fov: s.first_person_fov,
+            hand_swing: self
+                .viewport
+                .swing
+                .and_then(|s| s.phase(Instant::now()))
+                .unwrap_or(0.),
             fast_layers: s.layer_fast_render,
             pixel_scale: s.pixel_scale,
             head_scale: s.head_scale,
@@ -511,11 +562,20 @@ impl EditorWindow {
         };
         let mut renderer = self.viewport.renderer.take().unwrap();
         let benchmark = self.app.settings.render_benchmark;
+        let catalog = self.scenes_open;
+        let combined = self.app.combined;
         let worker = cx.background_executor().spawn(async move {
             let start = benchmark.then(std::time::Instant::now);
+            let preview_camera;
             let mut scene = setup.apply(Scene::new(&model, &image, &camera, &opts));
             if let Some((m, i)) = cape.as_ref() {
                 scene = scene.with_accessory(m, i, spread);
+            }
+            if catalog {
+                // The catalog always presents the skin's front, independently of
+                // any pan, zoom or orbit the user wants to keep in the editor.
+                preview_camera = scene.placement_camera(combined);
+                scene = scene.with_camera(&preview_camera);
             }
             let image = renderer.render_bgra(&scene, size);
             (renderer, image, start.map(|s| s.elapsed()))
@@ -957,6 +1017,9 @@ impl EditorWindow {
         if self.walkthrough_active() {
             return;
         }
+        // A canvas click commits any inspector text before the next gesture
+        // captures its camera and projected handle geometry.
+        self.finish_inspector_rotation();
         self.app.editor.end();
         self.focus.focus(w, cx);
         let surface = &self.viewport.surfaces[pane.index()];
@@ -978,6 +1041,9 @@ impl EditorWindow {
             _ if e.modifiers.shift => Gesture::Pan,
             _ => Gesture::Orbit,
         };
+        if e.button == MouseButton::Left && matches!(gesture, Gesture::Look) && self.camera_tool {
+            self.air_punch(w, cx);
+        }
         self.viewport.drag = Some(Drag {
             pane,
             gesture: gesture.clone(),
@@ -1009,7 +1075,7 @@ impl EditorWindow {
         } else if let Gesture::Placement(placement) = &gesture {
             self.viewport.clear_hover();
             if matches!(placement, PlacementDrag::Surface) {
-                self.place_at(placement, at, at, cx);
+                self.place_at(placement, at, at, e.modifiers.shift, cx);
             }
             cx.notify();
         } else if self.viewport.hover.is_some()
@@ -1020,6 +1086,30 @@ impl EditorWindow {
             cx.notify();
         }
         cx.stop_propagation();
+    }
+
+    pub(super) fn air_punch(&mut self, w: &Window, cx: &mut Context<Self>) {
+        let Some(swing) = ArmSwing::start(self.viewport.swing, Instant::now()) else {
+            return;
+        };
+        self.viewport.swing = Some(swing);
+        self.punch_frame(swing.start, w, cx);
+    }
+
+    fn punch_frame(&mut self, start: Instant, w: &Window, cx: &mut Context<Self>) {
+        let Some(swing) = self.viewport.swing.filter(|s| s.start == start) else {
+            return;
+        };
+        self.viewport.invalidate_pane(Pane::Model);
+        cx.notify();
+        if self.view_mode() == ViewMode::FirstPerson && swing.phase(Instant::now()).is_some() {
+            let editor = cx.weak_entity();
+            w.on_next_frame(move |w, cx| {
+                let _ = editor.update(cx, |this, cx| this.punch_frame(start, w, cx));
+            });
+        } else {
+            self.viewport.clear_swing();
+        }
     }
     fn pointer_move(&mut self, pane: Pane, e: &MouseMoveEvent, cx: &mut Context<Self>) {
         if self.walkthrough_active() {
@@ -1048,7 +1138,7 @@ impl EditorWindow {
         let (mut both, mut one) = (false, false);
         match &drag.gesture {
             Gesture::Placement(placement) if moved => {
-                self.place_at(placement, drag.start, at, cx);
+                self.place_at(placement, drag.start, at, e.modifiers.shift, cx);
             }
             Gesture::Paint => {
                 self.stroke(pane, drag.last, at, e.modifiers);
@@ -1186,7 +1276,16 @@ impl EditorWindow {
                 && (!matches!(placement, PlacementDrag::Surface)
                     || surface.bounds.contains(&e.position))
             {
-                self.place_at(placement, drag.start, at, cx);
+                self.place_at(placement, drag.start, at, e.modifiers.shift, cx);
+            }
+            if let PlacementDrag::Handle {
+                handle: PlacementHandle::Rotate(_),
+                rotation,
+                ..
+            } = placement
+                && *rotation != self.placement_transform().1
+            {
+                self.frame_scene_player();
             }
             cx.notify();
         } else if matches!(drag.gesture, Gesture::Paint) {
@@ -1195,9 +1294,12 @@ impl EditorWindow {
     }
 
     fn with_scene<T>(&self, f: impl FnOnce(Scene<'_>) -> T) -> Option<T> {
+        self.with_scene_options(self.render_options(), f)
+    }
+
+    fn with_scene_options<T>(&self, options: Options, f: impl FnOnce(Scene<'_>) -> T) -> Option<T> {
         let model = self.visible_model().ok()?;
         let image = self.app.editor.document(self.main_id()?)?.image();
-        let options = self.render_options();
         let setup = self.scene_setup();
         let cape = self.cape();
         let camera = self.render_camera();
@@ -1465,5 +1567,31 @@ impl EditorWindow {
             self.app.status = "Screenshot copied".into();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod swing_tests {
+    use super::{ArmSwing, Instant};
+    use std::time::Duration;
+
+    #[test]
+    fn air_punch_interpolates_six_ticks_and_only_restarts_on_a_late_press() {
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        let first = ArmSwing::start(None, now).unwrap();
+        assert_eq!(first.phase(at(0)), Some(0.));
+        assert_eq!(first.phase(at(200)), Some(0.5));
+        assert!(ArmSwing::start(Some(first), at(149)).is_none());
+        let restart = ArmSwing::start(Some(first), at(200)).unwrap();
+        assert!((restart.phase(at(225)).unwrap() - 5. / 6.).abs() < 1e-5);
+        assert_eq!(restart.phase(at(250)), Some(0.));
+        assert_eq!(first.phase(at(350)), None);
+        assert_eq!(
+            ArmSwing::start(Some(first), at(400))
+                .unwrap()
+                .phase(at(400)),
+            Some(0.)
+        );
     }
 }

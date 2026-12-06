@@ -1,7 +1,7 @@
-//! Standing-player collision against the registered 26.3 block-state shapes.
+//! Player collision against the registered 26.3 block-state shapes.
 //! Coordinates use Minecraft blocks and +Y up. Physics uses double precision.
 use super::{Cell, WorldMesh};
-use crate::litematic::BlockState;
+use crate::{litematic::BlockState, walk::WalkPose};
 use flate2::read::GzDecoder;
 use glam::DVec3;
 use std::{
@@ -11,7 +11,6 @@ use std::{
 
 const EPS: f64 = 1e-7;
 const HALF_WIDTH: f64 = 0.3;
-const HEIGHT: f64 = 1.8;
 
 type StateRule = (f64, usize, BTreeMap<String, String>, HashMap<String, usize>);
 type Tables = (Vec<Vec<[f64; 6]>>, HashMap<String, StateRule>);
@@ -69,10 +68,10 @@ pub(super) struct Bounds {
 }
 
 impl Bounds {
-    fn player(feet: DVec3) -> Self {
+    fn player(feet: DVec3, pose: WalkPose) -> Self {
         Self {
             min: feet - DVec3::new(HALF_WIDTH, 0., HALF_WIDTH),
-            max: feet + DVec3::new(HALF_WIDTH, HEIGHT, HALF_WIDTH),
+            max: feet + DVec3::new(HALF_WIDTH, pose.height(), HALF_WIDTH),
         }
     }
 
@@ -196,7 +195,7 @@ impl CollisionSpace {
         limit
     }
 
-    fn resolve(&self, feet: DVec3, delta: DVec3) -> DVec3 {
+    fn resolve(&self, feet: DVec3, delta: DVec3, pose: WalkPose) -> DVec3 {
         let order = if delta.x.abs() < delta.z.abs() {
             [1, 2, 0]
         } else {
@@ -204,7 +203,7 @@ impl CollisionSpace {
         };
         let mut result = DVec3::ZERO;
         for axis in order {
-            result[axis] = self.clip_axis(Bounds::player(feet + result), axis, delta[axis]);
+            result[axis] = self.clip_axis(Bounds::player(feet + result, pose), axis, delta[axis]);
         }
         result
     }
@@ -213,8 +212,8 @@ impl CollisionSpace {
         feet.is_finite() && feet.abs().max_element() <= f64::from(i32::MAX) - 4.
     }
 
-    fn clear(&self, feet: DVec3) -> bool {
-        let body = Bounds::player(feet);
+    fn clear(&self, feet: DVec3, pose: WalkPose) -> bool {
+        let body = Bounds::player(feet, pose);
         let mut clear = true;
         self.visit(body, |b| clear &= !body.intersects(b));
         clear
@@ -226,7 +225,7 @@ impl WorldMesh {
     /// The position can be airborne.
     pub fn can_stand_at(&self, feet: [f64; 3]) -> bool {
         let feet = DVec3::from(feet);
-        CollisionSpace::valid_position(feet) && self.collision.clear(feet)
+        CollisionSpace::valid_position(feet) && self.collision.clear(feet, WalkPose::Standing)
     }
 
     /// Preserve the requested spawn when possible. If embedded in blocks,
@@ -237,9 +236,14 @@ impl WorldMesh {
         if !CollisionSpace::valid_position(start) {
             return None;
         }
+        // A player inside a 1.5-block passage can enter at the saved feet and
+        // automatically crouch, just as when releasing Shift beneath a slab.
+        if self.collision.clear(start, WalkPose::Crouching) {
+            return Some(feet);
+        }
         let ascend = |mut p: DVec3| {
             for _ in 0..8 {
-                let body = Bounds::player(p);
+                let body = Bounds::player(p, WalkPose::Standing);
                 let mut next = p.y;
                 self.collision.visit(body, |b| {
                     if body.intersects(b) {
@@ -270,7 +274,7 @@ impl WorldMesh {
                 return Some(p.to_array());
             }
         }
-        let body = Bounds::player(start);
+        let body = Bounds::player(start, WalkPose::Standing);
         let mut top = start.y;
         self.collision
             .visit(body.swept(DVec3::Y * (i32::MAX as f64 - start.y)), |b| {
@@ -306,6 +310,57 @@ impl WorldMesh {
         grounded: bool,
         step_height: f64,
     ) -> PlayerMove {
+        self.move_player_in_pose(feet, delta, grounded, step_height, WalkPose::Standing)
+    }
+
+    /// Player.maybeBackOffFromEdge limits horizontal movement in 0.05-block
+    /// increments while sneaking. Probe the slab below the feet so a lower
+    /// step still counts as support and a nearby wall does not.
+    pub(crate) fn sneak_delta(
+        &self,
+        feet: DVec3,
+        mut delta: DVec3,
+        grounded: bool,
+        fall_distance: f64,
+        step: f64,
+    ) -> DVec3 {
+        let supported = |x, z, depth| {
+            let center = feet + DVec3::new(x, 0., z);
+            let slab = Bounds {
+                min: center - DVec3::new(HALF_WIDTH - EPS, depth + EPS, HALF_WIDTH - EPS),
+                max: center + DVec3::new(HALF_WIDTH - EPS, 0., HALF_WIDTH - EPS),
+            };
+            let mut found = false;
+            self.collision.visit(slab, |b| found |= slab.intersects(b));
+            found
+        };
+        if delta.y > 0.
+            || (!grounded && (fall_distance >= step || !supported(0., 0., step - fall_distance)))
+        {
+            return delta;
+        }
+        let reduce = |v: f64| v.signum() * (v.abs() - 0.05).max(0.);
+        while delta.x != 0. && !supported(delta.x, 0., step) {
+            delta.x = reduce(delta.x);
+        }
+        while delta.z != 0. && !supported(0., delta.z, step) {
+            delta.z = reduce(delta.z);
+        }
+        while delta.x != 0. && delta.z != 0. && !supported(delta.x, delta.z, step) {
+            delta.x = reduce(delta.x);
+            delta.z = reduce(delta.z);
+        }
+        delta
+    }
+
+    pub(crate) fn move_player_in_pose(
+        &self,
+        feet: [f64; 3],
+        delta: [f64; 3],
+        grounded: bool,
+        step_height: f64,
+        pose: WalkPose,
+    ) -> PlayerMove {
         let start = DVec3::from(feet);
         let wish = DVec3::from(delta);
         if !CollisionSpace::valid_position(start) || !CollisionSpace::valid_position(start + wish) {
@@ -316,7 +371,7 @@ impl WorldMesh {
                 grounded: false,
             };
         }
-        let mut moved = self.collision.resolve(start, wish);
+        let mut moved = self.collision.resolve(start, wish, pose);
         let landed = wish.y < 0. && (moved.y - wish.y).abs() > EPS;
         let step = step_height.clamp(0., 1.);
         if step > 0.
@@ -324,7 +379,7 @@ impl WorldMesh {
             && ((moved.x - wish.x).abs() > EPS || (moved.z - wish.z).abs() > EPS)
         {
             let ground = start + DVec3::Y * if landed { moved.y } else { 0. };
-            let sweep = Bounds::player(ground).swept(DVec3::new(wish.x, step, wish.z));
+            let sweep = Bounds::player(ground, pose).swept(DVec3::new(wish.x, step, wish.z));
             let mut heights = Vec::new();
             self.collision.visit(sweep, |obstacle| {
                 for level in [obstacle.min.y, obstacle.max.y] {
@@ -342,7 +397,7 @@ impl WorldMesh {
             for h in heights {
                 let attempt = self
                     .collision
-                    .resolve(ground, DVec3::new(wish.x, h, wish.z));
+                    .resolve(ground, DVec3::new(wish.x, h, wish.z), pose);
                 if attempt.x * attempt.x + attempt.z * attempt.z
                     > moved.x * moved.x + moved.z * moved.z + EPS * EPS
                 {
@@ -352,8 +407,11 @@ impl WorldMesh {
             }
         }
         let end = start + moved;
-        let on_floor =
-            wish.y <= EPS && self.collision.clip_axis(Bounds::player(end), 1, -1e-5) > -1e-5 + EPS;
+        let on_floor = wish.y <= EPS
+            && self
+                .collision
+                .clip_axis(Bounds::player(end, pose), 1, -1e-5)
+                > -1e-5 + EPS;
         PlayerMove {
             feet: end.to_array(),
             displacement: moved.to_array(),
@@ -455,6 +513,63 @@ mod tests {
         near(first.feet, [1.05, 1.5, 0.5]);
         let second = stair.move_player(first.feet, [0.5, -0.08, 0.], true, 0.6);
         near(second.feet, [1.55, 2., 0.5]);
+    }
+
+    #[test]
+    fn crouching_moves_under_a_top_slab_and_cannot_stand_until_clear() {
+        use crate::{WalkController, WalkInput};
+        use std::time::Duration;
+        let mut cells = floor();
+        cells.insert([1, 2, 0], 1);
+        let mesh = world(
+            cells,
+            &[state("stone", &[]), state("stone_slab", &[("type", "top")])],
+        );
+        let p = [0.5, 1., 0.5];
+        near(
+            mesh.move_player(p, [1., -0.08, 0.], true, 0.6).feet,
+            [0.7, 1., 0.5],
+        );
+        near(
+            mesh.move_player_in_pose(p, [1., -0.08, 0.], true, 0.6, WalkPose::Crouching)
+                .feet,
+            [1.5, 1., 0.5],
+        );
+
+        let tick = Duration::from_millis(50);
+        let under = [1.5, 1., 0.5];
+        assert_eq!(mesh.walk_spawn(under), Some(under));
+        let mut under_roof = WalkController::new(under, 0., 0.);
+        under_roof.advance(tick, WalkInput::default(), &mesh);
+        assert_eq!(under_roof.view().feet, under);
+        assert_eq!(under_roof.view().eye_height, 1.27);
+
+        let mut player = WalkController::new(p, -std::f32::consts::FRAC_PI_2, 0.);
+        let sneak = WalkInput {
+            forward: true,
+            crouch: true,
+            ..Default::default()
+        };
+        for _ in 0..15 {
+            player.advance(tick, sneak, &mesh);
+        }
+        for _ in 0..5 {
+            player.advance(tick, WalkInput::default(), &mesh);
+        }
+        assert!(!mesh.can_stand_at(player.view().feet));
+        assert!((player.view().eye_height - 1.27).abs() < 1e-5);
+        for _ in 0..22 {
+            player.advance(
+                tick,
+                WalkInput {
+                    crouch: false,
+                    ..sneak
+                },
+                &mesh,
+            );
+        }
+        assert!(player.view().feet[0] > 2.3);
+        assert!(player.view().eye_height > 1.60);
     }
 
     #[test]
