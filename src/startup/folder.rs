@@ -1,10 +1,8 @@
 use super::{dialog_options, errors};
 use crate::session::SessionSetup;
+use crate::ui::chrome::{self, Look};
 use anyhow::Result;
-use gpui_kit::component::{
-    ActiveTheme, Disableable,
-    button::{Button, ButtonVariants},
-};
+use gpui_kit::component::ActiveTheme;
 use gpui_kit::{prelude::*, *};
 use mcskin_storage::{AppPaths, EditorLayout};
 use std::path::PathBuf;
@@ -139,22 +137,21 @@ impl Render for FolderPrompt {
             .gap_3()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .text_size(crate::ui::ui_size(chrome::TEXT))
             .key_context("Startup")
             .child(
                 div()
                     .flex()
                     .items_baseline()
                     .justify_between()
-                    .child(div().text_xl().child(title))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(match self.page {
-                                SetupPage::Folders => "Step 1 of 2",
-                                SetupPage::Layout => "Step 2 of 2",
-                            }),
-                    ),
+                    .child(chrome::dialog_title(title))
+                    .child(chrome::hint(
+                        match self.page {
+                            SetupPage::Folders => "Step 1 of 2",
+                            SetupPage::Layout => "Step 2 of 2",
+                        },
+                        cx,
+                    )),
             )
             .child(body)
             .into_any_element()
@@ -170,52 +167,65 @@ impl FolderPrompt {
             .overflow_y_scroll()
             .children(self.folders.iter().enumerate().map(|(index, path)| {
                 let folder = path.clone();
+                // The same row as a skin folder in Settings → Library.
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
+                    .min_h(crate::ui::ui_size(36.))
+                    .py(crate::ui::ui_size(4.))
+                    .border_b_1()
+                    .border_color(cx.theme().border)
                     .child(div().flex_1().min_w_0().child(path.display().to_string()))
                     .child(
-                        Button::new(("remove-library-folder", index))
-                            .ghost()
-                            .label("Remove")
-                            .disabled(self.busy)
-                            .on_click(cx.listener(move |form, _, _, cx| {
-                                form.folders.retain(|path| path != &folder);
-                                form.error = None;
-                                cx.notify();
-                            })),
+                        chrome::text_button(
+                            ("remove-library-folder", index),
+                            Look::Outline,
+                            "Remove",
+                            self.busy,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |form, _, _, cx| {
+                            form.folders.retain(|path| path != &folder);
+                            form.error = None;
+                            cx.notify();
+                        })),
                     )
             }));
-        let buttons = div()
-            .flex()
-            .gap_2()
+        let empty = self.folders.is_empty();
+        let buttons = chrome::dialog_footer()
             .child(
-                Button::new("choose-skin-folders")
-                    .when(self.folders.is_empty(), |button| button.primary())
-                    .label("Add folders…")
-                    .track_focus(&self.focus)
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|s, _, _, cx| s.pick_folders(cx))),
+                chrome::text_button(
+                    "choose-skin-folders",
+                    if empty { Look::Primary } else { Look::Outline },
+                    "Add folders…",
+                    self.busy,
+                    cx,
+                )
+                .track_focus(&self.focus)
+                .on_click(cx.listener(|s, _, _, cx| s.pick_folders(cx))),
             )
             .child(div().flex_1())
             .child(
-                Button::new("quit-library-setup")
-                    .label("Quit")
+                chrome::text_button("quit-library-setup", Look::Outline, "Quit", false, cx)
                     .on_click(|_, w, _| w.remove_window()),
             )
             .child(
-                Button::new("setup-next")
-                    .when(!self.folders.is_empty(), |button| button.primary())
-                    // Next and Open editor share a position and width across both pages.
-                    .min_w(rems(6.))
-                    .label("Next")
-                    .disabled(self.busy || self.folders.is_empty())
-                    .on_click(cx.listener(|form, _, _, cx| {
-                        form.page = SetupPage::Layout;
-                        form.error = None;
-                        cx.notify();
-                    })),
+                chrome::text_button(
+                    "setup-next",
+                    if empty { Look::Outline } else { Look::Primary },
+                    "Next",
+                    self.busy || empty,
+                    cx,
+                )
+                // Next and Open editor share a position and width across both pages.
+                .min_w(rems(6.))
+                .justify_center()
+                .on_click(cx.listener(|form, _, _, cx| {
+                    form.page = SetupPage::Layout;
+                    form.error = None;
+                    cx.notify();
+                })),
             );
         div()
             .flex()
@@ -276,37 +286,27 @@ impl FolderPrompt {
                     .focus_visible(move |card| card.shadow(crate::ui::chrome::focus_band(ring, 4.)))
                     .child(layout_preview(layout, cx))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(about),
-                    )
+                    .child(chrome::hint(about, cx))
                     .on_click(cx.listener(move |form, _, _, cx| {
                         form.layout = layout;
                         cx.notify();
                     })),
             );
         }
-        let buttons = div()
-            .flex()
-            .gap_2()
+        let buttons = chrome::dialog_footer()
             .child(
-                Button::new("setup-back")
-                    .label("Back")
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|form, _, _, cx| {
+                chrome::text_button("setup-back", Look::Outline, "Back", self.busy, cx).on_click(
+                    cx.listener(|form, _, _, cx| {
                         form.page = SetupPage::Folders;
                         cx.notify();
-                    })),
+                    }),
+                ),
             )
             .child(div().flex_1())
             .child(
-                Button::new("open-library")
-                    .primary()
+                chrome::text_button("open-library", Look::Primary, "Open editor", self.busy, cx)
                     .min_w(rems(6.))
-                    .label("Open editor")
-                    .disabled(self.busy)
+                    .justify_center()
                     .on_click(cx.listener(|s, _, _, cx| s.open_library(cx))),
             );
         div()

@@ -1,5 +1,5 @@
 use super::*;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use mcskin_storage::{SceneId, SceneOptions};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -263,88 +263,84 @@ impl EditorWindow {
             self.app.tr(property.title()),
             ["X", "Y", "Z"][axis]
         );
+        let editor = cx.weak_entity();
         let source = inputs.source.clone();
-        let state = field;
-        let field = field.clone();
-        let resettable = |input: Input| {
-            div()
-                .min_w_0()
-                .w_full()
-                .h_full()
-                .child(input)
-                .capture_any_mouse_down(cx.listener(move |this, e: &MouseDownEvent, w, cx| {
-                    if e.button == MouseButton::Left
-                        && e.click_count == 2
-                        && this.transform_editing(&source, dialog)
-                    {
-                        w.prevent_default();
-                        cx.stop_propagation();
-                        let original_text = field.read(cx).value();
-                        let field = field.clone();
-                        let target = source.clone();
-                        let source = source.clone();
-                        let reset =
-                            move |this: &mut Self,
-                                  value,
-                                  w: &mut Window,
-                                  cx: &mut Context<Self>| {
-                                let fields = if dialog {
-                                    &this.panels.scene_transform_inputs
-                                } else {
-                                    &this.placement_inspector
-                                };
-                                if this.transform_editing(&source, dialog)
-                                    && fields.as_ref().and_then(|f| f.field(property, axis))
-                                        == Some(&field)
-                                    && field.read(cx).value() == original_text
-                                {
-                                    this.set_transform_axis(
-                                        &source, property, axis, value, dialog, cx,
-                                    );
-                                    if !dialog && property == TransformProperty::Rotation {
-                                        this.finish_inspector_rotation();
-                                    }
-                                    let text = if field.read(cx).focus_handle(cx).is_focused(w) {
-                                        value.to_string()
-                                    } else {
-                                        display_coordinate(value)
-                                    };
-                                    field.update(cx, |s, cx| s.set_value(text, w, cx));
-                                }
-                            };
-                        if property == TransformProperty::Rotation {
-                            reset(this, 0., w, cx);
-                        } else {
-                            this.with_scene_spawn_axis(&target, axis, w, cx, reset);
-                        }
-                    }
-                }))
-                .into_any_element()
+        let reset_field = field.clone();
+        let reset = move |w: &mut Window, cx: &mut App| {
+            let _ = editor.update(cx, |this, cx| {
+                this.reset_transform_axis(&source, property, axis, dialog, &reset_field, w, cx)
+            });
         };
+        let input = chrome::number_input(
+            field,
+            chrome::NumberField {
+                label: label.into(),
+                unit: "",
+                text_width: None,
+                limits: (current <= i32::MIN as f32, current >= i32::MAX as f32),
+                disabled: false,
+                // The inspector fits six fields in a narrow panel, so like the color
+                // channels they leave out − and +.
+                dense: !dialog,
+                reset_hint: self.app.tr(chrome::RESET_HINT).into(),
+            },
+            reset,
+            None,
+            window,
+            cx,
+        );
         if dialog {
-            chrome::number_input_with_text(
-                state,
-                (label.into(), ""),
-                None,
-                (
-                    current <= i32::MIN as f32,
-                    current >= i32::MAX as f32,
-                    false,
-                ),
-                window,
-                cx,
-                resettable,
-            )
-            .into_any_element()
+            input.into_any_element()
         } else {
-            div()
-                .min_w_0()
-                .flex_1()
-                .h(ui_size(chrome::CONTROL))
-                .child(resettable(
-                    chrome::field(Input::new(state)).aria_label(label),
-                ))
-                .into_any_element()
+            div().min_w_0().flex_1().child(input).into_any_element()
+        }
+    }
+
+    /// A double-click resets rotation to zero and position to the scene's spawn.
+    #[allow(clippy::too_many_arguments)]
+    fn reset_transform_axis(
+        &mut self,
+        source: &SceneId,
+        property: TransformProperty,
+        axis: usize,
+        dialog: bool,
+        field: &Entity<InputState>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.transform_editing(source, dialog) {
+            return;
+        }
+        let original_text = field.read(cx).value();
+        let field = field.clone();
+        let target = source.clone();
+        let source = source.clone();
+        let reset = move |this: &mut Self, value, w: &mut Window, cx: &mut Context<Self>| {
+            let fields = if dialog {
+                &this.panels.scene_transform_inputs
+            } else {
+                &this.placement_inspector
+            };
+            if this.transform_editing(&source, dialog)
+                && fields.as_ref().and_then(|f| f.field(property, axis)) == Some(&field)
+                && field.read(cx).value() == original_text
+            {
+                this.set_transform_axis(&source, property, axis, value, dialog, cx);
+                if !dialog && property == TransformProperty::Rotation {
+                    this.finish_inspector_rotation();
+                }
+                let text = if field.read(cx).focus_handle(cx).is_focused(w) {
+                    value.to_string()
+                } else {
+                    display_coordinate(value)
+                };
+                field.update(cx, |s, cx| s.set_value(text, w, cx));
+            }
+        };
+        if property == TransformProperty::Rotation {
+            reset(self, 0., w, cx);
+        } else {
+            self.with_scene_spawn_axis(&target, axis, w, cx, reset);
         }
     }
 

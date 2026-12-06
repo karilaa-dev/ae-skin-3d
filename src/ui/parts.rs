@@ -140,43 +140,22 @@ impl EditorWindow {
         } else {
             "Lock Parts menu open"
         });
-        let theme = cx.theme();
-        HitRegion::new("lock-parts-menu")
-            .absolute()
-            .size(ui_size(LOCK_TARGET))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .rounded_sm()
-            .hover(|button| button.bg(theme.accent))
-            .focus_visible(|button| button.border_1().border_color(theme.ring))
-            .aria_toggled(chrome::toggled(locked))
-            .accessibility_label(label.clone())
-            .tooltip(chrome::tip(label.into()))
-            .child(
-                div()
-                    .size(ui_size(16.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(ui_size(3.))
-                    .when(locked, |badge| badge.bg(theme.primary))
-                    .child(crate::assets::icon(
-                        if locked { "lock" } else { "lock-open" },
-                        self.app.settings.icons,
-                        if locked {
-                            theme.primary_foreground
-                        } else {
-                            theme.foreground
-                        },
-                        12.,
-                    )),
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.parts_locked = !this.parts_locked;
-                cx.notify();
-            }))
+        // The same lock as the saved colors panel, at the size of a part target.
+        self.icon_button(
+            "lock-parts-menu",
+            if locked { "lock" } else { "lock-open" },
+            &label,
+            locked,
+            false,
+            cx,
+        )
+        .absolute()
+        .size(ui_size(LOCK_TARGET))
+        .aria_toggled(chrome::toggled(locked))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.parts_locked = !this.parts_locked;
+            cx.notify();
+        }))
     }
 
     fn layer_controls(&self, cx: &Context<Self>) -> AnyElement {
@@ -365,7 +344,7 @@ impl EditorWindow {
                 div()
                     .max_w(ui_size(48.))
                     .truncate()
-                    .text_xs()
+                    .text_size(ui_size(chrome::SMALL_TEXT))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title),
             )

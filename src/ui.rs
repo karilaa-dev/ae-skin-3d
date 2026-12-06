@@ -18,10 +18,9 @@ mod scenes;
 mod sheet;
 mod shortcuts;
 mod sliders;
-pub(crate) use sliders::Parameter;
+pub(crate) use sliders::{PARAMETER_TEXT_W, Parameter};
 mod tabs;
 mod theme;
-pub(crate) use theme::choice_button;
 mod viewport;
 mod walk_pointer;
 mod walkthrough;
@@ -127,6 +126,9 @@ pub(crate) struct EditorWindow {
     menu_anchor: Point<Pixels>,
     menu_index: Option<usize>,
     menu_scroll: ScrollHandle,
+    /// Where the brush size is drawn, so a double-click there resets it even
+    /// after the first click has opened the presets over the window.
+    brush_size_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     tab_scroll: ScrollHandle,
     revealed_tab: Option<(mcskin_editor::DocId, usize)>,
     sidebar_width: Rems,
@@ -214,6 +216,7 @@ impl EditorWindow {
             menu_anchor: point(px(4.), px(29.)),
             menu_index: None,
             menu_scroll: Default::default(),
+            brush_size_bounds: Default::default(),
             tab_scroll: Default::default(),
             revealed_tab: None,
             sidebar_width: ui_size(259.),
@@ -239,6 +242,17 @@ impl EditorWindow {
     pub(crate) fn report(&mut self, result: Result<()>) {
         if let Err(error) = result {
             self.app.status = format!("{error:#}");
+        }
+    }
+
+    /// Explain an entry that could not be used where the person is looking: in the
+    /// open dialog, or else in the status bar.
+    pub(crate) fn input_error(&mut self, message: &str) {
+        let message = self.app.tr(message);
+        if self.panels.modal_open() {
+            self.panels.show_error(message);
+        } else {
+            self.app.status = message;
         }
     }
 

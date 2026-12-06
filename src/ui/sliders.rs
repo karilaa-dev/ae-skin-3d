@@ -47,7 +47,7 @@ pub(super) const TIME_PRESETS: [(&str, u16); 4] = [
     ("Midnight", 18_000),
 ];
 /// Unzoomed pixel budget inside every parameter `number_input` (fits `110°`, `200%`, `16px`, `255`).
-pub(super) const PARAMETER_TEXT_W: f32 = 48.;
+pub(crate) const PARAMETER_TEXT_W: f32 = 48.;
 /// Unzoomed width of a bare slider + editable number input (`116 + 6 + 104`).
 pub(super) const PARAMETER_CONTROL_W: f32 = chrome::SLIDER_WIDTH
     + 6.
@@ -168,6 +168,8 @@ impl ParameterControls {
                                 editor.commit_parameter(parameter, value, cx);
                             }
                         }
+                        // The unit follows the typed text, valid or not.
+                        cx.notify();
                     }
                     InputEvent::Blur => cx.notify(),
                     InputEvent::PressEnter { .. } => {
@@ -179,7 +181,7 @@ impl ParameterControls {
                                 cx,
                             );
                         } else {
-                            editor.app.status = "Enter a whole number".into();
+                            editor.input_error("Enter a whole number");
                         }
                         if editor.panels.modal_open() {
                             editor.panels.focus_modal(w, cx);
@@ -298,6 +300,18 @@ impl EditorWindow {
     fn commit_parameter(&mut self, parameter: Parameter, value: i16, cx: &mut Context<Self>) {
         self.set_parameter(parameter, value);
         self.notify_parameter(parameter, true, cx);
+    }
+
+    /// Restore a parameter's default, from a double-click on its slider or its value.
+    /// Focus leaves the field first, so it shows the restored value at once.
+    fn reset_parameter(&mut self, parameter: Parameter, w: &mut Window, cx: &mut Context<Self>) {
+        let default = parameter.value(&Settings::default(), self.options.tool, DEFAULT_SPREAD);
+        if self.panels.modal_open() {
+            self.panels.focus_modal(w, cx);
+        } else {
+            self.focus.focus(w, cx);
+        }
+        self.commit_parameter(parameter, default, cx);
     }
 
     fn slider_label(&self, parameter: Parameter) -> Div {
@@ -441,11 +455,12 @@ impl EditorWindow {
         let disabled = matches!(parameter, Brightness | SettingsBrightness)
             && (!self.app.settings.minecraft_lighting || self.app.settings.scene_lighting_locked());
         let track_focus = control.track_focus.clone();
+        let editor = cx.weak_entity();
         row.flex()
             .min_w_0()
             .items_center()
             .gap_1p5()
-            .when(disabled, |row| row.opacity(0.5))
+            .when(disabled, |row| row.opacity(chrome::DISABLED_OPACITY))
             .child(
                 div()
                     .id(parameter.label())
@@ -453,24 +468,14 @@ impl EditorWindow {
                     .when(parameter == SceneTime, |track| track.flex_1().min_w_0())
                     .when(!disabled, |track| {
                         track
-                            .tooltip(chrome::tip("Double-click to reset".into()))
+                            .tooltip(chrome::tip(self.app.tr(chrome::RESET_HINT).into()))
                             .capture_any_mouse_down(cx.listener(
                                 move |this, e: &MouseDownEvent, w, cx| {
                                     if e.button != MouseButton::Left {
                                         return;
                                     }
                                     if e.click_count == 2 {
-                                        let default = parameter.value(
-                                            &Settings::default(),
-                                            this.options.tool,
-                                            DEFAULT_SPREAD,
-                                        );
-                                        if this.panels.modal_open() {
-                                            this.panels.focus_modal(w, cx);
-                                        } else {
-                                            this.focus.focus(w, cx);
-                                        }
-                                        this.commit_parameter(parameter, default, cx);
+                                        this.reset_parameter(parameter, w, cx);
                                         w.prevent_default();
                                         cx.stop_propagation();
                                     } else if !track_focus.is_focused(w) {
@@ -494,10 +499,19 @@ impl EditorWindow {
             )
             .child(chrome::number_input(
                 &control.input,
-                (label, unit),
-                PARAMETER_TEXT_W,
-                (value <= min, value >= max),
-                disabled,
+                chrome::NumberField {
+                    label,
+                    unit,
+                    text_width: Some(PARAMETER_TEXT_W),
+                    limits: (value <= min, value >= max),
+                    disabled,
+                    dense: false,
+                    reset_hint: self.app.tr(chrome::RESET_HINT).into(),
+                },
+                move |w, cx| {
+                    let _ = editor.update(cx, |this, cx| this.reset_parameter(parameter, w, cx));
+                },
+                None,
                 w,
                 cx,
             ))

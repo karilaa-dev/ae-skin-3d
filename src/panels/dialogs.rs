@@ -37,6 +37,7 @@ impl EditorWindow {
         self.panels.show_download = false;
         self.panels.scene_settings_target = None;
         self.finish_scene_placement();
+        self.panels.show_licenses = false;
         self.panels.dialog = None;
         self.panels.move_return = None;
         self.panels.dialog_error.clear();
@@ -158,11 +159,13 @@ impl EditorWindow {
                 _ => self.panels.modal_focus.focus(window, cx),
             }
         }
-        let (title, width, body) = if let Some(dialog) = self.panels.dialog.clone() {
+        // A dialog's error shows above its footer, next to the fields it is about.
+        let (title, width, body, footer) = if let Some(dialog) = self.panels.dialog.clone() {
             self.file_dialog(dialog, cx)
         } else if self.panels.show_settings {
-            ("Settings".into(), 665., self.settings(window, cx))
+            ("Settings".into(), 665., self.settings(window, cx), None)
         } else if let Some(id) = self.panels.scene_settings_target.clone() {
+            let (body, footer) = self.scene_settings(&id, window, cx);
             (
                 format!(
                     "{} · {}",
@@ -170,53 +173,65 @@ impl EditorWindow {
                     self.scene_name(&id)
                 ),
                 500.,
-                self.scene_settings(&id, window, cx),
+                body,
+                Some(footer),
             )
         } else if self.panels.show_capes {
-            ("Official capes".into(), 665., self.cape_catalog(window, cx))
+            let (body, footer) = self.cape_catalog(window, cx);
+            ("Official capes".into(), 665., body, Some(footer))
         } else if self.panels.show_download {
             let busy = self.panels.downloading;
-            let body = div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(
-                    chrome::field(Input::new(&self.panels.username))
-                        .aria_label("Minecraft username"),
+            let body = div().flex().flex_col().gap_3().child(
+                chrome::field(Input::new(&self.panels.username)).aria_label("Minecraft username"),
+            );
+            let footer = chrome::dialog_footer().child(self.cancel_button(cx)).child(
+                chrome::text_button(
+                    "fetch",
+                    chrome::Look::Primary,
+                    self.app.tr(if busy {
+                        "Downloading…"
+                    } else {
+                        "Download skin"
+                    }),
+                    busy,
+                    cx,
                 )
-                .child(
-                    Button::new("fetch")
-                        .label(if busy {
-                            "Downloading…"
-                        } else {
-                            "Download skin"
-                        })
-                        .primary()
-                        .disabled(busy)
-                        .on_click(cx.listener(|this, _, _, cx| this.download_username(cx))),
-                );
-            ("Download player skin".into(), 380., body.into_any_element())
+                .on_click(cx.listener(|this, _, _, cx| this.download_username(cx))),
+            );
+            (
+                "Download player skin".into(),
+                380.,
+                body.into_any_element(),
+                Some(footer.into_any_element()),
+            )
+        } else if self.panels.show_licenses {
+            let body = div()
+                .id("license-notices")
+                .h(ui_size(360.))
+                .max_h(relative(0.7))
+                .overflow_y_scroll()
+                .pr_2()
+                .child(concat!(
+                    "AE Skin 3D is licensed under GPL-3.0-or-later.\n",
+                    "Source: https://github.com/karilaa-dev/ae-skin-3d\n\n",
+                    "Minecraft cape artwork belongs to Mojang Studios / Microsoft and its respective creators.\n\n",
+                    "Original program assets © Paril & whtdragon. Original splash © DezoLord.\n\n",
+                    include_str!("../../assets/CREDITS.txt"),
+                    "\n\nLucide and Feather icons\n\n",
+                    include_str!("../../assets/icons/LICENSE-LUCIDE"),
+                    "\n\n",
+                    include_str!("../../LICENSE"),
+                ));
+            (
+                "Licenses and credits".into(),
+                620.,
+                body.into_any_element(),
+                None,
+            )
         } else {
             return None;
         };
-        let header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(self.app.tr(&title)),
-            )
-            .child(
-                self.explore_button("close-dialog", "Close", "x", cx, |this, w, cx| {
-                    this.close_panels(w, cx)
-                }),
-            );
+        let header = self.dialog_header(&title, |this, w, cx| this.close_panels(w, cx), cx);
         let mut panel = crate::ui::chrome::modal_card("library-dialog", cx)
             .track_focus(&self.panels.modal_focus)
             .role(Role::Dialog)
@@ -234,6 +249,9 @@ impl EditorWindow {
                     .child(self.panels.dialog_error.clone()),
             );
         }
+        if let Some(footer) = footer {
+            panel = panel.child(footer);
+        }
         Some(
             crate::ui::chrome::modal_scrim("modal-scrim")
                 .capture_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
@@ -247,33 +265,58 @@ impl EditorWindow {
         )
     }
 
-    fn file_dialog(&self, dialog: FileDialog, cx: &mut Context<Self>) -> (String, f32, AnyElement) {
+    /// Cancel in every dialog footer closes the dialog without changes, like Esc.
+    fn cancel_button(&self, cx: &Context<Self>) -> gpui_kit::base::Button {
+        chrome::text_button(
+            "cancel-dialog",
+            chrome::Look::Outline,
+            self.app.tr("Cancel"),
+            false,
+            cx,
+        )
+        .on_click(cx.listener(|this, _, w, cx| this.close_panels(w, cx)))
+    }
+
+    fn file_dialog(
+        &self,
+        dialog: FileDialog,
+        cx: &mut Context<Self>,
+    ) -> (String, f32, AnyElement, Option<AnyElement>) {
         let body = div().flex().flex_col().gap_3().min_h_0();
-        let mut confirm = Button::new("accept-library")
-            .primary()
-            .on_click(cx.listener(|this, _, w, cx| this.submit_file_dialog(w, cx)));
+        let confirm = |look: chrome::Look, label: &str| {
+            chrome::text_button("accept-library", look, self.app.tr(label), false, cx)
+                .on_click(cx.listener(|this, _, w, cx| this.submit_file_dialog(w, cx)))
+        };
+        let footer = |look: chrome::Look, label: &str| {
+            Some(
+                chrome::dialog_footer()
+                    .child(self.cancel_button(cx))
+                    .child(confirm(look, label))
+                    .into_any_element(),
+            )
+        };
         match dialog {
             FileDialog::Folder(dir) => (
                 "New folder".into(),
                 410.,
                 body.child(
                     div()
+                        .truncate()
                         .text_color(cx.theme().muted_foreground)
                         .child(dir.display().to_string()),
                 )
                 .child(chrome::field(Input::new(&self.panels.name)).aria_label("Folder name"))
-                .child(confirm.label("Create folder"))
                 .into_any_element(),
+                footer(chrome::Look::Primary, "Create folder"),
             ),
             FileDialog::Rename(path) => (
                 format!("Rename {}", entry_name(&path)),
                 410.,
                 body.child(chrome::field(Input::new(&self.panels.name)).aria_label("New name"))
-                    .child(confirm.label("Rename"))
                     .into_any_element(),
+                footer(chrome::Look::Primary, "Rename"),
             ),
             FileDialog::Delete(path) => {
-                confirm = confirm.danger().label("Move to trash");
                 let detail = if path.is_dir() {
                     "The folder and its contents will be moved to the trash."
                 } else {
@@ -282,7 +325,8 @@ impl EditorWindow {
                 (
                     format!("Delete {}?", entry_name(&path)),
                     410.,
-                    body.child(detail).child(confirm).into_any_element(),
+                    body.child(self.app.tr(detail)).into_any_element(),
+                    footer(chrome::Look::Danger, "Move to trash"),
                 )
             }
             FileDialog::Move { source, parent } => {
@@ -294,60 +338,70 @@ impl EditorWindow {
                     .max_by_key(|p| p.components().count());
                 let mut destinations = div()
                     .id("move-destinations")
+                    .role(Role::Tree)
+                    .aria_label(self.app.tr("Destination folder"))
                     .track_focus(&self.panels.move_focus)
                     .on_key_down(cx.listener(Self::move_keys))
                     .overflow_y_scroll()
                     .max_h(ui_size(190.))
+                    .p(ui_size(4.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .rounded(ui_size(chrome::RADIUS))
                     .flex()
                     .flex_col();
-                for e in self.destination_rows(&source) {
+                for (index, e) in self.destination_rows(&source).into_iter().enumerate() {
                     let p = e.path.clone();
                     let src = source.clone();
                     let expanded = self.panels.move_expanded.contains(&p);
                     let toggle = p.clone();
-                    let toggle_button = Button::new(format!("expand:{}", p.display()))
-                        .ghost()
-                        .small()
-                        .p_0()
-                        .w(ui_size(21.))
-                        .accessibility_label(format!(
-                            "{} {}",
-                            if expanded { "Collapse" } else { "Expand" },
-                            e.name
-                        ))
-                        .child(self.explorer_icon(
-                            if expanded {
-                                "chevron-down"
-                            } else {
-                                "chevron-right"
-                            },
-                            cx.theme().muted_foreground,
-                            12.,
-                        ))
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            if !this.panels.move_expanded.remove(&toggle) {
-                                this.panels.move_expanded.insert(toggle.clone());
-                            }
-                            this.panels.move_focus.focus(w, cx);
-                            cx.notify();
-                        }));
-                    let select =
-                        crate::ui::choice_button(format!("dest:{}", p.display()), p == parent)
-                            .when(p != parent, |b| b.ghost())
-                            .small()
-                            .justify_start()
-                            .flex_1()
-                            .label(e.name.clone())
+                    let toggle_button = chrome::button(
+                        ("expand-destination", index),
+                        chrome::Look::Ghost,
+                        false,
+                        false,
+                        cx,
+                    )
+                    .size(ui_size(20.))
+                    .px_0()
+                    .accessibility_label(format!(
+                        "{} {}",
+                        self.app.tr(if expanded { "Collapse" } else { "Expand" }),
+                        e.name
+                    ))
+                    .child(self.explorer_icon(
+                        if expanded {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        },
+                        cx.theme().muted_foreground,
+                        12.,
+                    ))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        cx.stop_propagation();
+                        if !this.panels.move_expanded.remove(&toggle) {
+                            this.panels.move_expanded.insert(toggle.clone());
+                        }
+                        this.panels.move_focus.focus(w, cx);
+                        cx.notify();
+                    }));
+                    destinations = destinations.child(
+                        chrome::list_row(("destination", index), p == parent, cx)
+                            .role(Role::TreeItem)
+                            .aria_label(e.name.clone())
+                            .gap_1()
+                            .pl(ui_size(4. + 12. * e.depth as f32))
+                            .child(toggle_button)
+                            .child(self.explorer_icon(
+                                if expanded { "folder-open" } else { "folder" },
+                                cx.theme().foreground,
+                                chrome::ICON,
+                            ))
+                            .child(div().flex_1().min_w_0().truncate().child(e.name.clone()))
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 this.select_destination(src.clone(), p.clone(), w, cx)
-                            }));
-                    destinations = destinations.child(
-                        div()
-                            .pl(ui_size(10. * e.depth as f32))
-                            .flex()
-                            .items_center()
-                            .child(toggle_button)
-                            .child(select),
+                            })),
                     );
                 }
                 let root_label = root.and_then(|r| r.file_name()).unwrap_or_default();
@@ -365,36 +419,45 @@ impl EditorWindow {
                     .items_center()
                     .gap_2()
                     .child(
-                        Button::new("move-up")
-                            .small()
-                            .label("Up")
-                            .disabled(up.is_none())
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                if let Some(p) = &up {
-                                    this.select_destination(src.clone(), p.clone(), w, cx);
-                                }
-                            })),
+                        chrome::text_button(
+                            "move-up",
+                            chrome::Look::Outline,
+                            self.app.tr("Up"),
+                            up.is_none(),
+                            cx,
+                        )
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            if let Some(p) = &up {
+                                this.select_destination(src.clone(), p.clone(), w, cx);
+                            }
+                        })),
                     )
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_color(cx.theme().muted_foreground)
                             .child(destination.display().to_string()),
                     );
                 let new_folder = parent.clone();
                 let src = source.clone();
-                let footer = div()
-                    .flex()
-                    .justify_between()
-                    .gap_2()
+                let footer = chrome::dialog_footer()
                     .child(
-                        Button::new("move-new-folder")
-                            .label("New folder…")
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                this.panels.move_return = Some(src.clone());
-                                this.begin_dialog(FileDialog::Folder(new_folder.clone()), w, cx);
-                            })),
+                        chrome::text_button(
+                            "move-new-folder",
+                            chrome::Look::Outline,
+                            self.app.tr("New folder…"),
+                            false,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.panels.move_return = Some(src.clone());
+                            this.begin_dialog(FileDialog::Folder(new_folder.clone()), w, cx);
+                        })),
                     )
-                    .child(confirm.label("Move here"));
+                    .child(div().flex_1())
+                    .child(self.cancel_button(cx))
+                    .child(confirm(chrome::Look::Primary, "Move here"));
                 (
                     format!("Move {}", entry_name(&source)),
                     460.,
@@ -404,8 +467,8 @@ impl EditorWindow {
                             chrome::field(Input::new(&self.panels.name))
                                 .aria_label("Destination name"),
                         )
-                        .child(footer)
                         .into_any_element(),
+                    Some(footer.into_any_element()),
                 )
             }
         }
@@ -484,7 +547,11 @@ impl EditorWindow {
         cx.notify();
     }
 
-    fn cape_catalog(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn cape_catalog(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (AnyElement, AnyElement) {
         let query = self
             .panels
             .cape_search
@@ -494,10 +561,14 @@ impl EditorWindow {
             .to_lowercase();
         let mut grid = div()
             .id("cape-gallery")
-            .flex()
-            .flex_wrap()
-            .items_start()
+            .role(Role::ListBox)
+            .aria_label(self.app.tr("Official capes"))
+            // The cards share the dialog's width evenly, with the scrollbar gutter
+            // that every scrolling dialog body keeps.
+            .grid()
+            .grid_cols(5)
             .gap_2()
+            .pr_2()
             .overflow_y_scroll()
             .h((window.viewport_size().height * 0.5)
                 .min(ui_size(380.).to_pixels(window.rem_size())))
@@ -515,15 +586,26 @@ impl EditorWindow {
                 .use_asset::<Thumbnail>(&Thumbnail::Cape(index), cx)
                 .flatten();
             let theme = cx.theme();
+            let hover = chrome::hover_fill(theme);
+            let ring = theme.ring;
             grid = grid.child(
                 div()
                     .id(("official-cape", index))
+                    .role(Role::ListBoxOption)
+                    .aria_label(cape.name)
+                    .aria_selected(active)
                     .cursor_pointer()
-                    .rounded_md()
+                    .rounded(ui_size(chrome::RADIUS))
                     .border_1()
                     .border_color(if active { theme.primary } else { theme.border })
-                    .bg(if active { theme.accent } else { theme.muted })
-                    .w(ui_size(108.))
+                    .bg(if active {
+                        chrome::pressed_fill(theme)
+                    } else {
+                        theme.background
+                    })
+                    .when(!active, |card| card.hover(move |s| s.bg(hover)))
+                    .focus_visible(move |s| s.shadow(chrome::focus_ring(ring)))
+                    .w_full()
                     .h(ui_size(112.))
                     .p_1()
                     .flex()
@@ -537,7 +619,13 @@ impl EditorWindow {
                             .h(ui_size(57.))
                             .when_some(thumb, |s, thumb| s.child(img(thumb).size_full())),
                     )
-                    .child(div().text_size(ui_size(12.)).text_center().child(cape.name))
+                    .child(
+                        div()
+                            .text_size(ui_size(chrome::SMALL_TEXT))
+                            .text_center()
+                            .when(active, |name| name.font_weight(FontWeight::MEDIUM))
+                            .child(cape.name),
+                    )
                     .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                         this.panels.selected_cape = Some(index);
                         if event.click_count() == 2 {
@@ -554,38 +642,42 @@ impl EditorWindow {
                 .to_lowercase()
                 .contains(&query)
         });
-        let footer = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(div().text_color(cx.theme().muted_foreground).child(format!(
-                "{count} / {} capes",
-                mcskin_library::OFFICIAL_CAPES.len()
-            )))
+        let footer = chrome::dialog_footer()
             .child(
-                Button::new("use-cape")
-                    .primary()
-                    .label("Use cape")
-                    .disabled(selected.is_none())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(index) = selected {
-                            this.apply_cape(index, cx);
-                        }
-                    })),
+                div()
+                    .flex_1()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "{count} / {} capes",
+                        mcskin_library::OFFICIAL_CAPES.len()
+                    )),
+            )
+            .child(self.cancel_button(cx))
+            .child(
+                chrome::text_button(
+                    "use-cape",
+                    chrome::Look::Primary,
+                    self.app.tr("Use cape"),
+                    selected.is_none(),
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(index) = selected {
+                        this.apply_cape(index, cx);
+                    }
+                })),
             );
-        div()
+        let body = div()
             .flex()
             .flex_col()
             .min_h_0()
             .gap_3()
             .child(
-                chrome::field(Input::new(&self.panels.cape_search))
-                    .aria_label("Search official capes")
-                    .cleanable(true),
+                chrome::search_field(Input::new(&self.panels.cape_search), cx)
+                    .aria_label("Search official capes"),
             )
-            .child(grid)
-            .child(footer)
-            .into_any_element()
+            .child(grid);
+        (body.into_any_element(), footer.into_any_element())
     }
 
     fn apply_cape(&mut self, index: usize, cx: &mut Context<Self>) {

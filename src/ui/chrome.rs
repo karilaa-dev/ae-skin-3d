@@ -1,11 +1,15 @@
-//! The editor's control kit. Every bar, pill and panel builds its buttons here, so
-//! they share one height, type size and corner radius, and one look for hover,
-//! pressed, focus and disabled states.
+//! The editor's control kit. Every bar, pill, panel and dialog builds its buttons,
+//! fields and rows here, so they share one height, type size and corner radius,
+//! and one look for hover, pressed, focus and disabled states.
+//!
+//! Shared behavior lives here too: every slider and every number field resets to
+//! its default on double-click, and every number field centers its value with the
+//! unit right after it.
 use super::*;
 use gpui_kit::{
     base::{
         Button as HitRegion, NumberInput as BaseNumberInput, Slider as BaseSlider, SliderIndicator,
-        SliderThumb, SliderTrack,
+        SliderThumb, SliderTrack, StepAction,
     },
     component::{
         Sizable as _,
@@ -14,6 +18,7 @@ use gpui_kit::{
         tooltip::Tooltip,
     },
 };
+use std::rc::Rc;
 
 /// Square icon buttons in bars and floating pills.
 pub(crate) const ICON_BUTTON: f32 = 30.;
@@ -37,17 +42,27 @@ const SLIDER_TRACK_H: f32 = 6.;
 const SLIDER_THUMB: f32 = 14.;
 /// End padding around the inner rail: thumb radius (7) + 2px ring clearance on both ends.
 const SLIDER_END_PAD: f32 = SLIDER_THUMB / 2. + 2.;
-/// Width of a `−` or `+` step button inside `number_input`, in unzoomed pixels.
+/// Width of a `−` or `+` step button inside `number_input` and `stepper`, in unzoomed pixels.
 pub(crate) const NUMBER_STEP_W: f32 = 22.;
+/// Size of the `−` and `+` glyphs in every stepper.
+const STEP_ICON: f32 = 13.;
 /// Fixed border (2), inner horizontal padding (8), and suffix gap (2) inside `number_input`.
 pub(crate) const NUMBER_INPUT_CHROME_PX: f32 = 12.;
+/// How strongly a disabled control or row fades.
+pub(crate) const DISABLED_OPACITY: f32 = 0.4;
+/// The tooltip of every control that resets on double-click.
+pub(crate) const RESET_HINT: &str = "Double-click to reset";
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Look {
     /// No frame until hovered or pressed: icon buttons and everything inside a pill.
     Ghost,
-    /// A hairline frame: text buttons, toggles and menus in bars and panels.
+    /// A hairline frame: text buttons, toggles and menus in bars, panels and dialogs.
     Outline,
+    /// The filled action that completes a dialog or form.
+    Primary,
+    /// The filled action that deletes or discards.
+    Danger,
 }
 
 pub(crate) fn hover_fill(theme: &KitTheme) -> Hsla {
@@ -107,10 +122,36 @@ pub(crate) fn button(
     cx: &App,
 ) -> HitRegion {
     let theme = cx.theme();
+    let ring = theme.ring;
+    let filled = match look {
+        Look::Primary => Some((
+            theme.button_primary,
+            theme.button_primary_foreground,
+            theme.button_primary_hover,
+            theme.button_primary_active,
+        )),
+        Look::Danger => Some((
+            theme.danger,
+            theme.danger_foreground,
+            theme.danger_hover,
+            theme.danger_active,
+        )),
+        Look::Ghost | Look::Outline => None,
+    };
     let hover = hover_fill(theme);
     let fill = pressed_fill(theme);
     let fill_hover = fill.blend(theme.foreground.opacity(0.05));
-    let ring = theme.ring;
+    let (rest, text, over, down) = filled.unwrap_or((
+        if pressed { fill } else { transparent_black() },
+        theme.foreground,
+        if pressed { fill_hover } else { hover },
+        fill,
+    ));
+    let border = match look {
+        Look::Ghost => None,
+        Look::Outline if !pressed => Some(theme.border),
+        _ => Some(rest),
+    };
     HitRegion::new(id)
         .flex_shrink_0()
         .gap(ui_size(6.))
@@ -118,26 +159,128 @@ pub(crate) fn button(
         .px(ui_size(10.))
         .rounded(ui_size(RADIUS))
         .text_size(ui_size(TEXT))
-        .text_color(theme.foreground)
+        .text_color(text)
         .whitespace_nowrap()
         .disabled(disabled)
         .selected(pressed)
-        .when(look == Look::Outline, |button| {
-            button
-                .border_1()
-                .border_color(if pressed { fill } else { theme.border })
+        .when_some(border, |button, border| {
+            button.border_1().border_color(border)
         })
-        .when(pressed, |button| button.bg(fill))
+        .bg(rest)
         .map(|button| {
             if disabled {
-                button.opacity(0.4)
+                button.opacity(DISABLED_OPACITY)
             } else {
                 button
                     .cursor_pointer()
-                    .hover(move |s| s.bg(if pressed { fill_hover } else { hover }))
+                    .hover(move |s| s.bg(over))
+                    .active(move |s| s.bg(down))
             }
         })
         .focus_visible(move |s| s.shadow(focus_ring(ring)).border_color(ring))
+}
+
+/// A button that names itself with its text, such as a dialog action.
+pub(crate) fn text_button(
+    id: impl Into<ElementId>,
+    look: Look,
+    label: impl Into<SharedString>,
+    disabled: bool,
+    cx: &App,
+) -> HitRegion {
+    let label = label.into();
+    button(id, look, false, disabled, cx)
+        .accessibility_label(label.clone())
+        .child(label)
+}
+
+/// A mutually exclusive choice or an on/off option shown as a framed button that
+/// stays pressed while selected.
+pub(crate) fn toggle_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    on: bool,
+    cx: &App,
+) -> HitRegion {
+    let label = label.into();
+    button(id, Look::Outline, on, false, cx)
+        .aria_toggled(toggled(on))
+        .accessibility_label(label.clone())
+        .child(label)
+}
+
+/// One row in a list, tree or menu of choices: the same height, inset, hover and
+/// selected look everywhere. The caller adds an optional icon, the label, and an
+/// optional trailing check.
+pub(crate) fn list_row(id: impl Into<ElementId>, selected: bool, cx: &App) -> Stateful<Div> {
+    let theme = cx.theme();
+    let (hover, current, ring) = (hover_fill(theme), pressed_fill(theme), theme.ring);
+    div()
+        .id(id)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap(ui_size(8.))
+        .h(ui_size(CONTROL))
+        .px(ui_size(8.))
+        .rounded(ui_size(RADIUS - 1.))
+        .cursor_pointer()
+        .text_color(theme.foreground)
+        .aria_selected(selected)
+        .when(selected, |row| {
+            row.bg(current).font_weight(FontWeight::MEDIUM)
+        })
+        .when(!selected, |row| row.hover(move |s| s.bg(hover)))
+        .focus_visible(move |s| s.shadow(focus_ring(ring)))
+}
+
+/// The trailing mark of the current choice in a list or menu.
+pub(crate) fn check_mark(cx: &App) -> AnyElement {
+    crate::assets::icon(
+        "check",
+        mcskin_storage::IconSet::Lucid,
+        cx.theme().foreground,
+        13.,
+    )
+}
+
+/// The heading of a group of rows in a panel or dialog.
+pub(crate) fn section_title(text: impl Into<SharedString>) -> Div {
+    div()
+        .flex_shrink_0()
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text.into())
+}
+
+/// The title of a modal dialog.
+pub(crate) fn dialog_title(text: impl Into<SharedString>) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .truncate()
+        .text_size(ui_size(16.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text.into())
+}
+
+/// The action row at the bottom of a dialog: secondary actions, then the primary
+/// one at the far right. Put a spacer first to keep an extra action at the left.
+pub(crate) fn dialog_footer() -> Div {
+    div()
+        .flex()
+        .flex_shrink_0()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap_2()
+}
+
+/// Small explanatory text under or beside a control.
+pub(crate) fn hint(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .text_size(ui_size(SMALL_TEXT))
+        .text_color(cx.theme().muted_foreground)
+        .child(text.into())
 }
 
 /// The track of a segmented control. Inside a pill, which is its own frame,
@@ -201,7 +344,7 @@ pub(crate) fn segment(
         })
         .map(|segment| {
             if disabled {
-                segment.opacity(0.4)
+                segment.opacity(DISABLED_OPACITY)
             } else {
                 segment
                     .cursor_pointer()
@@ -211,29 +354,114 @@ pub(crate) fn segment(
         .focus_visible(move |s| s.shadow(focus_ring(ring)).border_color(ring))
 }
 
-/// A framed − value + control.
-pub(crate) fn stepper(cx: &App) -> Div {
+/// The frame shared by every stepper and number field.
+fn field_frame(focused: bool, disabled: bool, cx: &App) -> Div {
     let theme = cx.theme();
+    let border = if focused {
+        theme.ring
+    } else if disabled {
+        theme.input.opacity(0.5)
+    } else {
+        theme.input
+    };
     div()
         .flex()
         .flex_shrink_0()
         .items_center()
         .h(ui_size(CONTROL))
-        .border_1()
-        .border_color(theme.border)
         .rounded(ui_size(RADIUS))
-        .bg(theme.background)
+        .bg(if disabled {
+            theme.input.opacity(0.2)
+        } else {
+            theme.input_background()
+        })
+        .border_1()
+        .border_color(border)
+        .when(focused, |frame| frame.shadow(focus_ring(theme.ring)))
+}
+
+#[derive(Clone, Copy)]
+struct StepColors {
+    foreground: Hsla,
+    hover: Hsla,
+    pressed: Hsla,
+    ring: Hsla,
+}
+
+impl StepColors {
+    fn new(cx: &App) -> Self {
+        let theme = cx.theme();
+        Self {
+            foreground: theme.foreground,
+            hover: hover_fill(theme),
+            pressed: pressed_fill(theme),
+            ring: theme.ring,
+        }
+    }
+}
+
+/// A − or + at either end of a stepper or number field.
+fn style_step(button: HitRegion, decrement: bool, inactive: bool, c: StepColors) -> HitRegion {
+    let r = ui_size(RADIUS - 1.);
+    let (key, label) = if decrement {
+        ("minus", "Decrement")
+    } else {
+        ("plus", "Increment")
+    };
+    let button = button
+        .accessibility_label(label)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .w(ui_size(NUMBER_STEP_W))
+        .h_full()
+        .px_0()
+        .child(crate::assets::icon(
+            key,
+            mcskin_storage::IconSet::Lucid,
+            if inactive {
+                c.foreground.opacity(0.35)
+            } else {
+                c.foreground
+            },
+            STEP_ICON,
+        ))
+        .focus_visible(move |s| s.shadow(focus_ring(c.ring)));
+    let button = if decrement {
+        button.rounded_tl(r).rounded_bl(r)
+    } else {
+        button.rounded_tr(r).rounded_br(r)
+    };
+    button.when(!inactive, |b| {
+        b.cursor_pointer()
+            .hover(move |s| s.bg(c.hover))
+            .active(move |s| s.bg(c.pressed))
+    })
+}
+
+/// A framed − value + control whose value is a button, such as the brush size.
+/// It shares its frame and step buttons with `number_input`.
+pub(crate) fn stepper(cx: &App) -> Div {
+    field_frame(false, false, cx)
 }
 
 /// A − or + inside a stepper.
-pub(crate) fn step_button(id: impl Into<ElementId>, disabled: bool, cx: &App) -> HitRegion {
-    button(id, Look::Ghost, false, disabled, cx)
-        .size(ui_size(CONTROL - 2.))
-        .px_0()
-        .rounded(ui_size(RADIUS - 1.))
+pub(crate) fn step_button(
+    id: impl Into<ElementId>,
+    decrement: bool,
+    disabled: bool,
+    cx: &App,
+) -> HitRegion {
+    style_step(
+        HitRegion::new(id).disabled(disabled),
+        decrement,
+        disabled,
+        StepColors::new(cx),
+    )
 }
 
-/// A text or number field at control height.
+/// A text field at control height.
 pub(crate) fn field(input: Input) -> Input {
     input
         .small()
@@ -242,18 +470,148 @@ pub(crate) fn field(input: Input) -> Input {
         .rounded(ui_size(RADIUS))
 }
 
-/// A field in a dense list, such as the color channels.
-pub(crate) fn dense_field(input: Input) -> Input {
-    input
-        .xsmall()
-        .h(ui_size(CONTROL - 4.))
-        .text_size(ui_size(TEXT))
-        .rounded(ui_size(RADIUS - 1.))
+/// A search or filter field: a magnifier in front and a clear button at the end.
+pub(crate) fn search_field(input: Input, cx: &App) -> Input {
+    field(input).cleanable(true).prefix(crate::assets::icon(
+        "search",
+        mcskin_storage::IconSet::Lucid,
+        cx.theme().muted_foreground,
+        14.,
+    ))
 }
 
 /// Outer width for `number_input`, keeping `text_width` unzoomed pixels free for digits and unit.
 pub(crate) fn number_input_width(text_width: f32, rem: Pixels) -> Pixels {
     ui_size(NUMBER_STEP_W * 2. + text_width).to_pixels(rem) + px(NUMBER_INPUT_CHROME_PX)
+}
+
+/// Outer width for a dense `number_input` without step buttons.
+pub(crate) fn dense_number_width(text_width: f32, rem: Pixels) -> Pixels {
+    ui_size(text_width).to_pixels(rem) + px(NUMBER_INPUT_CHROME_PX)
+}
+
+/// What a `number_input` shows besides its value.
+pub(crate) struct NumberField {
+    /// The name for assistive technology.
+    pub label: SharedString,
+    /// Shown right after the value, which centers together with it.
+    pub unit: &'static str,
+    /// Unzoomed room for the widest value and its unit, or `None` to fill the
+    /// container.
+    pub text_width: Option<f32>,
+    /// Whether the value sits at its minimum and maximum, which disables − and +.
+    pub limits: (bool, bool),
+    pub disabled: bool,
+    /// A field in a dense list, such as the color channels, leaves out − and +
+    /// and is a little shorter. Up and Down still step its value.
+    pub dense: bool,
+    /// `RESET_HINT` in the interface language, the value's tooltip.
+    pub reset_hint: SharedString,
+}
+
+/// A caller-controlled step, for a field whose range the `InputState` does not know.
+pub(crate) type StepHandler = Rc<dyn Fn(StepAction, &mut Window, &mut App)>;
+
+/// An editable numeric spinbutton. Every number field in the app is one: the value
+/// is centered with its unit right after it, Up and Down step it, and a
+/// double-click on the value calls `reset`, which restores the default.
+pub(crate) fn number_input(
+    state: &Entity<InputState>,
+    field: NumberField,
+    reset: impl Fn(&mut Window, &mut App) + 'static,
+    step: Option<StepHandler>,
+    window: &Window,
+    cx: &App,
+) -> Div {
+    let NumberField {
+        label,
+        unit,
+        text_width,
+        limits: (at_min, at_max),
+        disabled,
+        dense,
+        reset_hint,
+    } = field;
+    let focused = !disabled && state.read(cx).focus_handle(cx).is_focused(window);
+    let colors = StepColors::new(cx);
+    let muted = cx.theme().muted_foreground;
+    let height = if dense { CONTROL - 4. } else { CONTROL };
+    let gap = if unit == "px" { px(2.) } else { px(1.) };
+    let input = Input::new(state)
+        .xsmall()
+        .appearance(false)
+        .flex_1()
+        .min_w_0()
+        .h(ui_size(height - 2.))
+        .px(px(4.))
+        .text_size(ui_size(TEXT))
+        .disabled(disabled)
+        .rounded_none()
+        .text_align(TextAlign::Center);
+    let reset = Rc::new(reset);
+    // The editor centers the value in the room left of an invisible copy of the unit.
+    // The visible unit floats over it, right after an invisible copy of the value,
+    // so value and unit center as one group however wide the value is.
+    let value = div()
+        .id("number-value")
+        .relative()
+        .flex()
+        .items_center()
+        .w_full()
+        .h(ui_size(height - 2.))
+        .min_w_0()
+        .child(input)
+        .when(!unit.is_empty(), |value| {
+            value
+                .child(div().invisible().flex_shrink_0().pl(gap).child(unit))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .px(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(ui_size(TEXT))
+                        .child(div().invisible().child(state.read(cx).value()))
+                        .child(div().pl(gap).text_color(muted).child(unit)),
+                )
+        })
+        .when(!disabled, |value| {
+            value.tooltip(tip(reset_hint)).capture_any_mouse_down(
+                move |e: &MouseDownEvent, w, cx| {
+                    if e.button == MouseButton::Left && e.click_count == 2 {
+                        reset(w, cx);
+                        w.prevent_default();
+                        cx.stop_propagation();
+                    }
+                },
+            )
+        });
+    let rem = window.rem_size();
+    field_frame(focused, disabled, cx)
+        .map(|frame| match text_width {
+            Some(width) if dense => frame.w(dense_number_width(width, rem)),
+            Some(width) => frame.w(number_input_width(width, rem)),
+            None => frame.w_full().flex_shrink(1.).min_w_0(),
+        })
+        .h(ui_size(height))
+        .when(dense, |frame| frame.rounded(ui_size(RADIUS - 1.)))
+        .child(
+            BaseNumberInput::new(state)
+                .disabled(disabled)
+                .accessibility_label(label)
+                .size_full()
+                .stepper(!dense)
+                .when_some(step, |input, step| {
+                    input.on_step(move |action, w, cx| step(action, w, cx))
+                })
+                .decrement_button(move |b| style_step(b, true, disabled || at_min, colors))
+                .input(value)
+                .increment_button(move |b| style_step(b, false, disabled || at_max, colors)),
+        )
 }
 
 /// A horizontal slider with symmetrical end clearance and zoom-accurate thumb alignment.
@@ -334,132 +692,6 @@ pub(crate) fn slider(
         )
 }
 
-/// An editable numeric spinbutton matching `chrome` height, corners, and step icons.
-pub(crate) fn number_input(
-    state: &Entity<InputState>,
-    label: (SharedString, &'static str),
-    text_width: f32,
-    limits: (bool, bool),
-    disabled: bool,
-    window: &Window,
-    cx: &App,
-) -> impl IntoElement {
-    number_input_with_text(
-        state,
-        label,
-        Some(text_width),
-        (limits.0, limits.1, disabled),
-        window,
-        cx,
-        |input| input,
-    )
-}
-
-/// Decorate the editable text independently of its two step buttons.
-pub(crate) fn number_input_with_text<E: IntoElement>(
-    state: &Entity<InputState>,
-    (label, unit): (SharedString, &'static str),
-    text_width: Option<f32>,
-    (at_min, at_max, disabled): (bool, bool, bool),
-    window: &Window,
-    cx: &App,
-    text: impl FnOnce(Input) -> E,
-) -> impl IntoElement {
-    let focused = !disabled && state.read(cx).focus_handle(cx).is_focused(window);
-    let theme = cx.theme();
-    let hover = hover_fill(theme);
-    let pressed = pressed_fill(theme);
-    let fg = theme.foreground;
-    let muted = theme.muted_foreground;
-    let bg = if disabled {
-        theme.input.opacity(0.2)
-    } else {
-        theme.input_background()
-    };
-    let border = if focused {
-        theme.ring
-    } else if disabled {
-        theme.input.opacity(0.5)
-    } else {
-        theme.input
-    };
-    let step_btn =
-        move |button: HitRegion, key: &'static str, action: &'static str, limit: bool| {
-            let inactive = disabled || limit;
-            let color = if inactive { fg.opacity(0.35) } else { fg };
-            let r = ui_size(RADIUS - 1.);
-            let button = button
-                .accessibility_label(action)
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(ui_size(NUMBER_STEP_W))
-                .h_full()
-                .px_0()
-                .child(crate::assets::icon(
-                    key,
-                    mcskin_storage::IconSet::Lucid,
-                    color,
-                    13.,
-                ));
-            let button = if key == "minus" {
-                button.rounded_tl(r).rounded_bl(r)
-            } else {
-                button.rounded_tr(r).rounded_br(r)
-            };
-            button.when(!inactive, |b| {
-                b.cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .active(move |s| s.bg(pressed))
-            })
-        };
-    let gap = if unit == "px" { px(2.) } else { px(1.) };
-    let input = Input::new(state)
-        .xsmall()
-        .appearance(false)
-        .h(ui_size(CONTROL - 2.))
-        .px(px(4.))
-        .gap(gap)
-        .text_size(ui_size(TEXT))
-        .disabled(disabled)
-        .rounded_none()
-        .text_align(if unit.is_empty() {
-            TextAlign::Center
-        } else {
-            TextAlign::Right
-        })
-        .when(!unit.is_empty(), |input| {
-            input.suffix(
-                div()
-                    .flex_shrink_0()
-                    .pr(ui_size(4.))
-                    .text_color(muted)
-                    .child(unit),
-            )
-        });
-    div()
-        .flex_shrink_0()
-        .w_full()
-        .when_some(text_width, |el, width| {
-            el.w(number_input_width(width, window.rem_size()))
-        })
-        .h(ui_size(CONTROL))
-        .rounded(ui_size(RADIUS))
-        .bg(bg)
-        .border_1()
-        .border_color(border)
-        .when(focused, |el| el.shadow(focus_ring(theme.ring)))
-        .child(
-            BaseNumberInput::new(state)
-                .disabled(disabled)
-                .accessibility_label(label)
-                .size_full()
-                .decrement_button(move |b| step_btn(b, "minus", "Decrement", at_min))
-                .input(text(input))
-                .increment_button(move |b| step_btn(b, "plus", "Increment", at_max)),
-        )
-}
-
 /// A thin rule between groups. Bars give it room with a horizontal margin.
 pub(crate) fn divider(cx: &App) -> Div {
     div()
@@ -467,6 +699,11 @@ pub(crate) fn divider(cx: &App) -> Div {
         .w(px(1.))
         .h(ui_size(20.))
         .bg(cx.theme().border)
+}
+
+/// A thin horizontal rule between groups in a column.
+pub(crate) fn rule(cx: &App) -> Div {
+    div().flex_shrink_0().h(px(1.)).bg(cx.theme().border)
 }
 
 /// A floating group of controls over the canvas.
@@ -480,7 +717,7 @@ pub(crate) fn pill(id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {
         .items_center()
         .gap(px(2.))
         .p(ui_size(3.))
-        .rounded(ui_size(10.))
+        .rounded(ui_size(super::floating::PILL_RADIUS))
         .bg(theme.background.opacity(0.94))
         .border_1()
         .border_color(theme.border)
@@ -542,6 +779,40 @@ impl EditorWindow {
                 button.tooltip(tip(label))
             })
             .child(self.glyph(key, cx.theme().foreground, ICON))
+    }
+
+    /// An icon button in a panel or dialog header, at text-control height so it
+    /// lines up with the fields and buttons around it.
+    pub(crate) fn panel_icon_button(
+        &self,
+        id: impl Into<ElementId>,
+        key: &'static str,
+        label: &str,
+        active: bool,
+        disabled: bool,
+        cx: &App,
+    ) -> HitRegion {
+        self.icon_button(id, key, label, active, disabled, cx)
+            .size(ui_size(CONTROL))
+    }
+
+    /// The title row of every modal dialog, with its close button at the right.
+    pub(crate) fn dialog_header(
+        &self,
+        title: &str,
+        close: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &Context<Self>,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .child(dialog_title(self.app.tr(title)))
+            .child(
+                self.panel_icon_button("close-dialog", "x", "Close", false, false, cx)
+                    .on_click(cx.listener(move |this, _, w, cx| close(this, w, cx))),
+            )
     }
 
     /// A button that opens a menu or popover: an optional icon, the label and a chevron.

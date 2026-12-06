@@ -6,8 +6,12 @@ use super::{
     *,
 };
 use gpui_kit::{
-    base::Button,
-    component::input::{Input, InputEvent, InputState},
+    base::{Button, StepAction},
+    component::{
+        Sizable as _,
+        input::{Input, InputEvent, InputState},
+        switch::Switch,
+    },
 };
 use mcskin_editor::{
     Color, Palette, Swatch,
@@ -412,8 +416,32 @@ impl EditorWindow {
                 };
                 self.pick(surface, value, 0.);
             }
-            Surface::Field => {}
+            Surface::Field => {
+                let (x, y) = if self.app.settings.square_color_picker {
+                    (hsv[1], 1. - hsv[2])
+                } else {
+                    wheel_xy(hsv[0], hsv[1])
+                };
+                self.pick(surface, x, y);
+            }
         }
+    }
+
+    /// Up and Down in a channel field step its value by one.
+    fn step_channel(&mut self, i: usize, up: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let max = self.channel_max(i);
+        let current = if self.color.hsv_channels && i < 3 {
+            let hsv = self.color.hsv[self.active_slot()];
+            (hsv[i] * if i == 0 { 1. } else { 100. }).round()
+        } else {
+            f32::from(self.active_ink()[i])
+        };
+        let next = (current + if up { 1. } else { -1. }).clamp(0., max);
+        self.pick(Surface::Channel(i), next / max, 0.);
+        self.sync_color();
+        let text = format!("{next:.0}");
+        self.color.fields[i].update(cx, |field, cx| field.set_value(text, w, cx));
+        cx.notify();
     }
 
     fn picker_image(&mut self, w: &mut Window) -> Arc<RenderImage> {
@@ -606,9 +634,7 @@ impl EditorWindow {
             .when(surface != Surface::Field || square, |el| {
                 el.border_1().border_color(cx.theme().border)
             })
-            .when(surface != Surface::Field, |el| {
-                el.tooltip(chrome::tip("Double-click to reset".into()))
-            })
+            .tooltip(chrome::tip(self.app.tr(chrome::RESET_HINT).into()))
             .overflow_hidden()
             .on_mouse_down(
                 MouseButton::Left,
@@ -616,7 +642,7 @@ impl EditorWindow {
                     if let Some(focus) = &this.color.focus {
                         focus.focus(w, cx);
                     }
-                    if e.click_count == 2 && surface != Surface::Field {
+                    if e.click_count == 2 {
                         this.color.drag = None;
                         this.reset_color_slider(surface);
                     } else {
@@ -702,11 +728,13 @@ impl EditorWindow {
                             if let Some(value) = parse_hex(&raw) {
                                 *this.active_ink_mut() = value;
                             } else if matches!(event, InputEvent::PressEnter { .. }) {
-                                this.app.status = "Enter six RGB or eight RGBA hex digits".into();
+                                this.input_error("Enter six RGB or eight RGBA hex digits");
                             }
                         } else if let Ok(n) = raw.trim().parse::<u16>() {
                             let fraction = (n as f32 / this.channel_max(i)).clamp(0.0, 1.0);
                             this.pick(Surface::Channel(i), fraction, 0.0);
+                        } else if matches!(event, InputEvent::PressEnter { .. }) {
+                            this.input_error("Enter a whole number");
                         }
                         this.sync_color();
                         if matches!(event, InputEvent::PressEnter { .. }) {
@@ -860,8 +888,24 @@ impl EditorWindow {
             .flex_col()
             .gap(ui_size(CHANNEL_GAP))
             .flex_shrink_0();
-        let channel_width = ui_size(38.).to_pixels(w.rem_size()) + px(10.);
         for (i, (label, name)) in names.into_iter().enumerate() {
+            let editor = cx.weak_entity();
+            let reset = move |w: &mut Window, cx: &mut App| {
+                let _ = editor.update(cx, |this, cx| {
+                    // Leave the field so it shows the restored value at once.
+                    if let Some(focus) = &this.color.focus {
+                        focus.focus(w, cx);
+                    }
+                    this.reset_color_slider(Surface::Channel(i));
+                    cx.notify();
+                });
+            };
+            let editor = cx.weak_entity();
+            let step: chrome::StepHandler = Rc::new(move |action, w, cx| {
+                let _ = editor.update(cx, |this, cx| {
+                    this.step_channel(i, action == StepAction::Increment, w, cx)
+                });
+            });
             channels = channels.child(
                 div()
                     .flex()
@@ -875,13 +919,22 @@ impl EditorWindow {
                             .child(label),
                     )
                     .child(self.picker_surface(Surface::Channel(i), None, cx))
-                    .child(
-                        div().flex_shrink_0().w(channel_width).child(
-                            chrome::dense_field(Input::new(&self.color.fields[i]))
-                                .text_align(TextAlign::Center)
-                                .aria_label(name),
-                        ),
-                    ),
+                    .child(chrome::number_input(
+                        &self.color.fields[i],
+                        chrome::NumberField {
+                            label: self.app.tr(name).into(),
+                            unit: "",
+                            text_width: Some(36.),
+                            limits: (false, false),
+                            disabled: false,
+                            dense: true,
+                            reset_hint: self.app.tr(chrome::RESET_HINT).into(),
+                        },
+                        reset,
+                        Some(step),
+                        w,
+                        cx,
+                    )),
             );
         }
         panel
@@ -895,7 +948,6 @@ impl EditorWindow {
 
     fn selected_inks(&self, w: &Window, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let hover_bg = chrome::hover_fill(theme);
         let border = theme.border;
         let ring = theme.ring;
         let foreground = theme.foreground;
@@ -982,18 +1034,12 @@ impl EditorWindow {
                     .flex()
                     .items_center()
                     .child(
-                        Button::new("color-swap")
+                        chrome::button("color-swap", Look::Ghost, false, false, cx)
                             .accessibility_label(self.app.tr("Swap colors"))
                             .tooltip(chrome::tip(self.ink_swap_tip()))
                             .w(ui_size(24.))
-                            .h(ui_size(28.))
-                            .rounded(ui_size(5.))
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(black().opacity(0.))
-                            .hover(move |s| s.bg(hover_bg).border_color(border))
-                            .focus_visible(move |s| s.shadow(chrome::focus_ring(ring)))
-                            .child(self.glyph("swap", muted, 15.))
+                            .px_0()
+                            .child(self.glyph("swap", muted, chrome::LABEL_ICON))
                             .on_click(cx.listener(Self::swap_inks)),
                     ),
             )
@@ -1205,10 +1251,12 @@ impl EditorWindow {
     ) -> AnyElement {
         let n = self.app.settings.swatches.len();
         let width = ui_size(f32::from(self.app.settings.swatch_size));
-        let content_width = panel_size.width - ui_size(22.).to_pixels(w.rem_size());
+        // The body's padding on both sides and the panel's border.
+        let content_width = panel_size.width - ui_size(PANEL_PAD * 2. + 2.).to_pixels(w.rem_size());
         let columns = (content_width / width.to_pixels(w.rem_size()))
             .floor()
             .max(1.) as usize;
+        let rows_h = width.to_pixels(w.rem_size()) * n.div_ceil(columns) as f32;
         let cells = uniform_list(
             "palette-grid",
             n.div_ceil(columns),
@@ -1288,33 +1336,26 @@ impl EditorWindow {
                     .collect::<Vec<_>>()
             }),
         )
-        .h(
-            (width.to_pixels(w.rem_size()) * n.div_ceil(columns) as f32).min(
-                (panel_size.height - ui_size(241.).to_pixels(w.rem_size()))
-                    .max(ui_size(96.).to_pixels(w.rem_size())),
-            ),
-        )
-        .flex_shrink_0()
+        // The grid takes the height the other controls leave, up to its full rows.
+        // When the panel is too short, the grid keeps a few rows and the body scrolls.
+        .flex_1()
+        .min_h(rows_h.min(ui_size(96.).to_pixels(w.rem_size())))
+        .max_h(rows_h)
         .w_full();
         let mut panel = div()
             .id("saved-colors-body")
             .flex()
             .flex_col()
             .min_h_0()
-            .p(ui_size(10.))
+            .p(ui_size(PANEL_PAD))
             .gap(ui_size(8.))
             .flex_1()
             .overflow_y_scroll();
-        let button = |id: &'static str, label: &str| {
-            let label = SharedString::from(self.app.tr(label));
-            chrome::button(id, Look::Outline, false, false, cx)
-                .px(ui_size(7.))
-                .accessibility_label(label.clone())
-                .child(label)
+        let button = |id: &'static str, label: &str, look: Look| {
+            chrome::text_button(id, look, self.app.tr(label), false, cx)
         };
         let action_btn = |id: &'static str, label: &str, action: Action| {
             self.control(id, label, None, None, action, cx)
-                .px(ui_size(7.))
         };
         if let Some(form) = &self.color.name_form {
             let label = if form.create {
@@ -1333,9 +1374,17 @@ impl EditorWindow {
                         form.child(div().text_color(cx.theme().danger).child(error))
                     })
                     .child(
-                        div()
-                            .flex()
+                        chrome::dialog_footer()
                             .gap_1()
+                            .child(
+                                button("cancel-palette-name", "Cancel", Look::Outline).on_click(
+                                    cx.listener(|this, _, w, cx| {
+                                        this.color.name_form = None;
+                                        this.focus_swatches(w, cx);
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
                             .child(
                                 button(
                                     "save-palette-name",
@@ -1344,19 +1393,11 @@ impl EditorWindow {
                                     } else {
                                         "Save name"
                                     },
+                                    Look::Primary,
                                 )
                                 .on_click(
                                     cx.listener(|this, _, w, cx| this.commit_palette_name(w, cx)),
                                 ),
-                            )
-                            .child(
-                                button("cancel-palette-name", "Cancel").on_click(cx.listener(
-                                    |this, _, w, cx| {
-                                        this.color.name_form = None;
-                                        this.focus_swatches(w, cx);
-                                        cx.notify();
-                                    },
-                                )),
                             ),
                     ),
             );
@@ -1383,46 +1424,49 @@ impl EditorWindow {
                             cx.notify();
                         })),
                     )
-                    .child(button("palette-new", "New palette").on_click(cx.listener(
-                        |this, _, w, cx| {
-                            this.start_palette_name(true, w, cx);
-                        },
-                    ))),
+                    .child(
+                        button("palette-new", "New palette", Look::Outline).on_click(cx.listener(
+                            |this, _, w, cx| {
+                                this.start_palette_name(true, w, cx);
+                            },
+                        )),
+                    ),
             );
         }
         if self.color.show_palette_list {
             let mut list = div()
                 .id("palette-selector")
+                .role(Role::ListBox)
+                .aria_label(self.app.tr("Palettes"))
                 .flex()
                 .flex_col()
                 .max_h(ui_size(96.))
                 .overflow_y_scroll()
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(ui_size(6.))
-                        .h(ui_size(chrome::CONTROL))
-                        .px(ui_size(8.))
-                        .rounded(ui_size(chrome::RADIUS))
-                        .bg(chrome::pressed_fill(cx.theme()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(self.glyph("check", cx.theme().foreground, 14.))
+                    chrome::list_row("current-palette", true, cx)
+                        .role(Role::ListBoxOption)
+                        .aria_label(self.app.settings.swatch_palette.clone())
                         .child(
                             div()
+                                .flex_1()
                                 .min_w_0()
                                 .truncate()
                                 .child(self.app.settings.swatch_palette.clone()),
-                        ),
+                        )
+                        .child(chrome::check_mark(cx))
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.color.show_palette_list = false;
+                            this.focus_swatches(w, cx);
+                            cx.notify();
+                        })),
                 );
             for (i, name) in self.app.settings.saved_palettes.keys().enumerate() {
                 let choice = name.clone();
                 list = list.child(
-                    chrome::button(("saved-palette", i), Look::Ghost, false, false, cx)
-                        .accessibility_label(name.clone())
-                        .justify_start()
-                        .px(ui_size(8.))
-                        .child(div().min_w_0().truncate().child(name.clone()))
+                    chrome::list_row(("saved-palette", i), false, cx)
+                        .role(Role::ListBoxOption)
+                        .aria_label(name.clone())
+                        .child(div().flex_1().min_w_0().truncate().child(name.clone()))
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.focus_swatches(w, cx);
                             this.switch_palette(&choice, cx);
@@ -1438,14 +1482,14 @@ impl EditorWindow {
                     .flex_wrap()
                     .gap_1()
                     .child(
-                        button("palette-rename", "Rename")
+                        button("palette-rename", "Rename", Look::Outline)
                             .accessibility_label(self.app.tr("Rename palette"))
                             .on_click(
                                 cx.listener(|this, _, w, cx| this.start_palette_name(false, w, cx)),
                             ),
                     )
                     .child(
-                        button("palette-delete", "Delete")
+                        button("palette-delete", "Delete", Look::Outline)
                             .accessibility_label(self.app.tr("Delete palette"))
                             .on_click(
                                 cx.listener(|this, _, w, cx| this.confirm_delete_palette(w, cx)),
@@ -1473,7 +1517,7 @@ impl EditorWindow {
                 .unwrap_or_else(|| format!("#{}", hex(s.swatches[i])))
         });
         let zoom = |id, key, label, increase| {
-            self.icon_button(id, key, label, false, false, cx)
+            self.panel_icon_button(id, key, label, false, false, cx)
                 .on_click(cx.listener(move |this, _, w, cx| {
                     this.focus_swatches(w, cx);
                     this.zoom_swatches(increase, cx);
@@ -1482,6 +1526,7 @@ impl EditorWindow {
         let info = div()
             .flex()
             .items_center()
+            .gap(px(2.))
             .flex_shrink_0()
             .child(
                 div()
@@ -1510,19 +1555,17 @@ impl EditorWindow {
             .gap_1()
             .child(action_btn("swatch-add", "Add primary", Action::SwatchAdd))
             .child(
-                chrome::button(
+                chrome::text_button(
                     "swatch-replace",
                     Look::Outline,
-                    false,
+                    self.app.tr("Replace"),
                     selected.is_none(),
                     cx,
                 )
-                .px(ui_size(7.))
                 .accessibility_label(self.app.tr("Replace selected swatch with primary"))
                 .tooltip(chrome::tip(
                     self.app.tr("Replace selected swatch with primary").into(),
                 ))
-                .child(self.app.tr("Replace"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     if let Some(entry) = this
                         .selected_swatch
@@ -1537,28 +1580,40 @@ impl EditorWindow {
                 action_btn("swatch-remove", "Remove", Action::SwatchRemove)
                     .accessibility_label(self.app.tr("Remove selected swatch")),
             );
-        let link = gpui_kit::component::checkbox::Checkbox::new("swatch-edit-mode")
-            .checked(self.color.edit_swatches)
-            .label(self.app.tr("Update selected swatches while picking"))
-            .on_change(cx.listener(|this, _, w, cx| {
-                this.toggle_swatch_edit(w, cx);
-                cx.notify();
-            }));
+        // An on/off option in a panel is a switch beside its label, as in the
+        // lighting popover and in Settings.
+        let link_label = self.app.tr("Update selected swatches while picking");
+        let link = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .min_h(ui_size(chrome::CONTROL))
+            .child(div().flex_1().min_w_0().child(link_label.clone()))
+            .child(
+                Switch::new("swatch-edit-mode")
+                    .small()
+                    .checked(self.color.edit_swatches)
+                    .accessibility_label(link_label)
+                    .on_change(cx.listener(|this, _, w, cx| {
+                        this.toggle_swatch_edit(w, cx);
+                        cx.notify();
+                    })),
+            );
         panel
             .child(info)
             .when(n > 0, |panel| panel.child(cells))
-            .child(
-                div()
-                    .text_size(ui_size(chrome::SMALL_TEXT))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(self.app.tr(if n == 0 {
-                        "Choose a color in the editor, then click Add primary."
-                    } else if self.color.edit_swatches {
-                        "Editing a color updates its selected swatch."
-                    } else {
-                        "Click for primary, right-click for secondary."
-                    })),
-            )
+            .child(chrome::hint(
+                self.app.tr(if n == 0 {
+                    "Choose a color in the editor, then click Add primary."
+                } else if self.color.edit_swatches {
+                    "Editing a color updates its selected swatch."
+                } else {
+                    "Click for primary, right-click for secondary."
+                }),
+                cx,
+            ))
             .child(edit)
             .child(link)
             .into_any_element()

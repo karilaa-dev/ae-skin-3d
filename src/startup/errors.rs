@@ -1,8 +1,6 @@
+use crate::ui::chrome::{self, Look};
 use anyhow::{Result, anyhow};
-use gpui_kit::component::{
-    ActiveTheme,
-    button::{Button, ButtonVariants},
-};
+use gpui_kit::component::ActiveTheme;
 use gpui_kit::{prelude::*, *};
 use mcskin_storage::AppPaths;
 use std::{
@@ -103,7 +101,8 @@ impl Render for StartupError {
             .flex_col()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(div().text_xl().child("AE Skin 3D could not start"))
+            .text_size(crate::ui::ui_size(chrome::TEXT))
+            .child(chrome::dialog_title("AE Skin 3D could not start").flex_none())
             .child(
                 div()
                     .id("startup-error")
@@ -112,22 +111,28 @@ impl Render for StartupError {
                     .child(self.0.clone()),
             )
             .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .justify_end()
+                chrome::dialog_footer()
                     .child(
-                        Button::new("copy-startup-error")
-                            .label("Copy details")
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()))
-                            }),
+                        chrome::text_button(
+                            "copy-startup-error",
+                            Look::Outline,
+                            "Copy details",
+                            false,
+                            cx,
+                        )
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()))
+                        }),
                     )
                     .child(
-                        Button::new("close-startup-error")
-                            .primary()
-                            .label("Close")
-                            .on_click(|_, window, _| window.remove_window()),
+                        chrome::text_button(
+                            "close-startup-error",
+                            Look::Primary,
+                            "Close",
+                            false,
+                            cx,
+                        )
+                        .on_click(|_, window, _| window.remove_window()),
                     ),
             )
     }

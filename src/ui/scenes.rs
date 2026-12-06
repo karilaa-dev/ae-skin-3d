@@ -1,9 +1,5 @@
 use super::*;
-use gpui_kit::component::{
-    Disableable, Sizable,
-    button::{Button, ButtonVariants},
-    input::{Input, InputEvent, InputState},
-};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use mcskin_storage::SceneId;
 use std::path::Path;
 
@@ -126,24 +122,30 @@ impl EditorWindow {
         let mut actions = div().flex().items_center().gap_2().flex_wrap();
         let settings_scene = active.clone();
         actions = actions.child(
-            Button::new("scenes-edit-settings")
-                .small()
-                .label(self.app.tr("Scene settings"))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_scene_settings_for(settings_scene.clone(), cx)
-                })),
+            chrome::text_button(
+                "scenes-edit-settings",
+                chrome::Look::Outline,
+                self.app.tr("Scene settings"),
+                false,
+                cx,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_scene_settings_for(settings_scene.clone(), cx)
+            })),
         );
         if placeable {
             let place = active.clone();
             actions = actions.child(
-                Button::new("scenes-place-skin")
-                    .small()
-                    .primary()
-                    .label(self.app.tr("Place skin…"))
-                    .disabled(!self.can_place_from_scenes())
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.place_from_scenes(place.clone(), w, cx)
-                    })),
+                chrome::text_button(
+                    "scenes-place-skin",
+                    chrome::Look::Primary,
+                    self.app.tr("Place skin…"),
+                    !self.can_place_from_scenes(),
+                    cx,
+                )
+                .on_click(
+                    cx.listener(move |this, _, w, cx| this.place_from_scenes(place.clone(), w, cx)),
+                ),
             );
         }
         let mut details = div()

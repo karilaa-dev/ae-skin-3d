@@ -160,17 +160,18 @@ impl EditorWindow {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let ink = cx.theme().muted_foreground;
+        let (hover, ring) = (chrome::hover_fill(cx.theme()), cx.theme().ring);
         div()
             .id("palette-resize")
             .role(Role::Splitter)
             .aria_label(self.app.tr("Resize palette"))
             .tab_index(0)
             .flex_shrink_0()
-            .size(ui_size(23.))
-            .rounded(ui_size(4.))
+            .size(ui_size(chrome::CONTROL))
+            .rounded(ui_size(chrome::RADIUS))
             .cursor(CursorStyle::ResizeUpRightDownLeft)
-            .hover(|s| s.bg(cx.theme().accent))
-            .focus_visible(|s| s.border_1().border_color(cx.theme().ring))
+            .hover(move |s| s.bg(hover))
+            .focus_visible(move |s| s.shadow(chrome::focus_ring(ring)))
             .tooltip(chrome::tip(
                 self.app
                     .tr("Drag to resize palette. Use arrow keys when focused.")
@@ -298,7 +299,7 @@ impl EditorWindow {
                     .flex_shrink_0()
                     .items_center()
                     .pl(ui_size(12.))
-                    .pr(ui_size(4.))
+                    .pr(ui_size(6.))
                     .py(ui_size(4.))
                     .border_b_1()
                     .border_color(cx.theme().border)
@@ -310,8 +311,9 @@ impl EditorWindow {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(self.app.tr("Saved colors")),
                     )
+                    .gap(px(2.))
                     .child(
-                        self.icon_button(
+                        self.panel_icon_button(
                             "lock-palette",
                             if locked { "lock" } else { "lock-open" },
                             label,
@@ -326,8 +328,15 @@ impl EditorWindow {
                         })),
                     )
                     .child(
-                        self.icon_button("close-palette", "x", "Close palette", false, false, cx)
-                            .on_click(cx.listener(|this, _, w, cx| this.close_palette(w, cx))),
+                        self.panel_icon_button(
+                            "close-palette",
+                            "x",
+                            "Close palette",
+                            false,
+                            false,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, w, cx| this.close_palette(w, cx))),
                     )
                     .child(self.palette_grip(panel_size, available, cx)),
             )

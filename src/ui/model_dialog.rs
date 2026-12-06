@@ -1,10 +1,6 @@
-use super::*;
+use super::{chrome::Look, *};
 use anyhow::{Context as _, ensure};
-use gpui_kit::component::{
-    Sizable,
-    button::{Button, ButtonVariants},
-    input::{Input, InputEvent, InputState},
-};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use mcskin_editor::{DocId, ResizeMode};
 
 enum Form {
@@ -286,9 +282,10 @@ impl EditorWindow {
                     .flex()
                     .flex_col()
                     .h(ui_size(154.))
+                    .p(ui_size(4.))
                     .overflow_y_scroll()
                     .border_1()
-                    .rounded_sm()
+                    .rounded(ui_size(chrome::RADIUS))
                     .border_color(cx.theme().border);
                 for (index, (label, target)) in
                     model_picker::entries(&self.app.model_ids(), model_folder, query.trim())
@@ -297,41 +294,19 @@ impl EditorWindow {
                 {
                     let selected = target.is_selected(Some(model));
                     rows = rows.child(
-                        div()
-                            .id(("new-model", index))
+                        chrome::list_row(("new-model", index), selected, cx)
                             .role(Role::ListBoxOption)
                             .aria_label(label.clone())
-                            .aria_selected(selected)
                             .focusable()
                             .tab_stop(true)
-                            .focus_visible(|r| r.bg(cx.theme().muted))
-                            .cursor_pointer()
-                            .px_2()
-                            .py_1()
-                            .when(selected, |r| {
-                                r.bg(cx.theme().accent)
-                                    .text_color(cx.theme().accent_foreground)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                            })
-                            .when(!selected, |r| r.hover(|r| r.bg(cx.theme().muted)))
-                            .flex()
-                            .items_center()
-                            .gap_2()
                             .child(crate::assets::icon(
                                 target.icon(),
                                 mcskin_storage::IconSet::Lucid,
                                 cx.theme().foreground,
-                                15.,
+                                chrome::LABEL_ICON,
                             ))
                             .child(div().flex_1().min_w_0().truncate().child(label))
-                            .when(selected, |row| {
-                                row.child(crate::assets::icon(
-                                    "check",
-                                    self.app.settings.icons,
-                                    cx.theme().primary,
-                                    12.,
-                                ))
-                            })
+                            .when(selected, |row| row.child(chrome::check_mark(cx)))
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 this.browse_new_model(target.clone(), w, cx)
                             })),
@@ -350,34 +325,27 @@ impl EditorWindow {
                         "Model · {model} · {} × {}",
                         dimensions[0], dimensions[1]
                     ))
-                    .child(
-                        chrome::field(Input::new(filter))
-                            .cleanable(true)
-                            .aria_label("Filter models"),
-                    )
+                    .child(chrome::search_field(Input::new(filter), cx).aria_label("Filter models"))
                     .child(rows)
                     .child(
-                        div().flex().gap_1().children(
-                            [
-                                ("template-base", "Model texture", true),
-                                ("template-guide", "UV face guide", false),
-                            ]
-                            .map(|(id, label, base)| {
-                                choice_button(id, *use_base == base)
-                                    .small()
-                                    .label(label)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(ModelDialog {
-                                            form: Form::New { use_base, .. },
-                                            ..
-                                        }) = &mut this.model_dialog
-                                        {
-                                            *use_base = base;
-                                            cx.notify();
-                                        }
-                                    }))
-                            }),
-                        ),
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(self.app.tr("Template"))
+                            .child(self.dialog_choice(
+                                "skin-template",
+                                [("Model texture", true), ("UV face guide", false)],
+                                *use_base,
+                                |form, base| {
+                                    if let Form::New { use_base, .. } = form {
+                                        *use_base = base;
+                                    }
+                                },
+                                cx,
+                            )),
                     );
                 ("New skin", "Create skin")
             }
@@ -423,29 +391,33 @@ impl EditorWindow {
                             ),
                     )
                     .child(
-                        div().flex().gap_1().children(
-                            [
-                                ("resize-scale", "Scale pixels", ResizeMode::Scale),
-                                ("resize-canvas", "Crop or pad canvas", ResizeMode::Canvas),
-                            ]
-                            .map(|(id, label, target)| {
-                                choice_button(id, *mode == target)
-                                    .small()
-                                    .label(label)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(ModelDialog {
-                                            form: Form::Resize { mode, .. },
-                                            ..
-                                        }) = &mut this.model_dialog
-                                        {
-                                            *mode = target;
-                                            cx.notify();
-                                        }
-                                    }))
-                            }),
-                        ),
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(self.app.tr("Method"))
+                            .child(self.dialog_choice(
+                                "resize-mode",
+                                [
+                                    ("Scale pixels", ResizeMode::Scale),
+                                    ("Crop or pad canvas", ResizeMode::Canvas),
+                                ],
+                                *mode,
+                                |form, target| {
+                                    if let Form::Resize { mode, .. } = form {
+                                        *mode = target;
+                                    }
+                                },
+                                cx,
+                            )),
                     )
-                    .child("Resizing saves the texture. You can undo the resize.");
+                    .child(chrome::hint(
+                        self.app
+                            .tr("Resizing saves the texture. You can undo the resize."),
+                        cx,
+                    ));
                 ("Resize texture", "Resize and save")
             }
         };
@@ -457,6 +429,8 @@ impl EditorWindow {
             );
         }
         let panel = chrome::modal_card("model-dialog", cx)
+            .role(Role::Dialog)
+            .aria_label(self.app.tr(title))
             .gap_3()
             .max_h(relative(0.96))
             .w(ui_size(400.))
@@ -467,32 +441,29 @@ impl EditorWindow {
                     cx.stop_propagation();
                 }
             }))
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(self.app.tr(title)),
-            )
+            .child(self.dialog_header(title, |this, w, cx| this.close_model_dialog(w, cx), cx))
             .child(body)
             .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
+                chrome::dialog_footer()
                     .child(
-                        Button::new("cancel-model")
-                            .small()
-                            .label("Cancel")
-                            .on_click(cx.listener(|this, _, w, cx| this.close_model_dialog(w, cx))),
+                        chrome::text_button(
+                            "cancel-model",
+                            Look::Outline,
+                            self.app.tr("Cancel"),
+                            false,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, w, cx| this.close_model_dialog(w, cx))),
                     )
                     .child(
-                        Button::new("accept-model")
-                            .primary()
-                            .small()
-                            .label(action)
-                            .on_click(
-                                cx.listener(|this, _, w, cx| this.submit_model_dialog(w, cx)),
-                            ),
+                        chrome::text_button(
+                            "accept-model",
+                            Look::Primary,
+                            self.app.tr(action),
+                            false,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, w, cx| this.submit_model_dialog(w, cx))),
                     ),
             );
         Some(
@@ -500,6 +471,34 @@ impl EditorWindow {
                 .child(panel)
                 .into_any_element(),
         )
+    }
+
+    /// A choice in the dialog, as the same segmented control the editor uses.
+    fn dialog_choice<T: Copy + PartialEq + 'static, const N: usize>(
+        &self,
+        id: &'static str,
+        choices: [(&'static str, T); N],
+        current: T,
+        apply: fn(&mut Form, T),
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let mut group = chrome::segmented(true, cx).id(id).role(Role::RadioGroup);
+        for (i, (label, value)) in choices.into_iter().enumerate() {
+            let label = self.app.tr(label);
+            group = group.child(
+                chrome::segment((id, i), value == current, false, true, cx)
+                    .role(Role::RadioButton)
+                    .accessibility_label(label.clone())
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(dialog) = &mut this.model_dialog {
+                            apply(&mut dialog.form, value);
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        group
     }
 
     fn close_model_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {

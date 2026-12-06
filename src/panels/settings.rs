@@ -63,7 +63,12 @@ impl EditorWindow {
                 .w_full()
                 .justify_start()
                 .when(active, |b| b.font_weight(FontWeight::MEDIUM))
-                .child(icon(key, IconSet::Lucid, cx.theme().foreground, 15.))
+                .child(icon(
+                    key,
+                    IconSet::Lucid,
+                    cx.theme().foreground,
+                    chrome::LABEL_ICON,
+                ))
                 .child(self.app.tr(label))
                 .accessibility_label(self.app.tr(label))
                 .aria_toggled(chrome::toggled(active))
@@ -99,12 +104,18 @@ impl EditorWindow {
                         }),
                     )
                     .child(self.choice_of("Icons", ICON_CHOICES, s.icons, cx, |s, v| s.icons = v));
-                let mut languages = div().flex().flex_wrap().gap_1();
-                for lang in self.app.languages.names() {
+                let mut languages = chrome::segmented(true, cx)
+                    .flex_wrap()
+                    .flex_shrink(1.)
+                    .min_w_0()
+                    .h_auto()
+                    .min_h(ui_size(chrome::CONTROL));
+                for (i, lang) in self.app.languages.names().into_iter().enumerate() {
+                    let selected = s.language == lang;
                     languages = languages.child(
-                        crate::ui::choice_button(format!("lang-{lang}"), s.language == lang)
-                            .small()
-                            .label(lang.clone())
+                        chrome::segment(("language", i), selected, false, true, cx)
+                            .accessibility_label(lang.clone())
+                            .child(lang.clone())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let r = this.app.language(&lang);
                                 this.report(r);
@@ -127,19 +138,25 @@ impl EditorWindow {
                         }),
                     )
                     .child(
-                        Button::new("custom-shortcuts")
-                            .small()
-                            .label("Keyboard shortcuts…")
+                        self.preference_row(
+                            "Keyboard shortcuts",
+                            chrome::text_button(
+                                "custom-shortcuts",
+                                chrome::Look::Outline,
+                                self.app.tr("Customize…"),
+                                false,
+                                cx,
+                            )
                             .on_click(cx.listener(|this, _, w, cx| this.open_shortcuts(w, cx))),
+                            cx,
+                        ),
                     );
             }
             Page::Canvas => {
                 body = body
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.app.tr("Color and texture guides")),
-                    )
+                    .child(chrome::section_title(
+                        self.app.tr("Color and texture guides"),
+                    ))
                     .child(self.choice_of(
                         "Color picker",
                         [(true, "Square"), (false, "Wheel")],
@@ -183,12 +200,7 @@ impl EditorWindow {
                         cx,
                     ));
                 body = body
-                    .child(
-                        div()
-                            .mt_2()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.app.tr("3D viewport")),
-                    )
+                    .child(chrome::section_title(self.app.tr("3D viewport")).mt_2())
                     .when(!s.scene.has_time(), |body| {
                         body.child(self.flag(
                             "Show grass beneath the model",
@@ -245,64 +257,86 @@ impl EditorWindow {
                     ));
             }
             Page::Lighting => {
-                body = body.child(self.flag(
-                    "Minecraft lighting",
-                    s.minecraft_lighting,
-                    cx,
-                    Settings::set_minecraft_lighting,
-                ));
-                body = body.child(self.flag(
-                    "Smooth lighting",
-                    s.smooth_lighting,
-                    cx,
-                    |s, enabled| s.smooth_lighting = enabled,
-                ));
-                if s.scene_time_visible() {
-                    body = body.child(self.flag(
-                        "Lock lighting to scene",
-                        s.scene_light_locked,
+                // Like the lighting controls in the editor, the light settings stay in
+                // view and turn inactive while Minecraft lighting is off, or while the
+                // scene sets the light.
+                let off = !s.minecraft_lighting;
+                body = body
+                    .child(self.flag(
+                        "Minecraft lighting",
+                        s.minecraft_lighting,
                         cx,
-                        |s, locked| s.scene_light_locked = locked,
-                    ));
-                }
-                if s.minecraft_lighting && !s.scene_lighting_locked() {
-                    body = body
-                        .child(self.preference_row(
-                            "Light level",
-                            self.parameter_control(Parameter::SettingsBrightness, window, cx),
+                        Settings::set_minecraft_lighting,
+                    ))
+                    .child(
+                        self.flag("Smooth lighting", s.smooth_lighting, cx, |s, enabled| {
+                            s.smooth_lighting = enabled
+                        }),
+                    )
+                    .when(s.scene.has_time(), |body| {
+                        body.child(self.flag_row(
+                            "Lock lighting to scene",
+                            s.scene_light_locked,
+                            off,
                             cx,
+                            |s, locked| s.scene_light_locked = locked,
                         ))
-                        .when(!s.scene.has_time(), |body| {
-                            body.child(self.flag(
-                                "Apply light level to the sky and grass",
-                                s.light_surroundings,
-                                cx,
-                                |s, enabled| s.light_surroundings = enabled,
-                            ))
-                        });
-                }
+                    })
+                    .child(self.setting_row(
+                        "Light level",
+                        self.parameter_control(Parameter::SettingsBrightness, window, cx),
+                        off || s.scene_lighting_locked(),
+                        cx,
+                    ))
+                    .when(!s.scene.has_time(), |body| {
+                        body.child(self.flag_row(
+                            "Apply light level to the sky and grass",
+                            s.light_surroundings,
+                            off,
+                            cx,
+                            |s, enabled| s.light_surroundings = enabled,
+                        ))
+                    });
             }
             Page::Layers => {
+                // The layer shape settings turn inactive while raised layers are off.
+                let off = !s.skin_layers_3d;
                 body = body.child(self.flag(
                     "Render outer skin layers in 3D",
                     s.skin_layers_3d,
                     cx,
                     |s, v| s.skin_layers_3d = v,
                 ));
+                let defaults = Settings::default();
                 let scale_values = [s.pixel_scale, s.head_scale, s.body_width];
-                for (&(label, max, _), value) in SCALES.iter().zip(scale_values) {
+                for (&(label, max, field), value) in SCALES.iter().zip(scale_values) {
+                    let editor = cx.weak_entity();
+                    let default = *field(&mut defaults.clone());
                     let input = chrome::number_input(
                         &self.panels.scale_inputs[label],
-                        (self.app.tr(label).into(), ""),
-                        56.,
-                        (value <= 1.001 + 1e-4, value >= max - 1e-4),
-                        false,
+                        chrome::NumberField {
+                            label: self.app.tr(label).into(),
+                            unit: "",
+                            text_width: Some(crate::ui::PARAMETER_TEXT_W),
+                            limits: (value <= SCALE_MIN + 1e-4, value >= max - 1e-4),
+                            disabled: off,
+                            dense: false,
+                            reset_hint: self.app.tr(chrome::RESET_HINT).into(),
+                        },
+                        move |w, cx| {
+                            let _ = editor.update(cx, |this, cx| {
+                                this.panels.modal_focus.focus(w, cx);
+                                *field(&mut this.app.settings) = default;
+                                this.save_preferences(cx);
+                            });
+                        },
+                        None,
                         window,
                         cx,
                     );
-                    body = body.child(self.preference_row(label, input, cx));
+                    body = body.child(self.setting_row(label, input, off, cx));
                 }
-                let mut parts = div().flex().flex_wrap().gap_2();
+                body = body.child(chrome::section_title(self.app.tr("Raised parts")).mt_2());
                 for (i, label) in [
                     "Hat",
                     "Jacket",
@@ -315,25 +349,30 @@ impl EditorWindow {
                 .enumerate()
                 {
                     let enabled = s.layer_parts & (1 << i) != 0;
-                    parts = parts.child(
-                        Switch::new(label)
-                            .small()
-                            .label(label)
-                            .checked(enabled)
-                            .on_change(cx.listener(move |this, enabled, _, cx| {
-                                if *enabled {
-                                    this.app.settings.layer_parts |= 1 << i;
-                                } else {
-                                    this.app.settings.layer_parts &= !(1 << i);
-                                }
-                                this.save_preferences(cx);
-                            })),
-                    );
-                }
-                body = body.child(self.app.tr("Raised parts")).child(parts).child(
-                    Button::new("restore-layer-settings")
+                    let switch = Switch::new(("raised-part", i))
                         .small()
-                        .label(self.app.tr("Reset part selection and scales"))
+                        .checked(enabled)
+                        .disabled(off)
+                        .accessibility_label(self.app.tr(label))
+                        .on_change(cx.listener(move |this, enabled, _, cx| {
+                            if *enabled {
+                                this.app.settings.layer_parts |= 1 << i;
+                            } else {
+                                this.app.settings.layer_parts &= !(1 << i);
+                            }
+                            this.save_preferences(cx);
+                        }));
+                    body = body.child(self.setting_row(label, switch, off, cx));
+                }
+                body = body.child(
+                    div().flex().pt_1().child(
+                        chrome::text_button(
+                            "restore-layer-settings",
+                            chrome::Look::Outline,
+                            self.app.tr("Reset part selection and scales"),
+                            false,
+                            cx,
+                        )
                         .on_click(cx.listener(|this, _, _, cx| {
                             let defaults = Settings::default();
                             this.app.settings.layer_parts = defaults.layer_parts;
@@ -342,6 +381,7 @@ impl EditorWindow {
                             this.app.settings.body_width = defaults.body_width;
                             this.save_preferences(cx);
                         })),
+                    ),
                 );
             }
             Page::Library => {
@@ -360,49 +400,65 @@ impl EditorWindow {
                         cx,
                     ),
                 );
+                body = body.child(chrome::section_title(self.app.tr("Skin folders")).mt_2());
+                let only_folder = self.app.library.len() == 1;
+                for (index, path) in self.app.library.iter().enumerate() {
+                    let p = path.clone();
+                    let remove = chrome::text_button(
+                        ("remove-library", index),
+                        chrome::Look::Outline,
+                        self.app.tr("Remove"),
+                        only_folder,
+                        cx,
+                    )
+                    .tooltip(chrome::tip(
+                        self.app.tr("Remove this folder from the explorer").into(),
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let r = this.app.remove_root(&p);
+                        this.report(r);
+                        this.changed(cx);
+                    }));
+                    body = body.child(
+                        self.row_frame(
+                            div()
+                                .flex_1()
+                                .min_w(ui_size(96.))
+                                .child(path.display().to_string()),
+                            remove,
+                            cx,
+                        ),
+                    );
+                }
                 body = body.child(
                     div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Skin folders"),
-                );
-                for path in &self.app.library {
-                    let p = path.clone();
-                    let name = p.display().to_string();
-                    let row = div()
                         .flex()
-                        .items_center()
-                        .justify_between()
+                        .flex_wrap()
                         .gap_1()
-                        .child(div().min_w_0().flex_1().child(name.clone()))
+                        .pt_1()
                         .child(
-                            Button::new(format!("remove-{name}"))
-                                .small()
-                                .tooltip("Remove this folder from the explorer")
-                                .label("Remove")
-                                .disabled(self.app.library.len() == 1)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let r = this.app.remove_root(&p);
-                                    this.report(r);
-                                    this.changed(cx);
-                                })),
-                        );
-                    body = body.child(row);
-                }
-                body = body
-                    .child(
-                        Button::new("add-library")
-                            .small()
-                            .label("Add skin folder…")
+                            chrome::text_button(
+                                "add-library",
+                                chrome::Look::Outline,
+                                self.app.tr("Add skin folder…"),
+                                false,
+                                cx,
+                            )
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.pick_library_paths(None, cx)),
                             ),
-                    )
-                    .child(
-                        Button::new("legacy-install")
-                            .small()
-                            .label("Import MCSkin3D installation…")
+                        )
+                        .child(
+                            chrome::text_button(
+                                "legacy-install",
+                                chrome::Look::Outline,
+                                self.app.tr("Import MCSkin3D installation…"),
+                                false,
+                                cx,
+                            )
                             .on_click(cx.listener(|this, _, _, cx| this.select_legacy_install(cx))),
-                    );
+                        ),
+                );
             }
         }
         div()
@@ -456,7 +512,7 @@ impl EditorWindow {
                     InputState::new(window, cx)
                         .default_value(format!("{value:.3}"))
                         .step(0.001)
-                        .min(1.001)
+                        .min(f64::from(SCALE_MIN))
                         .max(f64::from(max))
                 });
                 let subscription = cx.subscribe_in(
@@ -467,7 +523,7 @@ impl EditorWindow {
                         match event {
                             // Clamp while typing; the field resyncs before `Blur` arrives.
                             InputEvent::Change => {
-                                if let Some(v) = parsed.map(|v| v.clamp(1.001, max))
+                                if let Some(v) = parsed.map(|v| v.clamp(SCALE_MIN, max))
                                     && *field(&mut this.app.settings) != v
                                 {
                                     *field(&mut this.app.settings) = v;
@@ -475,6 +531,9 @@ impl EditorWindow {
                                 }
                             }
                             InputEvent::PressEnter { .. } => {
+                                if parsed.is_none() {
+                                    this.input_error("Enter a number");
+                                }
                                 this.panels.modal_focus.focus(w, cx);
                                 cx.notify();
                             }
@@ -543,14 +602,17 @@ impl EditorWindow {
             .justify_end()
             .gap_1()
             .child(
-                crate::ui::choice_button("neutral-accent", accent.is_none())
-                    .small()
-                    .label(self.app.tr(reset_label))
-                    .accessibility_label(self.app.tr(reset_description))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.app.settings.accent_color = None;
-                        this.save_preferences(cx);
-                    })),
+                chrome::toggle_button(
+                    "neutral-accent",
+                    self.app.tr(reset_label),
+                    accent.is_none(),
+                    cx,
+                )
+                .accessibility_label(self.app.tr(reset_description))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.app.settings.accent_color = None;
+                    this.save_preferences(cx);
+                })),
             )
             .child(
                 div().w(ui_size(166.)).max_w_full().child(
@@ -617,6 +679,35 @@ impl EditorWindow {
         control: impl IntoElement,
         cx: &Context<Self>,
     ) -> AnyElement {
+        self.setting_row(label, control, false, cx)
+    }
+
+    /// A labeled setting. While `inactive`, the label fades with its control,
+    /// which shows its own disabled state.
+    fn setting_row(
+        &self,
+        label: &str,
+        control: impl IntoElement,
+        inactive: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        self.row_frame(
+            div()
+                .flex_1()
+                .min_w(ui_size(96.))
+                .when(inactive, |label| label.opacity(chrome::DISABLED_OPACITY))
+                .child(self.app.tr(label)),
+            control,
+            cx,
+        )
+    }
+
+    fn row_frame(
+        &self,
+        label: impl IntoElement,
+        control: impl IntoElement,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         div()
             .flex()
             .items_center()
@@ -629,11 +720,12 @@ impl EditorWindow {
             .border_b_1()
             .border_color(cx.theme().border)
             // Narrow rows put the control below its label instead of squeezing either.
-            .child(div().flex_1().min_w(ui_size(96.)).child(self.app.tr(label)))
+            .child(label)
             .child(control)
             .into_any_element()
     }
 
+    /// A choice among a few values, as the same segmented control the editor uses.
     fn choice_of<T: PartialEq + Copy + 'static, const N: usize>(
         &self,
         label: &'static str,
@@ -642,19 +734,24 @@ impl EditorWindow {
         cx: &Context<Self>,
         change: fn(&mut Settings, T),
     ) -> AnyElement {
-        let mut buttons = div().flex().flex_wrap().justify_end().min_w_0().gap_1();
-        for (value, text) in choices {
-            buttons = buttons.child(
-                crate::ui::choice_button(format!("{label}-{text}"), value == current)
-                    .small()
-                    .label(self.app.tr(text))
+        let mut segments = chrome::segmented(true, cx)
+            .id(label)
+            .role(Role::RadioGroup)
+            .aria_label(self.app.tr(label));
+        for (i, (value, text)) in choices.into_iter().enumerate() {
+            let text = self.app.tr(text);
+            segments = segments.child(
+                chrome::segment((label, i), value == current, false, true, cx)
+                    .role(Role::RadioButton)
+                    .accessibility_label(text.clone())
+                    .child(text)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         change(&mut this.app.settings, value);
                         this.save_preferences(cx);
                     })),
             );
         }
-        self.preference_row(label, buttons, cx)
+        self.preference_row(label, segments, cx)
     }
 
     fn flag(
@@ -664,17 +761,32 @@ impl EditorWindow {
         cx: &Context<Self>,
         change: fn(&mut Settings, bool),
     ) -> AnyElement {
+        self.flag_row(label, value, false, cx, change)
+    }
+
+    fn flag_row(
+        &self,
+        label: &'static str,
+        value: bool,
+        inactive: bool,
+        cx: &Context<Self>,
+        change: fn(&mut Settings, bool),
+    ) -> AnyElement {
         let switch = Switch::new(label)
             .small()
             .checked(value)
+            .disabled(inactive)
             .accessibility_label(self.app.tr(label))
             .on_change(cx.listener(move |this, v, _, cx| {
                 change(&mut this.app.settings, *v);
                 this.save_preferences(cx);
             }));
-        self.preference_row(label, switch, cx)
+        self.setting_row(label, switch, inactive, cx)
     }
 }
+
+/// The smallest scale of a raised layer, which must stay just outside the base layer.
+const SCALE_MIN: f32 = 1.001;
 
 type ScaleField = fn(&mut Settings) -> &mut f32;
 const SCALES: &[(&str, f32, ScaleField)] = &[
