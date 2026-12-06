@@ -165,6 +165,9 @@ pub struct Settings {
     pub scene: SceneKind,
     #[serde(default)]
     scene_catalog: Vec<scenes::SceneEntry>,
+    /// Version 1 stores intentional three-axis rotations for the timed built-in scenes.
+    #[serde(default)]
+    scene_rotation_version: u8,
     /// Minecraft ticks since sunrise, in a 24,000-tick day.
     pub scene_time: u16,
     pub scene_light_locked: bool,
@@ -246,6 +249,7 @@ impl Default for Settings {
             smooth_lighting: true,
             scene: SceneKind::Studio,
             scene_catalog: Self::builtin_scenes(SceneOptions::default()),
+            scene_rotation_version: 1,
             scene_time: 6000,
             scene_light_locked: true,
             scene_position: [0.; 3],

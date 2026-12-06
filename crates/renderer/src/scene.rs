@@ -29,6 +29,8 @@ pub struct Options {
     pub layers: bool,
     pub fast_layers: bool,
     pub first_person: Option<Hand>,
+    /// Interpolated empty-hand attack animation, from zero to one.
+    pub hand_swing: f32,
     /// Vertical world FOV in degrees. The first-person hand has a separate HUD projection.
     pub first_person_fov: u8,
     pub background: [f32; 4],
@@ -52,6 +54,7 @@ impl Default for Options {
             layers: false,
             fast_layers: true,
             first_person: None,
+            hand_swing: 0.,
             first_person_fov: 70,
             background: [135. / 255., 206. / 255., 235. / 255., 1.],
             resolution_percent: 100,
@@ -144,6 +147,18 @@ impl Camera {
         if combined {
             self.distance = 100.;
         }
+    }
+
+    /// Aim from a world-space direction while keeping the horizon level. At a
+    /// vertical pole the player's right axis still gives the view a stable yaw.
+    fn face_from(&mut self, direction: Vec3, right: Vec3) {
+        let horizontal = direction.x.hypot(direction.z);
+        self.pitch = direction.y.atan2(horizontal);
+        self.yaw = if horizontal < 1e-5 {
+            right.z.atan2(right.x)
+        } else {
+            (-direction.x).atan2(direction.z)
+        };
     }
     pub fn zoom(&mut self, steps: f32) {
         self.distance = (self.distance - 2. * steps).clamp(2., 504.);
@@ -314,10 +329,20 @@ fn rz(degrees: f32) -> Mat4 {
     Mat4::from_rotation_z(degrees.to_radians())
 }
 
-fn hand_pose(hand: Hand) -> Mat4 {
+fn hand_pose(hand: Hand, attack: f32) -> Mat4 {
     let s = if hand == Hand::Right { 1. } else { -1. };
-    translation(s * 0.64000005 * 16., -0.6 * 16., -0.71999997 * 16.)
-        * ry(s * 45.)
+    // FirstPersonHandsAndItemsRenderer.renderPlayerArm, with an empty hand.
+    let attack = attack.clamp(0., 1.);
+    let phase = attack * std::f32::consts::PI;
+    let root_phase = attack.sqrt() * std::f32::consts::PI;
+    let arc = root_phase.sin();
+    translation(
+        s * (0.64000005 - 0.3 * arc) * 16.,
+        (-0.6 + 0.4 * (root_phase * 2.).sin()) * 16.,
+        (-0.71999997 - 0.4 * phase.sin()) * 16.,
+    ) * ry(s * 45.)
+        * ry(s * arc * 70.)
+        * rz(s * (phase * attack).sin() * -20.)
         * translation(-16. * s, 3.6 * 16., 3.5 * 16.)
         * rz(s * 120.)
         * rx(200.)
@@ -394,6 +419,11 @@ impl<'a> Scene<'a> {
         self
     }
 
+    pub fn with_camera(mut self, camera: &'a Camera) -> Self {
+        self.camera = camera;
+        self
+    }
+
     /// The orbit anchor to preserve while manipulating the player in the viewport.
     pub fn camera_anchor(&self) -> [f32; 3] {
         if let Some(anchor) = self.fixed_anchor {
@@ -411,7 +441,7 @@ impl<'a> Scene<'a> {
         if let Some(walk) = self.camera.walk
             && self.hand().is_some()
         {
-            return Vec3::from_array(walk.feet.map(|n| n as f32)) + Vec3::Y * 1.62;
+            return Vec3::from_array(walk.feet.map(|n| n as f32)) + Vec3::Y * walk.eye_height;
         }
         self.feet + self.rotation * (Vec3::Y * 1.62)
     }
@@ -446,7 +476,7 @@ impl<'a> Scene<'a> {
                 Hand::Left => matches!(part.kind.as_str(), "LeftArm" | "LeftArmArmor"),
                 Hand::Right => matches!(part.kind.as_str(), "RightArm" | "RightArmArmor"),
             };
-            return enabled.then(|| hand_pose(hand));
+            return enabled.then(|| hand_pose(hand, self.options.hand_swing));
         }
         Some(part.pose)
     }
@@ -487,12 +517,13 @@ impl<'a> Scene<'a> {
     pub fn placement_camera(&self, combined: bool) -> Camera {
         let mut camera = Camera::default();
         camera.reset_scene(combined);
-        let Some(world) = &self.world else {
-            return camera;
-        };
         if self.hand().is_some() {
             return camera;
         }
+        camera.face_from(self.rotation * Vec3::Z, self.rotation * Vec3::X);
+        let Some(world) = &self.world else {
+            return camera;
+        };
 
         let (center, ground) = self.bounds();
         let target = self.feet
@@ -500,32 +531,68 @@ impl<'a> Scene<'a> {
         let desired = camera.distance / 16.;
         let margin = 0.2;
         let reach = desired + margin;
-        let height = ((ground - center.y) / PIXELS_PER_BLOCK).clamp(0., 1.);
-        let mut best = 0.;
-        // Try the default front view first, then neighbouring directions at the
-        // usual zoom. The best available clearance wins in an enclosed room.
-        for degrees in [0.0_f32, 45., -45., 90., -90., 135., -135., 180.] {
-            let yaw = degrees.to_radians();
-            let (sin, cos) = yaw.sin_cos();
-            let direction = Vec3::new(-sin, 0., cos);
-            let eye = target + direction * reach;
-            // Check the torso plus two samples across the visible model. A
-            // small gap in a cutout wall should not hide the rest of the skin.
-            let offset = height * (0.24 * Vec3::new(cos, 0., sin) + 0.6 * Vec3::Y);
-            let mut clearance = desired;
-            for from in [target, target + offset, target - offset] {
-                if let Some(t) = world.intersections(from, eye - from, true).reduce(f32::min) {
-                    clearance = clearance.min((reach * t - margin).max(0.));
-                    if clearance <= best {
-                        break;
+        let half_height = (ground - center.y).max(0.) / PIXELS_PER_BLOCK;
+        // At 45° vertical FOV this leaves room for the model and its depth.
+        // Prefer moving closer on the front axis when the full player still fits.
+        let full_view = (half_height / 22.5_f32.to_radians().tan() + 0.6).min(desired);
+        let sample = self.rotation * Vec3::new(0.24, 0.6, 0.) * half_height.min(1.);
+        let front = self.rotation * Vec3::Z;
+        let horizontal = Vec3::Y.cross(front);
+        let right = if horizontal.length() < 1e-5 {
+            self.rotation * Vec3::X
+        } else {
+            horizontal.normalize()
+        };
+        let up = front.cross(right);
+        let mut best = -1.;
+        // Search outward from the face normal. A rolled skin may face into
+        // the ground or a wall, so try directions around the full front cone.
+        let diag = std::f32::consts::FRAC_1_SQRT_2;
+        for angle in [0.0_f32, 15., 30., 45., 55., 65.] {
+            let (sin, cos) = angle.to_radians().sin_cos();
+            for (x, y) in [
+                (0., 1.),
+                (-1., 0.),
+                (1., 0.),
+                (0., -1.),
+                (-diag, diag),
+                (diag, diag),
+                (-diag, -diag),
+                (diag, -diag),
+            ] {
+                let direction = front * cos + (right * x + up * y) * sin;
+                let eye = target + direction * reach;
+                let view_right = Vec3::Y.cross(direction).try_normalize().unwrap_or(right);
+                let side = view_right * 0.4;
+                let top = direction.cross(view_right) * 0.3;
+                let mut clearance = desired;
+                // Check the torso and the space around the camera's near plane.
+                // A clear center ray alone can put the lower viewport underground.
+                for (from, to) in [
+                    (target, eye),
+                    (target + sample, eye),
+                    (target - sample, eye),
+                    (target, eye + side + top),
+                    (target, eye + side - top),
+                    (target, eye - side + top),
+                    (target, eye - side - top),
+                ] {
+                    if let Some(t) = world.intersections(from, to - from, true).reduce(f32::min) {
+                        clearance = clearance.min((reach * t - margin).max(0.));
+                        if clearance <= best {
+                            break;
+                        }
                     }
                 }
-            }
-            if clearance > best {
-                best = clearance;
-                camera.yaw = yaw;
-                camera.distance = (best * 16.).max(2.);
-                if clearance == desired {
+                if clearance > best {
+                    best = clearance;
+                    camera.face_from(direction, right);
+                    camera.distance = (best * PIXELS_PER_BLOCK).max(2.);
+                    if best >= full_view {
+                        return camera;
+                    }
+                }
+                if angle == 0. {
                     break;
                 }
             }
@@ -1050,6 +1117,75 @@ mod tests {
     }
 
     #[test]
+    fn default_framing_faces_the_rotated_skin_including_at_vertical_poles() {
+        let model = Model::builtin("Players/Steve").unwrap();
+        let image = model.default_texture().unwrap();
+        let mut manual = Camera::default();
+        manual.orbit(127., -64.);
+        manual.pan(100., -52.);
+        let options = Options::default();
+        let world = std::sync::Arc::new(crate::WorldMesh::superflat());
+        let feet = [8.5, 40., -3.];
+        for angles in [
+            [0., 0., 0.],
+            [0., 180., 0.],
+            [0., 90., 0.],
+            [65., 0., 0.],
+            [0., 0., 75.],
+            [90., 32., 0.],
+            [-90., -66., 0.],
+            [31., -24., 72.],
+        ] {
+            let pose = super::orientation(angles);
+            let scene = Scene::new(&model, &image, &manual, &options)
+                .with_world(&world, feet, 6000, true)
+                .with_player_transform(feet, angles, None);
+            let front_camera = scene.placement_camera(false);
+            let (center, ground) = scene.bounds();
+            let model_center =
+                (center - Vec3::Y * ground) * super::MODEL_AXES / super::PIXELS_PER_BLOCK;
+            let scene = scene.with_camera(&front_camera);
+            let view = scene.view() * scene.model_from_world();
+            let viewed_front = view.transform_vector3(pose * Vec3::Z).normalize();
+            assert!(
+                viewed_front.distance(Vec3::Z) < 1e-5,
+                "{angles:?}: {viewed_front:?}"
+            );
+            let target = view.transform_point3(Vec3::from_array(feet) + pose * model_center);
+            assert!(target.truncate().length() < 0.001, "{angles:?}: {target:?}");
+            let up = view.transform_vector3(Vec3::Y).normalize();
+            assert!(up.x.abs() < 1e-5 && up.y >= -1e-5, "{angles:?}: {up:?}");
+        }
+        assert_ne!(manual, Camera::default());
+    }
+
+    #[test]
+    fn downward_facing_grounded_player_uses_the_nearest_open_front_angle() {
+        let model = Model::builtin("Players/Steve").unwrap();
+        let image = model.default_texture().unwrap();
+        let camera = Camera::default();
+        let options = Options::default();
+        let world = std::sync::Arc::new(crate::WorldMesh::superflat());
+        let angles = [22., -90., 30.];
+        let scene = Scene::new(&model, &image, &camera, &options)
+            .with_world(&world, world.spawn(), 6000, true)
+            .with_player_transform(world.spawn(), angles, None);
+        let front_camera = scene.placement_camera(false);
+        let scene = scene.with_camera(&front_camera);
+        let view = scene.view() * scene.model_from_world();
+        let front = view
+            .transform_vector3(super::orientation(angles) * Vec3::Z)
+            .normalize();
+        assert!(front.z > 0.55, "{front:?}");
+        assert!(scene.pick([300, 300], [150., 150.]).is_some());
+        let world_from_clip = scene.world_to_clip([600, 300]).inverse();
+        for x in [-1., 1.] {
+            let lower_corner = world_from_clip.project_point3(Vec3::new(x, -1., 0.));
+            assert!(lower_corner.y >= world.spawn()[1], "{lower_corner:?}");
+        }
+    }
+
+    #[test]
     fn placement_moves_cached_layers_and_cape_together_around_the_feet() {
         let model = Model::builtin("Players/Steve").unwrap();
         let cape = Model::builtin("Players/Cape").unwrap();
@@ -1149,7 +1285,7 @@ mod tests {
             (Vec3::new(-2., 10., -2.), Vec3::new(0.667, -0.334, -1.064)),
             (Vec3::new(-3., 10., -2.), Vec3::new(0.688, -0.291, -1.023)),
         ] {
-            let world = hand_pose(Hand::Right).transform_point3(corner) / 16.;
+            let world = hand_pose(Hand::Right, 0.).transform_point3(corner) / 16.;
             assert!(world.distance(expected) < 0.002);
         }
         let mut model = Model::builtin("Players/Steve").unwrap();
@@ -1165,6 +1301,21 @@ mod tests {
             .unwrap();
         assert_eq!(model.parts[hit.part].kind, "Head");
         assert_eq!(hit.bounds, [8, 0, 16, 8]);
+    }
+
+    #[test]
+    fn empty_hand_punch_follows_the_mirrored_vanilla_arc() {
+        for (hand, sign) in [(Hand::Right, 1.), (Hand::Left, -1.)] {
+            let fingertip = Vec3::new(-2. * sign, 10., -2.);
+            for (attack, [x, y, z]) in [
+                (1. / 3., [0.02912, -0.55383, -1.24835]),
+                (0.5, [0.12240, -0.79158, -1.39238]),
+                (5. / 6., [0.50181, -0.62686, -1.31173]),
+            ] {
+                let actual = hand_pose(hand, attack).transform_point3(fingertip) / 16.;
+                assert!(actual.distance(Vec3::new(sign * x, y, z)) < 1e-4);
+            }
+        }
     }
 
     #[test]

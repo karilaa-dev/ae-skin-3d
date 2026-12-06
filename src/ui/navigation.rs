@@ -17,7 +17,6 @@ pub(super) const TOP_MENUS: &[Menu] = &[
     Menu::File,
     Menu::Edit,
     Menu::Skin,
-    #[cfg(target_os = "macos")]
     Menu::Scenes,
     Menu::View,
     Menu::Tools,
@@ -32,7 +31,6 @@ impl Menu {
             Self::File => "File",
             Self::Edit => "Edit",
             Self::Skin => "Skin",
-            #[cfg(target_os = "macos")]
             Self::Scenes => "Scenes",
             Self::View => "View",
             Self::Tools => "Tools",
@@ -80,6 +78,12 @@ impl Action {
             Open => "open",
             Import | CustomModel | PaletteFile(false) => "import",
             OpenScenes => "grass",
+            SelectScene(scene) => match scene {
+                SceneId::Studio => "view-3d",
+                SceneId::Superflat => "grid",
+                SceneId::Plains => "grass",
+                SceneId::Custom(_) => "model",
+            },
             SceneSettings(_) => "settings",
             Download => "download",
             Save => "save",
@@ -197,19 +201,64 @@ pub(super) fn custom_scene_labels(settings: &EditorSettings) -> Vec<(&PathBuf, S
         .collect()
 }
 
+fn builtin_scene_title(scene: &SceneId) -> Option<&'static str> {
+    match scene {
+        SceneId::Studio => Some("Classic editor"),
+        SceneId::Superflat => Some("Superflat"),
+        SceneId::Plains => Some("Vanilla plains"),
+        SceneId::Custom(_) => None,
+    }
+}
+
+fn scene_menu_groups(
+    settings: &EditorSettings,
+    tr: impl Fn(&str) -> String,
+) -> Vec<Vec<(String, Action)>> {
+    let open = tr("Open Scenes…");
+    let builtins: Vec<_> = [SceneId::Studio, SceneId::Superflat, SceneId::Plains]
+        .into_iter()
+        .map(|id| {
+            (
+                tr(builtin_scene_title(&id).expect("built-in scene")),
+                Action::SelectScene(id),
+            )
+        })
+        .collect();
+    let custom: Vec<_> = custom_scene_labels(settings)
+        .into_iter()
+        .map(|(path, name)| {
+            // A user can also rename an import to the title of a built-in or command.
+            let name = if name == open || builtins.iter().any(|(title, _)| *title == name) {
+                format!(
+                    "{name} · {}",
+                    path.file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy()
+                )
+            } else {
+                name
+            };
+            (name, Action::SelectScene(SceneId::Custom(path.clone())))
+        })
+        .collect();
+    let mut groups = vec![vec![(open, Action::OpenScenes)], builtins];
+    if !custom.is_empty() {
+        groups.push(custom);
+    }
+    groups
+}
+
 impl EditorWindow {
     pub(crate) fn scene_name(&self, scene: &SceneId) -> String {
-        self.app.tr(match scene {
-            SceneId::Studio => "Classic editor",
-            SceneId::Superflat => "Superflat",
-            SceneId::Plains => "Vanilla plains",
-            SceneId::Custom(path) => {
-                return custom_scene_labels(&self.app.settings)
-                    .into_iter()
-                    .find(|(candidate, _)| *candidate == path)
-                    .map_or_else(|| scene_file_stem(path), |(_, name)| name);
-            }
-        })
+        match scene {
+            SceneId::Custom(path) => custom_scene_labels(&self.app.settings)
+                .into_iter()
+                .find(|(candidate, _)| *candidate == path)
+                .map_or_else(|| scene_file_stem(path), |(_, name)| name),
+            _ => self
+                .app
+                .tr(builtin_scene_title(scene).expect("built-in scene")),
+        }
     }
 
     pub(super) fn menu_entry(&self, label: String, action: Action) -> MenuEntry {
@@ -217,6 +266,7 @@ impl EditorWindow {
         let s = &self.app.settings;
         let active_model = self.app.skin().map(|skin| skin.model.as_str());
         let checked = match &action {
+            SelectScene(id) => *id == s.active_scene(),
             Mode(mode) => self.view_mode() == *mode,
             Place(tool) => self.placement_tool == Some(*tool),
             TimePreset(time) => s.scene_time == *time,
@@ -274,8 +324,21 @@ impl EditorWindow {
                 vec![("Settings…", Settings), ("Keyboard shortcuts…", Shortcuts)],
                 vec![("Quit AE Skin 3D", Quit)],
             ],
-            #[cfg(target_os = "macos")]
-            super::Menu::Scenes => vec![vec![("Open Scenes…", OpenScenes)]],
+            super::Menu::Scenes => {
+                let groups = scene_menu_groups(&self.app.settings, |title| self.app.tr(title));
+                return Some(MenuSection {
+                    title: self.app.tr(title),
+                    items: groups
+                        .into_iter()
+                        .map(|group| {
+                            group
+                                .into_iter()
+                                .map(|(label, action)| self.menu_entry(label, action))
+                                .collect()
+                        })
+                        .collect(),
+                });
+            }
             super::Menu::File => vec![
                 vec![("New skin…", New), ("Open PNG…", Open)],
                 vec![
@@ -427,6 +490,41 @@ impl EditorWindow {
 mod tests {
     use super::custom_scene_labels;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn scenes_menu_groups_track_catalog_names_and_target_persistent_scene_ids() {
+        use super::{Action, SceneId, scene_menu_groups};
+        let mut settings = mcskin_storage::Settings::default();
+        let menu = |settings: &_| scene_menu_groups(settings, str::to_owned);
+        let initial = menu(&settings);
+        assert_eq!(initial.len(), 2);
+        assert!(matches!(&initial[0][..], [(name, Action::OpenScenes)] if name == "Open Scenes…"));
+        assert!(matches!(
+            &initial[1][..],
+            [
+                (_, Action::SelectScene(SceneId::Studio)),
+                (_, Action::SelectScene(SceneId::Superflat)),
+                (_, Action::SelectScene(SceneId::Plains))
+            ]
+        ));
+        let paths = [
+            PathBuf::from("north").join("castle.litematic"),
+            PathBuf::from("south").join("castle.litematic"),
+        ];
+        for path in &paths {
+            settings.register_custom_scene(path.clone(), [0.; 3]);
+        }
+        let custom = menu(&settings).pop().unwrap();
+        assert_ne!(custom[0].0, custom[1].0);
+        let id = SceneId::Custom(paths[0].clone());
+        assert!(custom[0].1 == Action::SelectScene(id.clone()));
+        settings.rename_custom_scene(&id, "Superflat").unwrap();
+        let renamed = menu(&settings);
+        assert_eq!(renamed.len(), 3);
+        assert_eq!(renamed[2][0].0, "Superflat · castle.litematic");
+        assert!(renamed[2][0].1 == Action::SelectScene(id));
+        assert_eq!(renamed[2][1].0, "castle");
+    }
 
     #[test]
     fn imported_scene_labels_distinguish_matching_names_and_keep_their_ids() {

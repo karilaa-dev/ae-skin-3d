@@ -52,6 +52,7 @@ struct State {
     active: bool,
     unlocked: bool,
     delta: [f32; 2],
+    punched: bool,
 }
 
 /// Registry and the restore cursor live for the GPUI window's lifetime. A
@@ -210,7 +211,7 @@ impl Capture {
         Ok(capture)
     }
 
-    pub(super) fn delta(&mut self) -> Result<[f32; 2]> {
+    pub(super) fn input(&mut self) -> Result<([f32; 2], bool)> {
         // The host event loop already reads the shared socket.
         self.queue.dispatch_pending(&mut self.state)?;
         ensure!(
@@ -229,7 +230,10 @@ impl Capture {
             self.resources.conn.flush()?;
             self.hidden_at = Some((serial, self.overlay_painted.get()));
         }
-        Ok(std::mem::take(&mut self.state.delta))
+        Ok((
+            std::mem::take(&mut self.state.delta),
+            std::mem::take(&mut self.state.punched),
+        ))
     }
 }
 
@@ -305,6 +309,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 surface, serial, ..
             } if surface.id().protocol_id() == state.target => state.serial = Some(serial),
             wl_pointer::Event::Leave { .. } => state.serial = None,
+            wl_pointer::Event::Button {
+                button: 0x110, // Linux input BTN_LEFT
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } if state.active => state.punched = true,
             _ => {}
         }
     }

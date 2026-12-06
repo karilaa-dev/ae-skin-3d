@@ -29,7 +29,13 @@ impl EditorWindow {
         let tools =
             chrome::segmented(false, cx).children(PLACEMENT_TOOLS.map(|(icon, label, tool)| {
                 let label = SharedString::from(self.app.tr(label));
-                let help = format!("{}\n{}", self.app.tr(placement_hint(tool)), navigation);
+                let mut help = self.app.tr(placement_hint(tool)).to_string();
+                if tool != PlacementTool::Surface {
+                    help.push('\n');
+                    help.push_str(&self.app.tr("Shift-drag a handle for finer control"));
+                }
+                help.push('\n');
+                help.push_str(&navigation);
                 chrome::segment(icon, active == tool, false, false, cx)
                     .accessibility_label(label.clone())
                     .tooltip(chrome::tip(help.into()))

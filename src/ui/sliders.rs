@@ -41,7 +41,7 @@ const PARAMETERS: [Parameter; 13] = [
 ];
 pub(super) const DEFAULT_SPREAD: f32 = 0.;
 pub(super) const TIME_PRESETS: [(&str, u16); 4] = [
-    ("Day", 1_000),
+    ("Day", 0),
     ("Noon", 6_000),
     ("Night", 13_000),
     ("Midnight", 18_000),
@@ -317,10 +317,13 @@ impl EditorWindow {
 
     fn time_control(&self, parameter: Parameter, w: &Window, cx: &Context<Self>) -> AnyElement {
         div()
-            .w(ui_size(PARAMETER_CONTROL_W))
+            .when(parameter == SceneTime, |clock| clock.w_full())
+            .when(parameter == QuickSceneTime, |clock| {
+                clock.w(ui_size(PARAMETER_CONTROL_W))
+            })
             .flex()
             .flex_col()
-            .gap_1()
+            .gap_1p5()
             .child(
                 div()
                     .flex()
@@ -342,18 +345,27 @@ impl EditorWindow {
             _ => unreachable!("time presets are only used on scene clocks"),
         };
         let current = self.parameter_value(parameter) as u16;
-        chrome::segmented(true, cx).children(TIME_PRESETS.iter().enumerate().map(
-            |(index, &(label, ticks))| {
-                let label = SharedString::from(self.app.tr(label));
-                chrome::segment((id, index), current == ticks, false, true, cx)
-                    .px(ui_size(5.))
-                    .accessibility_label(label.clone())
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.commit_parameter(parameter, ticks as i16, cx)
-                    }))
-            },
-        ))
+        chrome::segmented(true, cx)
+            .w_full()
+            .children(
+                TIME_PRESETS
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &(label, ticks))| {
+                        let label = SharedString::from(self.app.tr(label));
+                        chrome::segment((id, index), current == ticks, false, true, cx)
+                            .flex_grow(1.)
+                            .flex_shrink(1.)
+                            .min_w_0()
+                            .justify_center()
+                            .px(ui_size(2.))
+                            .accessibility_label(label.clone())
+                            .child(div().truncate().child(label))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.commit_parameter(parameter, ticks as i16, cx)
+                            }))
+                    }),
+            )
     }
 
     pub(super) fn slider(
@@ -438,6 +450,7 @@ impl EditorWindow {
                 div()
                     .id(parameter.label())
                     .flex()
+                    .when(parameter == SceneTime, |track| track.flex_1().min_w_0())
                     .when(!disabled, |track| {
                         track
                             .tooltip(chrome::tip("Double-click to reset".into()))
@@ -467,14 +480,17 @@ impl EditorWindow {
                                 },
                             ))
                     })
-                    .child(chrome::slider(
-                        &control.slider,
-                        &control.track_focus,
-                        label.clone(),
-                        disabled,
-                        w,
-                        cx,
-                    )),
+                    .child(
+                        chrome::slider(
+                            &control.slider,
+                            &control.track_focus,
+                            label.clone(),
+                            disabled,
+                            w,
+                            cx,
+                        )
+                        .when(parameter == SceneTime, |slider| slider.w_full()),
+                    ),
             )
             .child(chrome::number_input(
                 &control.input,
@@ -503,6 +519,7 @@ mod tests {
 
     #[test]
     fn clock_matches_minecraft_time() {
+        assert_eq!(super::TIME_PRESETS[0], ("Day", 0));
         for (ticks, clock) in [
             (0, "06:00"),
             (6_000, "12:00"),

@@ -28,6 +28,7 @@ pub(super) enum Action {
     InterfaceZoom(shortcuts::Zoom),
     Settings,
     OpenScenes,
+    SelectScene(mcskin_storage::SceneId),
     SceneSettings(mcskin_storage::SceneId),
     Download,
     Capes,
@@ -132,7 +133,7 @@ impl EditorWindow {
         use mcskin_editor::Tool as T;
         if self.walkthrough_active() {
             // Native menus can dispatch directly, without a canvas input event.
-            if matches!(action, Mode(_) | OpenScenes | Settings) {
+            if matches!(action, Mode(_) | OpenScenes | SelectScene(_) | Settings) {
                 self.exit_walkthrough(cx);
             } else {
                 return;
@@ -167,7 +168,7 @@ impl EditorWindow {
             | LanguageEditor | Shortcuts | Settings | Download | Capes | Update | AutoUpdate
             | HelpLink(_) | Licenses | Menu(_) | PartPanel | Incremental | SwatchEdit
             | SwatchAdd | SwatchRemove | ResizeExact | Capture(_) | CustomModel | BrushFile
-            | PaletteFile(_) | OpenScenes | SceneSettings(_) => false,
+            | PaletteFile(_) | OpenScenes | SelectScene(_) | SceneSettings(_) => false,
             Tool(_) | SavedBrush(_) | CircleBrush(_) | BrushPreset(_) | Brush(_)
             | EffectMode(_) | Swap => self.viewport.has_hover(),
             _ => true,
@@ -195,6 +196,7 @@ impl EditorWindow {
                 Shortcuts => self.shortcuts.open = true,
                 Settings => self.panels.show_settings = true,
                 OpenScenes => self.open_scenes(w, cx),
+                SelectScene(id) => self.select_scene(id, cx),
                 SceneSettings(scene) => self.open_scene_settings_for(scene, cx),
                 Download => self.panels.show_download = true,
                 Capes => self.panels.show_capes = true,
@@ -301,6 +303,9 @@ impl EditorWindow {
                         self.viewport.camera.reset_look();
                     } else {
                         self.viewport.reset(self.app.combined);
+                        if self.app.settings.active_scene().supports_rotation() {
+                            self.frame_scene_player();
+                        }
                     }
                 }
                 Model(target) => {
@@ -946,7 +951,22 @@ impl EditorWindow {
                     .items_center()
                     .gap(ui_size(6.))
                     .child(self.glyph("walk", cx.theme().foreground, LABEL_ICON))
-                    .child(self.app.tr("WASD to move · Ctrl to sprint · Space to jump"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .text_size(ui_size(11.))
+                            .line_height(ui_size(14.))
+                            .child(
+                                self.app
+                                    .tr("WASD move · Ctrl sprint · Shift crouch/descend"),
+                            )
+                            .child(
+                                self.app.tr(
+                                    "Space jump/rise · Double-tap Space to fly · Click to punch",
+                                ),
+                            ),
+                    )
                     .into_any_element(),
             ];
         }
@@ -1545,14 +1565,6 @@ impl EditorWindow {
                     .on_click(self.on_action(Action::Menu(m), cx)),
             );
             #[cfg(not(target_os = "macos"))]
-            if m == Menu::Skin {
-                bar = bar.child(
-                    button("Scenes", self.scenes_open)
-                        .aria_toggled(chrome::toggled(self.scenes_open))
-                        .on_click(self.on_action(Action::OpenScenes, cx)),
-                );
-            }
-            #[cfg(not(target_os = "macos"))]
             if m == Menu::Tools {
                 bar = bar.child(
                     button("Settings", self.panels.show_settings)
@@ -1717,7 +1729,8 @@ impl EditorWindow {
         for (group_index, group) in groups.into_iter().enumerate() {
             for (item_index, entry) in group.into_iter().enumerate() {
                 let selected = self.menu_index == Some(index);
-                let current_model = matches!(m, Menu::Model | Menu::Brushes) && entry.checked;
+                let highlight_choice =
+                    matches!(m, Menu::Model | Menu::Brushes | Menu::Scenes) && entry.checked;
                 let action = entry.action;
                 let color = if entry.enabled {
                     cx.theme().foreground
@@ -1728,6 +1741,7 @@ impl EditorWindow {
                     use self::Action::*;
                     match &action {
                         Model(model_picker::Target::Model(_))
+                        | SelectScene(_)
                         | Place(_)
                         | TimePreset(_)
                         | Mode(_)
@@ -1753,7 +1767,7 @@ impl EditorWindow {
                     .px_2()
                     .rounded(ui_size(5.))
                     .text_color(color)
-                    .when(current_model, |row| {
+                    .when(highlight_choice, |row| {
                         row.bg(current).font_weight(FontWeight::SEMIBOLD)
                     })
                     .when(selected, |row| row.bg(hover))
@@ -1780,25 +1794,35 @@ impl EditorWindow {
                                 .child(shortcuts::display(&entry.shortcut)),
                         )
                     });
-                if group_index > 0 && item_index == 0 {
-                    list = list.child(
-                        div()
-                            .flex_shrink_0()
-                            .h(px(1.))
-                            .mx(ui_size(-4.))
-                            .my(ui_size(4.))
-                            .bg(cx.theme().border),
-                    );
-                }
                 if entry.enabled {
                     row = row
                         .cursor_pointer()
-                        .when(!current_model, |row| row.hover(|s| s.bg(hover)))
+                        .when(!highlight_choice, |row| row.hover(|s| s.bg(hover)))
                         .on_click(
                             cx.listener(move |this, _, w, cx| this.act(action.clone(), w, cx)),
                         );
                 }
-                list = list.child(row.a11y_disabled(!entry.enabled));
+                let row = row.a11y_disabled(!entry.enabled);
+                if group_index > 0 && item_index == 0 {
+                    // Keep one scroll child per command so keyboard navigation
+                    // reaches the selected row even in a long scene catalog.
+                    let separator = div()
+                        .flex_shrink_0()
+                        .h(px(1.))
+                        .mx(ui_size(-4.))
+                        .my(ui_size(4.))
+                        .bg(cx.theme().border);
+                    list = list.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_shrink_0()
+                            .child(separator)
+                            .child(row),
+                    );
+                } else {
+                    list = list.child(row);
+                }
                 index += 1;
             }
         }

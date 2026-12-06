@@ -14,7 +14,7 @@ use windows_sys::Win32::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
             ClipCursor, GetClientRect, GetClipCursor, GetCursorPos, GetForegroundWindow,
-            SetCursorPos, ShowCursor, WM_INPUT,
+            RI_MOUSE_LEFT_BUTTON_DOWN, SetCursorPos, ShowCursor, WM_INPUT,
         },
     },
 };
@@ -27,7 +27,7 @@ const MOUSE_USAGE: u16 = 2;
 pub(in crate::ui) struct Capture {
     hwnd: HWND,
     /// Stable address provided to our UI-thread subclass for its entire lifetime.
-    motion: Box<Cell<[f32; 2]>>,
+    input: Box<Cell<super::PointerInput>>,
     previous: RAWINPUTDEVICE,
     origin: POINT,
     clip: RECT,
@@ -93,8 +93,8 @@ impl Capture {
             check(ClientToScreen(hwnd, &mut center))?;
         }
         let previous = previous_registration()?;
-        let motion = Box::new(Cell::new([0.; 2]));
-        let id = ptr::from_ref(&*motion) as usize;
+        let input = Box::new(Cell::new(super::PointerInput::default()));
+        let id = ptr::from_ref(&*input) as usize;
         let device = RAWINPUTDEVICE {
             usUsagePage: POINTER_PAGE,
             usUsage: MOUSE_USAGE,
@@ -110,7 +110,7 @@ impl Capture {
         }
         let mut capture = Self {
             hwnd,
-            motion,
+            input,
             previous,
             origin,
             clip,
@@ -135,12 +135,12 @@ impl Capture {
         Ok(capture)
     }
 
-    pub(super) fn delta(&mut self) -> Result<[f32; 2]> {
+    pub(super) fn input(&mut self) -> Result<super::PointerInput> {
         ensure!(
             unsafe { GetForegroundWindow() } == self.hwnd,
             "Mouse capture lost focus"
         );
-        Ok(self.motion.replace([0.; 2]))
+        Ok(self.input.take())
     }
 }
 
@@ -167,11 +167,14 @@ unsafe extern "system" fn on_message(
         };
         if read != u32::MAX && read >= HEADER_SIZE && raw.header.dwType == RIM_TYPEMOUSE {
             let mouse = unsafe { raw.data.mouse };
+            let input = unsafe { &*(data as *const Cell<super::PointerInput>) };
+            let (mut delta, punched) = input.get();
+            let flags = u32::from(unsafe { mouse.Anonymous.Anonymous.usButtonFlags });
             if mouse.usFlags & Input::MOUSE_MOVE_ABSOLUTE == 0 {
-                let motion = unsafe { &*(data as *const Cell<[f32; 2]>) };
-                let [x, y] = motion.get();
-                motion.set([x + mouse.lLastX as f32, y + mouse.lLastY as f32]);
+                delta[0] += mouse.lLastX as f32;
+                delta[1] += mouse.lLastY as f32;
             }
+            input.set((delta, punched || flags & RI_MOUSE_LEFT_BUTTON_DOWN != 0));
         }
     }
     // Always let GPUI and DefWindowProc complete WM_INPUT cleanup.
@@ -180,7 +183,7 @@ unsafe extern "system" fn on_message(
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        let id = ptr::from_ref(&*self.motion) as usize;
+        let id = ptr::from_ref(&*self.input) as usize;
         unsafe {
             RemoveWindowSubclass(self.hwnd, Some(on_message), id);
             RegisterRawInputDevices(&self.previous, 1, DEVICE_SIZE);

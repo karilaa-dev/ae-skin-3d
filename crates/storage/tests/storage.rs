@@ -321,6 +321,7 @@ fn migrates_previous_schematic_even_when_another_scene_is_active() -> Result<()>
             &file,
             serde_json::to_vec(&serde_json::json!({
                 "scene": kind, "scene_time": 30_500, "scene_position": [0.5, 24, 2.5],
+                "scene_rotation": [24, 60, -38],
                 "scene_light_locked": false, "litematic_path": path
             }))?,
         )?;
@@ -330,6 +331,7 @@ fn migrates_previous_schematic_even_when_another_scene_is_active() -> Result<()>
         s.activate_scene(&house);
         assert_eq!(s.scene_time, 6_500);
         assert_eq!(s.scene_position, [0.5, 24., 2.5]);
+        assert_eq!(s.scene_rotation, [24., 60., -38.]);
         assert!(!s.scene_light_locked);
         s.activate_scene(&SceneId::Superflat);
         s.scene_time = 400;
@@ -338,6 +340,44 @@ fn migrates_previous_schematic_even_when_another_scene_is_active() -> Result<()>
         assert_eq!(s.scene_options(&house).time, 6_500);
         assert_eq!(s.scene_time, 400);
     }
+    Ok(())
+}
+
+#[test]
+fn old_builtin_tilts_migrate_once_without_altering_custom_or_new_rotations() -> Result<()> {
+    let tmp = tempdir()?;
+    let file = tmp.path().join("settings.json");
+    let path = tmp.path().join("house.litematic");
+    let custom = SceneId::Custom(path.clone());
+    fs::write(
+        &file,
+        serde_json::to_vec(&serde_json::json!({
+            "scene": "plains", "scene_rotation": [18, 135, -27],
+            "scene_position": [1, 2, 3], "scene_time": 600,
+            "scene_catalog": [
+                {"id": "plains"},
+                {"id": "superflat", "options": {"rotation": [-32, 44, -14], "light_locked": false}},
+                {"id": {"custom": path}, "options": {"rotation": [35, 24, -87]}}
+            ]
+        }))?,
+    )?;
+    let mut s = Settings::load(&file)?;
+    assert_eq!(s.scene_rotation, [0., 135., 0.]);
+    assert_eq!(s.scene_position, [1., 2., 3.]);
+    assert_eq!(s.scene_time, 600);
+    let mut flat = s.scene_options(&SceneId::Superflat);
+    assert_eq!(flat.rotation, [0., 44., 0.]);
+    assert!(!flat.light_locked);
+    assert_eq!(s.scene_options(&custom).rotation, [35., 24., -87.]);
+
+    flat.rotation = [-22., 9., 61.];
+    s.set_scene_options(&SceneId::Superflat, flat);
+    s.scene_rotation = [37., 13., -4.];
+    s.save(&file)?;
+    let mut s = Settings::load(&file)?;
+    assert_eq!(s.scene_rotation, [37., 13., -4.]);
+    s.activate_scene(&SceneId::Superflat);
+    assert_eq!(s.scene_rotation, flat.rotation);
     Ok(())
 }
 

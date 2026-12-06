@@ -6,6 +6,32 @@ use std::time::Duration;
 
 const TICK: Duration = Duration::from_millis(50);
 const GRAVITY: f64 = 0.08;
+const STEP_HEIGHT: f64 = 0.6;
+const FLIGHT_SPEED: f64 = 0.05;
+
+// Avatar.POSES in Java 26.3. The collision box changes immediately, while
+// Camera.tick eases the visible eye height toward the new pose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WalkPose {
+    Standing,
+    Crouching,
+}
+
+impl WalkPose {
+    pub(crate) fn height(self) -> f64 {
+        match self {
+            Self::Standing => 1.8,
+            Self::Crouching => 1.5,
+        }
+    }
+
+    fn eye_height(self) -> f32 {
+        match self {
+            Self::Standing => 1.62,
+            Self::Crouching => 1.27,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WalkInput {
@@ -15,6 +41,7 @@ pub struct WalkInput {
     pub right: bool,
     pub sprint: bool,
     pub jump: bool,
+    pub crouch: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -24,6 +51,7 @@ pub struct WalkView {
     pub yaw: f32,
     pub pitch: f32,
     pub fov_multiplier: f32,
+    pub eye_height: f32,
 }
 
 #[derive(Debug)]
@@ -35,11 +63,18 @@ pub struct WalkController {
     look: Vec2,
     accumulated: Duration,
     grounded: bool,
+    flying: bool,
+    pose: WalkPose,
+    fall_distance: f64,
+    eye_height: f32,
+    previous_eye_height: f32,
     sprinting: bool,
     forward_held: bool,
     sprint_window: u8,
     jump_delay: u8,
     pending_jump: bool,
+    flight_window: u8,
+    toggle_flight: bool,
     fov: f32,
     previous_fov: f32,
     void_level: Option<f64>,
@@ -59,11 +94,18 @@ impl WalkController {
             ),
             accumulated: Duration::ZERO,
             grounded: false,
+            flying: false,
+            pose: WalkPose::Standing,
+            fall_distance: 0.,
+            eye_height: WalkPose::Standing.eye_height(),
+            previous_eye_height: WalkPose::Standing.eye_height(),
             sprinting: false,
             forward_held: false,
             sprint_window: 0,
             jump_delay: 0,
             pending_jump: false,
+            flight_window: 0,
+            toggle_flight: false,
             fov: 1.,
             previous_fov: 1.,
             void_level: None,
@@ -74,12 +116,26 @@ impl WalkController {
         crate::scene::turn_head(&mut self.look, dx, dy);
     }
 
+    /// A fresh Space-down edge from the native input stream. Record it even
+    /// when the key is released before the next 20 Hz physics tick.
+    pub fn press_jump(&mut self) {
+        self.pending_jump = true;
+        if self.flight_window > 0 {
+            self.toggle_flight = !self.toggle_flight;
+            self.flight_window = 0;
+        } else {
+            self.flight_window = 7;
+        }
+    }
+
     pub fn view(&self) -> WalkView {
         let alpha = self.accumulated.as_secs_f64() / TICK.as_secs_f64();
         WalkView {
             feet: self.previous.lerp(self.feet, alpha).to_array(),
             yaw: self.look.x,
             pitch: self.look.y,
+            eye_height: self.previous_eye_height
+                + (self.eye_height - self.previous_eye_height) * alpha as f32,
             fov_multiplier: self.previous_fov + (self.fov - self.previous_fov) * alpha as f32,
         }
     }
@@ -95,8 +151,13 @@ impl WalkController {
                 .reduce(f64::min)
                 .unwrap_or(self.entry.y);
             self.void_level = Some(bottom - 64.);
+            if !mesh.can_stand_at(self.feet.to_array()) {
+                self.pose = WalkPose::Crouching;
+                self.eye_height = self.pose.eye_height();
+                self.previous_eye_height = self.eye_height;
+            }
             self.grounded = mesh
-                .move_player(self.feet.to_array(), [0., -1e-5, 0.], false, 0.)
+                .move_player_in_pose(self.feet.to_array(), [0., -1e-5, 0.], false, 0., self.pose)
                 .grounded;
             if self.grounded {
                 self.velocity.y = -GRAVITY * 0.98;
@@ -113,9 +174,67 @@ impl WalkController {
         }
     }
 
+    fn update_pose(&mut self, shift: bool, mesh: &WorldMesh) {
+        // A released Shift cannot expand the player's box through a ceiling.
+        self.pose = if (!self.flying && shift)
+            || (self.pose == WalkPose::Crouching && !mesh.can_stand_at(self.feet.to_array()))
+        {
+            WalkPose::Crouching
+        } else {
+            WalkPose::Standing
+        };
+        self.eye_height += (self.pose.eye_height() - self.eye_height) * 0.5;
+    }
+
+    fn update_sprint(&mut self, input: WalkInput, sneaking: bool) {
+        self.sprint_window = if input.crouch {
+            0
+        } else {
+            self.sprint_window.saturating_sub(1)
+        };
+        let forward = input.forward && !input.back;
+        if forward && !self.forward_held && !sneaking && (self.grounded || self.flying) {
+            if self.sprint_window > 0 {
+                self.sprinting = true;
+            } else {
+                self.sprint_window = 7;
+            }
+        }
+        self.forward_held = forward;
+        self.sprinting = forward && (self.sprinting || (input.sprint && !sneaking));
+    }
+
+    fn acceleration(&self, friction: f64) -> f64 {
+        if self.grounded {
+            // LivingEntity.getFrictionInfluencedSpeed on the ground.
+            let speed = if self.sprinting { 0.13 } else { 0.1 };
+            speed
+                * if friction > 0.6 {
+                    0.216 / friction.powi(3)
+                } else {
+                    1.
+                }
+        } else if self.flying {
+            // Player.getFlyingSpeed doubles horizontal acceleration in sprint flight.
+            FLIGHT_SPEED * if self.sprinting { 2. } else { 1. }
+        } else if self.sprinting {
+            0.026
+        } else {
+            0.02
+        }
+    }
+
     fn tick(&mut self, input: WalkInput, mesh: &WorldMesh) {
         self.previous = self.feet;
         self.previous_fov = self.fov;
+        self.previous_eye_height = self.eye_height;
+        let toggled = std::mem::take(&mut self.toggle_flight);
+        if toggled {
+            self.flying = !self.flying;
+        }
+        self.flight_window = self.flight_window.saturating_sub(1);
+        self.update_pose(input.crouch, mesh);
+        let sneaking = self.pose == WalkPose::Crouching && !self.flying;
         // LivingEntity.aiStep filters tiny residual motion and repeats held jumps.
         if self.velocity.x * self.velocity.x + self.velocity.z * self.velocity.z < 9e-6 {
             self.velocity.x = 0.;
@@ -125,61 +244,59 @@ impl WalkController {
             self.velocity.y = 0.;
         }
         self.jump_delay = self.jump_delay.saturating_sub(1);
-        self.sprint_window = self.sprint_window.saturating_sub(1);
-        let forward = input.forward && !input.back;
-        if forward && !self.forward_held && self.grounded {
-            if self.sprint_window > 0 {
-                self.sprinting = true;
-            } else {
-                self.sprint_window = 7;
-            }
-        }
-        self.forward_held = forward;
-        self.sprinting = forward && (self.sprinting || input.sprint);
+        self.update_sprint(input, sneaking);
         let (sin, cos) = f64::from(self.look.x).sin_cos();
         if !input.jump {
             self.jump_delay = 0;
-        } else if self.grounded && self.jump_delay == 0 {
+        }
+        if self.grounded
+            && ((self.flying && toggled) || (!self.flying && input.jump && self.jump_delay == 0))
+        {
             self.velocity.y = self.velocity.y.max(0.42);
             self.jump_delay = 10;
             if self.sprinting {
                 self.velocity += DVec3::new(-sin, 0., cos) * 0.2;
             }
         }
+        if self.flying {
+            let vertical = f64::from(i8::from(input.jump) - i8::from(input.crouch));
+            self.velocity.y += vertical * 3. * FLIGHT_SPEED;
+        }
         let friction = if self.grounded {
             mesh.player_friction(self.feet.to_array())
         } else {
             1.
         };
-        let mut acceleration = if self.grounded {
-            // LivingEntity.getFrictionInfluencedSpeed in Java 26.3.
-            0.1 * if friction > 0.6 {
-                0.216 / friction.powi(3)
-            } else {
-                1.
-            }
-        } else {
-            0.02
-        };
-        if self.sprinting {
-            acceleration *= 1.3;
-        }
+        let acceleration = self.acceleration(friction);
         // KeyboardInput.normalized + LocalPlayer.modifyInput: a single key has
         // 0.98 magnitude; the square-movement correction caps diagonals at 1.
         let wish = DVec2::new(
             f64::from(i8::from(input.left) - i8::from(input.right)),
             f64::from(i8::from(input.forward) - i8::from(input.back)),
         );
-        let wish = (wish * 0.98).clamp_length_max(1.);
+        let input_scale = if sneaking { 0.98 * 0.3 } else { 0.98 };
+        let wish = (wish * input_scale).clamp_length_max(1.);
         let direction = DVec2::new(wish.x * cos - wish.y * sin, wish.y * cos + wish.x * sin);
         self.velocity.x += direction.x * acceleration;
         self.velocity.z += direction.y * acceleration;
 
-        let movement = mesh.move_player(
+        let delta = if input.crouch && !self.flying {
+            mesh.sneak_delta(
+                self.feet,
+                self.velocity,
+                self.grounded,
+                self.fall_distance,
+                STEP_HEIGHT,
+            )
+        } else {
+            self.velocity
+        };
+        let movement = mesh.move_player_in_pose(
             self.feet.to_array(),
-            self.velocity.to_array(),
+            delta.to_array(),
             self.grounded,
-            0.6,
+            STEP_HEIGHT,
+            self.pose,
         );
         self.feet = DVec3::from_array(movement.feet);
         self.grounded = movement.grounded;
@@ -198,9 +315,23 @@ impl WalkController {
         }
         self.velocity.x *= friction * 0.91;
         self.velocity.z *= friction * 0.91;
-        self.velocity.y = (self.velocity.y - GRAVITY) * 0.98;
+        if self.flying {
+            // Player.travel restores the pre-collision vertical velocity at
+            // 60%, even when a ceiling clipped this tick's displacement.
+            self.velocity.y = delta.y * 0.6;
+            self.flying = !self.grounded;
+        } else {
+            self.velocity.y = (self.velocity.y - GRAVITY) * 0.98;
+        }
+        if self.grounded || self.flying {
+            self.fall_distance = 0.;
+        } else {
+            self.fall_distance += (-movement.displacement[1]).max(0.);
+        }
         // AbstractClientPlayer.getFieldOfViewModifier, eased in Camera.tickFov.
-        self.fov += ((if self.sprinting { 1.15 } else { 1. }) - self.fov) * 0.5;
+        let target_fov =
+            (if self.sprinting { 1.15 } else { 1. }) * if self.flying { 1.1 } else { 1. };
+        self.fov += (target_fov - self.fov) * 0.5;
 
         // Schematics have no terrain beyond their borders. Recover a walker
         // who falls 64 blocks below the build, using the same temporary entry.
@@ -349,6 +480,109 @@ mod tests {
     }
 
     #[test]
+    fn short_jump_taps_toggle_flight_only_within_the_seven_tick_window() {
+        let idle = WalkInput::default();
+        let mut player = walking();
+        player.press_jump();
+        player.advance(TICK, idle, &WORLD);
+        assert!(!player.flying);
+        assert!((player.feet.y - 1.42).abs() < 1e-6);
+        player.advance(TICK * 5, idle, &WORLD);
+        player.press_jump();
+        player.advance(TICK, idle, &WORLD);
+        assert!(player.flying);
+        // Two distinct physical presses inside one tick switch flight off.
+        player.press_jump();
+        player.press_jump();
+        player.advance(TICK, idle, &WORLD);
+        assert!(!player.flying);
+
+        let mut late = walking();
+        late.press_jump();
+        late.advance(TICK * 7, idle, &WORLD);
+        late.press_jump();
+        late.advance(TICK, idle, &WORLD);
+        assert!(!late.flying);
+
+        let mut held = walking();
+        held.press_jump();
+        for _ in 0..20 {
+            held.advance(TICK, WalkInput { jump: true, ..idle }, &WORLD);
+            assert!(!held.flying);
+        }
+    }
+
+    #[test]
+    fn flight_accelerates_hovers_descends_and_lands() {
+        for (sprint, first_step) in [(false, 0.049), (true, 0.098)] {
+            let mut player = WalkController::new([1.5, 8., 4.5], 0., 0.);
+            player.press_jump();
+            player.press_jump();
+            let idle = WalkInput::default();
+            player.advance(
+                TICK,
+                WalkInput {
+                    forward: true,
+                    sprint,
+                    jump: true,
+                    ..idle
+                },
+                &WORLD,
+            );
+            assert!(player.flying);
+            assert!((player.feet.z - 4.5 - first_step).abs() < 1e-6);
+            assert!((player.feet.y - 8.15).abs() < 1e-6);
+            assert!((player.velocity.y - 0.09).abs() < 1e-6);
+            for _ in 0..25 {
+                player.advance(TICK, idle, &WORLD);
+            }
+            let hover = player.feet.y;
+            player.advance(TICK, idle, &WORLD);
+            assert_eq!(player.feet.y, hover);
+            assert!((player.view().fov_multiplier - 1.1).abs() < 1e-6);
+            let descend = WalkInput {
+                crouch: true,
+                ..idle
+            };
+            player.advance(TICK, descend, &WORLD);
+            assert_eq!(player.pose, WalkPose::Standing);
+            assert!((player.feet.y - hover + 0.15).abs() < 1e-6);
+            for _ in 0..80 {
+                player.advance(TICK, descend, &WORLD);
+            }
+            assert!(player.grounded && !player.flying);
+            assert_eq!(player.pose, WalkPose::Crouching);
+        }
+    }
+
+    #[test]
+    fn sneaking_lowers_the_eye_and_holds_the_schematic_edge() {
+        let mut player = walking();
+        let sneak = WalkInput {
+            forward: true,
+            crouch: true,
+            ..Default::default()
+        };
+        player.advance(TICK, sneak, &WORLD);
+        assert!((player.feet.x - 1.5 - 0.0294).abs() < 1e-6);
+        assert!((player.eye_height - 1.445).abs() < 1e-6);
+        for _ in 0..350 {
+            player.advance(TICK, sneak, &WORLD);
+        }
+        assert!(player.feet.x > 6.);
+        assert!(player.grounded && (player.feet.y - 1.).abs() < 1e-6);
+        assert!((player.view().eye_height - 1.27).abs() < 1e-6);
+        let exit = WalkInput {
+            crouch: false,
+            ..sneak
+        };
+        for _ in 0..15 {
+            player.advance(TICK, exit, &WORLD);
+        }
+        assert!(!player.grounded && player.feet.y < 0.);
+    }
+
+    #[test]
     fn exploration_has_its_own_eye_heading_and_world_fov() {
         let camera = Camera::default();
         let [yaw, pitch] = camera.first_person_heading([0., 90., 0.]);
@@ -382,6 +616,16 @@ mod tests {
             .world_to_clip(size)
             .project_point3(walk.player_eye() + Vec3::Z * 2.);
         assert!(forward.truncate().length() < 1e-5);
+        let crouched = camera.with_walk_view(WalkView {
+            eye_height: 1.27,
+            ..walker.view()
+        });
+        assert!(
+            placed(&crouched)
+                .player_eye()
+                .distance(Vec3::new(5., 2.27, 3.))
+                < 1e-6
+        );
         assert_eq!(edit.camera_anchor(), feet);
         assert_eq!(edit.player_eye(), Vec3::new(27., 5.62, 16.));
     }
