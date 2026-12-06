@@ -730,6 +730,66 @@ impl Renderer {
         };
         drop(mapped);
         targets.staging.unmap();
-        RgbaImage::from_raw(size[0], size[1], pixels).context("Invalid GPU readback length")
+        let mut image =
+            RgbaImage::from_raw(size[0], size[1], pixels).context("Invalid GPU readback length")?;
+        if scene.hand().is_some() {
+            crosshair(&mut image);
+        }
+        Ok(image)
+    }
+}
+
+/// The 26.3 HUD sprite has a nine-texel cross centered in a 15×15 cell.
+/// Compose at native GUI resolution after supersampling and invert the visible
+/// background channels, as RenderPipelines.CROSSHAIR does for its white texels.
+fn crosshair(image: &mut RgbaImage) {
+    let (width, height) = image.dimensions();
+    let scale = (width / 320).min(height / 240).max(1) as i32;
+    let [cx, cy] = [width, height].map(|size| {
+        let gui = size.div_ceil(scale as u32) as i32;
+        ((gui - 15) / 2 + 7) * scale
+    });
+    let mut invert = |left: i32, top: i32, w: i32, h: i32| {
+        for y in top.max(0)..(top + h).min(height as i32) {
+            for x in left.max(0)..(left + w).min(width as i32) {
+                let pixel = image.get_pixel_mut(x as u32, y as u32);
+                for c in &mut pixel.0[..3] {
+                    *c = 255 - *c;
+                }
+                pixel.0[3] = 255;
+            }
+        }
+    };
+    invert(cx - 4 * scale, cy, 9 * scale, scale);
+    invert(cx, cy - 4 * scale, scale, 4 * scale);
+    invert(cx, cy + scale, scale, 4 * scale);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    #[test]
+    fn crosshair_inverts_its_exact_native_hud_pixels_at_each_gui_scale() {
+        for (w, h, scale, cx, cy) in [(129, 129, 1, 64, 64), (640, 480, 2, 318, 238)] {
+            let base = RgbaImage::from_fn(w, h, |x, y| Rgba([x as u8, y as u8, 127, 73]));
+            let mut hud = base.clone();
+            crosshair(&mut hud);
+            for (x, y, pixel) in hud.enumerate_pixels() {
+                let dx = (x as i32 - cx).div_euclid(scale);
+                let dy = (y as i32 - cy).div_euclid(scale);
+                let [r, g, b, a] = base[(x, y)].0;
+                let expected = if (dx == 0 && dy.abs() <= 4) || (dy == 0 && dx.abs() <= 4) {
+                    [255 - r, 255 - g, 255 - b, 255]
+                } else {
+                    [r, g, b, a]
+                };
+                assert_eq!(pixel.0, expected, "({x}, {y})");
+            }
+        }
+        let mut tiny = RgbaImage::new(1, 1);
+        crosshair(&mut tiny);
+        assert_eq!(tiny[(0, 0)].0, [255; 4]);
     }
 }

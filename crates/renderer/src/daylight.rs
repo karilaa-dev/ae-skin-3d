@@ -184,11 +184,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn day_and_noon_share_the_lightmap_but_move_the_sun_from_east_to_zenith() {
+    fn the_morning_sun_rises_as_the_clear_weather_lightmap_reaches_full_brightness() {
+        let dawn = OverworldLight::at(0);
         let day = OverworldLight::at(1000);
         let noon = OverworldLight::at(6000);
+        assert!((dawn.sun_direction[1].asin().to_degrees() - 12.3711).abs() < 0.0001);
+        assert!(dawn.sky[2] < day.sky[2]);
+        assert!(dawn.lightmap(15, 0)[0] < day.lightmap(15, 0)[0]);
         // day.json holds the sky color from tick 133 through 11867 and the
-        // lightmap color/factor from 730 through 11270. Both presets lie inside.
+        // lightmap color/factor from 730 through 11270.
         assert_eq!(day.sky, noon.sky);
         assert_eq!(day.fog_color(1.0), noon.fog_color(1.0));
         assert_eq!(day.sky_level, 15);

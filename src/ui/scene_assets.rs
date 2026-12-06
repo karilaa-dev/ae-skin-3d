@@ -7,6 +7,7 @@ use std::{collections::HashMap, fs::File, path::Path, sync::Arc};
 #[derive(Default)]
 pub(super) struct SceneAssets {
     meshes: HashMap<SceneId, Arc<WorldMesh>>,
+    spawns: HashMap<SceneId, [f32; 3]>,
     request: u64,
     loading: bool,
 }
@@ -112,6 +113,45 @@ impl EditorWindow {
         (setup.feet, setup.rotation)
     }
 
+    pub(super) fn with_scene_spawn_axis(
+        &mut self,
+        scene: &SceneId,
+        axis: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        apply: impl FnOnce(&mut Self, f32, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if let Some(spawn) = self.scene_assets.spawns.get(scene) {
+            apply(self, spawn[axis], window, cx);
+            return;
+        }
+        let SceneId::Custom(path) = scene else {
+            return;
+        };
+        let path = path.clone();
+        let scene = scene.clone();
+        // A catalog entry can be edited before its mesh has been opened this session.
+        let worker = cx.background_executor().spawn(async move {
+            read_schematic(&path)
+                .with_context(|| format!("Loading {}", path.display()))
+                .map(|mesh| mesh.spawn())
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = worker.await;
+            let _ = weak.update_in(cx, |this, w, cx| match result {
+                Ok(spawn) => {
+                    this.scene_assets.spawns.insert(scene, spawn);
+                    apply(this, spawn[axis], w, cx);
+                }
+                Err(error) => {
+                    this.report(Err(error));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn update_placement(
         &mut self,
         feet: [f32; 3],
@@ -166,7 +206,7 @@ impl EditorWindow {
             self.placement_tool = None;
         }
         self.app.settings.activate_scene(id);
-        if self.placement_active() || matches!(id, SceneId::Custom(_)) {
+        if self.placement_active() || switching || id.supports_rotation() {
             self.frame_scene_player();
         }
         self.app.status.clear();
@@ -223,6 +263,7 @@ impl EditorWindow {
                 }
                 match result {
                     Ok((id, mesh)) => {
+                        this.scene_assets.spawns.insert(id.clone(), mesh.spawn());
                         if import && let SceneId::Custom(path) = &id {
                             this.app
                                 .settings

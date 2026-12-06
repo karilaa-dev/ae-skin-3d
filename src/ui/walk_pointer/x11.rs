@@ -30,7 +30,7 @@ impl Capture {
             root,
             &[xinput::EventMask {
                 deviceid: xinput::Device::ALL_MASTER.into(),
-                mask: vec![xinput::XIEventMask::RAW_MOTION],
+                mask: vec![xinput::XIEventMask::RAW_MOTION | xinput::XIEventMask::RAW_BUTTON_PRESS],
             }],
         )?
         .check()?;
@@ -59,7 +59,7 @@ impl Capture {
             .grab_pointer(
                 false,
                 window,
-                xproto::EventMask::NO_EVENT,
+                xproto::EventMask::BUTTON_PRESS,
                 GrabMode::ASYNC,
                 GrabMode::ASYNC,
                 window,
@@ -80,10 +80,15 @@ impl Capture {
         })
     }
 
-    pub(super) fn delta(&mut self) -> Result<[f32; 2]> {
+    pub(super) fn input(&mut self) -> Result<([f32; 2], bool)> {
         let mut delta = [0.; 2];
+        let mut punched = false;
         while let Some(event) = self.conn.poll_for_event()? {
-            if let Event::XinputRawMotion(motion) = event {
+            if let Event::ButtonPress(button) = &event {
+                punched |= button.detail == 1;
+            } else if let Event::XinputRawButtonPress(button) = &event {
+                punched |= button.detail == 1;
+            } else if let Event::XinputRawMotion(motion) = event {
                 // XI packs just the active axes, and may report a single axis.
                 let mask = motion.valuator_mask.first().copied().unwrap_or_default();
                 let mut values = motion.axisvalues_raw.iter();
@@ -96,7 +101,7 @@ impl Capture {
                 }
             }
         }
-        Ok(delta)
+        Ok((delta, punched))
     }
 }
 

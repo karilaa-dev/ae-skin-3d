@@ -2,7 +2,7 @@
 //! same projected geometry; they never become part of a saved viewport image.
 use super::*;
 use mcskin_renderer::{PlacementGizmo, PlacementHandle, PlacementView};
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 #[derive(Clone)]
 pub(super) enum PlacementDrag {
@@ -12,6 +12,8 @@ pub(super) enum PlacementDrag {
         view: Rc<PlacementView>,
         feet: [f32; 3],
         rotation: [f32; 3],
+        scale: f32,
+        progress: Rc<Cell<(f32, f32)>>,
     },
 }
 
@@ -20,6 +22,8 @@ pub(super) struct Handles {
     tool: PlacementTool,
     highlighted: Option<PlacementHandle>,
     render_size: [u32; 2],
+    dragging: bool,
+    pointer: Option<([f32; 2], [f32; 2])>,
 }
 
 impl EditorWindow {
@@ -41,17 +45,35 @@ impl EditorWindow {
         }
         let surface = &self.viewport.surfaces[0];
         let (feet, _) = self.placement_transform();
-        let gizmo = self.placement_view()?.gizmo(feet, surface.render_scale());
+        let view = self.placement_view()?;
+        let gizmo = if tool == PlacementTool::Move {
+            view.move_gizmo(feet, surface.render_scale())
+        } else {
+            view.gizmo(feet, surface.render_scale())
+        };
         let highlighted = match self.viewport.drag.as_ref().map(|drag| &drag.gesture) {
             Some(Gesture::Placement(PlacementDrag::Handle { handle, .. })) => Some(*handle),
             None => self.viewport.handle_hover,
             _ => None,
         };
+        let pointer = self
+            .viewport
+            .drag
+            .as_ref()
+            .filter(|drag| {
+                matches!(
+                    drag.gesture,
+                    Gesture::Placement(PlacementDrag::Handle { .. })
+                )
+            })
+            .map(|drag| (drag.start, drag.last));
         Some(Handles {
             gizmo,
             tool,
             highlighted,
             render_size: surface.size,
+            dragging: pointer.is_some(),
+            pointer,
         })
     }
 
@@ -61,11 +83,12 @@ impl EditorWindow {
             return None;
         }
         let scale = self.viewport.surfaces[0].render_scale();
-        view.gizmo(self.placement_transform().0, scale).hit(
-            at,
-            scale,
-            tool == PlacementTool::Rotate,
-        )
+        let feet = self.placement_transform().0;
+        if tool == PlacementTool::Move {
+            view.move_gizmo(feet, scale).hit(at, scale, false)
+        } else {
+            view.gizmo(feet, scale).hit(at, scale, true)
+        }
     }
 
     pub(super) fn hover_handle(&self, at: [f32; 2]) -> Option<PlacementHandle> {
@@ -81,20 +104,28 @@ impl EditorWindow {
         event: &MouseDownEvent,
         at: [f32; 2],
     ) -> Gesture {
-        if pane == Pane::Sheet || event.button == MouseButton::Middle || event.modifiers.shift {
+        if pane == Pane::Sheet || event.button == MouseButton::Middle {
             return Gesture::Pan;
         }
         if event.button != MouseButton::Left || event.modifiers.alt {
             return Gesture::Orbit;
         }
         if self.placement_tool == Some(PlacementTool::Surface) {
-            return Gesture::Placement(PlacementDrag::Surface);
+            return if event.modifiers.shift {
+                Gesture::Pan
+            } else {
+                Gesture::Placement(PlacementDrag::Surface)
+            };
         }
         let Some(view) = self.placement_view() else {
             return Gesture::Orbit;
         };
         let Some(handle) = self.handle_at(&view, at) else {
-            return Gesture::Orbit;
+            return if event.modifiers.shift {
+                Gesture::Pan
+            } else {
+                Gesture::Orbit
+            };
         };
         let (feet, rotation) = self.placement_transform();
         Gesture::Placement(PlacementDrag::Handle {
@@ -102,6 +133,8 @@ impl EditorWindow {
             view: Rc::new(view),
             feet,
             rotation,
+            scale: self.viewport.surfaces[0].render_scale(),
+            progress: Default::default(),
         })
     }
 
@@ -110,6 +143,7 @@ impl EditorWindow {
         drag: &PlacementDrag,
         start: [f32; 2],
         at: [f32; 2],
+        fine: bool,
         cx: &mut Context<Self>,
     ) {
         if !self.placement_active() {
@@ -127,7 +161,15 @@ impl EditorWindow {
                 view,
                 feet,
                 rotation,
-            } => view.drag_transform(*handle, *feet, *rotation, start, at),
+                scale,
+                progress,
+            } => view
+                .drag_motion(*handle, *feet, start, at, *scale)
+                .map(|motion| {
+                    let next = motion.accumulated(progress.get(), fine);
+                    progress.set(next);
+                    handle.apply(*feet, *rotation, next.1)
+                }),
         };
         if let Some((feet, rotation)) = next {
             self.update_placement(feet, rotation, cx);
@@ -137,66 +179,166 @@ impl EditorWindow {
 
 impl Handles {
     pub(super) fn paint(&self, bounds: Bounds<Pixels>, w: &mut Window) {
-        let window_point = |p: [f32; 2]| {
+        let win = |p: [f32; 2]| {
             bounds.origin
                 + point(
                     bounds.size.width * (p[0] / self.render_size[0] as f32),
                     bounds.size.height * (p[1] / self.render_size[1] as f32),
                 )
         };
-        // Dark outlines keep each axis legible over both the sky and dark blocks.
-        let outline = rgba(0x161b22d9);
-        for (axis, color) in [0xf35a59, 0x7cde60, 0x599dff].into_iter().enumerate() {
-            let rotating = self.tool == PlacementTool::Rotate;
-            let handle = if rotating {
-                PlacementHandle::Rotate(axis)
+        let Some([pivot, _]) = self.gizmo.arrows.iter().flatten().next() else {
+            return;
+        };
+        let pivot = win(*pivot);
+        let outline = rgba(0x172129e8);
+        let rotating = self.tool == PlacementTool::Rotate;
+        let colors = [0xf35a59, 0x7cde60, 0x599dff];
+        let active_axis = self.highlighted.map(|h| match h {
+            PlacementHandle::Translate(i) | PlacementHandle::Rotate(i) => i,
+        });
+        let ink = |i: usize, alpha: u8| {
+            let rgb = if active_axis == Some(i) {
+                if self.dragging { 0xffc840 } else { 0xffe58f }
             } else {
-                PlacementHandle::Translate(axis)
+                colors[i]
             };
-            let color = rgb(if self.highlighted == Some(handle) {
-                0xffdb66
+            let a = if self.dragging && active_axis != Some(i) {
+                alpha.saturating_sub(65)
             } else {
-                color
-            });
-            if rotating {
-                let ring: Vec<_> = self.gizmo.rings[axis]
-                    .iter()
-                    .copied()
-                    .map(window_point)
-                    .collect();
-                if ring.len() >= 3 {
-                    stroke(w, &ring, true, 4.0, outline);
-                    stroke(w, &ring, true, 2.0, color);
+                alpha
+            };
+            rgba((rgb << 8) | u32::from(a))
+        };
+        let mut order = self.gizmo.arrow_order;
+        if let Some(axis) = active_axis {
+            order.sort_by_key(|i| *i == axis);
+        }
+        if rotating {
+            for front in [false, true] {
+                for i in order {
+                    let bright = Some(i) == active_axis;
+                    let points: Vec<_> = self.gizmo.rings[i].iter().copied().map(win).collect();
+                    let painted =
+                        |n: usize| self.gizmo.front[i][n] == front && (front || n % 3 != 2);
+                    let width = if front {
+                        if bright { 4.25 } else { 3.25 }
+                    } else {
+                        1.75
+                    };
+                    for (width, color) in [
+                        (width + 1.8, if front { outline } else { rgba(0x17212985) }),
+                        (width, ink(i, if front { 255 } else { 148 })),
+                    ] {
+                        let mut path = PathBuilder::stroke(px(width));
+                        let mut any = false;
+                        for (n, pair) in points.windows(2).enumerate() {
+                            if !painted(n) {
+                                continue;
+                            }
+                            if n == 0 || !painted(n - 1) {
+                                path.move_to(pair[0]);
+                            }
+                            path.line_to(pair[1]);
+                            any = true;
+                        }
+                        if any && let Ok(path) = path.build() {
+                            w.paint_path(path, color);
+                        }
+                    }
                 }
-            } else if let Some([from, to]) = self.gizmo.arrows[axis] {
-                let [start, tip] = [from, to].map(window_point);
-                let dx = f32::from(tip.x - start.x);
-                let dy = f32::from(tip.y - start.y);
+            }
+            if let (Some(axis), Some((start, now))) = (active_axis, self.pointer) {
+                stroke(w, &[pivot, win(start)], false, 1.1, rgba(0xffffff90));
+                stroke(w, &[pivot, win(now)], false, 1.65, ink(axis, 210));
+            }
+            for i in order {
+                if let Some(grip) = self.gizmo.grips[i] {
+                    let at = win(grip);
+                    let r = if Some(i) == active_axis { 9.4 } else { 8.1 };
+                    disk(w, at, r + 1.1, outline);
+                    disk(w, at, r, ink(i, 255));
+                    disk(w, at, r - 1.8, rgba(0x26303aff));
+                    axis_letter(w, at, i, rgb(0xffffff));
+                }
+            }
+        } else {
+            for i in order {
+                let Some([_, tip]) = self.gizmo.arrows[i] else {
+                    continue;
+                };
+                let tip = win(tip);
+                let (dx, dy) = (f32::from(tip.x - pivot.x), f32::from(tip.y - pivot.y));
                 let length = dx.hypot(dy);
-                // A nearly end-on axis is a point target rather than a triangle
-                // with an unstable orientation as the user orbits the camera.
-                if length < 4. {
-                    let r = px(4.);
-                    let diamond = [
-                        tip - point(r, px(0.)),
-                        tip - point(px(0.), r),
-                        tip + point(r, px(0.)),
-                        tip + point(px(0.), r),
-                    ];
-                    polygon(w, &diamond, color);
-                    stroke(w, &diamond, true, 1., outline);
+                if length < 1. {
                     continue;
                 }
-                let unit = [dx / length, dy / length];
-                let head = length.min(12.);
-                let neck = tip - point(px(head * unit[0]), px(head * unit[1]));
-                let wing = point(px(-unit[1] * 4.75), px(unit[0] * 4.75));
-                let triangle = [tip, neck + wing, neck - wing];
-                stroke(w, &[start, neck], false, 5., outline);
-                stroke(w, &[start, neck], false, 2.5, color);
-                polygon(w, &triangle, color);
-                stroke(w, &triangle, true, 1., outline);
+                let along = point(px(dx / length), px(dy / length));
+                let across = point(-along.y, along.x);
+                let selected = active_axis == Some(i);
+                let extent = if selected { 19. } else { 17. };
+                let half = if selected { 7.8 } else { 6.5 };
+                let neck = tip - along * extent;
+                stroke(
+                    w,
+                    &[pivot + along * 6., neck],
+                    false,
+                    if selected { 7. } else { 6. },
+                    outline,
+                );
+                stroke(
+                    w,
+                    &[pivot + along * 6., neck],
+                    false,
+                    if selected { 4.8 } else { 3.8 },
+                    ink(i, 255),
+                );
+                let base_l = neck + across * half;
+                let base_r = neck - across * half;
+                polygon(w, &[tip, base_l, base_r], ink(i, 255));
+                polygon(w, &[tip, neck, base_r], rgba(0x12203244));
+                stroke(w, &[tip, base_l, base_r], true, 1.15, outline);
+                let label = tip + along * 8.;
+                axis_letter(w, label, i, ink(i, 255));
             }
+        }
+        disk(w, pivot, 5., outline);
+        disk(
+            w,
+            pivot,
+            3.2,
+            if self.dragging {
+                rgb(0xffcf58)
+            } else {
+                rgb(0xe6ebef)
+            },
+        );
+    }
+}
+
+fn disk(w: &mut Window, at: Point<Pixels>, radius: f32, color: Rgba) {
+    let r = px(radius);
+    w.paint_quad(fill(Bounds::centered_at(at, size(r * 2., r * 2.)), color).corner_radii(r));
+}
+
+// Compact stroked axis markers remain recognizable against a textured schematic.
+fn axis_letter(w: &mut Window, at: Point<Pixels>, axis: usize, color: Rgba) {
+    let segments = match axis {
+        0 => &[[-2.7, -3.5, 2.7, 3.5], [2.7, -3.5, -2.7, 3.5]][..],
+        1 => &[[-3., -3.5, 0., 0.], [3., -3.5, 0., 0.], [0., 0., 0., 3.8]][..],
+        _ => &[
+            [-2.9, -3.2, 2.9, -3.2],
+            [2.9, -3.2, -2.9, 3.2],
+            [-2.9, 3.2, 2.9, 3.2],
+        ][..],
+    };
+    for (width, ink) in [(3.2, rgba(0x172129f0)), (1.65, color)] {
+        let mut path = PathBuilder::stroke(px(width));
+        for &[x, y, u, v] in segments {
+            path.move_to(at + point(px(x), px(y)));
+            path.line_to(at + point(px(u), px(v)));
+        }
+        if let Ok(path) = path.build() {
+            w.paint_path(path, ink);
         }
     }
 }

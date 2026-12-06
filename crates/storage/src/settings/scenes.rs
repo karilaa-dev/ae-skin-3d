@@ -17,6 +17,10 @@ impl SceneId {
         matches!(self, Self::Custom(_))
     }
 
+    pub fn supports_rotation(&self) -> bool {
+        !matches!(self, Self::Studio)
+    }
+
     pub fn kind(&self) -> SceneKind {
         match self {
             Self::Studio => SceneKind::Studio,
@@ -242,6 +246,7 @@ impl Settings {
             self.scene_catalog = Self::builtin_scenes(SceneOptions {
                 position: [0.; 3],
                 position_set: false,
+                rotation: [0.; 3],
                 ..current
             });
             if let Some(path) = &self.litematic_path {
@@ -259,6 +264,15 @@ impl Settings {
                 current.position_set = false;
             }
         }
+        // Older timed built-ins could inherit a schematic's pitch and roll.
+        // They had no rotation settings, so restore an upright stance once.
+        let upgrade_rotation = self.scene_rotation_version == 0;
+        let upright_builtin = |id: &SceneId, opts: &mut SceneOptions| {
+            if upgrade_rotation && matches!(id, SceneId::Plains | SceneId::Superflat) {
+                opts.rotation = [0., opts.rotation[1], 0.];
+            }
+        };
+        upright_builtin(&active, &mut current);
         self.apply_options(current);
         let mut ids = HashSet::new();
         self.scene_catalog.retain_mut(|entry| {
@@ -268,7 +282,11 @@ impl Settings {
             entry.options = if entry.id == active {
                 None
             } else {
-                entry.options.map(|options| options.normalized(&entry.id))
+                entry.options.map(|options| {
+                    let mut options = options.normalized(&entry.id);
+                    upright_builtin(&entry.id, &mut options);
+                    options
+                })
             };
             true
         });
@@ -288,5 +306,6 @@ impl Settings {
                 display_name: None,
             });
         }
+        self.scene_rotation_version = self.scene_rotation_version.max(1);
     }
 }

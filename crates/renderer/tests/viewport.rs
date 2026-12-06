@@ -316,6 +316,57 @@ fn first_person_classic_grass_follows_the_camera_behind_the_hand() {
     assert!(hand_pixels > 10);
 }
 
+#[test]
+#[ignore = "requires a graphics adapter"]
+fn empty_hand_punches_mirror_in_the_hud_and_keep_their_projection() {
+    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+    let model = Model::builtin("Players/Steve").unwrap();
+    let color = Rgba([209, 87, 53, 255]);
+    let skin = RgbaImage::from_pixel(64, 64, color);
+    let camera = Camera::default();
+    let size = [192, 144];
+    let mut frame = |hand, phase, fov| {
+        let options = Options {
+            first_person: Some(hand),
+            hand_swing: phase,
+            first_person_fov: fov,
+            lighting: false,
+            grass: false,
+            background: [0., 0., 0., 1.],
+            ..Default::default()
+        };
+        renderer
+            .render(&Scene::new(&model, &skin, &camera, &options), size)
+            .unwrap()
+    };
+    for phase in [0., 1. / 3.] {
+        let right = frame(Hand::Right, phase, 70);
+        let left = frame(Hand::Left, phase, 70);
+        let mut hand_pixels = 0;
+        let mut mirror_error = 0;
+        for (x, y, p) in right.enumerate_pixels() {
+            hand_pixels += usize::from(*p == color);
+            let opposite = left[(size[0] - 1 - x, y)];
+            mirror_error += usize::from((*p == color) != (opposite == color));
+        }
+        assert!(hand_pixels > 300);
+        assert!(mirror_error < 15, "{mirror_error} silhouette pixels differ");
+        assert_eq!(right, frame(Hand::Right, phase, 110));
+        assert_eq!(left, frame(Hand::Left, phase, 30));
+    }
+    for hand in [Hand::Left, Hand::Right] {
+        let rest = frame(hand, 0., 70);
+        let punch = frame(hand, 1. / 3., 70);
+        assert!(
+            rest.pixels()
+                .zip(punch.pixels())
+                .filter(|(a, b)| a != b)
+                .count()
+                > 1000
+        );
+    }
+}
+
 /// Original OpenTK screenshots include the entire model plus a two-pixel sky
 /// margin, clipped to the viewport edge for the first-person hand crops.
 #[test]
@@ -543,10 +594,12 @@ fn day_and_noon_render_the_sun_at_the_vanilla_elevations() {
         *renderer
             .render(&scene, [129, 129])
             .unwrap()
-            .get_pixel(64, 64)
+            // Sample the solar disc just off both arms of the first-person crosshair.
+            .get_pixel(66, 66)
     };
 
     let sun = Rgba([255, 255, 255, 255]);
+    assert_eq!(sample(12.3711, 0), sun);
     assert_eq!(sample(27.54568, 1000), sun);
     assert_eq!(sample(90.0, 6000), sun);
     let eastern_sky = sample(27.54568, 6000);

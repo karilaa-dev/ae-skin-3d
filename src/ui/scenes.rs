@@ -101,37 +101,77 @@ impl EditorWindow {
             .on_click(cx.listener(|this, _, _, cx| this.choose_litematic(cx))),
         );
 
-        let mut details = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .w_full()
-            .max_w(ui_size(1100.))
-            .child(
-                div()
-                    .min_w_0()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
-            );
+        let mut identity = div().min_w_0().flex_1().flex().flex_col().gap_1().child(
+            div()
+                .text_xl()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title),
+        );
         if let SceneId::Custom(path) = &active {
             let path = path.display().to_string();
-            details = details.child(
+            identity = identity.child(
                 div()
                     .id("scene-source")
                     .truncate()
+                    .text_size(ui_size(chrome::SMALL_TEXT))
                     .text_color(t.muted_foreground)
                     .tooltip(chrome::tip(path.clone().into()))
                     .child(path),
             );
         }
+
+        let narrow_details =
+            window.viewport_size().width < ui_size(840.).to_pixels(window.rem_size());
+        let placeable = active.supports_placement();
+        let mut actions = div().flex().items_center().gap_2().flex_wrap();
+        let settings_scene = active.clone();
+        actions = actions.child(
+            Button::new("scenes-edit-settings")
+                .small()
+                .label(self.app.tr("Scene settings"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_scene_settings_for(settings_scene.clone(), cx)
+                })),
+        );
+        if placeable {
+            let place = active.clone();
+            actions = actions.child(
+                Button::new("scenes-place-skin")
+                    .small()
+                    .primary()
+                    .label(self.app.tr("Place skin…"))
+                    .disabled(!self.can_place_from_scenes())
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.place_from_scenes(place.clone(), w, cx)
+                    })),
+            );
+        }
+        let mut details = div()
+            .w_full()
+            .max_w(ui_size(1100.))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .when(narrow_details, |row| row.flex_col())
+                    .when(!narrow_details, |row| row.items_center().justify_between())
+                    .child(identity)
+                    .child(actions),
+            );
         if self.view_model_id().is_some() {
+            let rem = window.rem_size();
+            let horizontal_chrome = if compact { 32. } else { 254. + 32. };
+            let preview_width =
+                window.viewport_size().width - ui_size(horizontal_chrome).to_pixels(rem);
+            let preview_height = (preview_width * (9. / 16.)).min(ui_size(480.).to_pixels(rem));
             details = details.child(
                 div()
                     .relative()
                     .w_full()
-                    .aspect_ratio(16. / 9.)
-                    .max_h(ui_size(480.))
+                    .h(preview_height)
                     .overflow_hidden()
                     .rounded(ui_size(chrome::RADIUS))
                     .border_1()
@@ -141,72 +181,54 @@ impl EditorWindow {
         } else {
             details = details.child(
                 div()
+                    .py_3()
                     .text_color(t.muted_foreground)
                     .child(self.app.tr("Open a skin to preview")),
             );
         }
 
-        let mut values = div()
-            .flex()
-            .flex_wrap()
-            .gap_x_4()
-            .gap_y_1()
-            .text_color(t.muted_foreground);
         let show_time = self.app.settings.scene_time_visible();
+        let options = self.app.settings.scene_options(&active);
+        let metric = |icon: &'static str, label: &str, value: String| {
+            div()
+                .min_w(ui_size(85.))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_size(ui_size(chrome::SMALL_TEXT))
+                        .text_color(t.muted_foreground)
+                        .child(self.glyph(icon, t.muted_foreground, chrome::LABEL_ICON))
+                        .child(self.app.tr(label)),
+                )
+                .child(div().font_weight(FontWeight::MEDIUM).child(value))
+        };
+        let mut values = div().flex().flex_wrap().gap_x_6().gap_y_2();
         if show_time {
-            let time = sliders::clock_time(self.app.settings.scene_options(&active).time);
-            values = values.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(self.glyph("brightness", t.muted_foreground, chrome::LABEL_ICON))
-                    .child(self.app.tr("Time of day"))
-                    .child(div().text_color(t.foreground).child(time)),
-            );
+            values = values.child(metric(
+                "brightness",
+                "Time of day",
+                sliders::clock_time(options.time),
+            ));
         }
-        let mut actions = div().flex().flex_wrap().gap_2();
-        let supports_placement = active.supports_placement();
-        if supports_placement {
-            let (position, _) = self.placement_transform();
-            let xyz = position.map(|value| {
-                format!("{value:.2}")
-                    .trim_end_matches('0')
-                    .trim_end_matches('.')
-                    .to_owned()
-            });
-            values = values.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(self.glyph("move-axis", t.muted_foreground, chrome::LABEL_ICON))
-                    .child(self.app.tr("Skin position (blocks)"))
-                    .child(div().text_color(t.foreground).child(xyz.join(", "))),
-            );
-            let place = active.clone();
-            actions = actions.child(
-                Button::new("scenes-place-skin")
-                    .primary()
-                    .small()
-                    .label(self.app.tr("Place skin…"))
-                    .disabled(!self.can_place_from_scenes())
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.place_from_scenes(place.clone(), w, cx)
-                    })),
-            );
+        let xyz = |values: [f32; 3]| values.map(placement::display_coordinate).join(", ");
+        if placeable {
+            values = values.child(metric(
+                "move-axis",
+                "Position (blocks)",
+                xyz(self.placement_transform().0),
+            ));
         }
-        if show_time || supports_placement {
+        if active.supports_rotation() {
+            values = values.child(metric("rotate-axis", "Rotation (°)", xyz(options.rotation)));
+        }
+        if show_time || active.supports_rotation() {
             details = details.child(values);
         }
-        actions = actions.child(
-            Button::new("scenes-edit-settings")
-                .small()
-                .label(self.app.tr("Scene settings"))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_scene_settings_for(active.clone(), cx)
-                })),
-        );
         let detail_pane = div()
             .id("scene-detail")
             .min_w_0()
@@ -215,7 +237,7 @@ impl EditorWindow {
             })
             .when(compact, |detail| detail.flex_shrink_0())
             .p_4()
-            .child(details.child(actions));
+            .child(details);
         div()
             .id("scenes-page")
             .flex()

@@ -433,6 +433,16 @@ mod tests {
         let visible =
             Scene::new(&model, &texture, &fitted, &options).with_world(&world, feet, 6000, true);
         assert!(visible.pick([200, 200], [100., 100.]).is_some());
+        // A wall farther ahead allows a direct, closer frontal view.
+        let distant_wall = Scene::new(&model, &texture, &camera, &options).with_world(
+            &world,
+            [0.5, 0., -1.5],
+            6000,
+            true,
+        );
+        let closer = distant_wall.placement_camera(false);
+        assert_eq!(closer.angles(), camera.angles());
+        assert_ne!(closer, camera);
 
         let open = Scene::new(&model, &texture, &camera, &options).with_world(
             &world,

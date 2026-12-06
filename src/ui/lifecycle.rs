@@ -8,25 +8,42 @@ use gpui_kit::base::Root;
 gpui::actions!(app, [CloseWindow, QuitApplication, OpenSettings]);
 
 #[cfg(target_os = "macos")]
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(no_json, no_register)]
+pub(super) struct NativeSceneCommand(pub(super) Option<mcskin_storage::SceneId>);
+
+#[cfg(target_os = "macos")]
+fn dispatch_to_editor(action: super::controls::Action, cx: &mut App) {
+    cx.defer(move |cx| {
+        if let Some((handle, editor)) = editor(cx) {
+            let _ = handle.update(cx, |_, window, cx| {
+                window.activate_window();
+                editor.update(cx, |this, cx| {
+                    if !this.panels.modal_open()
+                        && this.model_dialog.is_none()
+                        && !this.shortcuts.open
+                    {
+                        this.act(action, window, cx);
+                    }
+                });
+            });
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) fn startup_menu(cx: &mut App) {
     cx.on_action(|_: &CloseWindow, cx| close_active_window(cx));
     cx.on_action(|_: &QuitApplication, cx| request_quit(cx));
-    cx.on_action(|_: &OpenSettings, cx| {
-        cx.defer(|cx| {
-            if let Some((handle, editor)) = editor(cx) {
-                let _ = handle.update(cx, |_, window, cx| {
-                    window.activate_window();
-                    editor.update(cx, |this, cx| {
-                        if !this.panels.modal_open()
-                            && this.model_dialog.is_none()
-                            && !this.shortcuts.open
-                        {
-                            this.act(super::controls::Action::Settings, window, cx);
-                        }
-                    });
-                });
-            }
-        });
+    cx.on_action(|_: &OpenSettings, cx| dispatch_to_editor(super::controls::Action::Settings, cx));
+    // The application menu also works when the language window has focus.
+    cx.on_action(|cmd: &NativeSceneCommand, cx| {
+        use super::controls::Action;
+        let action = cmd
+            .0
+            .clone()
+            .map_or(Action::OpenScenes, Action::SelectScene);
+        dispatch_to_editor(action, cx);
     });
     // The native items get key equivalents from these bindings. Scope them so
     // they cannot claim the user's customized shortcuts once the editor opens.

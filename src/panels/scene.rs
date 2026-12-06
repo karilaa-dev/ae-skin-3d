@@ -1,19 +1,7 @@
 use super::*;
+use crate::ui::TransformProperty;
 use gpui_kit::component::switch::Switch;
 use mcskin_storage::SceneId;
-
-pub(super) struct PositionInputs {
-    source: SceneId,
-    initial: [f32; 3],
-    axes: [Entity<InputState>; 3],
-}
-
-fn block_coordinate(text: &str) -> Option<f32> {
-    let value: f64 = text.trim().parse().ok()?;
-    (f64::from(i32::MIN)..=f64::from(i32::MAX))
-        .contains(&value)
-        .then_some(value as f32)
-}
 
 impl EditorWindow {
     pub(crate) fn open_scene_settings_for(&mut self, id: SceneId, cx: &mut Context<Self>) {
@@ -25,80 +13,16 @@ impl EditorWindow {
         cx.notify();
     }
 
-    fn prepare_scene_position(
-        &mut self,
-        id: &SceneId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !id.supports_placement() || self.panels.scene_position_inputs.is_some() {
-            return;
-        }
-        let initial = self.app.settings.scene_options(id).position;
-        let axes = std::array::from_fn(|axis| {
-            let input = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .default_value(initial[axis].to_string())
-                    .step(1.)
-                    .min(f64::from(i32::MIN))
-                    .max(f64::from(i32::MAX))
-            });
-            let source = id.clone();
-            cx.subscribe_in(
-                &input,
-                window,
-                move |this, input, event: &InputEvent, w, cx| {
-                    if this.panels.scene_settings_target.as_ref() != Some(&source) {
-                        return;
-                    }
-                    let text = input.read(cx).value();
-                    let mut options = this.app.settings.scene_options(&source);
-                    match event {
-                        InputEvent::Change => {
-                            if let Some(value) = block_coordinate(&text)
-                                && options.position[axis] != value
-                            {
-                                options.position[axis] = value;
-                                this.app.settings.set_scene_options(&source, options);
-                                this.panels.dialog_error.clear();
-                                this.save_preferences_debounced(
-                                    this.app.settings.active_scene() == source,
-                                    cx,
-                                );
-                            }
-                        }
-                        InputEvent::PressEnter { .. } | InputEvent::Blur => {
-                            if block_coordinate(&text).is_none() {
-                                this.panels.dialog_error =
-                                    this.app.tr("Enter a valid block coordinate.");
-                                let value = options.position[axis].to_string();
-                                input.update(cx, |s, cx| s.set_value(value, w, cx));
-                            }
-                            if matches!(event, InputEvent::PressEnter { .. }) {
-                                this.panels.focus_modal(w, cx);
-                            }
-                            cx.notify();
-                        }
-                        _ => {}
-                    }
-                },
-            )
-            .detach();
-            input
-        });
-        self.panels.scene_position_inputs = Some(PositionInputs {
-            source: id.clone(),
-            initial,
-            axes,
-        });
-    }
-
     pub(super) fn finish_scene_placement(&mut self) {
-        if let Some(inputs) = self.panels.scene_position_inputs.take()
+        if let Some(inputs) = self.panels.scene_transform_inputs.take()
             && inputs.source == self.app.settings.active_scene()
-            && inputs.initial != self.app.settings.scene_options(&inputs.source).position
         {
-            self.frame_scene_player();
+            let options = self.app.settings.scene_options(&inputs.source);
+            if inputs.initial.position != options.position
+                || inputs.initial.rotation != options.rotation
+            {
+                self.frame_scene_player();
+            }
         }
     }
 
@@ -108,7 +32,6 @@ impl EditorWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.prepare_scene_position(id, window, cx);
         let mut body = div()
             .id("scene-settings")
             .overflow_y_scroll()
@@ -119,7 +42,11 @@ impl EditorWindow {
         if id == &SceneId::Studio {
             body = body.child(self.app.tr("This scene uses your viewport settings."));
         } else if !self.app.settings.minecraft_lighting {
-            body = body.child(self.app.tr("Minecraft lighting is off."));
+            body = body.child(
+                div()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(self.app.tr("Minecraft lighting is off.")),
+            );
         } else {
             let label = self.app.tr("Lock lighting to scene");
             let target = id.clone();
@@ -143,35 +70,81 @@ impl EditorWindow {
                     .child(lock),
             );
         }
-        if let Some(inputs) = &self.panels.scene_position_inputs {
-            let title = self.app.tr("Skin position (blocks)");
-            let position = self.app.settings.scene_options(id).position;
-            let mut row = div().flex().flex_wrap().gap_2();
-            for (index, (axis, input)) in ["X", "Y", "Z"].into_iter().zip(&inputs.axes).enumerate()
-            {
-                let value = position[index];
-                row = row.child(div().flex().flex_col().gap_1().child(axis).child(
-                    chrome::number_input(
-                        input,
-                        (format!("{title} {axis}").into(), ""),
-                        80.,
-                        (value <= i32::MIN as f32, value >= i32::MAX as f32),
-                        false,
-                        window,
-                        cx,
-                    ),
-                ));
+        if id.supports_rotation() {
+            let inputs = self
+                .panels
+                .scene_transform_inputs
+                .take()
+                .unwrap_or_else(|| self.make_transform_inputs(id, true, window, cx));
+            let mut transform = div()
+                .pt_3()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .flex()
+                .flex_col()
+                .gap_3();
+            for (property, title) in [
+                (TransformProperty::Position, "Position (blocks)"),
+                (TransformProperty::Rotation, "Rotation (°)"),
+            ] {
+                if property == TransformProperty::Position && inputs.position.is_none() {
+                    continue;
+                }
+                let mut row = div().flex().flex_wrap().gap_2();
+                for (axis, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+                    row = row.child(
+                        div()
+                            .min_w(ui_size(94.))
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .text_size(ui_size(chrome::SMALL_TEXT))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(name),
+                            )
+                            .child(self.transform_field(&inputs, property, axis, true, window, cx)),
+                    );
+                }
+                transform = transform.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(self.app.tr(title)),
+                        )
+                        .child(row),
+                );
             }
-            body = body.child(div().flex().flex_col().gap_2().child(title).child(row));
+            self.panels.scene_transform_inputs = Some(inputs);
+            body = body.child(transform);
         }
-        body.child(
-            div().flex().justify_end().child(
+        let footer = div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap_3()
+            .when(id.supports_rotation(), |row| {
+                row.child(
+                    div()
+                        .flex_1()
+                        .text_size(ui_size(chrome::SMALL_TEXT))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(self.app.tr("Double-click a value to reset its axis.")),
+                )
+            })
+            .child(
                 Button::new("finish-placement")
                     .primary()
                     .label(self.app.tr("Done"))
                     .on_click(cx.listener(|this, _, w, cx| this.close_panels(w, cx))),
-            ),
-        )
-        .into_any_element()
+            );
+        body.child(footer).into_any_element()
     }
 }

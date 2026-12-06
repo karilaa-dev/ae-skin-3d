@@ -264,7 +264,7 @@ pub(crate) fn slider(
     disabled: bool,
     window: &Window,
     cx: &App,
-) -> impl IntoElement {
+) -> impl IntoElement + Styled {
     let pct = state.read(cx).percentage().end.clamp(0., 1.);
     let focused = !disabled && focus.is_focused(window);
     let theme = cx.theme();
@@ -337,12 +337,33 @@ pub(crate) fn slider(
 /// An editable numeric spinbutton matching `chrome` height, corners, and step icons.
 pub(crate) fn number_input(
     state: &Entity<InputState>,
-    (label, unit): (SharedString, &'static str),
+    label: (SharedString, &'static str),
     text_width: f32,
-    (at_min, at_max): (bool, bool),
+    limits: (bool, bool),
     disabled: bool,
     window: &Window,
     cx: &App,
+) -> impl IntoElement {
+    number_input_with_text(
+        state,
+        label,
+        Some(text_width),
+        (limits.0, limits.1, disabled),
+        window,
+        cx,
+        |input| input,
+    )
+}
+
+/// Decorate the editable text independently of its two step buttons.
+pub(crate) fn number_input_with_text<E: IntoElement>(
+    state: &Entity<InputState>,
+    (label, unit): (SharedString, &'static str),
+    text_width: Option<f32>,
+    (at_min, at_max, disabled): (bool, bool, bool),
+    window: &Window,
+    cx: &App,
+    text: impl FnOnce(Input) -> E,
 ) -> impl IntoElement {
     let focused = !disabled && state.read(cx).focus_handle(cx).is_focused(window);
     let theme = cx.theme();
@@ -418,7 +439,10 @@ pub(crate) fn number_input(
         });
     div()
         .flex_shrink_0()
-        .w(number_input_width(text_width, window.rem_size()))
+        .w_full()
+        .when_some(text_width, |el, width| {
+            el.w(number_input_width(width, window.rem_size()))
+        })
         .h(ui_size(CONTROL))
         .rounded(ui_size(RADIUS))
         .bg(bg)
@@ -431,7 +455,7 @@ pub(crate) fn number_input(
                 .accessibility_label(label)
                 .size_full()
                 .decrement_button(move |b| step_btn(b, "minus", "Decrement", at_min))
-                .input(input)
+                .input(text(input))
                 .increment_button(move |b| step_btn(b, "plus", "Increment", at_max)),
         )
 }
@@ -514,7 +538,9 @@ impl EditorWindow {
             .size(ui_size(ICON_BUTTON))
             .px_0()
             .accessibility_label(label.clone())
-            .tooltip(tip(label))
+            .when(!self.walkthrough_active(), |button| {
+                button.tooltip(tip(label))
+            })
             .child(self.glyph(key, cx.theme().foreground, ICON))
     }
 

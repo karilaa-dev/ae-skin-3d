@@ -75,6 +75,7 @@ impl EditorWindow {
             }
         };
         self.app.editor.end();
+        self.viewport.clear_swing();
         self.viewport.end_placement_gesture();
         self.menu = None;
         self.layers_open = false;
@@ -110,6 +111,7 @@ impl EditorWindow {
 
     pub(super) fn exit_walkthrough(&mut self, cx: &mut Context<Self>) {
         if let Some(walk) = self.walkthrough.take() {
+            self.viewport.clear_swing();
             cx.set_cursor_hide_mode(walk.cursor_hide_mode);
             self.viewport.invalidate_pane(Pane::Model);
             cx.notify();
@@ -147,8 +149,8 @@ impl EditorWindow {
         let walk = self.walkthrough.as_mut().unwrap();
         let now = Instant::now();
         let before = walk.player.view();
-        let [dx, dy] = match walk.pointer.delta() {
-            Ok(delta) => delta,
+        let ([dx, dy], punched) = match walk.pointer.input() {
+            Ok(input) => input,
             Err(error) => {
                 self.exit_walkthrough(cx);
                 self.report(Err(error));
@@ -157,6 +159,7 @@ impl EditorWindow {
         };
         walk.player.look_drag(dx, dy);
         walk.input.sprint = w.modifiers().control;
+        walk.input.crouch = w.modifiers().shift;
         walk.player
             .advance(now - walk.last_frame, walk.input, &walk.mesh);
         walk.last_frame = now;
@@ -170,6 +173,9 @@ impl EditorWindow {
         }
         if moved || hide_hint {
             cx.notify();
+        }
+        if punched {
+            self.air_punch(w, cx);
         }
         self.schedule_walk_frame(entered, w, cx);
     }
@@ -198,6 +204,9 @@ impl EditorWindow {
         if key == "escape" {
             self.exit_walkthrough(cx);
         } else {
+            if matches!(key, "space" | " ") && !walk.input.jump {
+                walk.player.press_jump();
+            }
             movement_key(&mut walk.input, key, true);
         }
         w.prevent_default();

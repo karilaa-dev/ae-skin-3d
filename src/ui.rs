@@ -34,8 +34,7 @@ use gpui_kit::component::{ActiveTheme, Theme as KitTheme, ThemeMode, WindowExt a
 use gpui_kit::{prelude::*, *};
 use mcskin_editor::{Brush, PaintOptions};
 use mcskin_storage::{EditorLayout, Theme, ViewMode};
-use placement::PlacementInspector;
-pub(crate) use placement::PlacementTool;
+pub(crate) use placement::{PlacementTool, TransformInputs, TransformProperty};
 use std::{collections::BTreeSet, path::PathBuf};
 use viewport::Viewport;
 
@@ -74,7 +73,6 @@ pub(crate) fn open_editor(
 enum Menu {
     #[cfg(target_os = "macos")]
     Application,
-    #[cfg(target_os = "macos")]
     Scenes,
     File,
     Edit,
@@ -112,7 +110,7 @@ pub(crate) struct EditorWindow {
     scene_rename: Option<scenes::SceneRename>,
     placement_tool: Option<PlacementTool>,
     placement_anchor: Option<[f32; 3]>,
-    placement_inspector: Option<PlacementInspector>,
+    placement_inspector: Option<TransformInputs>,
     camera_tool: bool,
     circle: bool,
     custom_brush: Option<PathBuf>,
