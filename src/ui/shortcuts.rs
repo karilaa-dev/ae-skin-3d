@@ -254,12 +254,15 @@ pub(super) fn display(key: &str) -> String {
 
 impl EditorWindow {
     // Kit dialogs and the language editor have their own focus roots.
-    pub(super) fn interface_zoom_key(
+    pub(super) fn intercept_editor_key(
         &mut self,
         event: &KeystrokeEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.walkthrough_key_down(&event.keystroke.key, window, cx) {
+            return;
+        }
         let modifiers = event.keystroke.modifiers;
         if self.shortcuts.is_recording()
             || !(modifiers.control || modifiers.platform || modifiers.alt)
@@ -372,7 +375,11 @@ impl EditorWindow {
         }
         if self.scenes_open {
             if k.key == "escape" && !self.panels.modal_open() && !w.has_active_dialog(cx) {
-                self.close_scenes(w, cx);
+                if self.scene_rename.is_some() {
+                    self.cancel_scene_rename(w, cx);
+                } else {
+                    self.close_scenes(w, cx);
+                }
                 cx.stop_propagation();
             }
             return;

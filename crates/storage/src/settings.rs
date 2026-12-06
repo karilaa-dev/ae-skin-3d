@@ -161,6 +161,7 @@ pub struct Settings {
     pub checkerboard: bool,
     pub checkerboard_colors: [[u8; 4]; 2],
     pub minecraft_lighting: bool,
+    pub smooth_lighting: bool,
     pub scene: SceneKind,
     #[serde(default)]
     scene_catalog: Vec<scenes::SceneEntry>,
@@ -178,6 +179,7 @@ pub struct Settings {
     pub light_surroundings: bool,
     pub preview_resolution: u16,
     pub first_person_left_hand: bool,
+    pub first_person_fov: u8,
     pub skin_layers_3d: bool,
     pub square_color_picker: bool,
     pub background_color: [u8; 4],
@@ -241,6 +243,7 @@ impl Default for Settings {
             checkerboard: true,
             checkerboard_colors: [[127, 127, 127, 255], [80, 80, 80, 255]],
             minecraft_lighting: true,
+            smooth_lighting: true,
             scene: SceneKind::Studio,
             scene_catalog: Self::builtin_scenes(SceneOptions::default()),
             scene_time: 6000,
@@ -254,6 +257,7 @@ impl Default for Settings {
             light_surroundings: true,
             preview_resolution: 100,
             first_person_left_hand: false,
+            first_person_fov: 70,
             skin_layers_3d: false,
             square_color_picker: true,
             background_color: [135, 206, 235, 255],
@@ -286,7 +290,11 @@ impl Settings {
     }
 
     pub fn scene_lighting_locked(&self) -> bool {
-        self.scene.has_time() && self.minecraft_lighting && self.scene_light_locked
+        self.scene_time_visible() && self.scene_light_locked
+    }
+
+    pub fn scene_time_visible(&self) -> bool {
+        self.minecraft_lighting && self.scene.has_time()
     }
 
     /// Follow the installed build until the user explicitly chooses a channel.
@@ -311,6 +319,7 @@ impl Settings {
         settings.other.remove("layer_distance");
         settings.other.remove("multisamples");
         settings.light_level = settings.light_level.min(15);
+        settings.first_person_fov = settings.first_person_fov.clamp(30, 110);
         settings.restore_scene_catalog();
         settings.light_angle %= 180;
         if settings.light_angle > 90 {

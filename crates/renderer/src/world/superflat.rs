@@ -1,5 +1,7 @@
 //! The default Minecraft superflat preset, with its surface at the editor's Y=0.
-use super::{BlockState, LIBRARY, Material, SceneLight, WorldChunk, WorldMesh, WorldQuad};
+use super::{
+    BlockState, CornerLight, LIBRARY, Material, SceneLight, WorldChunk, WorldMesh, WorldQuad,
+};
 use glam::Vec3;
 
 // The orbit camera's far clip is 160 blocks. Extend well beyond it in every
@@ -39,6 +41,8 @@ impl WorldMesh {
                         normal: face.normal,
                         tint: if face.tinted { material.tint } else { [1.; 3] },
                         sky_light: if face.normal.y < 0.0 { 0 } else { 15 },
+                        shade: WorldQuad::directional_shade(face.normal),
+                        smooth: [CornerLight::flat(if face.normal.y < 0.0 { 0 } else { 15 }, 0); 4],
                         block_light: 0,
                         translucent: false,
                         tiled: true,
@@ -48,11 +52,13 @@ impl WorldMesh {
         }
         Self {
             chunks: vec![WorldChunk {
+                is_entity: false,
                 min: Vec3::new(-RADIUS, BOTTOM, -RADIUS),
                 max: Vec3::new(RADIUS, 0., RADIUS),
                 quads,
             }],
             light: SceneLight::Superflat,
+            collision: super::collision::CollisionSpace::superflat(RADIUS.into(), BOTTOM.into()),
             spawn: [0.5, 0., 0.5],
         }
     }

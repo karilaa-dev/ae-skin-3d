@@ -41,6 +41,7 @@ struct Sample {
 #[derive(Default, Debug)]
 pub(crate) struct Cache {
     size: [u32; 2],
+    pose: Mat4,
     scales: [u32; 3],
     fast: bool,
     pub(crate) mixed_alpha: bool,
@@ -57,7 +58,13 @@ pub(crate) fn append(
     out: &mut Vec<Face>,
 ) {
     let size = [img.width(), img.height()];
-    let scales = [opts.head_scale, opts.body_width, opts.pixel_scale].map(f32::to_bits);
+    // 3D Skin Layers uses firstPersonPixelScaling for the hand's sleeve.
+    let pixel_scale = if opts.first_person.is_some() {
+        1.1
+    } else {
+        opts.pixel_scale
+    };
+    let scales = [opts.head_scale, opts.body_width, pixel_scale].map(f32::to_bits);
     let alphas = || {
         part.faces.iter().flat_map(|f| {
             let [x0, y0, x1, y1] = f.bounds(size);
@@ -76,21 +83,28 @@ pub(crate) fn append(
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
     if cache.size != size
+        || cache.pose != pose
         || cache.scales != scales
         || cache.fast != opts.fast_layers
         || !alphas().eq(cache.alpha.iter().copied())
     {
         cache.size = size;
+        cache.pose = pose;
         cache.fast = opts.fast_layers;
         cache.scales = scales;
         cache.alpha.clear();
         cache.alpha.extend(alphas());
         cache.mixed_alpha = cache.alpha.iter().any(|a| *a != 0 && *a != 255);
         cache.faces.clear();
-        build(part, pose, img, opts, base, &mut cache.faces);
+        build(part, img, opts, pixel_scale, base, &mut cache.faces);
+        for face in &mut cache.faces {
+            face.quad = face.quad.transformed(pose);
+            face.normal = pose.transform_vector3(face.normal);
+        }
     }
     out.extend(cache.faces.iter().map(|f| Face {
         quad: f.quad,
+        normal: f.normal,
         source_pixel: f.source_pixel,
         bounds: f.bounds,
         solid: false,
@@ -101,9 +115,9 @@ pub(crate) fn append(
 
 fn build(
     part: &Part,
-    pose: Mat4,
     img: &RgbaImage,
     opts: &Options,
+    pixel_scale: f32,
     base: Face,
     out: &mut Vec<Face>,
 ) {
@@ -122,10 +136,10 @@ fn build(
             if part.kind == "ChestArmor" {
                 opts.body_width
             } else {
-                opts.pixel_scale
+                pixel_scale
             },
             1.035,
-            opts.pixel_scale,
+            pixel_scale,
         )
         .clamp(Vec3::splat(1.001), Vec3::splat(1.4))
     };
@@ -141,7 +155,7 @@ fn build(
             p.y -= if arm { 0.1 } else { 0.2 };
             p *= scale;
         }
-        pose.transform_point3(p)
+        p
     };
 
     let mut cells: HashMap<IVec3, Vec<Sample>> = HashMap::new();
@@ -186,6 +200,7 @@ fn build(
                 p: points.map(transform),
                 uv: f.uv,
             },
+            normal: normal.as_vec3(),
             bounds,
             masked: true,
             solid: false,
@@ -276,6 +291,14 @@ fn build(
                     sort,
                     Face {
                         quad: Quad { p, uv },
+                        // The mod submits the original face normal through PoseStack.normal().
+                        // Uniform scaling preserves it. Its nonuniform body scale uses the
+                        // inverse scale without the normalization used by vanilla cube faces.
+                        normal: if scale.x == scale.y && scale.y == scale.z {
+                            normal
+                        } else {
+                            normal / scale
+                        },
                         source_pixel: Some([x, y]),
                         bounds: s.bounds,
                         solid: false,

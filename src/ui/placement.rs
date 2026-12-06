@@ -42,7 +42,12 @@ impl EditorWindow {
         tool: Option<PlacementTool>,
         cx: &mut Context<Self>,
     ) {
-        if self.placement_tool == tool {
+        if self.placement_tool == tool
+            || (tool.is_some()
+                && !self
+                    .scene_assets
+                    .can_place_skin(&self.app.settings.active_scene()))
+        {
             return;
         }
         let entering = !self.placement_active();

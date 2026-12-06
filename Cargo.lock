@@ -184,6 +184,8 @@ dependencies = [
  "anyhow",
  "arboard",
  "async-channel",
+ "block2 0.6.2",
+ "core-graphics 0.24.0",
  "data-url",
  "dunce",
  "embed-resource",
@@ -203,6 +205,9 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+ "wayland-client",
+ "wayland-cursor",
+ "wayland-protocols",
  "windows 0.62.2",
  "windows-core 0.62.2",
  "windows-sys 0.61.2",
@@ -7558,6 +7563,9 @@ checksum = "c3cddc3222ed5ead4fa446881b3deeeee0dba60b0088b2bf12fedbac7eda2312"
 dependencies = [
  "byteorder",
  "cesu8",
+ "indexmap",
+ "serde",
+ "thiserror 1.0.69",
 ]
 
 [[package]]

@@ -3,7 +3,7 @@ use super::{
     controls::{Action, PLACEMENT_TOOLS, TOOLS},
     *,
 };
-use mcskin_storage::{IconSet, SceneId};
+use mcskin_storage::{IconSet, SceneId, Settings as EditorSettings};
 use std::{collections::HashMap, path::Path};
 
 #[cfg(target_os = "macos")]
@@ -17,6 +17,8 @@ pub(super) const TOP_MENUS: &[Menu] = &[
     Menu::File,
     Menu::Edit,
     Menu::Skin,
+    #[cfg(target_os = "macos")]
+    Menu::Scenes,
     Menu::View,
     Menu::Tools,
     Menu::Help,
@@ -30,6 +32,8 @@ impl Menu {
             Self::File => "File",
             Self::Edit => "Edit",
             Self::Skin => "Skin",
+            #[cfg(target_os = "macos")]
+            Self::Scenes => "Scenes",
             Self::View => "View",
             Self::Tools => "Tools",
             Self::Help => "Help",
@@ -104,6 +108,7 @@ impl Action {
             InterfaceZoom(shortcuts::Zoom::In) => "zoom-in",
             InterfaceZoom(shortcuts::Zoom::Out) => "zoom-out",
             Reset | InterfaceZoom(shortcuts::Zoom::Reset) => "reset",
+            Walk => "walk",
             PartPanel => "parts",
             Grid => "grid",
             Checker => "checker",
@@ -139,11 +144,26 @@ fn scene_file_stem(path: &Path) -> String {
         .into_owned()
 }
 
-/// Choose the shortest parent path that distinguishes two imports with the same name.
-pub(super) fn custom_scene_labels<'a>(
-    paths: impl Iterator<Item = &'a PathBuf>,
-) -> Vec<(&'a PathBuf, String)> {
-    let scenes: Vec<_> = paths.map(|path| (path, scene_file_stem(path))).collect();
+pub(super) fn custom_scene_title(path: &Path, name: Option<&str>) -> String {
+    name.map_or_else(|| scene_file_stem(path), str::to_owned)
+}
+
+fn scene_label_path(file: &Path, use_filename: bool) -> &Path {
+    if use_filename {
+        file
+    } else {
+        file.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(file)
+    }
+}
+
+/// Distinguish matching labels with the shortest unique filename or parent suffix.
+pub(super) fn custom_scene_labels(settings: &EditorSettings) -> Vec<(&PathBuf, String)> {
+    let scenes: Vec<_> = settings
+        .custom_scenes()
+        .map(|(path, name)| (path, custom_scene_title(path, name)))
+        .collect();
     let mut duplicates: HashMap<&str, Vec<&Path>> = HashMap::new();
     for (path, name) in &scenes {
         duplicates.entry(name).or_default().push(path);
@@ -155,26 +175,22 @@ pub(super) fn custom_scene_labels<'a>(
             let label = if others.len() == 1 {
                 name.clone()
             } else {
-                let parent = path.parent().unwrap_or(Path::new(""));
-                if others
+                let use_filename = others
                     .iter()
-                    .any(|other| *other != path && other.parent() == Some(parent))
-                {
-                    path.display().to_string()
-                } else {
-                    let suffix = parent
-                        .ancestors()
-                        .skip(1)
-                        .filter_map(|ancestor| parent.strip_prefix(ancestor).ok())
-                        .find(|suffix| {
-                            others.iter().all(|other| {
-                                *other == path
-                                    || !other.parent().is_some_and(|dir| dir.ends_with(suffix))
-                            })
+                    .any(|other| other.file_name() != path.file_name());
+                let origin = scene_label_path(path, use_filename);
+                let suffix = origin
+                    .ancestors()
+                    .skip(1)
+                    .filter_map(|ancestor| origin.strip_prefix(ancestor).ok())
+                    .find(|suffix| {
+                        others.iter().all(|other| {
+                            *other == path
+                                || !scene_label_path(other, use_filename).ends_with(suffix)
                         })
-                        .unwrap_or(parent);
-                    format!("{name} · {}", suffix.display())
-                }
+                    })
+                    .unwrap_or(origin);
+                format!("{name} · {}", suffix.display())
             };
             (path, label)
         })
@@ -188,7 +204,7 @@ impl EditorWindow {
             SceneId::Superflat => "Superflat",
             SceneId::Plains => "Vanilla plains",
             SceneId::Custom(path) => {
-                return custom_scene_labels(self.app.settings.custom_scene_paths())
+                return custom_scene_labels(&self.app.settings)
                     .into_iter()
                     .find(|(candidate, _)| *candidate == path)
                     .map_or_else(|| scene_file_stem(path), |(_, name)| name);
@@ -255,13 +271,11 @@ impl EditorWindow {
         let groups = match menu {
             #[cfg(target_os = "macos")]
             super::Menu::Application => vec![
-                vec![
-                    ("Settings…", Settings),
-                    ("Scenes…", OpenScenes),
-                    ("Keyboard shortcuts…", Shortcuts),
-                ],
+                vec![("Settings…", Settings), ("Keyboard shortcuts…", Shortcuts)],
                 vec![("Quit AE Skin 3D", Quit)],
             ],
+            #[cfg(target_os = "macos")]
+            super::Menu::Scenes => vec![vec![("Open Scenes…", OpenScenes)]],
             super::Menu::File => vec![
                 vec![("New skin…", New), ("Open PNG…", Open)],
                 vec![
@@ -356,7 +370,7 @@ impl EditorWindow {
                     );
                     groups.push(vec![("Brush presets…", Menu(super::Menu::Brushes))]);
                 }
-                if self.app.settings.scene.has_time() {
+                if self.app.settings.scene_time_visible() {
                     let mut clock = vec![(
                         "Time of day…",
                         SceneSettings(self.app.settings.active_scene()),
@@ -425,7 +439,11 @@ mod tests {
                 .join("house.litematic"),
             PathBuf::from("castle.litematic"),
         ];
-        let names = custom_scene_labels(paths.iter());
+        let mut settings = mcskin_storage::Settings::default();
+        for path in &paths {
+            settings.register_custom_scene(path.clone(), [0.; 3]);
+        }
+        let names = custom_scene_labels(&settings);
         assert_eq!(
             names[0],
             (
@@ -441,5 +459,31 @@ mod tests {
             )
         );
         assert_eq!(names[2], (&paths[2], String::from("castle")));
+        settings
+            .rename_custom_scene(&mcskin_storage::SceneId::Custom(paths[0].clone()), "castle")
+            .unwrap();
+        let names = custom_scene_labels(&settings);
+        assert_eq!(names[1].1, "house");
+        assert!(names[0].1.starts_with("castle · "));
+        assert!(names[2].1.starts_with("castle · "));
+        assert_ne!(names[0].1, names[2].1);
+        let workshop = PathBuf::from("north").join("builds").join("mill.litematic");
+        settings.register_custom_scene(workshop.clone(), [0.; 3]);
+        settings
+            .rename_custom_scene(&mcskin_storage::SceneId::Custom(workshop.clone()), "castle")
+            .unwrap();
+        let names = custom_scene_labels(&settings);
+        assert_eq!(
+            names[0],
+            (&paths[0], String::from("castle · house.litematic"))
+        );
+        assert_eq!(
+            names[2],
+            (&paths[2], String::from("castle · castle.litematic"))
+        );
+        assert_eq!(
+            names[3],
+            (&workshop, String::from("castle · mill.litematic"))
+        );
     }
 }

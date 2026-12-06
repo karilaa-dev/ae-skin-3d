@@ -25,7 +25,8 @@ struct Vertex {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Uniforms {
     vp: [[f32; 4]; 4],
-    lights: [[f32; 4]; 2],
+    floor_vp: [[f32; 4]; 4],
+    normal_to_world: [[f32; 4]; 4],
     environment: [f32; 4],
     skin_light: [f32; 4],
 }
@@ -507,29 +508,22 @@ impl Renderer {
         } else {
             1.
         };
-        let angle = if scene.world.as_ref().is_some_and(|w| w.locked) {
-            Mat4::IDENTITY
-        } else if scene.hand().is_some() || scene.world.is_some() {
-            Mat4::from_rotation_y(opts.angle.to_radians())
-        } else {
-            Mat4::IDENTITY
-        };
-        let angle = if scene.hand().is_some() {
-            Mat4::from_quat(scene.rotation.conjugate()) * angle
-        } else {
-            angle
-        };
-        let lights = [Vec3::new(0.2, 1., -0.7), Vec3::new(-0.2, 1., 0.7)]
-            .map(|v| angle.transform_vector3(v.normalize()).extend(0.).to_array());
+        let first_person_floor = scene.hand().is_some() && scene.world.is_none() && opts.grass;
         let uniforms = Uniforms {
             vp: scene.vp(size).to_cols_array_2d(),
-            lights,
+            floor_vp: if first_person_floor {
+                scene.world_to_clip(size)
+            } else {
+                Mat4::IDENTITY
+            }
+            .to_cols_array_2d(),
+            normal_to_world: Mat4::from_mat3(scene.normal_to_world()).to_cols_array_2d(),
             skin_light,
             environment: [
                 ambient,
-                if scene.hand().is_some() { 1. } else { -1. },
                 background_light,
                 if bgra { 1. } else { 0. },
+                if first_person_floor { 1. } else { 0. },
             ],
         };
         self.queue
@@ -560,7 +554,7 @@ impl Renderer {
         for (mesh, transparent, _) in meshes {
             let start = data.len() as u32;
             for face in mesh {
-                let normal = face.quad.normal().to_array();
+                let normal = face.normal.to_array();
                 let surface = if face.texture == 2 {
                     1.
                 } else if face.masked {

@@ -58,7 +58,11 @@ impl EditorWindow {
             ViewMode::Texture => COLUMN,
             ViewMode::FirstPerson => 0.,
         };
-        let hand = if first_person { 9. + 166. } else { 0. };
+        let hand = if first_person {
+            9. + 166. + 4. + 96.
+        } else {
+            0.
+        };
         let view_pill = |labels: bool| 8. + if labels { 306. } else { 126. } + hand;
         let side = model_pill.max(corner);
         let centered = canvas - 2. * (side + 6.) >= view_pill(false);
@@ -78,7 +82,7 @@ impl EditorWindow {
             .child(self.view_mode_group(labels, false, cx))
             .when(first_person, |pill| {
                 pill.child(chrome::divider(cx).mx(ui_size(4.)))
-                    .child(self.first_person_hand(false, cx))
+                    .child(self.first_person_controls(false, w, cx))
             });
         let top = div()
             .absolute()
@@ -190,6 +194,9 @@ impl EditorWindow {
                         .my(ui_size(4.))
                         .bg(cx.theme().border),
                 )
+                .when(self.can_walkthrough(), |bar| {
+                    bar.child(self.walk_button(cx))
+                })
                 .child(self.bar_control("reset", "Reset camera", None, Action::Reset, cx))
                 .child(self.bar_control(
                     "screenshot",

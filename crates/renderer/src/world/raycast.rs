@@ -38,6 +38,7 @@ impl WorldMesh {
     ) -> impl Iterator<Item = (f32, Vec3)> + '_ {
         self.chunks
             .iter()
+            .filter(move |c| purpose != RayPurpose::Placement || !c.is_entity)
             .filter(move |c| intersects_box(c.min, c.max, from, segment, 1.))
             .flat_map(|c| &c.quads)
             .filter_map(move |q| face_hit(q, from, segment, purpose).map(|t| (t, q.normal)))

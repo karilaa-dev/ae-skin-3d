@@ -1,7 +1,7 @@
 use super::{COLOR, DEPTH};
 use crate::{
     Scene,
-    daylight::OverworldLight,
+    daylight::{FOG_END_BLOCKS, OverworldLight},
     world::{WorldMesh, WorldQuad},
 };
 use anyhow::{Result, ensure};
@@ -30,18 +30,17 @@ struct FaceInstance {
     uv: [[f32; 2]; 4],
     tint_shade: [f32; 4],
     light: u32,
+    corners: [u32; 4],
 }
 
 impl From<&WorldQuad> for FaceInstance {
     fn from(q: &WorldQuad) -> Self {
-        // Overworld directional shade: top, bottom, north/south, east/west.
-        let n = q.normal;
-        let shade = n.x.abs() * 0.6 + n.z.abs() * 0.8 + n.y.max(0.) + (-n.y).max(0.) * 0.5;
         let [r, g, b] = q.tint;
         Self {
             position: q.p.map(|v| v.to_array()),
             uv: q.uv.map(|v| v.to_array()),
-            tint_shade: [r, g, b, shade.min(1.)],
+            tint_shade: [r, g, b, q.shade],
+            corners: q.smooth.map(|c| c.packed()),
             light: (u32::from(q.tiled) << 8)
                 | (u32::from(q.sky_light.min(15)) * 16 + u32::from(q.block_light.min(15))),
         }
@@ -107,7 +106,7 @@ impl WorldRenderer {
             source: ShaderSource::Wgsl(include_str!("world.wgsl").into()),
         });
         let attributes = vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x3,3=>Float32x3,
-            4=>Float32x4,5=>Float32x4,6=>Float32x4,7=>Uint32];
+            4=>Float32x4,5=>Float32x4,6=>Float32x4,7=>Uint32,8=>Uint32x4];
         let face_layout = [Some(VertexBufferLayout {
             array_stride: size_of::<FaceInstance>() as u64,
             step_mode: VertexStepMode::Instance,
@@ -243,7 +242,7 @@ impl WorldRenderer {
         bgra: bool,
     ) {
         let view = scene.view() * scene.model_from_world();
-        let proj = scene.projection(size);
+        let proj = scene.world_projection(size);
         let projection = proj * view;
         let inverse_view = view.inverse();
         let eye = inverse_view.transform_point3(Vec3::ZERO);
@@ -279,6 +278,7 @@ impl WorldRenderer {
         }
         let mut rotation = inverse_view;
         rotation.w_axis = glam::Vec4::W;
+        let forward = rotation.transform_vector3(Vec3::NEG_Z).normalize();
         let uniforms = WorldUniforms {
             clip_from_world: self.clip_from_world.to_cols_array_2d(),
             ray_from_clip: (rotation * proj.inverse()).to_cols_array_2d(),
@@ -286,8 +286,12 @@ impl WorldRenderer {
             sun: Vec3::from_array(light.sun_direction)
                 .extend(light.stars)
                 .to_array(),
-            sky: Vec3::from_array(light.sky).extend(0.).to_array(),
-            horizon: Vec3::from_array(light.horizon).extend(0.).to_array(),
+            sky: Vec3::from_array(light.sky)
+                .extend(f32::from(scene.options.smooth_lighting))
+                .to_array(),
+            horizon: Vec3::from_array(light.fog_color(forward.x))
+                .extend(FOG_END_BLOCKS)
+                .to_array(),
             sunset: light.sunset,
             lightmap: std::array::from_fn(|index| {
                 Vec3::from_array(light.lightmap((index / 16) as u8, (index % 16) as u8))

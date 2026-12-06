@@ -1,4 +1,5 @@
 use super::{SceneKind, Settings, native_paths};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, path::PathBuf};
 
@@ -12,6 +13,10 @@ pub enum SceneId {
 }
 
 impl SceneId {
+    pub fn supports_placement(&self) -> bool {
+        matches!(self, Self::Custom(_))
+    }
+
     pub fn kind(&self) -> SceneKind {
         match self {
             Self::Studio => SceneKind::Studio,
@@ -75,6 +80,8 @@ impl SceneOptions {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct SceneEntry {
     id: SceneId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    display_name: Option<String>,
     /// The active scene's options live in the top-level fields used by the viewport and quick controls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     options: Option<SceneOptions>,
@@ -94,10 +101,14 @@ impl Settings {
     }
 
     pub fn custom_scene_paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.custom_scenes().map(|(path, _)| path)
+    }
+
+    pub fn custom_scenes(&self) -> impl Iterator<Item = (&PathBuf, Option<&str>)> {
         self.scene_catalog
             .iter()
             .filter_map(|entry| match &entry.id {
-                SceneId::Custom(path) => Some(path),
+                SceneId::Custom(path) => Some((path, entry.display_name.as_deref())),
                 _ => None,
             })
     }
@@ -113,9 +124,37 @@ impl Settings {
             .normalized(&id);
             self.scene_catalog.push(SceneEntry {
                 id,
+                display_name: None,
                 options: Some(options),
             });
         }
+    }
+
+    pub fn custom_scene_name(&self, id: &SceneId) -> Option<&str> {
+        self.scene_catalog
+            .iter()
+            .find(|entry| &entry.id == id)
+            .and_then(|entry| entry.display_name.as_deref())
+    }
+
+    pub fn rename_custom_scene(&mut self, id: &SceneId, name: &str) -> Result<()> {
+        ensure!(
+            matches!(id, SceneId::Custom(_)),
+            "Only custom scenes can be renamed"
+        );
+        let name = name.trim();
+        ensure!(!name.is_empty(), "Enter a scene name");
+        ensure!(
+            !name.chars().any(char::is_control),
+            "Use a single line for the scene name"
+        );
+        let entry = self
+            .scene_catalog
+            .iter_mut()
+            .find(|entry| &entry.id == id)
+            .context("The custom scene is no longer in the catalog")?;
+        entry.display_name = Some(name.to_owned());
+        Ok(())
     }
 
     pub fn scene_options(&self, id: &SceneId) -> SceneOptions {
@@ -187,6 +226,7 @@ impl Settings {
         [SceneId::Studio, SceneId::Plains, SceneId::Superflat]
             .map(|id| SceneEntry {
                 options: (id != SceneId::Studio).then_some(options),
+                display_name: None,
                 id,
             })
             .into()
@@ -207,6 +247,7 @@ impl Settings {
             if let Some(path) = &self.litematic_path {
                 self.scene_catalog.push(SceneEntry {
                     id: SceneId::Custom(path.clone()),
+                    display_name: None,
                     options: Some(SceneOptions {
                         position_set: true,
                         ..current
@@ -233,13 +274,18 @@ impl Settings {
         });
         for id in [SceneId::Studio, SceneId::Plains, SceneId::Superflat] {
             if !ids.contains(&id) {
-                self.scene_catalog.push(SceneEntry { id, options: None });
+                self.scene_catalog.push(SceneEntry {
+                    id,
+                    options: None,
+                    display_name: None,
+                });
             }
         }
         if matches!(active, SceneId::Custom(_)) && !ids.contains(&active) {
             self.scene_catalog.push(SceneEntry {
                 id: active,
                 options: None,
+                display_name: None,
             });
         }
     }

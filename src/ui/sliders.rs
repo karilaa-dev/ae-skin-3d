@@ -9,7 +9,6 @@ use mcskin_storage::Settings;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Parameter {
     Brightness,
-    Angle,
     Spread,
     Strength,
     Threshold,
@@ -18,15 +17,15 @@ pub(crate) enum Parameter {
     LabelSize,
     GridOpacity,
     SettingsBrightness,
-    SettingsAngle,
     SceneTime,
     QuickSceneTime,
+    FirstPersonFov,
+    SettingsFov,
 }
 
 use Parameter::*;
 const PARAMETERS: [Parameter; 13] = [
     Brightness,
-    Angle,
     Spread,
     Strength,
     Threshold,
@@ -35,9 +34,10 @@ const PARAMETERS: [Parameter; 13] = [
     LabelSize,
     GridOpacity,
     SettingsBrightness,
-    SettingsAngle,
     SceneTime,
     QuickSceneTime,
+    FirstPersonFov,
+    SettingsFov,
 ];
 pub(super) const DEFAULT_SPREAD: f32 = 0.;
 pub(super) const TIME_PRESETS: [(&str, u16); 4] = [
@@ -46,7 +46,7 @@ pub(super) const TIME_PRESETS: [(&str, u16); 4] = [
     ("Night", 13_000),
     ("Midnight", 18_000),
 ];
-/// Unzoomed pixel budget inside every parameter `number_input` (fits `-90°`, `200%`, `16px`, `255`).
+/// Unzoomed pixel budget inside every parameter `number_input` (fits `110°`, `200%`, `16px`, `255`).
 pub(super) const PARAMETER_TEXT_W: f32 = 48.;
 /// Unzoomed width of a bare slider + editable number input (`116 + 6 + 104`).
 pub(super) const PARAMETER_CONTROL_W: f32 = chrome::SLIDER_WIDTH
@@ -59,7 +59,6 @@ impl Parameter {
     fn label(self) -> &'static str {
         match self {
             Brightness => "Brightness",
-            Angle => "Angle",
             Spread => "Spread",
             Strength => "Strength",
             Threshold => "Threshold",
@@ -68,27 +67,27 @@ impl Parameter {
             LabelSize => "Label size",
             GridOpacity => "Grid opacity",
             SettingsBrightness => "Light level",
-            SettingsAngle => "Lighting angle",
             SceneTime | QuickSceneTime => "Time of day (ticks)",
+            FirstPersonFov | SettingsFov => "First-person field of view",
         }
     }
 
     fn range(self) -> (i16, i16) {
         match self {
             Brightness | SettingsBrightness => (0, 15),
-            Angle | SettingsAngle => (-90, 90),
             RenderResolution => (50, 200),
             OutlineThickness | LabelSize => (1, 16),
             GridOpacity => (0, 255),
             Spread | Strength | Threshold => (0, 100),
             SceneTime | QuickSceneTime => (0, 23_999),
+            FirstPersonFov | SettingsFov => (30, 110),
         }
     }
 
     fn unit(self) -> &'static str {
         match self {
             Brightness | SettingsBrightness | GridOpacity | SceneTime | QuickSceneTime => "",
-            Angle | SettingsAngle => "°",
+            FirstPersonFov | SettingsFov => "°",
             OutlineThickness => "px",
             LabelSize => "×",
             Spread | Strength | Threshold | RenderResolution => "%",
@@ -98,7 +97,7 @@ impl Parameter {
     fn value(self, settings: &Settings, tool: Tool, spread: f32) -> i16 {
         let fraction = match self {
             Brightness | SettingsBrightness => return settings.light_level.into(),
-            Angle | SettingsAngle => return settings.light_angle,
+            FirstPersonFov | SettingsFov => return settings.first_person_fov.into(),
             SceneTime | QuickSceneTime => return settings.scene_time as i16,
             RenderResolution => return settings.preview_resolution as i16,
             OutlineThickness => return settings.guide_line_size.into(),
@@ -241,15 +240,22 @@ impl EditorWindow {
         match parameter {
             Spread => self.spread = fraction,
             Brightness | SettingsBrightness => s.light_level = value as u8,
-            Angle | SettingsAngle => s.light_angle = value,
+            FirstPersonFov | SettingsFov => s.first_person_fov = value as u8,
             SceneTime => {
-                if let Some(id) = &self.panels.scene_settings_target {
+                if s.minecraft_lighting
+                    && let Some(id) = &self.panels.scene_settings_target
+                    && id.kind().has_time()
+                {
                     let mut options = s.scene_options(id);
                     options.time = value as u16;
                     s.set_scene_options(id, options);
                 }
             }
-            QuickSceneTime => s.scene_time = value as u16,
+            QuickSceneTime => {
+                if s.scene_time_visible() {
+                    s.scene_time = value as u16;
+                }
+            }
             RenderResolution => s.preview_resolution = value as u16,
             OutlineThickness => s.guide_line_size = value as u8,
             LabelSize => s.guide_text_size = value as u8,
@@ -420,11 +426,8 @@ impl EditorWindow {
         let unit = parameter.unit();
         let (min, max) = parameter.range();
         let value = self.parameter_value(parameter);
-        let disabled = matches!(
-            parameter,
-            Angle | Brightness | SettingsAngle | SettingsBrightness
-        ) && (!self.app.settings.minecraft_lighting
-            || self.app.settings.scene_lighting_locked());
+        let disabled = matches!(parameter, Brightness | SettingsBrightness)
+            && (!self.app.settings.minecraft_lighting || self.app.settings.scene_lighting_locked());
         let track_focus = control.track_focus.clone();
         row.flex()
             .min_w_0()
