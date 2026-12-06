@@ -1,8 +1,4 @@
-use super::{controls::Action, *};
-use gpui_kit::component::{
-    Sizable,
-    button::{Button, ButtonVariants},
-};
+use super::{chrome::Look, controls::Action, *};
 use mcskin_editor::Tool;
 use mcskin_storage::Transparency;
 use std::collections::BTreeMap;
@@ -343,7 +339,7 @@ impl EditorWindow {
         if self.shortcuts.open {
             if k.key == "escape" {
                 if self.shortcuts.recording.take().is_none() {
-                    self.shortcuts.open = false;
+                    self.close_shortcuts(w, cx);
                 }
             } else if let Some(name) = self.shortcuts.recording {
                 let key = if k.key == "backspace" {
@@ -463,17 +459,31 @@ impl EditorWindow {
         }
     }
 
+    fn close_shortcuts(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.shortcuts = Default::default();
+        // Settings stays open beneath this dialog when it opened it, so Esc
+        // closes Settings next, as it does after any other dialog.
+        if self.panels.modal_open() {
+            self.panels.focus_modal(w, cx);
+        } else {
+            self.focus.focus(w, cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn shortcut_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut list = div()
             .id("shortcut-list")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .pr_2();
         for (i, command) in commands().iter().enumerate() {
             let name = command.name;
             let binding = command.binding(&self.app.settings.shortcuts);
-            let label = if self.shortcuts.recording == Some(name) {
-                "Press keys…".into()
+            let recording = self.shortcuts.recording == Some(name);
+            let label = if recording {
+                self.app.tr("Press keys…")
             } else {
                 display(binding)
             };
@@ -483,65 +493,77 @@ impl EditorWindow {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .py_1()
+                    .min_h(ui_size(36.))
+                    .py(ui_size(4.))
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .child(self.app.tr(name))
-                    .child(Button::new(("shortcut", i)).small().label(label).on_click(
-                        cx.listener(move |this, _, w, cx| {
-                            this.shortcuts.message.clear();
-                            this.shortcuts.recording = Some(name);
-                            this.focus.focus(w, cx);
-                            cx.notify();
-                        }),
-                    )),
-            );
-        }
-        let message = if self.shortcuts.message.is_empty() {
-            "Select a command to change its shortcut. Backspace clears it and Esc cancels."
-        } else {
-            &self.shortcuts.message
-        };
-        let panel = chrome::modal_card("shortcuts", cx)
-            .role(Role::Dialog)
-            .aria_label("Keyboard shortcuts")
-            .w(ui_size(525.))
-            .max_w(relative(0.9))
-            .h(relative(0.8))
-            .gap_2()
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Keyboard shortcuts"),
-            )
-            .child(list)
-            .child(div().text_sm().child(message.to_string()))
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
+                    .child(div().flex_1().min_w_0().child(self.app.tr(name)))
                     .child(
-                        Button::new("reset-shortcuts")
-                            .small()
-                            .label("Restore defaults")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.app.settings.shortcuts.clear();
-                                this.shortcuts.recording = None;
+                        chrome::button(("shortcut", i), Look::Outline, recording, false, cx)
+                            .min_w(ui_size(96.))
+                            .justify_center()
+                            .aria_toggled(chrome::toggled(recording))
+                            .accessibility_label(format!("{}: {label}", self.app.tr(name)))
+                            .when(binding.is_empty() && !recording, |button| {
+                                button.text_color(cx.theme().muted_foreground)
+                            })
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, w, cx| {
                                 this.shortcuts.message.clear();
-                                this.persist(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("close-shortcuts")
-                            .small()
-                            .primary()
-                            .label("Done")
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                this.shortcuts = Default::default();
+                                this.shortcuts.recording = Some(name);
                                 this.focus.focus(w, cx);
                                 cx.notify();
                             })),
+                    ),
+            );
+        }
+        let message = if self.shortcuts.message.is_empty() {
+            self.app
+                .tr("Select a command to change its shortcut. Backspace clears it and Esc cancels.")
+        } else {
+            self.shortcuts.message.clone()
+        };
+        let panel = chrome::modal_card("shortcuts", cx)
+            .role(Role::Dialog)
+            .aria_label(self.app.tr("Keyboard shortcuts"))
+            .w(ui_size(525.))
+            .max_w(relative(0.9))
+            .h(relative(0.8))
+            .gap_3()
+            .child(self.dialog_header(
+                "Keyboard shortcuts",
+                |this, w, cx| this.close_shortcuts(w, cx),
+                cx,
+            ))
+            .child(list)
+            .child(chrome::hint(message, cx))
+            .child(
+                chrome::dialog_footer()
+                    .child(
+                        chrome::text_button(
+                            "reset-shortcuts",
+                            Look::Outline,
+                            self.app.tr("Restore defaults"),
+                            false,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.app.settings.shortcuts.clear();
+                            this.shortcuts.recording = None;
+                            this.shortcuts.message.clear();
+                            this.persist(cx);
+                        })),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        chrome::text_button(
+                            "close-shortcuts",
+                            Look::Primary,
+                            self.app.tr("Done"),
+                            false,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, w, cx| this.close_shortcuts(w, cx))),
                     ),
             );
         chrome::modal_scrim("shortcut-modal")

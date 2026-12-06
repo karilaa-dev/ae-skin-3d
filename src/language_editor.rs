@@ -1,9 +1,9 @@
 //! Edit the fork's UTF-16 language catalogs alongside the skin workspace.
 use crate::language::{Strings, catalog, english, save_catalog};
+use crate::ui::{chrome, ui_size};
 use anyhow::{Context as _, Result, ensure};
 use gpui_kit::component::{
-    ActiveTheme, Sizable,
-    button::{Button, ButtonVariants},
+    ActiveTheme,
     input::{Input, InputEvent, InputState},
 };
 use gpui_kit::{prelude::*, *};
@@ -340,10 +340,16 @@ impl Render for CatalogWindow {
             .collect();
         let mut rows = div()
             .id("catalog-keys")
+            .role(Role::ListBox)
+            .aria_label("Strings")
+            .flex()
+            .flex_col()
             .flex_1()
             .min_h_0()
+            .p(ui_size(4.))
             .overflow_y_scroll()
             .border_1()
+            .rounded(ui_size(chrome::RADIUS))
             .border_color(cx.theme().border);
         for (i, key) in keys.into_iter().enumerate() {
             let value = self
@@ -361,20 +367,11 @@ impl Render for CatalogWindow {
             }
             let selected = key == self.selected;
             rows = rows.child(
-                div()
-                    .id(("catalog-key", i))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .cursor_pointer()
-                    .when(selected, |s| {
-                        s.bg(cx.theme().accent)
-                            .text_color(cx.theme().accent_foreground)
-                    })
+                chrome::list_row(("catalog-key", i), selected, cx)
+                    .role(Role::ListBoxOption)
+                    .aria_label(key.clone())
                     .child(div().w(relative(0.44)).truncate().child(key.clone()))
-                    .child(div().flex_1().truncate().child(value.to_owned()))
+                    .child(div().flex_1().min_w_0().truncate().child(value.to_owned()))
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.select(key.clone(), w, cx);
                         this.edit.update(cx, |s, cx| s.focus(w, cx));
@@ -384,14 +381,13 @@ impl Render for CatalogWindow {
         let btn = |id: &'static str,
                    label: &'static str,
                    f: fn(&mut Self, &mut Window, &mut Context<Self>)| {
-            Button::new(id)
-                .small()
-                .label(label)
+            chrome::text_button(id, chrome::Look::Outline, label, false, cx)
                 .on_click(cx.listener(move |this, _, w, cx| f(this, w, cx)))
         };
         let toolbar = div()
             .flex()
-            .gap_2()
+            .flex_wrap()
+            .gap_1()
             .items_center()
             .child(btn("catalog-new", "New", |t, w, cx| {
                 t.request(Change::New, w, cx)
@@ -399,12 +395,9 @@ impl Render for CatalogWindow {
             .child(btn("catalog-open", "Open…", |t, w, cx| {
                 t.request(Change::Open, w, cx)
             }))
-            .child(
-                btn("catalog-save", "Save", |t, w, cx| {
-                    t.save(false, None, w, cx)
-                })
-                .primary(),
-            )
+            .child(btn("catalog-save", "Save", |t, w, cx| {
+                t.save(false, None, w, cx)
+            }))
             .child(btn("catalog-save-as", "Save as…", |t, w, cx| {
                 t.save(true, None, w, cx)
             }));
@@ -412,21 +405,21 @@ impl Render for CatalogWindow {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .text_sm()
+            .text_size(ui_size(chrome::TEXT))
             .flex()
             .flex_col()
             .p_3()
             .gap_2()
             .child(toolbar)
-            .child(crate::ui::chrome::field(Input::new(&self.search)))
+            .child(chrome::search_field(Input::new(&self.search), cx).aria_label("Find strings"))
             .child(rows)
-            .child(self.selected.clone())
+            .child(chrome::section_title(self.selected.clone()).mt_1())
             .child(
                 div()
                     .text_color(cx.theme().muted_foreground)
                     .child(self.base.get(&self.selected).cloned().unwrap_or_default()),
             )
-            .child(crate::ui::chrome::field(Input::new(&self.edit)))
-            .child(self.status.clone())
+            .child(chrome::field(Input::new(&self.edit)).aria_label("Translation"))
+            .child(chrome::hint(self.status.clone(), cx))
     }
 }

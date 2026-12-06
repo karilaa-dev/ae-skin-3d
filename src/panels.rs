@@ -49,6 +49,7 @@ pub(crate) struct PanelState {
     pub show_download: bool,
     pub(crate) scene_settings_target: Option<SceneId>,
     pub(crate) scene_transform_inputs: Option<crate::ui::TransformInputs>,
+    pub show_licenses: bool,
     page: Page,
     color_inputs:
         HashMap<&'static str, Entity<gpui_kit::component::color_picker::ColorPickerState>>,
@@ -125,6 +126,7 @@ impl PanelState {
             show_download: false,
             scene_settings_target: None,
             scene_transform_inputs: None,
+            show_licenses: false,
             page: Page::Appearance,
             color_inputs: HashMap::new(),
             scale_inputs: HashMap::new(),
@@ -172,8 +174,13 @@ impl PanelState {
         self.show_settings
             || self.show_capes
             || self.show_download
+            || self.show_licenses
             || self.scene_settings_target.is_some()
             || self.dialog.is_some()
+    }
+
+    pub(crate) fn show_error(&mut self, message: String) {
+        self.dialog_error = message;
     }
 
     pub(crate) fn focus_modal(&self, window: &mut Window, cx: &mut App) {
@@ -364,8 +371,7 @@ impl EditorWindow {
         cx: &Context<Self>,
         handle: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> gpui_kit::base::Button {
-        self.icon_button(id, key, title, false, false, cx)
-            .size(ui_size(chrome::CONTROL))
+        self.panel_icon_button(id, key, title, false, false, cx)
             .on_click(cx.listener(move |this, _, w, cx| handle(this, w, cx)))
     }
 
@@ -632,10 +638,8 @@ impl EditorWindow {
                     .pt(ui_size(2.))
                     .pb(ui_size(6.))
                     .child(
-                        chrome::field(Input::new(&self.panels.search))
-                            .cleanable(true)
-                            .aria_label("Filter skins")
-                            .prefix(self.explorer_icon("search", cx.theme().muted_foreground, 14.)),
+                        chrome::search_field(Input::new(&self.panels.search), cx)
+                            .aria_label("Filter skins"),
                     ),
             )
             .child(actions)

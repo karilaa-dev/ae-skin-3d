@@ -9,10 +9,14 @@ use super::{
 const CUBE_CLEARANCE: f32 = 128.;
 /// Distance of every pill from the canvas edge.
 pub(super) const INSET: f32 = 10.;
+/// Room on either side of a divider inside a pill, besides the pill's own gap.
+const PILL_DIVIDER_MARGIN: f32 = 6.;
 /// The display column: a pill one icon button wide.
 const COLUMN: f32 = ICON_BUTTON + 2. * 3. + 2.;
 /// One row of the bottom stack: a pill around an icon button.
-const PILL: f32 = ICON_BUTTON + 2. * 3. + 2.;
+pub(super) const PILL: f32 = ICON_BUTTON + 2. * 3. + 2.;
+/// The corner radius of every pill and floating chip.
+pub(super) const PILL_RADIUS: f32 = 10.;
 /// The bottom stack, tool settings above the tool dock, which the display column stays clear of.
 const BOTTOM_STACK: f32 = PILL + 6. + PILL;
 
@@ -58,8 +62,9 @@ impl EditorWindow {
             ViewMode::Texture => COLUMN,
             ViewMode::FirstPerson => 0.,
         };
+        // The divider and its margins, the hand choice, then the field of view.
         let hand = if first_person {
-            9. + 166. + 4. + 96.
+            2. * (2. + PILL_DIVIDER_MARGIN) + 1. + 166. + 4. + 96.
         } else {
             0.
         };
@@ -81,7 +86,7 @@ impl EditorWindow {
             .overflow_x_scroll()
             .child(self.view_mode_group(labels, false, cx))
             .when(first_person, |pill| {
-                pill.child(chrome::divider(cx).mx(ui_size(4.)))
+                pill.child(chrome::divider(cx).mx(ui_size(PILL_DIVIDER_MARGIN)))
                     .child(self.first_person_controls(false, w, cx))
             });
         let top = div()
@@ -148,7 +153,7 @@ impl EditorWindow {
             .max_w_full()
             .overflow_x_scroll()
             .child(self.tool_buttons(cx))
-            .child(chrome::divider(cx).mx(ui_size(6.)))
+            .child(chrome::divider(cx).mx(ui_size(PILL_DIVIDER_MARGIN)))
             .child(self.color_pair(cx))
             .child(div().flex_shrink_0().w(ui_size(2.)));
         controls.push(
@@ -187,12 +192,9 @@ impl EditorWindow {
         if !texture {
             display = display
                 .child(
-                    div()
-                        .flex_shrink_0()
-                        .h(px(1.))
+                    chrome::rule(cx)
                         .w(ui_size(20.))
-                        .my(ui_size(4.))
-                        .bg(cx.theme().border),
+                        .my(ui_size(PILL_DIVIDER_MARGIN)),
                 )
                 .when(self.can_walkthrough(), |bar| {
                     bar.child(self.walk_button(cx))
@@ -228,7 +230,8 @@ impl EditorWindow {
                     .occlude()
                     .absolute()
                     .right(ui_size(INSET + COLUMN + 6.))
-                    .top(column_top + unit(1. + 3. + ICON_BUTTON + 2. - 1.))
+                    // Centered on the lighting toggle, the second button in the column.
+                    .top(column_top + unit(1. + 3. + ICON_BUTTON + 2. + (ICON_BUTTON - PILL) / 2.))
                     .child(self.lighting_popover(
                         "floating-lighting",
                         Anchor::TopRight,

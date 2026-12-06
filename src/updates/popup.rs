@@ -1,16 +1,15 @@
 #[path = "popup/image.rs"]
 mod image;
 
-use gpui_kit::component::{
-    WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    dialog::DialogFooter,
-    text::TextView,
-};
+use gpui_kit::component::{WindowExt as _, dialog::DialogFooter, text::TextView};
 use gpui_kit::{prelude::*, *};
 use mcskin_library::Release;
 
-use crate::ui::{EditorWindow, ui_size};
+use crate::ui::{
+    EditorWindow,
+    chrome::{self, Look},
+    ui_size,
+};
 
 pub(super) fn prompt(
     release: &Release,
@@ -24,10 +23,10 @@ pub(super) fn prompt(
     let notes = release.notes().map(SharedString::from);
     let release_url = url::Url::parse(&release.url).ok();
     let message = message.or_else(|| notes.is_none().then_some("A new version is available."));
-    window.open_dialog(cx, move |dialog, window, _| {
-        let button = |id, label, choice| {
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let button = |id, look, label, choice| {
             let answer = answer.clone();
-            Button::new(id).label(label).on_click(move |_, window, cx| {
+            chrome::text_button(id, look, label, false, cx).on_click(move |_, window, cx| {
                 let _ = answer.try_send(choice);
                 window.close_dialog(cx);
             })
@@ -52,12 +51,13 @@ pub(super) fn prompt(
                         }),
                 )
             })
+            // Like every dialog footer, the primary action comes last.
             .footer(
                 DialogFooter::new()
                     .flex_wrap()
-                    .child(button("apply-update", action, 0).primary())
-                    .child(button("skip-update", "Skip this version", 1))
-                    .child(button("later", "Later", 2)),
+                    .child(button("later", Look::Outline, "Later", 2))
+                    .child(button("skip-update", Look::Outline, "Skip this version", 1))
+                    .child(button("apply-update", Look::Primary, action, 0)),
             )
             .on_ok(move |_, _, _| {
                 let _ = confirm.try_send(0);

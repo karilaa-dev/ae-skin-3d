@@ -31,7 +31,7 @@ impl EditorWindow {
         id: &SceneId,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> (AnyElement, AnyElement) {
         let mut body = div()
             .id("scene-settings")
             .overflow_y_scroll()
@@ -42,11 +42,7 @@ impl EditorWindow {
         if id == &SceneId::Studio {
             body = body.child(self.app.tr("This scene uses your viewport settings."));
         } else if !self.app.settings.minecraft_lighting {
-            body = body.child(
-                div()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(self.app.tr("Minecraft lighting is off.")),
-            );
+            body = body.child(chrome::hint(self.app.tr("Minecraft lighting is off."), cx));
         } else {
             let label = self.app.tr("Lock lighting to scene");
             let target = id.clone();
@@ -66,7 +62,8 @@ impl EditorWindow {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(label)
+                    .min_h(ui_size(chrome::CONTROL))
+                    .child(div().flex_1().min_w_0().child(label))
                     .child(lock),
             );
         }
@@ -114,37 +111,30 @@ impl EditorWindow {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(self.app.tr(title)),
-                        )
+                        .child(chrome::section_title(self.app.tr(title)))
                         .child(row),
                 );
             }
             self.panels.scene_transform_inputs = Some(inputs);
             body = body.child(transform);
         }
-        let footer = div()
-            .flex()
-            .items_center()
-            .justify_end()
-            .gap_3()
+        let footer = chrome::dialog_footer()
             .when(id.supports_rotation(), |row| {
                 row.child(
-                    div()
-                        .flex_1()
-                        .text_size(ui_size(chrome::SMALL_TEXT))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(self.app.tr("Double-click a value to reset its axis.")),
+                    chrome::hint(self.app.tr("Double-click a value to reset its axis."), cx)
+                        .flex_1(),
                 )
             })
             .child(
-                Button::new("finish-placement")
-                    .primary()
-                    .label(self.app.tr("Done"))
-                    .on_click(cx.listener(|this, _, w, cx| this.close_panels(w, cx))),
+                chrome::text_button(
+                    "finish-placement",
+                    chrome::Look::Primary,
+                    self.app.tr("Done"),
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, w, cx| this.close_panels(w, cx))),
             );
-        body.child(footer).into_any_element()
+        (body.into_any_element(), footer.into_any_element())
     }
 }

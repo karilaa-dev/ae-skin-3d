@@ -1,8 +1,4 @@
 use super::*;
-use gpui_kit::component::{
-    Selectable,
-    button::{Button, ButtonVariants},
-};
 use mcskin_storage::Settings;
 
 fn contrast(a: Hsla, b: Hsla) -> f32 {
@@ -129,14 +125,6 @@ fn apply_gray_surfaces(theme: &mut KitTheme) {
     theme.button_active = active;
     theme.group_box = panel;
     theme.group_box_foreground = text;
-}
-
-/// A mutually exclusive choice or an on/off control, including its announced pressed state.
-pub(crate) fn choice_button(id: impl Into<ElementId>, selected: bool) -> Button {
-    Button::new(id)
-        .when(selected, |button| button.primary())
-        .selected(selected)
-        .toggled(selected)
 }
 
 #[cfg(test)]

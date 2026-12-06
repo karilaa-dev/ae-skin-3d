@@ -5,7 +5,7 @@ use super::{
 };
 use gpui_kit::{
     base::{A11yDisabledExt as _, Button as HitRegion},
-    component::{Disableable as _, Sizable as _, WindowExt as _, popover::Popover, switch::Switch},
+    component::{Disableable as _, Sizable as _, popover::Popover, switch::Switch},
 };
 use mcskin_editor::{ResizeMode, Tool};
 mod placement;
@@ -219,29 +219,7 @@ impl EditorWindow {
                     settings = true;
                 }
                 HelpLink(url) => cx.open_url(url),
-                Licenses => {
-                    let title = self.app.tr("Licenses and credits");
-                    w.open_dialog(cx, move |dialog, w, _| {
-                        dialog.title(title.clone()).w(ui_size(620.).to_pixels(w.rem_size())).child(
-                            div()
-                                .id("license-notices")
-                                .h(ui_size(360.))
-                                .overflow_y_scroll()
-                                .text_sm()
-                                .child(concat!(
-                                    "AE Skin 3D is licensed under GPL-3.0-or-later.\n",
-                                    "Source: https://github.com/karilaa-dev/ae-skin-3d\n\n",
-                                    "Minecraft cape artwork belongs to Mojang Studios / Microsoft and its respective creators.\n\n",
-                                    "Original program assets © Paril & whtdragon. Original splash © DezoLord.\n\n",
-                                    include_str!("../../assets/CREDITS.txt"),
-                                    "\n\nLucide and Feather icons\n\n",
-                                    include_str!("../../assets/icons/LICENSE-LUCIDE"),
-                                    "\n\n",
-                                    include_str!("../../LICENSE"),
-                                )),
-                        )
-                    });
-                }
+                Licenses => self.panels.show_licenses = true,
                 Menu(m) => {
                     if m == super::Menu::Model {
                         self.model_folder.clear();
@@ -587,23 +565,33 @@ impl EditorWindow {
         cx: &Context<Self>,
     ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
         cx.listener(move |this, event: &ClickEvent, w, cx| {
-            if matches!(action, Action::Menu(_)) {
-                let pos = event.position();
-                let view = w.viewport_size();
-                this.menu_anchor = point(
-                    (pos.x - ui_size(12.).to_pixels(w.rem_size())).clamp(
-                        px(0.),
-                        (view.width - ui_size(247.).to_pixels(w.rem_size())).max(px(0.)),
-                    ),
-                    if action == Action::Menu(Menu::Brushes) {
-                        pos.y + ui_size(16.).to_pixels(w.rem_size())
-                    } else {
-                        (pos.y + ui_size(13.).to_pixels(w.rem_size())).min(view.height * 0.3)
-                    },
-                );
-            }
-            this.act(action.clone(), w, cx)
+            this.click_action(action.clone(), event, w, cx)
         })
+    }
+
+    fn click_action(
+        &mut self,
+        action: Action,
+        event: &ClickEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(action, Action::Menu(_)) {
+            let pos = event.position();
+            let view = w.viewport_size();
+            self.menu_anchor = point(
+                (pos.x - ui_size(12.).to_pixels(w.rem_size())).clamp(
+                    px(0.),
+                    (view.width - ui_size(247.).to_pixels(w.rem_size())).max(px(0.)),
+                ),
+                if action == Action::Menu(Menu::Brushes) {
+                    pos.y + ui_size(16.).to_pixels(w.rem_size())
+                } else {
+                    (pos.y + ui_size(13.).to_pixels(w.rem_size())).min(view.height * 0.3)
+                },
+            );
+        }
+        self.act(action, w, cx)
     }
 
     /// A button for an action. With an icon key it is a square icon button that
@@ -892,9 +880,10 @@ impl EditorWindow {
             .into_any_element()
     }
 
-    /// The brush size as a framed − size + control.
+    /// The brush size as a framed − size + control, in the same frame and with the
+    /// same step buttons as a number field. The size opens the brush presets.
     fn brush_stepper(&self, cx: &Context<Self>) -> Div {
-        let color = cx.theme().foreground;
+        let theme = cx.theme();
         let width = self.options.brush.width();
         let height = self.options.brush.height();
         let open = self.menu == Some(Menu::Brushes);
@@ -902,38 +891,83 @@ impl EditorWindow {
             let label = SharedString::from(self.app.tr(label));
             chrome::step_button(
                 key,
+                delta < 0,
                 (delta < 0 && width <= 1) || (delta > 0 && width >= 256),
                 cx,
             )
             .accessibility_label(label.clone())
             .tooltip(chrome::tip(label))
-            .child(self.glyph(key, color, 14.))
             .on_click(self.on_action(Action::Brush(delta), cx))
         };
+        let size = if width == height {
+            div()
+                .flex()
+                .items_baseline()
+                .child(width.to_string())
+                .child(
+                    div()
+                        .pl(px(2.))
+                        .text_color(theme.muted_foreground)
+                        .child("px"),
+                )
+        } else {
+            div().child(format!("{width} × {height}"))
+        };
+        let bounds = self.brush_size_bounds.clone();
         chrome::stepper(cx)
             .child(step("minus", "Smaller brush", -1))
             .child(
-                chrome::button("brush-size", Look::Ghost, open, false, cx)
-                    .h(ui_size(chrome::CONTROL - 2.))
-                    .px(ui_size(5.))
-                    .gap(ui_size(4.))
-                    .aria_expanded(open)
-                    .accessibility_label(format!(
-                        "{}: {width} × {height}",
-                        self.app.tr("Brush presets")
-                    ))
-                    .when(!open, |button| {
-                        button.tooltip(chrome::tip(self.app.tr("Choose a brush preset").into()))
+                div()
+                    .flex()
+                    .h_full()
+                    .on_children_prepainted(move |children, _, _| {
+                        if let Some(rect) = children.first() {
+                            bounds.set(*rect);
+                        }
                     })
-                    .child(if width == height {
-                        format!("{width} px")
-                    } else {
-                        format!("{width} × {height}")
-                    })
-                    .child(self.glyph("chevron-down", color, 12.))
-                    .on_click(self.on_action(Action::Menu(Menu::Brushes), cx)),
+                    .child(
+                        chrome::button("brush-size", Look::Ghost, open, false, cx)
+                            .h_full()
+                            .min_w(ui_size(60.))
+                            .px(ui_size(5.))
+                            .gap(ui_size(4.))
+                            .justify_center()
+                            .rounded_none()
+                            .aria_expanded(open)
+                            .accessibility_label(format!(
+                                "{}: {width} × {height}",
+                                self.app.tr("Brush presets")
+                            ))
+                            .when(!open, |button| {
+                                button.tooltip(chrome::tip(
+                                    format!(
+                                        "{}\n{}",
+                                        self.app.tr("Choose a brush preset"),
+                                        self.app.tr(chrome::RESET_HINT)
+                                    )
+                                    .into(),
+                                ))
+                            })
+                            .child(size)
+                            .child(self.glyph("chevron-down", theme.muted_foreground, 12.))
+                            .on_click(cx.listener(|this, event: &ClickEvent, w, cx| {
+                                if event.click_count() == 2 && !event.is_keyboard() {
+                                    this.reset_brush_size(w, cx);
+                                } else {
+                                    this.click_action(Action::Menu(Menu::Brushes), event, w, cx);
+                                }
+                            })),
+                    ),
             )
             .child(step("plus", "Larger brush", 1))
+    }
+
+    /// Like every other value, the brush size resets on double-click. Acting
+    /// closes the presets that the first click opened.
+    fn reset_brush_size(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let size = mcskin_storage::Settings::default().brush_size;
+        let delta = size as i32 - self.options.brush.width() as i32;
+        self.act(Action::Brush(delta), w, cx);
     }
 
     /// The selected tool's name and settings, or a hint for tools without settings.
@@ -988,12 +1022,7 @@ impl EditorWindow {
                 .child(self.glyph(key, theme.foreground, LABEL_ICON))
                 .child(name)
                 .into_any_element(),
-            div()
-                .w(px(1.))
-                .h(ui_size(18.))
-                .flex_shrink_0()
-                .bg(theme.border)
-                .into_any_element(),
+            chrome::divider(cx).into_any_element(),
         ];
         if let Some(hint) = tool_hint(tool, self.view_mode()) {
             items.push(
@@ -1013,8 +1042,6 @@ impl EditorWindow {
             _ => None,
         };
         if let Some(modes) = modes {
-            let hover = theme.primary_hover;
-            let foreground = theme.primary_foreground;
             let group = chrome::segmented(true, cx)
                 .id("effect-modes")
                 .role(Role::RadioGroup)
@@ -1030,13 +1057,6 @@ impl EditorWindow {
                             .tr("Hold Shift while painting to use the opposite mode.")
                             .into(),
                     ))
-                    .when(active, |button| {
-                        button
-                            .bg(theme.primary)
-                            .text_color(foreground)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .hover(move |s| s.bg(hover).text_color(foreground))
-                    })
                     .child(self.app.tr(mode))
                     .on_click(self.on_action(Action::EffectMode(inverted), cx))
             });
@@ -1272,14 +1292,14 @@ impl EditorWindow {
         .accessibility_label(label.clone())
         .tooltip(chrome::tip(label))
         .when(chip, |chip| {
-            chip.h(ui_size(32.))
-                .rounded(ui_size(8.))
+            chip.h(ui_size(super::floating::PILL))
+                .rounded(ui_size(super::floating::PILL_RADIUS))
                 .border_1()
                 .border_color(theme.border)
                 .shadow_md()
                 .when(!open, |chip| chip.bg(theme.background.opacity(0.94)))
         })
-        .child(self.glyph("brightness", theme.foreground, 14.))
+        .child(self.glyph("brightness", theme.foreground, LABEL_ICON))
         .child(if s.scene_time_visible() {
             sliders::clock_time(s.scene_time)
         } else {
@@ -1295,8 +1315,13 @@ impl EditorWindow {
             .justify_between()
             .gap_2()
             .h(ui_size(chrome::CONTROL))
-            .when(lighting_disabled, |row| row.opacity(0.5))
-            .child(self.app.tr("Surroundings"))
+            .child(
+                div()
+                    .when(lighting_disabled, |label| {
+                        label.opacity(chrome::DISABLED_OPACITY)
+                    })
+                    .child(self.app.tr("Surroundings")),
+            )
             .child(
                 Switch::new("surround-popover")
                     .small()
@@ -1375,7 +1400,7 @@ impl EditorWindow {
             return div().into_any_element();
         }
         // Widths in unzoomed pixels, each with the gap in front of it.
-        const DIVIDER: f32 = 8. + 9.;
+        const DIVIDER: f32 = 8. + 1.;
         const LIGHTING: f32 = 8. + (15. + 6. + sliders::PARAMETER_CONTROL_W) + 8. + 107.;
         const CHIP: f32 = 8. + 68.;
         const HAND: f32 = 8. + 166. + 4. + 96.;
@@ -1418,7 +1443,7 @@ impl EditorWindow {
             .child(self.model_button(Look::Outline, named || wrap, cx))
             .child(self.parts_picker(modal_open, false, rem, cx));
         if lighting || first_person {
-            scene = scene.child(chrome::divider(cx).mx_1());
+            scene = scene.child(chrome::divider(cx));
         }
         if first_person {
             scene = scene.child(self.first_person_controls(true, w, cx));
@@ -1765,10 +1790,10 @@ impl EditorWindow {
                     .gap_2()
                     .h(ui_size(chrome::CONTROL))
                     .px_2()
-                    .rounded(ui_size(5.))
+                    .rounded(ui_size(chrome::RADIUS - 1.))
                     .text_color(color)
                     .when(highlight_choice, |row| {
-                        row.bg(current).font_weight(FontWeight::SEMIBOLD)
+                        row.bg(current).font_weight(FontWeight::MEDIUM)
                     })
                     .when(selected, |row| row.bg(hover))
                     .when(m == Menu::Brushes, |row| {
@@ -1783,9 +1808,7 @@ impl EditorWindow {
                         ))
                     })
                     .child(div().flex_1().min_w_0().truncate().child(entry.label))
-                    .when(entry.checked, |row| {
-                        row.child(self.glyph("check", cx.theme().foreground, 13.))
-                    })
+                    .when(entry.checked, |row| row.child(chrome::check_mark(cx)))
                     .when(!entry.shortcut.is_empty(), |row| {
                         row.child(
                             div()
@@ -1806,12 +1829,7 @@ impl EditorWindow {
                 if group_index > 0 && item_index == 0 {
                     // Keep one scroll child per command so keyboard navigation
                     // reaches the selected row even in a long scene catalog.
-                    let separator = div()
-                        .flex_shrink_0()
-                        .h(px(1.))
-                        .mx(ui_size(-4.))
-                        .my(ui_size(4.))
-                        .bg(cx.theme().border);
+                    let separator = chrome::rule(cx).mx(ui_size(-4.)).my(ui_size(4.));
                     list = list.child(
                         div()
                             .flex()
@@ -1826,6 +1844,7 @@ impl EditorWindow {
                 index += 1;
             }
         }
+        let brush_size = self.brush_size_bounds.clone();
         div()
             .id("menu-layer")
             .occlude()
@@ -1836,9 +1855,18 @@ impl EditorWindow {
                     .id("close-menu")
                     .absolute()
                     .inset_0()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.menu = None;
-                        cx.notify();
+                    .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
+                        // The second click of a double-click on the brush size lands
+                        // here, over the presets that its first click opened.
+                        if this.menu == Some(Menu::Brushes)
+                            && event.click_count() == 2
+                            && brush_size.get().contains(&event.position())
+                        {
+                            this.reset_brush_size(w, cx);
+                        } else {
+                            this.menu = None;
+                            cx.notify();
+                        }
                     })),
             )
             .child(list)
