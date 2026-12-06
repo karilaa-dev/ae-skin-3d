@@ -4,7 +4,7 @@ struct World {
     eye: vec4<f32>, // w selects BGRA readback
     sun: vec4<f32>, // w is star brightness
     sky: vec4<f32>,
-    horizon: vec4<f32>,
+    horizon: vec4<f32>, // atmospheric fog RGB and sky fog end distance
     sunset: vec4<f32>,
     lightmap: array<vec4<f32>, 256>,
 }
@@ -34,13 +34,36 @@ fn noise(cell: vec2<i32>) -> f32 {
     return f32(n ^ (n >> 13)) / 4294967295.0;
 }
 
+// SkyRenderer draws a horizontal octagon at Y=16 with a 512-block radius.
+// The vanilla sky vertex shader interpolates the center/rim vertex distances.
+fn sky_fog(ray: vec3<f32>) -> f32 {
+    let horizontal = abs(ray.xz);
+    let octagon = max(horizontal.x, horizontal.y) + 0.41421356 * min(horizontal.x, horizontal.y);
+    let rim_fraction = clamp(16.0 * octagon / (512.0 * max(ray.y, 0.00001)), 0.0, 1.0);
+    let distance = mix(16.0, length(vec2<f32>(512.0, 16.0)), rim_fraction);
+    return select(1.0, min(distance / world.horizon.w, 1.0), ray.y > 0.0);
+}
+
+// The sunrise fan has a solid center 100 units along the horizon and a
+// transparent 16-sided rim of radius 120 tilted by the current opacity.
+fn sunrise_fan(ray: vec3<f32>, east: f32, alpha: f32) -> f32 {
+    if alpha <= 0.001 { return 0.0; }
+    let rim_y = 3.0 * ray.y / alpha;
+    let center = (east * ray.x - rim_y) / 100.0;
+    if center <= 0.0 { return 0.0; }
+    let rim = abs(vec2<f32>(ray.z, rim_y));
+    let octant = vec2<f32>(max(rim.x, rim.y), min(rim.x, rim.y));
+    // Norm of the 16-gon, using its two edge normals in the first octant.
+    let edge = max(dot(octant, vec2<f32>(1.0, 0.19891237)),
+                   dot(octant, vec2<f32>(0.84775907, 0.56645450))) / 120.0;
+    return alpha * center / (center + edge);
+}
+
 @fragment fn sky_fs(input: SkyVertex) -> @location(0) vec4<f32> {
     let ray = normalize(input.direction);
-    let up = max(0.0, ray.y);
     let sun = world.sun.xyz;
-    let glow = pow(max(ray.x * sign(sun.x), 0.0), 1.4) * (1.0-smoothstep(0.0,0.55,abs(ray.y)));
-    var sky = mix(world.horizon.rgb, world.sky.rgb, smoothstep(0.0,0.45,up));
-    sky = mix(sky, world.sunset.rgb, world.sunset.a * glow);
+    var sky = mix(world.sky.rgb, world.horizon.rgb, sky_fog(ray));
+    sky = mix(sky, world.sunset.rgb, sunrise_fan(ray, sign(sun.x), world.sunset.a));
 
     // Java's sky quads sit 100 units away with half widths of 30 and 20.
     // Rotating first around Y by -90° maps the local U axis to world +Z.
@@ -50,7 +73,7 @@ fn noise(cell: vec2<i32>) -> f32 {
     let half_width = select(0.2, 0.3, toward_sun);
     let local = vec2<f32>(select(-ray.z, ray.z, toward_sun), dot(ray, tangent));
     let uv = 0.5 + local / (2.0 * half_width * max(abs(forward), 0.001));
-    if ray.y > -0.03 && all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0)) {
+    if all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0)) {
         // The sprites below the 256² cloud mask are the sun and day-zero full moon.
         let origin = vec2<i32>(select(32, 0, toward_sun), 256);
         let sprite = textureLoad(atlas, origin + vec2<i32>(uv * 32.0), 0);
@@ -92,20 +115,38 @@ struct Face {
     @location(5) uv23: vec4<f32>,
     @location(6) tint_shade: vec4<f32>,
     @location(7) light: u32,
+    @location(8) corners: vec4<u32>,
 }
 struct BlockVertex {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    @location(1) @interpolate(flat) color: vec3<f32>,
+    @location(1) color: vec3<f32>,
     @location(2) offset: vec3<f32>,
     @location(3) tile_uv: vec2<f32>,
 
+}
+// Java's sample_lightmap filters the 16 by 16 lookup at fractional levels.
+// The packed per-corner channels keep the same 0..240 smooth coordinates.
+fn smooth_light(packed: u32) -> vec3<f32> {
+    let sky = f32(packed & 255u) / 16.0;
+    let block = f32((packed >> 8u) & 255u) / 16.0;
+    let s = u32(sky) * 16u;
+    let b = u32(block);
+    let next_s = min(s + 16u,240u);
+    let next_b = min(b + 1u,15u);
+    let lo = mix(world.lightmap[s+b].rgb,world.lightmap[s+next_b].rgb,fract(block));
+    let hi = mix(world.lightmap[next_s+b].rgb,world.lightmap[next_s+next_b].rgb,fract(block));
+    return mix(lo,hi,fract(sky)) * (f32((packed >> 16u) & 255u) / 255.0);
 }
 @vertex fn block_vs(face: Face, @builtin(vertex_index) idx: u32) -> BlockVertex {
     let corner = array<u32,6>(0,1,2,2,3,0)[idx];
     let p = array<vec3<f32>,4>(face.p0,face.p1,face.p2,face.p3)[corner];
     let uv = array<vec2<f32>,4>(face.uv01.xy,face.uv01.zw,face.uv23.xy,face.uv23.zw)[corner];
-    let color = face.tint_shade.rgb * face.tint_shade.a * world.lightmap[face.light & 255u].rgb;
+    var light = world.lightmap[face.light & 255u].rgb;
+    if world.sky.w > 0.5 {
+        light = smooth_light(face.corners[corner]);
+    }
+    let color = face.tint_shade.rgb * face.tint_shade.a * light;
     var tile_uv = vec2<f32>(-1.0);
     if (face.light & 256u) != 0u {
         let size = vec2<f32>(length(face.p3-face.p0), length(face.p1-face.p0));

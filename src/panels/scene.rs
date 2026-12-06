@@ -31,7 +31,7 @@ impl EditorWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !matches!(id, SceneId::Custom(_)) || self.panels.scene_position_inputs.is_some() {
+        if !id.supports_placement() || self.panels.scene_position_inputs.is_some() {
             return;
         }
         let initial = self.app.settings.scene_options(id).position;
@@ -118,15 +118,14 @@ impl EditorWindow {
             .min_h_0();
         if id == &SceneId::Studio {
             body = body.child(self.app.tr("This scene uses your viewport settings."));
+        } else if !self.app.settings.minecraft_lighting {
+            body = body.child(self.app.tr("Minecraft lighting is off."));
         } else {
             let label = self.app.tr("Lock lighting to scene");
             let target = id.clone();
-            let disabled =
-                self.app.settings.active_scene() == *id && !self.app.settings.minecraft_lighting;
             let lock = Switch::new("scene-settings-lock")
                 .small()
                 .checked(self.app.settings.scene_options(id).light_locked)
-                .disabled(disabled)
                 .accessibility_label(label.clone())
                 .on_change(cx.listener(move |this, locked, _, cx| {
                     let mut options = this.app.settings.scene_options(&target);

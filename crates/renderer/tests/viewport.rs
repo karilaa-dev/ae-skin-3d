@@ -151,7 +151,14 @@ fn first_person_layers_lighting_and_elytra_use_their_own_transforms() {
         let layer_frame = renderer
             .render(&Scene::new(&model, &texture, &camera, &opts), size)
             .unwrap();
-        assert_eq!(frame, layer_frame);
+        assert_ne!(frame, layer_frame, "show the corresponding raised sleeve");
+        // The per-part mod setting restores the flat sleeve for either hand.
+        opts.layer_parts = 0;
+        let disabled = renderer
+            .render(&Scene::new(&model, &texture, &camera, &opts), size)
+            .unwrap();
+        assert_eq!(frame, disabled);
+        opts.layer_parts = 63;
         hands.push(frame);
     }
     assert_ne!(hands[0], hands[1]);
@@ -195,18 +202,28 @@ fn first_person_layers_lighting_and_elytra_use_their_own_transforms() {
         }
     }
 
-    // A saved hand-light angle must never rotate the vanilla lighting on a full skin.
+    // Mouselook changes the arm's shading in world space and keeps its HUD
+    // geometry in place. Orbiting the full skin uses its own camera.
+    let mut looking_east = camera;
+    looking_east.look_drag(-600., -120.);
     for hand in [None, Some(Hand::Right)] {
         opts.first_person = hand;
-        opts.angle = 0.;
         let normal = renderer
             .render(&Scene::new(&model, &white, &camera, &opts), size)
             .unwrap();
-        opts.angle = 65.;
         let rotated = renderer
-            .render(&Scene::new(&model, &white, &camera, &opts), size)
+            .render(&Scene::new(&model, &white, &looking_east, &opts), size)
             .unwrap();
         assert_eq!(normal == rotated, hand.is_none());
+        if hand.is_some() {
+            let background = normal.get_pixel(0, 0);
+            assert!(
+                normal
+                    .pixels()
+                    .zip(rotated.pixels())
+                    .all(|(a, b)| (a == background) == (b == background))
+            );
+        }
     }
     opts.first_person = None;
 
@@ -260,6 +277,45 @@ fn front_reference_matches_the_original_opentk_capture() {
     );
 }
 
+#[test]
+#[ignore = "requires a graphics adapter"]
+fn first_person_classic_grass_follows_the_camera_behind_the_hand() {
+    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+    let model = Model::builtin("Players/Steve").unwrap();
+    let texture = RgbaImage::from_pixel(64, 64, Rgba([138, 100, 75, 255]));
+    let mut camera = Camera::default();
+    let mut options = Options {
+        first_person: Some(Hand::Right),
+        lighting: false,
+        ..Default::default()
+    };
+    let size = [160, 120];
+    let mut frame = |camera: &Camera, options: &Options| {
+        renderer
+            .render(&Scene::new(&model, &texture, camera, options), size)
+            .unwrap()
+    };
+    let horizon = frame(&camera, &options);
+    camera.look_drag(-120., 340.);
+    let grass = frame(&camera, &options);
+    options.grass = false;
+    let blank = frame(&camera, &options);
+    assert_ne!(horizon, grass);
+    assert_ne!(grass.get_pixel(20, 90), blank.get_pixel(20, 90));
+    // The hand remains paintable and opaque in front of both backgrounds.
+    let scene = Scene::new(&model, &texture, &camera, &options);
+    let mut hand_pixels = 0;
+    for y in (2..size[1]).step_by(6) {
+        for x in (2..size[0]).step_by(6) {
+            if scene.pick(size, [x as f32 + 0.5, y as f32 + 0.5]).is_some() {
+                assert_eq!(grass.get_pixel(x, y), blank.get_pixel(x, y));
+                hand_pixels += 1;
+            }
+        }
+    }
+    assert!(hand_pixels > 10);
+}
+
 /// Original OpenTK screenshots include the entire model plus a two-pixel sky
 /// margin, clipped to the viewport edge for the first-person hand crops.
 #[test]
@@ -274,11 +330,12 @@ fn steve_matches_the_forks_camera_and_first_person_views() {
                        camera: &Camera,
                        hand,
                        input: &RgbaImage,
-                       layers| {
+                       layers: Option<bool>| {
         let options = Options {
             grass: false,
             first_person: hand,
-            layers,
+            layers: layers.is_some(),
+            fast_layers: layers.unwrap_or_default(),
             ..Options::default()
         };
         let scene = Scene::new(&model, input, camera, &options);
@@ -286,8 +343,16 @@ fn steve_matches_the_forks_camera_and_first_person_views() {
         let mut mismatched = 0;
         for (x, y, expected) in reference.enumerate_pixels() {
             let actual = frame.get_pixel(left + x, top + y);
-            // A one-unit rounding difference is possible across GPU drivers.
-            if (0..3).any(|i| expected[i].abs_diff(actual[i]) > 1) {
+            // The legacy fork used unit normals for all the green raised walls.
+            // The mod's nonuniform scale changes those two face shades while
+            // preserving the original color on its fast exterior quads.
+            let wall = match (layers.is_some(), expected.0) {
+                (true, [19, 148, 104]) => [18, 139, 97],
+                (true, [13, 99, 70]) => [13, 97, 68],
+                _ => expected.0,
+            };
+            let matches = |rgb: [u8; 3]| (0..3).all(|i| rgb[i].abs_diff(actual[i]) <= 1);
+            if !matches(expected.0) && !matches(wall) {
                 mismatched += 1;
             }
         }
@@ -308,7 +373,7 @@ fn steve_matches_the_forks_camera_and_first_person_views() {
         &front,
         None,
         &texture,
-        false,
+        None,
     );
     compare(
         reference_png(include_bytes!("fixtures/steve-orbit-v2.1.0.0.png")),
@@ -317,7 +382,7 @@ fn steve_matches_the_forks_camera_and_first_person_views() {
         &orbit,
         None,
         &texture,
-        false,
+        None,
     );
     compare(
         reference_png(include_bytes!("fixtures/steve-left-v2.1.0.0.png")),
@@ -326,7 +391,7 @@ fn steve_matches_the_forks_camera_and_first_person_views() {
         &front,
         Some(Hand::Left),
         &texture,
-        false,
+        None,
     );
     compare(
         reference_png(include_bytes!("fixtures/steve-right-v2.1.0.0.png")),
@@ -335,20 +400,22 @@ fn steve_matches_the_forks_camera_and_first_person_views() {
         &front,
         Some(Hand::Right),
         &texture,
-        false,
+        None,
     );
     let striped = image::load_from_memory(include_bytes!("fixtures/steve-striped-input.png"))
         .unwrap()
         .to_rgba8();
-    compare(
-        reference_png(include_bytes!("fixtures/steve-raised-v2.1.0.0.png")),
-        [386, 136],
-        [930, 575],
-        &orbit,
-        None,
-        &striped,
-        true,
-    );
+    for fast in [false, true] {
+        compare(
+            reference_png(include_bytes!("fixtures/steve-raised-v2.1.0.0.png")),
+            [386, 136],
+            [930, 575],
+            &orbit,
+            None,
+            &striped,
+            Some(fast),
+        );
+    }
 }
 
 #[test]
@@ -450,4 +517,40 @@ fn oriented_skin_and_paint_picker_share_the_fixed_world_camera() {
         }
     }
     assert!(checked > 60, "only {checked} visible interior texels");
+}
+
+#[test]
+#[ignore = "requires a graphics adapter"]
+fn day_and_noon_render_the_sun_at_the_vanilla_elevations() {
+    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+    let world = std::sync::Arc::new(mcskin_renderer::WorldMesh::superflat());
+    let model = Model::builtin("Players/Steve").unwrap();
+    let texture = model.default_texture().unwrap();
+    let options = Options {
+        first_person: Some(Hand::Right),
+        ..Options::default()
+    };
+    let mut sample = |elevation: f32, time| {
+        let mut camera = Camera::default();
+        camera.look_drag(-90.0 / 0.15, -elevation / 0.15);
+        // Stand above the cloud layer to keep it from occluding the sun.
+        let scene = Scene::new(&model, &texture, &camera, &options).with_world(
+            &world,
+            [0.0, 200.0, 0.0],
+            time,
+            true,
+        );
+        *renderer
+            .render(&scene, [129, 129])
+            .unwrap()
+            .get_pixel(64, 64)
+    };
+
+    let sun = Rgba([255, 255, 255, 255]);
+    assert_eq!(sample(27.54568, 1000), sun);
+    assert_eq!(sample(90.0, 6000), sun);
+    let eastern_sky = sample(27.54568, 6000);
+    let overhead_sky = sample(90.0, 1000);
+    assert!(eastern_sky[0] < 150 && overhead_sky[0] < eastern_sky[0]);
+    assert_eq!((eastern_sky[2], overhead_sky[2]), (255, 255));
 }

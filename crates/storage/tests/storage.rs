@@ -182,12 +182,15 @@ fn scene_light_lock_and_manual_values_survive_switches_and_restart() -> Result<(
     fs::write(&path, br#"{"light_level":6,"light_angle":30}"#)?;
     let mut s = Settings::load(&path)?;
     assert_eq!(s.scene, SceneKind::Studio);
+    assert!(s.smooth_lighting);
+    assert!(!s.scene_time_visible());
     assert!(!s.scene_lighting_locked());
     let village = tmp.path().join("Village.litematic");
     s.register_custom_scene(village.clone(), [0.; 3]);
     s.activate_scene(&SceneId::Custom(village));
     assert!(s.scene_lighting_locked());
     s.scene_light_locked = false;
+    s.smooth_lighting = false;
     s.scene_time = 18_000;
     s.scene_position = [-7.5, 64., 9.25];
     s.save(&path)?;
@@ -195,11 +198,16 @@ fn scene_light_lock_and_manual_values_survive_switches_and_restart() -> Result<(
     assert_eq!(restored.litematic_path, s.litematic_path);
     assert_eq!(restored.scene_position, s.scene_position);
     assert_eq!(restored.scene_time, 18_000);
+    assert!(!restored.smooth_lighting);
+    assert!(restored.scene_time_visible());
     assert!(!restored.scene_lighting_locked());
     restored.set_minecraft_lighting(false);
+    assert!(!restored.scene_time_visible());
+    assert_eq!(restored.scene_time, 18_000);
     restored.set_minecraft_lighting(true);
     assert!(restored.scene_lighting_locked());
     restored.activate_scene(&SceneId::Studio);
+    assert!(!restored.scene_time_visible());
     assert!(!restored.scene_lighting_locked());
     assert_eq!((restored.light_level, restored.light_angle), (6, 30));
     Ok(())
@@ -262,6 +270,39 @@ fn scenes_keep_independent_settings_and_import_order_across_restarts() -> Result
     s.set_scene_options(&first, edited);
     assert_eq!(s.scene_time, edited.time);
     assert_eq!(s.scene_options(&second), second_options);
+    Ok(())
+}
+
+#[test]
+fn custom_scene_rename_persists_without_changing_the_import_or_placement() -> Result<()> {
+    let directory = tempdir()?;
+    let settings = directory.path().join("settings.json");
+    let path = directory.path().join("Village.litematic");
+    fs::write(&path, b"schematic contents")?;
+    let scene = SceneId::Custom(path.clone());
+    let mut s = Settings::default();
+    s.register_custom_scene(path.clone(), [1., 12., 3.]);
+    s.activate_scene(&scene);
+    s.scene_time = 18_000;
+    s.scene_rotation = [0., 45., 0.];
+    let placement = s.scene_options(&scene);
+    assert!(s.custom_scene_name(&scene).is_none());
+    s.rename_custom_scene(&scene, "  Oak Village  ")?;
+    assert!(s.rename_custom_scene(&scene, " ").is_err());
+    assert!(s.rename_custom_scene(&scene, "one\ntwo").is_err());
+    assert!(
+        s.rename_custom_scene(&SceneId::Plains, "New plains")
+            .is_err()
+    );
+    s.activate_scene(&SceneId::Studio);
+    s.register_custom_scene(path.clone(), [0.; 3]);
+    s.save(&settings)?;
+    let mut restored = Settings::load(&settings)?;
+    assert_eq!(restored.custom_scene_paths().collect::<Vec<_>>(), [&path]);
+    assert_eq!(restored.custom_scene_name(&scene), Some("Oak Village"));
+    restored.activate_scene(&scene);
+    assert_eq!(restored.scene_options(&scene), placement);
+    assert_eq!(fs::read(path)?, b"schematic contents");
     Ok(())
 }
 
@@ -369,6 +410,21 @@ fn each_environment_retains_explicit_origin_and_three_axis_rotation() -> Result<
     s.activate_scene(&SceneId::Studio);
     assert_eq!(s.scene_position, studio_position);
     assert_eq!(s.scene_rotation, studio.rotation);
+    Ok(())
+}
+
+#[test]
+fn minecraft_first_person_field_of_view_defaults_and_bounds() -> Result<()> {
+    let tmp = tempdir()?;
+    let path = tmp.path().join("fov.json");
+    assert_eq!(Settings::load(&path)?.first_person_fov, 70);
+    for (saved, expected) in [(5, 30), (95, 95), (145, 110)] {
+        fs::write(&path, format!(r#"{{"first_person_fov":{saved}}}"#))?;
+        let settings = Settings::load(&path)?;
+        assert_eq!(settings.first_person_fov, expected);
+        settings.save(&path)?;
+        assert_eq!(Settings::load(&path)?.first_person_fov, expected);
+    }
     Ok(())
 }
 

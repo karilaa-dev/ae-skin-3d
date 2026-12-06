@@ -13,6 +13,8 @@ pub(super) struct Library {
 
 pub(super) struct Model {
     pub opaque_cube: bool,
+    pub full_cube: bool,
+    pub ambient_occlusion: bool,
     pub faces: Vec<ModelFace>,
 }
 
@@ -23,21 +25,76 @@ pub(super) struct ModelFace {
     pub tinted: bool,
     pub translucent: bool,
     pub normal: Vec3,
+    pub direction: usize,
+    pub shade: f32,
+    pub emission: u8,
+    pub planar: bool,
+    pub boundary: bool,
 }
 
-pub(super) static ATLAS: LazyLock<RgbaImage> = LazyLock::new(|| {
-    image::load_from_memory(include_bytes!("../../assets/world/blocks.png"))
-        .expect("bundled block atlas")
-        .into_rgba8()
+/// Block UVs, entity skins and sign glyphs share one texture binding.
+pub(super) struct Atlas {
+    pub image: RgbaImage,
+    block_size: [u32; 2],
+    entity_x: u32,
+    sign_x: u32,
+}
+
+pub(super) static ATLAS: LazyLock<Atlas> = LazyLock::new(|| {
+    let decode = |bytes: &[u8]| {
+        image::load_from_memory(bytes)
+            .expect("bundled world atlas")
+            .into_rgba8()
+    };
+    let blocks = decode(include_bytes!("../../assets/world/blocks.png"));
+    let entities = decode(include_bytes!("../../assets/world/entities.png"));
+    let signs = decode(include_bytes!("../../assets/world/signs.png"));
+    // A single horizontal row keeps all three sheets within WebGL 2's
+    // guaranteed 2048-pixel texture extent. Each sheet keeps its own stride.
+    let block_size = blocks.dimensions().into();
+    let entity_x = blocks.width();
+    let sign_x = entity_x + entities.width();
+    let mut image = RgbaImage::new(
+        sign_x + signs.width(),
+        blocks.height().max(entities.height()).max(signs.height()),
+    );
+    image::imageops::replace(&mut image, &blocks, 0, 0);
+    image::imageops::replace(&mut image, &entities, entity_x.into(), 0);
+    image::imageops::replace(&mut image, &signs, sign_x.into(), 0);
+    Atlas {
+        image,
+        block_size,
+        entity_x,
+        sign_x,
+    }
 });
 
+fn atlas_uv(pixel: Vec2, x_offset: u32) -> Vec2 {
+    (pixel + Vec2::X * x_offset as f32)
+        / Vec2::new(ATLAS.image.width() as f32, ATLAS.image.height() as f32)
+}
+
+pub(super) fn sign_uv(pixel: Vec2) -> Vec2 {
+    atlas_uv(pixel, ATLAS.sign_x)
+}
+
+pub(super) fn entity_uv(pixel: Vec2) -> Vec2 {
+    atlas_uv(pixel, ATLAS.entity_x)
+}
+
+pub(super) fn entity_alpha([x, y]: [u32; 2]) -> u8 {
+    ATLAS.image.get_pixel(ATLAS.entity_x + x, y)[3]
+}
+
 pub(super) static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
-    let tiles_wide = ATLAS.width() / 16;
-    let alpha: Vec<_> = (0..tiles_wide * tiles_wide)
+    let [tiles_wide, tiles_high] = ATLAS.block_size.map(|size| size / 16);
+    let alpha: Vec<_> = (0..tiles_wide * tiles_high)
         .map(|tile| {
             let x = (tile % tiles_wide) * 16;
             let y = (tile / tiles_wide) * 16;
-            (0..16).any(|v| (0..16).any(|u| (1..255).contains(&ATLAS.get_pixel(x + u, y + v)[3])))
+            (0..16).any(|v| {
+                (0..16).any(|u| (1..255).contains(&ATLAS.image.get_pixel(x + u, y + v)[3]))
+            })
         })
         .collect();
     let mut bytes = Vec::new();
@@ -48,7 +105,9 @@ pub(super) static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
     let mut data = bytes.as_slice();
     while !data.is_empty() {
         let face_count = u16::from_le_bytes([data[0], data[1]]) as usize;
-        let opaque_cube = data[2] != 0;
+        let opaque_cube = data[2] & 1 != 0;
+        let ambient_occlusion = data[2] & 2 != 0;
+        let full_cube = data[2] & 4 != 0;
         data = &data[3..];
         let mut faces = Vec::with_capacity(face_count);
         for _ in 0..face_count {
@@ -66,19 +125,56 @@ pub(super) static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
             let origin = Vec2::new((tile % tiles_wide) as f32, (tile / tiles_wide) as f32);
             let uv = std::array::from_fn(|i| {
                 let local = Vec2::new(coordinate(12 + 2 * i), coordinate(13 + 2 * i));
-                (origin + local.clamp(Vec2::splat(0.0001), Vec2::splat(0.9999))) / tiles_wide as f32
+                atlas_uv(
+                    (origin + local.clamp(Vec2::splat(0.0001), Vec2::splat(0.9999))) * 16.,
+                    0,
+                )
             });
+            let normal = (p[1] - p[0]).cross(p[3] - p[0]).normalize_or_zero();
+            // Java's nearest cardinal direction supplies the sampling plane.
+            let direction = super::DIRECTIONS
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| {
+                    let dot = |d: &&[i32; 3]| Vec3::from_array(d.map(|v| v as f32)).dot(normal);
+                    dot(a).total_cmp(&dot(b))
+                })
+                .map(|(i, _)| i)
+                .unwrap();
+            let axis = [1, 1, 2, 2, 0, 0][direction];
+            let plane = p[0][axis];
+            let planar = p.iter().all(|v| (v[axis] - plane).abs() < 0.0001);
+            let boundary = planar
+                && (if direction % 2 == 0 {
+                    plane < 0.0001
+                } else {
+                    plane > 0.9999
+                });
+            let shade_direction = ((data[43] >> 1) & 7)
+                .checked_sub(1)
+                .map(usize::from)
+                .unwrap_or(direction);
             faces.push(ModelFace {
                 p,
                 uv,
                 cull: (data[42] < 6).then_some(data[42] as usize),
-                tinted: data[43] != 0,
+                tinted: data[43] & 1 != 0,
                 translucent: alpha[tile as usize],
-                normal: (p[1] - p[0]).cross(p[3] - p[0]).normalize_or_zero(),
+                normal,
+                direction,
+                planar,
+                boundary,
+                shade: [0.5, 1., 0.8, 0.8, 0.6, 0.6][shade_direction],
+                emission: data[43] >> 4,
             });
             data = &data[44..];
         }
-        models.push(Model { opaque_cube, faces });
+        models.push(Model {
+            opaque_cube,
+            full_cube,
+            ambient_occlusion,
+            faces,
+        });
     }
     let rules = serde_json::from_reader(GzDecoder::new(
         include_bytes!("../../assets/world/states.json.gz").as_slice(),
@@ -109,8 +205,14 @@ fn matches_rule(predicate: &Value, state: &BlockState) -> bool {
 }
 
 pub(super) struct Material {
+    pub physics: super::collision::BlockPhysics,
     pub choices: Vec<Vec<(usize, u32)>>,
     pub opaque: bool,
+    pub full_shape: bool,
+    pub darkens_ambient: bool,
+    pub fullbright: bool,
+    pub dampening: u8,
+    pub barriers: u8,
     pub tint: [f32; 3],
     pub emission: u8,
     pub merge: Option<Box<str>>,
@@ -137,6 +239,56 @@ impl Material {
                 .iter()
                 .all(|(id, _)| LIBRARY.models[*id].opaque_cube)
         });
+        let full_shape = choices
+            .iter()
+            .any(|variants| variants.iter().all(|(id, _)| LIBRARY.models[*id].full_cube));
+        let transparent_glass = name.ends_with("glass") || name == "barrier";
+        let darkens_ambient = full_shape && !transparent_glass;
+        let dampening = if opaque || name == "tinted_glass" {
+            15
+        } else if (full_shape && !transparent_glass)
+            || name == "water"
+            || state
+                .properties
+                .get("waterlogged")
+                .is_some_and(|s| s == "true")
+        {
+            1
+        } else {
+            0
+        };
+        // Java enables face-shape light occlusion on these partial block classes.
+        // Keep their occupied boundary separate from volume opacity: a slab
+        // closes one face while the empty side still receives lateral light.
+        let shaped = name.ends_with("_slab")
+            || name.ends_with("_stairs")
+            || name.ends_with("_shelf")
+            || matches!(
+                name,
+                "daylight_detector"
+                    | "enchanting_table"
+                    | "end_portal_frame"
+                    | "farmland"
+                    | "lectern"
+                    | "dirt_path"
+                    | "sculk_sensor"
+                    | "calibrated_sculk_sensor"
+                    | "sculk_shrieker"
+                    | "snow"
+                    | "stonecutter"
+                    | "piston"
+                    | "sticky_piston"
+                    | "piston_head"
+            );
+        let barriers = if shaped && !opaque {
+            choices.iter().fold(0, |mask, variants| {
+                mask | variants.iter().fold(63, |shared, (id, _)| {
+                    shared & boundary_mask(&LIBRARY.models[*id])
+                })
+            })
+        } else {
+            0
+        };
         let tint = match name {
             "water" | "bubble_column" => [63, 118, 228],
             "spruce_leaves" => [97, 153, 97],
@@ -156,13 +308,69 @@ impl Material {
         };
         let merge = name.contains("glass") || matches!(name, "water" | "lava" | "ice");
         Self {
+            physics: super::collision::BlockPhysics::from_state(state),
             choices,
             opaque,
+            full_shape,
+            darkens_ambient,
+            fullbright: name == "magma_block"
+                || (name.ends_with("sculk_sensor")
+                    && state
+                        .properties
+                        .get("sculk_sensor_phase")
+                        .is_some_and(|phase| phase == "active")),
+            dampening,
+            barriers,
             tint: tint.map(|n| n as f32 / 255.),
             emission: emission(name, state),
             merge: merge.then(|| name.into()),
         }
     }
+}
+
+// Unite the axis-aligned rectangles in each boundary plane. A complete
+// 16x16 mask covers the side, including stair faces made from two cuboids.
+fn boundary_mask(model: &Model) -> u8 {
+    let mut faces = [[0u16; 16]; 6];
+    for q in &model.faces {
+        if !q.boundary {
+            continue;
+        }
+        let axis = [1, 1, 2, 2, 0, 0][q.direction];
+        let a = (axis + 1) % 3;
+        let b = (axis + 2) % 3;
+        let edge = q.p[1] - q.p[0];
+        if edge[a] != 0. && edge[b] != 0. {
+            continue;
+        }
+        let lo =
+            q.p.iter()
+                .copied()
+                .reduce(Vec3::min)
+                .unwrap()
+                .clamp(Vec3::ZERO, Vec3::ONE)
+                * 16.;
+        let hi =
+            q.p.iter()
+                .copied()
+                .reduce(Vec3::max)
+                .unwrap()
+                .clamp(Vec3::ZERO, Vec3::ONE)
+                * 16.;
+        let (x0, x1) = (lo[a].ceil() as u32, hi[a].floor() as u32);
+        if x1 <= x0 {
+            continue;
+        }
+        let bits = (((1u32 << (x1 - x0)) - 1) << x0) as u16;
+        for row in
+            &mut faces[q.direction][lo[b].ceil() as usize..hi[b].floor().max(lo[b].ceil()) as usize]
+        {
+            *row |= bits;
+        }
+    }
+    faces.into_iter().enumerate().fold(0, |mask, (d, rows)| {
+        mask | (u8::from(rows.iter().all(|r| *r == u16::MAX)) << d)
+    })
 }
 
 fn level(state: &BlockState, key: &str) -> u8 {
@@ -175,7 +383,14 @@ fn level(state: &BlockState, key: &str) -> u8 {
 }
 
 fn emission(name: &str, state: &BlockState) -> u8 {
-    let lit = state.properties.get("lit").is_none_or(|s| s == "true");
+    let prop = |key| state.properties.get(key).map(String::as_str);
+    let lit = prop("lit").map_or(
+        matches!(
+            name,
+            "campfire" | "soul_campfire" | "redstone_torch" | "redstone_wall_torch"
+        ),
+        |s| s == "true",
+    );
     match name {
         "light" => level(state, "level"),
         "glowstone"
@@ -190,7 +405,63 @@ fn emission(name: &str, state: &BlockState) -> u8 {
         | "ochre_froglight"
         | "verdant_froglight"
         | "pearlescent_froglight"
+        | "lava_cauldron"
+        | "end_gateway"
         | "end_portal" => 15,
+        n if n.ends_with("copper_lantern") => 15,
+        n if n.ends_with("copper_bulb") && lit => {
+            let n = n.strip_prefix("waxed_").unwrap_or(n);
+            if n.starts_with("exposed") {
+                12
+            } else if n.starts_with("weathered") {
+                8
+            } else if n.starts_with("oxidized") {
+                4
+            } else {
+                15
+            }
+        }
+        "respawn_anchor" => 15 * level(state, "charges").min(4) / 4,
+        "sea_pickle" if prop("waterlogged") != Some("false") => {
+            3 + 3 * level(state, "pickles").clamp(1, 4)
+        }
+        "trial_spawner" => match prop("trial_spawner_state") {
+            Some("waiting_for_players") => 4,
+            Some("active" | "waiting_for_reward_ejection" | "ejecting_reward") => 8,
+            _ => 0,
+        },
+        "vault" => {
+            if matches!(
+                prop("vault_state"),
+                Some("active" | "unlocking" | "ejecting")
+            ) {
+                12
+            } else {
+                6
+            }
+        }
+        "redstone_ore" | "deepslate_redstone_ore" if lit => 9,
+        "crying_obsidian" => 10,
+        "enchanting_table" | "ender_chest" => 7,
+        "glow_lichen"
+            if ["up", "down", "north", "south", "east", "west"]
+                .into_iter()
+                .any(|side| prop(side) == Some("true")) =>
+        {
+            7
+        }
+        "sculk_catalyst" => 6,
+        "amethyst_cluster" => 5,
+        "large_amethyst_bud" => 4,
+        "medium_amethyst_bud" | "firefly_bush" => 2,
+        "brown_mushroom"
+        | "brewing_stand"
+        | "end_portal_frame"
+        | "dragon_egg"
+        | "small_amethyst_bud"
+        | "sculk_sensor"
+        | "calibrated_sculk_sensor" => 1,
+        n if n.ends_with("candle_cake") && lit => 3,
         "campfire" | "redstone_lamp" if lit => 15,
         "torch" | "wall_torch" | "end_rod" | "copper_torch" | "copper_wall_torch" => 14,
         "furnace" | "smoker" | "blast_furnace" if lit => 13,
@@ -206,5 +477,42 @@ fn emission(name: &str, state: &BlockState) -> u8 {
             14
         }
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod atlas_tests {
+    use super::*;
+    use image::GenericImageView;
+
+    fn check_sheet(png: &[u8], uv: impl Fn(Vec2) -> Vec2) -> RgbaImage {
+        let sheet = image::load_from_memory(png).unwrap().into_rgba8();
+        let atlas = &ATLAS.image;
+        let size = Vec2::new(atlas.width() as f32, atlas.height() as f32);
+        let origin = (uv(Vec2::ZERO) * size).round();
+        let [x, y] = origin.as_uvec2().to_array();
+        let (width, height) = sheet.dimensions();
+        assert!(atlas.view(x, y, width, height).to_image() == sheet);
+        let last_center = Vec2::new(width as f32, height as f32) - 0.5;
+        assert!((uv(last_center) * size - last_center - origin).length() < 0.001);
+        sheet
+    }
+
+    #[test]
+    fn world_sheets_fit_downlevel_limits_and_sample_the_original_pixels() {
+        assert!(ATLAS.image.width().max(ATLAS.image.height()) <= 2048);
+        let blocks = check_sheet(include_bytes!("../../assets/world/blocks.png"), |p| {
+            atlas_uv(p, 0)
+        });
+        assert_eq!(ATLAS.block_size, [blocks.width(), blocks.height()]);
+        let entities = check_sheet(include_bytes!("../../assets/world/entities.png"), entity_uv);
+        for alpha in [0, 255] {
+            let (x, y, _) = entities
+                .enumerate_pixels()
+                .find(|(_, _, p)| p[3] == alpha)
+                .unwrap();
+            assert_eq!(entity_alpha([x, y]), alpha);
+        }
+        check_sheet(include_bytes!("../../assets/world/signs.png"), sign_uv);
     }
 }

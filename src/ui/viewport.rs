@@ -30,6 +30,7 @@ enum Gesture {
     Placement(PlacementDrag),
     Pan,
     Orbit,
+    Look,
     Zoom,
     Cube([f32; 3]),
 }
@@ -261,11 +262,19 @@ impl EditorWindow {
     fn model(&self, name: &str) -> Result<Model> {
         self.with_model(name, Clone::clone)
     }
-    pub(super) fn view_is_player(&self) -> Option<bool> {
-        self.with_model(self.view_model_id()?, Model::is_player)
-            .ok()
+    pub(super) fn view_supports_first_person(&self) -> Option<bool> {
+        let size = self
+            .app
+            .editor
+            .document(self.main_id()?)?
+            .image()
+            .dimensions();
+        self.with_model(self.view_model_id()?, |model| {
+            model.supports_first_person(size.into())
+        })
+        .ok()
     }
-    fn main_id(&self) -> Option<DocId> {
+    pub(super) fn main_id(&self) -> Option<DocId> {
         if self.app.combined {
             self.app.skin_slot
         } else {
@@ -294,8 +303,8 @@ impl EditorWindow {
             grass: s.grass,
             ghost: s.ghost,
             lighting: s.minecraft_lighting,
+            smooth_lighting: s.smooth_lighting,
             level: s.light_level,
-            angle: s.light_angle as f32,
             surroundings: s.light_surroundings,
             layers: s.skin_layers_3d,
             resolution_percent: s.preview_resolution,
@@ -307,6 +316,7 @@ impl EditorWindow {
                     Hand::Right
                 },
             ),
+            first_person_fov: s.first_person_fov,
             fast_layers: s.layer_fast_render,
             pixel_scale: s.pixel_scale,
             head_scale: s.head_scale,
@@ -490,7 +500,7 @@ impl EditorWindow {
                 .unwrap_or(i);
             (m, tex.clone())
         });
-        let camera = self.viewport.camera;
+        let camera = self.render_camera();
         let opts = self.render_options();
         let setup = self.scene_setup();
         let spread = self.spread;
@@ -889,12 +899,26 @@ impl EditorWindow {
             .into_any_element()
     }
 
-    /// Camera reset and screenshot, in the corner of the 3D view they act on.
+    pub(super) fn walk_button(&self, cx: &Context<Self>) -> AnyElement {
+        self.bar_control(
+            "walk",
+            "Walk around the scene",
+            Some(self.walkthrough_active()),
+            controls::Action::Walk,
+            cx,
+        )
+        .into_any_element()
+    }
+
+    /// Camera controls in the corner of the 3D view they act on.
     fn viewport_actions(&self, cx: &Context<Self>) -> AnyElement {
         super::chrome::pill("viewport-actions", cx)
             .absolute()
             .right(ui_size(10.))
             .bottom(ui_size(10.))
+            .when(self.can_walkthrough(), |bar| {
+                bar.child(self.walk_button(cx))
+            })
             .child(self.bar_control("reset", "Reset camera", None, controls::Action::Reset, cx))
             .child(self.bar_control(
                 "screenshot",
@@ -930,6 +954,9 @@ impl EditorWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.walkthrough_active() {
+            return;
+        }
         self.app.editor.end();
         self.focus.focus(w, cx);
         let surface = &self.viewport.surfaces[pane.index()];
@@ -943,6 +970,7 @@ impl EditorWindow {
             MouseButton::Left if let Some(target) = cube => Gesture::Cube(target),
             _ if self.placement_active() => self.placement_gesture(pane, e, at),
             MouseButton::Left if !self.camera_tool => Gesture::Paint,
+            _ if pane == Pane::Model && self.view_mode() == ViewMode::FirstPerson => Gesture::Look,
             MouseButton::Left | MouseButton::Right if pane == Pane::Sheet => Gesture::Pan,
             MouseButton::Middle if self.camera_tool || e.modifiers.shift => Gesture::Pan,
             MouseButton::Middle => Gesture::Zoom,
@@ -962,7 +990,7 @@ impl EditorWindow {
         if self.app.settings.infinite_mouse
             && matches!(
                 gesture,
-                Gesture::Orbit | Gesture::Pan | Gesture::Zoom | Gesture::Cube(_)
+                Gesture::Orbit | Gesture::Look | Gesture::Pan | Gesture::Zoom | Gesture::Cube(_)
             )
         {
             Self::edge_frame(
@@ -994,6 +1022,9 @@ impl EditorWindow {
         cx.stop_propagation();
     }
     fn pointer_move(&mut self, pane: Pane, e: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.walkthrough_active() {
+            return;
+        }
         let Some(mut drag) = self.viewport.drag.clone() else {
             if e.pressed_button.is_none() {
                 self.hover_at(pane, e.position, e.modifiers, cx);
@@ -1007,12 +1038,6 @@ impl EditorWindow {
             return;
         }
         if drag.pane != pane {
-            return;
-        }
-        if pane == Pane::Model
-            && self.view_mode() == ViewMode::FirstPerson
-            && !matches!(drag.gesture, Gesture::Paint)
-        {
             return;
         }
         let surface = &self.viewport.surfaces[pane.index()];
@@ -1039,6 +1064,10 @@ impl EditorWindow {
             }
             Gesture::Orbit if moved => {
                 self.viewport.camera.orbit_drag(size[0] as f32, dx, dy);
+                one = true;
+            }
+            Gesture::Look if moved => {
+                self.viewport.camera.look_drag(dx, dy);
                 one = true;
             }
             Gesture::Zoom if dy != 0. => {
@@ -1093,7 +1122,6 @@ impl EditorWindow {
                 }
                 if gesture_id != this.viewport.gesture_id
                     || !this.app.settings.infinite_mouse
-                    || (drag.pane == Pane::Model && this.view_mode() == ViewMode::FirstPerson)
                     || matches!(drag.gesture, Gesture::Paint | Gesture::Placement(_))
                 {
                     return;
@@ -1116,6 +1144,7 @@ impl EditorWindow {
                     });
                     if delta != [0.; 2] {
                         match drag.gesture {
+                            Gesture::Look => this.viewport.camera.look_drag(delta[0], delta[1]),
                             Gesture::Orbit => this.viewport.camera.orbit_drag(
                                 surface.size[0] as f32,
                                 delta[0],
@@ -1171,7 +1200,8 @@ impl EditorWindow {
         let options = self.render_options();
         let setup = self.scene_setup();
         let cape = self.cape();
-        let mut scene = setup.apply(Scene::new(&model, image, &self.viewport.camera, &options));
+        let camera = self.render_camera();
+        let mut scene = setup.apply(Scene::new(&model, image, &camera, &options));
         if let Some((m, i)) = &cape {
             scene = scene.with_accessory(m, i, self.spread);
         }
