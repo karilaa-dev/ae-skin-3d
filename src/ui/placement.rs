@@ -36,6 +36,7 @@ pub(crate) struct TransformInputs {
     pub(crate) initial: SceneOptions,
     pub(crate) position: Option<[Entity<InputState>; 3]>,
     pub(crate) rotation: [Entity<InputState>; 3],
+    rotation_before_edit: Option<[f32; 3]>,
 }
 impl TransformInputs {
     fn field(&self, property: TransformProperty, axis: usize) -> Option<&Entity<InputState>> {
@@ -141,6 +142,9 @@ impl EditorWindow {
                                 }
                             }
                             InputEvent::PressEnter { .. } => {
+                                if !dialog && property == TransformProperty::Rotation {
+                                    this.finish_inspector_rotation();
+                                }
                                 if dialog {
                                     this.panels.focus_modal(w, cx);
                                 } else {
@@ -148,6 +152,9 @@ impl EditorWindow {
                                 }
                             }
                             InputEvent::Blur => {
+                                if !dialog && property == TransformProperty::Rotation {
+                                    this.finish_inspector_rotation();
+                                }
                                 if dialog && parse_coordinate(&text).is_none() {
                                     this.panels.dialog_error = this.app.tr(match property {
                                         TransformProperty::Position => {
@@ -177,6 +184,7 @@ impl EditorWindow {
                 .supports_placement()
                 .then(|| inputs(TransformProperty::Position)),
             rotation: inputs(TransformProperty::Rotation),
+            rotation_before_edit: None,
         }
     }
 
@@ -207,13 +215,29 @@ impl EditorWindow {
                 position[axis] = value;
                 options.set_position(position);
             }
-            TransformProperty::Rotation => options.rotation[axis] = value,
+            TransformProperty::Rotation => {
+                if !dialog && let Some(inputs) = &mut self.placement_inspector {
+                    inputs.rotation_before_edit.get_or_insert(options.rotation);
+                }
+                options.rotation[axis] = value;
+            }
         }
         if dialog {
             self.app.settings.set_scene_options(source, options);
             self.save_preferences_debounced(self.app.settings.active_scene() == *source, cx);
         } else {
             self.update_placement(options.position, options.rotation, cx);
+        }
+    }
+
+    pub(super) fn finish_inspector_rotation(&mut self) {
+        if let Some(start) = self
+            .placement_inspector
+            .as_mut()
+            .and_then(|inputs| inputs.rotation_before_edit.take())
+            && start != self.placement_transform().1
+        {
+            self.frame_scene_player();
         }
     }
 
@@ -277,6 +301,9 @@ impl EditorWindow {
                                     this.set_transform_axis(
                                         &source, property, axis, value, dialog, cx,
                                     );
+                                    if !dialog && property == TransformProperty::Rotation {
+                                        this.finish_inspector_rotation();
+                                    }
                                     let text = if field.read(cx).focus_handle(cx).is_focused(w) {
                                         value.to_string()
                                     } else {

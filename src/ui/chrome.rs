@@ -538,7 +538,9 @@ impl EditorWindow {
             .size(ui_size(ICON_BUTTON))
             .px_0()
             .accessibility_label(label.clone())
-            .tooltip(tip(label))
+            .when(!self.walkthrough_active(), |button| {
+                button.tooltip(tip(label))
+            })
             .child(self.glyph(key, cx.theme().foreground, ICON))
     }
 

@@ -1017,6 +1017,9 @@ impl EditorWindow {
         if self.walkthrough_active() {
             return;
         }
+        // A canvas click commits any inspector text before the next gesture
+        // captures its camera and projected handle geometry.
+        self.finish_inspector_rotation();
         self.app.editor.end();
         self.focus.focus(w, cx);
         let surface = &self.viewport.surfaces[pane.index()];
@@ -1274,6 +1277,15 @@ impl EditorWindow {
                     || surface.bounds.contains(&e.position))
             {
                 self.place_at(placement, drag.start, at, e.modifiers.shift, cx);
+            }
+            if let PlacementDrag::Handle {
+                handle: PlacementHandle::Rotate(_),
+                rotation,
+                ..
+            } = placement
+                && *rotation != self.placement_transform().1
+            {
+                self.frame_scene_player();
             }
             cx.notify();
         } else if matches!(drag.gesture, Gesture::Paint) {
