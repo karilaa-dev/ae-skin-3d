@@ -100,6 +100,7 @@ fn default_commands() -> Vec<Shortcut> {
         ("2D view", "alt-2", Run(A::Mode(ViewMode::Texture))),
         ("Hybrid view", "mod-h", Run(A::Mode(ViewMode::Hybrid))),
         ("First-person view", "", Run(A::Mode(ViewMode::FirstPerson))),
+        ("Skin gallery", "", Run(A::OpenGallery)),
         ("Cycle view", "mod-v", CycleView),
         ("Zoom interface in", "mod-=", Run(A::InterfaceZoom(Z::In))),
         ("Zoom interface out", "mod--", Run(A::InterfaceZoom(Z::Out))),
@@ -375,6 +376,18 @@ impl EditorWindow {
                     self.cancel_scene_rename(w, cx);
                 } else {
                     self.close_scenes(w, cx);
+                }
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.gallery_open {
+            if k.key == "escape" && !self.panels.modal_open() && !w.has_active_dialog(cx) {
+                if !self.gallery.checked.is_empty() {
+                    self.gallery.checked.clear();
+                    cx.notify();
+                } else {
+                    self.close_gallery(w, cx);
                 }
                 cx.stop_propagation();
             }

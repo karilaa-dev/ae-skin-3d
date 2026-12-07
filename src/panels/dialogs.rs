@@ -1,7 +1,7 @@
 use super::*;
 
 impl EditorWindow {
-    pub(super) fn begin_dialog(
+    pub(crate) fn begin_dialog(
         &mut self,
         dialog: FileDialog,
         window: &mut Window,
@@ -12,7 +12,7 @@ impl EditorWindow {
             FileDialog::Folder(_) => Some(String::new()),
             _ => None,
         };
-        if let FileDialog::Move { parent, .. } = &dialog {
+        if let FileDialog::Move { parent, .. } | FileDialog::MoveBatch { parent, .. } = &dialog {
             self.panels
                 .move_expanded
                 .extend(parent.ancestors().map(Path::to_owned));
@@ -64,7 +64,9 @@ impl EditorWindow {
                 let dir = !path
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("png"));
-                self.panels.selected = Some(path.with_file_name(named(dir, name)));
+                let renamed = path.with_file_name(named(dir, name));
+                self.gallery.remap_moved(&path, &renamed);
+                self.panels.selected = Some(renamed);
             }),
             FileDialog::Delete(path) => self
                 .app
@@ -74,19 +76,59 @@ impl EditorWindow {
                 let folder = source.is_dir();
                 self.app.move_named(&source, &parent, &name).map(|_| {
                     self.panels.expanded.insert(parent.clone());
-                    self.panels.selected = Some(parent.join(named(folder, name)));
+                    let moved = parent.join(named(folder, name));
+                    self.gallery.remap_moved(&source, &moved);
+                    self.panels.selected = Some(moved);
                 })
+            }
+            FileDialog::MoveBatch { sources, parent } => {
+                let mut moved_any = None;
+                let mut first_error = None;
+                for source in &sources {
+                    if source == &parent
+                        || parent.starts_with(source)
+                        || source.parent() == Some(parent.as_path())
+                    {
+                        continue;
+                    }
+                    match self.move_entry_auto_suffix(source, &parent) {
+                        Ok(dest) => {
+                            self.gallery.remap_moved(source, &dest);
+                            moved_any = Some(dest);
+                        }
+                        Err(err) if first_error.is_none() => first_error = Some(err),
+                        Err(_) => {}
+                    }
+                }
+                if let Some(last) = moved_any {
+                    self.panels.expanded.insert(parent.clone());
+                    self.panels.selected = Some(last);
+                    self.gallery.checked.clear();
+                }
+                first_error.map_or(Ok(()), Err)
             }
         };
         match r {
             Ok(()) => {
                 self.panels.dialog = None;
-                self.panels.focus.focus(window, cx);
+                if self.gallery_open {
+                    self.focus.focus(window, cx);
+                } else {
+                    self.panels.focus.focus(window, cx);
+                }
                 self.panels.dialog_error.clear();
-                if let Some(source) = self.panels.move_return.take()
+                if let Some(sources) = self.panels.move_return.take()
                     && let Some(parent) = self.panels.selected.clone()
                 {
-                    self.begin_dialog(FileDialog::Move { source, parent }, window, cx);
+                    let next = if sources.len() == 1 {
+                        FileDialog::Move {
+                            source: sources.into_iter().next().unwrap(),
+                            parent,
+                        }
+                    } else {
+                        FileDialog::MoveBatch { sources, parent }
+                    };
+                    self.begin_dialog(next, window, cx);
                 }
             }
             Err(error) => self.panels.dialog_error = format!("{error:#}"),
@@ -110,7 +152,15 @@ impl EditorWindow {
             let download = crate::network::download_skin(name.clone()).await;
             let _ = this.update(cx, |this, cx| {
                 this.panels.downloading = false;
-                let r = download.and_then(|skin| this.app.import_download(&name, skin));
+                let r = download.and_then(|skin| {
+                    if this.gallery_open
+                        && let Some(dir) = this.gallery.current_folder.clone()
+                    {
+                        this.app.import_download_into(&name, &dir, skin)
+                    } else {
+                        this.app.import_download(&name, skin)
+                    }
+                });
                 match r {
                     Ok(()) => {
                         this.panels.show_download = false;
@@ -145,7 +195,9 @@ impl EditorWindow {
         if !self.panels.modal_visible {
             self.panels.modal_visible = true;
             match &self.panels.dialog {
-                Some(FileDialog::Move { .. }) => self.panels.move_focus.focus(window, cx),
+                Some(FileDialog::Move { .. } | FileDialog::MoveBatch { .. }) => {
+                    self.panels.move_focus.focus(window, cx)
+                }
                 Some(FileDialog::Folder(_) | FileDialog::Rename(_)) => {
                     self.panels.name.update(cx, |s, cx| s.focus(window, cx))
                 }
@@ -330,157 +382,176 @@ impl EditorWindow {
                 )
             }
             FileDialog::Move { source, parent } => {
-                let root = self
-                    .app
-                    .library
-                    .iter()
-                    .filter(|r| parent.starts_with(r))
-                    .max_by_key(|p| p.components().count());
-                let mut destinations = div()
-                    .id("move-destinations")
-                    .role(Role::Tree)
-                    .aria_label(self.app.tr("Destination folder"))
-                    .track_focus(&self.panels.move_focus)
-                    .on_key_down(cx.listener(Self::move_keys))
-                    .overflow_y_scroll()
-                    .max_h(ui_size(190.))
-                    .p(ui_size(4.))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded(ui_size(chrome::RADIUS))
-                    .flex()
-                    .flex_col();
-                for (index, e) in self.destination_rows(&source).into_iter().enumerate() {
-                    let p = e.path.clone();
-                    let src = source.clone();
-                    let expanded = self.panels.move_expanded.contains(&p);
-                    let toggle = p.clone();
-                    let toggle_button = chrome::button(
-                        ("expand-destination", index),
-                        chrome::Look::Ghost,
-                        false,
-                        false,
-                        cx,
-                    )
-                    .size(ui_size(20.))
-                    .px_0()
-                    .accessibility_label(format!(
-                        "{} {}",
-                        self.app.tr(if expanded { "Collapse" } else { "Expand" }),
-                        e.name
-                    ))
-                    .child(self.explorer_icon(
-                        if expanded {
-                            "chevron-down"
-                        } else {
-                            "chevron-right"
-                        },
-                        cx.theme().muted_foreground,
-                        12.,
-                    ))
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        cx.stop_propagation();
-                        if !this.panels.move_expanded.remove(&toggle) {
-                            this.panels.move_expanded.insert(toggle.clone());
-                        }
-                        this.panels.move_focus.focus(w, cx);
-                        cx.notify();
-                    }));
-                    destinations = destinations.child(
-                        chrome::list_row(("destination", index), p == parent, cx)
-                            .role(Role::TreeItem)
-                            .aria_label(e.name.clone())
-                            .gap_1()
-                            .pl(ui_size(4. + 12. * e.depth as f32))
-                            .child(toggle_button)
-                            .child(self.explorer_icon(
-                                if expanded { "folder-open" } else { "folder" },
-                                cx.theme().foreground,
-                                chrome::ICON,
-                            ))
-                            .child(div().flex_1().min_w_0().truncate().child(e.name.clone()))
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                this.select_destination(src.clone(), p.clone(), w, cx)
-                            })),
-                    );
-                }
-                let root_label = root.and_then(|r| r.file_name()).unwrap_or_default();
-                let destination = root
-                    .and_then(|r| parent.strip_prefix(r).ok())
-                    .map(|p| Path::new(root_label).join(p))
-                    .unwrap_or_else(|| parent.clone());
-                let up = parent
-                    .parent()
-                    .filter(|_| root.is_some_and(|r| r != &parent))
-                    .map(Path::to_owned);
-                let src = source.clone();
-                let path_row = div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        chrome::text_button(
-                            "move-up",
-                            chrome::Look::Outline,
-                            self.app.tr("Up"),
-                            up.is_none(),
-                            cx,
-                        )
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            if let Some(p) = &up {
-                                this.select_destination(src.clone(), p.clone(), w, cx);
-                            }
-                        })),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(destination.display().to_string()),
-                    );
-                let new_folder = parent.clone();
-                let src = source.clone();
-                let footer = chrome::dialog_footer()
-                    .child(
-                        chrome::text_button(
-                            "move-new-folder",
-                            chrome::Look::Outline,
-                            self.app.tr("New folder…"),
-                            false,
-                            cx,
-                        )
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            this.panels.move_return = Some(src.clone());
-                            this.begin_dialog(FileDialog::Folder(new_folder.clone()), w, cx);
-                        })),
-                    )
-                    .child(div().flex_1())
-                    .child(self.cancel_button(cx))
-                    .child(confirm(chrome::Look::Primary, "Move here"));
-                (
-                    format!("Move {}", entry_name(&source)),
-                    460.,
-                    body.child(path_row)
-                        .child(destinations)
-                        .child(
-                            chrome::field(Input::new(&self.panels.name))
-                                .aria_label("Destination name"),
-                        )
-                        .into_any_element(),
-                    Some(footer.into_any_element()),
-                )
+                self.move_dialog(vec![source], parent, true, confirm, cx)
+            }
+            FileDialog::MoveBatch { sources, parent } => {
+                self.move_dialog(sources, parent, false, confirm, cx)
             }
         }
     }
 
-    fn destination_rows(&self, source: &Path) -> Vec<&Entry> {
+    fn move_dialog(
+        &self,
+        sources: Vec<PathBuf>,
+        parent: PathBuf,
+        allow_rename: bool,
+        confirm: impl Fn(chrome::Look, &str) -> gpui_kit::base::Button,
+        cx: &Context<Self>,
+    ) -> (String, f32, AnyElement, Option<AnyElement>) {
+        let body = div().flex().flex_col().gap_3().min_h_0();
+        let root = self
+            .app
+            .library
+            .iter()
+            .filter(|r| parent.starts_with(r))
+            .max_by_key(|p| p.components().count());
+        let mut destinations = div()
+            .id("move-destinations")
+            .role(Role::Tree)
+            .aria_label(self.app.tr("Destination folder"))
+            .track_focus(&self.panels.move_focus)
+            .on_key_down(cx.listener(Self::move_keys))
+            .overflow_y_scroll()
+            .max_h(ui_size(190.))
+            .p(ui_size(4.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded(ui_size(chrome::RADIUS))
+            .flex()
+            .flex_col();
+        for (index, e) in self.destination_rows(&sources).into_iter().enumerate() {
+            let p = e.path.clone();
+            let srcs = sources.clone();
+            let expanded = self.panels.move_expanded.contains(&p);
+            let toggle = p.clone();
+            let toggle_button = chrome::button(
+                ("expand-destination", index),
+                chrome::Look::Ghost,
+                false,
+                false,
+                cx,
+            )
+            .size(ui_size(20.))
+            .px_0()
+            .accessibility_label(format!(
+                "{} {}",
+                self.app.tr(if expanded { "Collapse" } else { "Expand" }),
+                e.name
+            ))
+            .child(self.explorer_icon(
+                if expanded {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
+                cx.theme().muted_foreground,
+                12.,
+            ))
+            .on_click(cx.listener(move |this, _, w, cx| {
+                cx.stop_propagation();
+                if !this.panels.move_expanded.remove(&toggle) {
+                    this.panels.move_expanded.insert(toggle.clone());
+                }
+                this.panels.move_focus.focus(w, cx);
+                cx.notify();
+            }));
+            destinations = destinations.child(
+                chrome::list_row(("destination", index), p == parent, cx)
+                    .role(Role::TreeItem)
+                    .aria_label(e.name.clone())
+                    .gap_1()
+                    .pl(ui_size(4. + 12. * e.depth as f32))
+                    .child(toggle_button)
+                    .child(self.explorer_icon(
+                        if expanded { "folder-open" } else { "folder" },
+                        cx.theme().foreground,
+                        chrome::ICON,
+                    ))
+                    .child(div().flex_1().min_w_0().truncate().child(e.name.clone()))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.select_destination(srcs.clone(), p.clone(), allow_rename, w, cx)
+                    })),
+            );
+        }
+        let root_label = root.and_then(|r| r.file_name()).unwrap_or_default();
+        let destination = root
+            .and_then(|r| parent.strip_prefix(r).ok())
+            .map(|p| Path::new(root_label).join(p))
+            .unwrap_or_else(|| parent.clone());
+        let up = parent
+            .parent()
+            .filter(|_| root.is_some_and(|r| r != &parent))
+            .map(Path::to_owned);
+        let srcs = sources.clone();
+        let path_row = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                chrome::text_button(
+                    "move-up",
+                    chrome::Look::Outline,
+                    self.app.tr("Up"),
+                    up.is_none(),
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    if let Some(p) = &up {
+                        this.select_destination(srcs.clone(), p.clone(), allow_rename, w, cx);
+                    }
+                })),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(destination.display().to_string()),
+            );
+        let new_folder = parent.clone();
+        let srcs = sources.clone();
+        let footer = chrome::dialog_footer()
+            .child(
+                chrome::text_button(
+                    "move-new-folder",
+                    chrome::Look::Outline,
+                    self.app.tr("New folder…"),
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.panels.move_return = Some(srcs.clone());
+                    this.begin_dialog(FileDialog::Folder(new_folder.clone()), w, cx);
+                })),
+            )
+            .child(div().flex_1())
+            .child(self.cancel_button(cx))
+            .child(confirm(chrome::Look::Primary, "Move here"));
+        let title = if allow_rename && sources.len() == 1 {
+            format!("Move {}", entry_name(&sources[0]))
+        } else {
+            format!("Move {} items", sources.len())
+        };
+        let mut content = body.child(path_row).child(destinations);
+        if allow_rename {
+            content = content
+                .child(chrome::field(Input::new(&self.panels.name)).aria_label("Destination name"));
+        }
+        (
+            title,
+            460.,
+            content.into_any_element(),
+            Some(footer.into_any_element()),
+        )
+    }
+
+    fn destination_rows(&self, sources: &[PathBuf]) -> Vec<&Entry> {
         self.panels
             .entries
             .iter()
             .filter(|entry| {
                 entry.is_dir
-                    && !entry.path.starts_with(source)
+                    && !sources.iter().any(|src| entry.path.starts_with(src))
                     && entry
                         .path
                         .ancestors()
@@ -493,15 +564,23 @@ impl EditorWindow {
 
     fn select_destination(
         &mut self,
-        source: PathBuf,
+        sources: Vec<PathBuf>,
         parent: PathBuf,
+        allow_rename: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.panels
             .move_expanded
             .extend(parent.ancestors().map(Path::to_owned));
-        self.panels.dialog = Some(FileDialog::Move { source, parent });
+        self.panels.dialog = Some(if allow_rename && sources.len() == 1 {
+            FileDialog::Move {
+                source: sources.into_iter().next().unwrap(),
+                parent,
+            }
+        } else {
+            FileDialog::MoveBatch { sources, parent }
+        });
         self.panels.dialog_error.clear();
         self.panels.move_focus.focus(window, cx);
         cx.notify();
@@ -511,10 +590,12 @@ impl EditorWindow {
         if !self.panels.move_focus.is_focused(w) {
             return;
         }
-        let Some(FileDialog::Move { source, parent }) = self.panels.dialog.clone() else {
-            return;
+        let (sources, parent, allow_rename) = match self.panels.dialog.clone() {
+            Some(FileDialog::Move { source, parent }) => (vec![source], parent, true),
+            Some(FileDialog::MoveBatch { sources, parent }) => (sources, parent, false),
+            _ => return,
         };
-        let rows = self.destination_rows(&source);
+        let rows = self.destination_rows(&sources);
         let Some(index) = rows.iter().position(|e| e.path == parent) else {
             return;
         };
@@ -541,7 +622,7 @@ impl EditorWindow {
             _ => return,
         };
         if let Some(next) = next {
-            self.select_destination(source, next, w, cx);
+            self.select_destination(sources, next, allow_rename, w, cx);
         }
         cx.stop_propagation();
         cx.notify();

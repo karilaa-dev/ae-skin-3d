@@ -2,7 +2,7 @@ use super::*;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 
 impl EditorWindow {
-    pub(super) fn entry_menu(
+    pub(crate) fn entry_menu(
         &self,
         path: PathBuf,
         directory: bool,

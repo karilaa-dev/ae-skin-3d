@@ -211,6 +211,7 @@ impl Viewport {
                     }
                 }
                 this.viewport.invalidate_pane(Pane::Model);
+                this.gallery.invalidate_preview();
                 cx.notify();
             });
         })
@@ -794,6 +795,199 @@ impl EditorWindow {
             );
         }
         preview.into_any_element()
+    }
+
+    fn gallery_model_frame(
+        &mut self,
+        size: [u32; 2],
+        bg: [f32; 4],
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if self.viewport.renderer.is_none() {
+            return Ok(());
+        }
+        let Some(loaded) = self.gallery.loaded.as_ref() else {
+            return Ok(());
+        };
+        let mut model = self.model(&loaded.model_id)?;
+        let has_head = model
+            .parts
+            .iter()
+            .any(|p| matches!(p.kind.as_str(), "Head" | "Helmet"));
+        let head_only = self.gallery.head_only && has_head;
+        let outer_layers = self.gallery.outer_layers;
+        for part in &mut model.parts {
+            if head_only && !matches!(part.kind.as_str(), "Head" | "Helmet") {
+                part.visible = false;
+            }
+            if !outer_layers && part.overlay {
+                part.visible = false;
+            }
+        }
+        let image = loaded.image.clone();
+        let camera = self.gallery.camera;
+        let mut opts = self.render_options();
+        opts.grass = false;
+        opts.ghost = false;
+        opts.first_person = None;
+        opts.level = 15;
+        opts.surroundings = false;
+        opts.background = bg;
+        let gen_id = self.gallery.preview_generation;
+        let mut renderer = self.viewport.renderer.take().unwrap();
+        let worker = cx.background_executor().spawn(async move {
+            let scene = Scene::new(&model, &image, &camera, &opts);
+            let rendered = renderer.render_bgra(&scene, size);
+            (renderer, rendered)
+        });
+        cx.spawn_in(w, async move |this, cx| {
+            let (renderer, rendered) = worker.await;
+            let _ = this.update_in(cx, |this, w, cx| {
+                this.viewport.renderer = Some(renderer);
+                match rendered {
+                    Ok(bgra) => {
+                        this.viewport.failed = None;
+                        this.gallery.replace_preview_bgra(bgra, gen_id, w);
+                    }
+                    Err(error) => {
+                        let msg = format!("{error:#}");
+                        this.viewport.failed = Some(msg.clone());
+                        this.app.status = msg;
+                        this.gallery.rendered_generation = gen_id;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        Ok(())
+    }
+
+    fn gallery_frame(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        bg: [f32; 4],
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<RenderImage>> {
+        let scale = w.scale_factor();
+        let size = [f32::from(bounds.size.width), f32::from(bounds.size.height)]
+            .map(|n| (n * scale).round().clamp(1., 8192.) as u32);
+        if self.gallery.preview_size != size {
+            self.gallery.preview_size = size;
+            self.gallery.invalidate_preview();
+        }
+        self.gallery.preview_bounds = bounds;
+        if self.gallery.loaded.is_some()
+            && self.gallery.rendered_generation != self.gallery.preview_generation
+            && let Err(error) = self.gallery_model_frame(size, bg, w, cx)
+        {
+            self.viewport.failed = Some(format!("{error:#}"));
+            self.gallery.rendered_generation = self.gallery.preview_generation;
+            self.gallery.clear_preview_image(w);
+        }
+        self.gallery.preview_image.clone()
+    }
+
+    pub(super) fn gallery_preview_stage(&self, stage_bg: Hsla, cx: &Context<Self>) -> AnyElement {
+        let rgb = stage_bg.to_rgb();
+        let bg = [rgb.r, rgb.g, rgb.b, 1.];
+        let weak = cx.weak_entity();
+        let mut stage = div()
+            .id("gallery-3d-preview")
+            .relative()
+            .size_full()
+            .cursor(if self.gallery.preview_drag.is_some() {
+                CursorStyle::ClosedHand
+            } else {
+                CursorStyle::OpenHand
+            })
+            .bg(stage_bg)
+            .role(Role::Image)
+            .aria_label(self.app.tr("Skin 3D preview"))
+            .child(
+                canvas(
+                    move |bounds, w, cx| {
+                        weak.update(cx, |this, cx| this.gallery_frame(bounds, bg, w, cx))
+                            .ok()
+                            .flatten()
+                    },
+                    move |bounds, frame, w, _| {
+                        if let Some(frame) = frame {
+                            let _ =
+                                w.paint_image(bounds, bounds, Corners::default(), frame, 0, false);
+                        }
+                    },
+                )
+                .size_full(),
+            );
+        if self.gallery.preview_image.is_none() {
+            let msg = if let Some(err) = &self.viewport.failed {
+                err.clone()
+            } else if let Some(err) = &self.gallery.load_error {
+                err.clone()
+            } else if self.gallery.selected_skin.is_some() {
+                self.app.tr("Loading 3D preview…")
+            } else {
+                self.app.tr("Select a skin to preview")
+            };
+            stage = stage.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px_3()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(msg),
+            );
+        }
+        for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+            stage = stage
+                .on_mouse_down(
+                    button,
+                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                        let pan = button != MouseButton::Left || e.modifiers.shift;
+                        this.gallery.begin_preview_drag(e.position, pan);
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_up(
+                    button,
+                    cx.listener(|this, _, _, cx| {
+                        if this.gallery.preview_drag.take().is_some() {
+                            cx.notify();
+                        }
+                    }),
+                )
+                .on_mouse_up_out(
+                    button,
+                    cx.listener(|this, _, _, cx| {
+                        if this.gallery.preview_drag.take().is_some() {
+                            cx.notify();
+                        }
+                    }),
+                );
+        }
+        stage
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                if this.gallery.drag_preview(e.position) {
+                    cx.notify();
+                }
+            }))
+            .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
+                let steps = match e.delta {
+                    ScrollDelta::Lines(p) => p.y,
+                    ScrollDelta::Pixels(p) => f32::from(p.y) / 36.,
+                };
+                this.gallery.camera.zoom(steps);
+                this.gallery.invalidate_preview();
+                cx.notify();
+                cx.stop_propagation();
+            }))
+            .into_any_element()
     }
 
     pub(super) fn pane(&self, pane: Pane, cx: &Context<Self>) -> AnyElement {

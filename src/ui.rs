@@ -4,6 +4,7 @@ mod color;
 mod controls;
 mod cube;
 mod floating;
+mod gallery;
 mod lifecycle;
 pub(crate) use lifecycle::request_quit;
 #[cfg(target_os = "macos")]
@@ -106,6 +107,8 @@ pub(crate) struct EditorWindow {
     walk_pointer_cache: walk_pointer::WalkPointerCache,
     scene_assets: scene_assets::SceneAssets,
     scenes_open: bool,
+    pub(crate) gallery_open: bool,
+    pub(crate) gallery: gallery::GalleryState,
     scene_rename: Option<scenes::SceneRename>,
     placement_tool: Option<PlacementTool>,
     placement_anchor: Option<[f32; 3]>,
@@ -177,6 +180,7 @@ impl EditorWindow {
         };
         let parameter_controls = sliders::ParameterControls::new(window, cx);
         let panels = PanelState::new(window, cx);
+        let gallery = gallery::GalleryState::new(window, cx);
         let sidebar_rows = cx.new(|_| ResizableState::default());
         cx.observe(&sidebar_rows, |_, _, cx| cx.notify()).detach();
         crate::updates::check(false, window, cx);
@@ -196,6 +200,8 @@ impl EditorWindow {
             walk_pointer_cache: Default::default(),
             scene_assets: Default::default(),
             scenes_open: false,
+            gallery_open: false,
+            gallery,
             scene_rename: None,
             placement_tool: None,
             placement_anchor: None,
@@ -258,6 +264,7 @@ impl EditorWindow {
 
     pub(crate) fn changed(&mut self, cx: &mut Context<Self>) {
         self.viewport.invalidate();
+        self.gallery.invalidate_preview();
         cx.notify();
     }
 
@@ -562,7 +569,7 @@ impl Render for EditorWindow {
         }
         self.sync_parameters(window, cx);
         // A lighting popover hidden with its button must not reopen when the button returns.
-        if self.scenes_open || !self.lighting_visible() {
+        if self.scenes_open || self.gallery_open || !self.lighting_visible() {
             self.lighting_open = false;
         }
         if let Some((id, _)) = &self.app.model_notice
@@ -594,6 +601,7 @@ impl Render for EditorWindow {
         if self.applied_appearance != appearance {
             self.applied_appearance = appearance;
             theme::apply_theme(&self.app.settings, Some(window), cx);
+            self.gallery.invalidate_preview();
         }
         let dirty = self.app.active.is_some_and(|id| self.app.dirty(id));
         if self.last_window_edited != Some(dirty) {
@@ -622,11 +630,18 @@ impl Render for EditorWindow {
             theme.muted_foreground,
         );
         let mode = self.view_mode();
-        let dims = self
-            .app
-            .image()
-            .map(|i| format!("{} × {}", i.width(), i.height()))
-            .unwrap_or_default();
+        let dims = if self.gallery_open {
+            self.gallery
+                .loaded
+                .as_ref()
+                .map(|l| format!("{} × {}", l.image.width(), l.image.height()))
+                .unwrap_or_default()
+        } else {
+            self.app
+                .image()
+                .map(|i| format!("{} × {}", i.width(), i.height()))
+                .unwrap_or_default()
+        };
         let rem = window.rem_size();
         let view = window.viewport_size();
         let modal_open = self.panels.modal_open()
@@ -639,6 +654,8 @@ impl Render for EditorWindow {
         }
         let (content, palette_width) = if self.scenes_open {
             (self.scenes_page(window, cx), None)
+        } else if self.gallery_open {
+            (self.gallery_page(window, cx), None)
         } else {
             let (workspace, width) = self.editor_workspace(modal_open, window, cx);
             (
@@ -711,7 +728,7 @@ impl Render for EditorWindow {
                     this.options.shift = e.modifiers.shift;
                     cx.notify();
                 }
-                if !this.scenes_open {
+                if !this.scenes_open && !this.gallery_open {
                     this.refresh_brush_modifiers(e.modifiers, w, cx);
                 }
             }))

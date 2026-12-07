@@ -500,7 +500,15 @@ impl Session {
     }
     pub fn import_download(&mut self, name: &str, download: library::DownloadedSkin) -> Result<()> {
         let parent = self.current_folder()?;
-        let path = library::import_bytes(self.root_for(&parent)?, &parent, name, &download.png)?;
+        self.import_download_into(name, &parent, download)
+    }
+    pub fn import_download_into(
+        &mut self,
+        name: &str,
+        parent: &Path,
+        download: library::DownloadedSkin,
+    ) -> Result<()> {
+        let path = library::import_bytes(self.root_for(parent)?, parent, name, &download.png)?;
         self.open_created(&path, &download.model_path)
     }
 
@@ -617,6 +625,42 @@ impl Session {
     pub fn refresh(&mut self) -> Result<()> {
         self.library_version += 1;
         self.rebuild_index()
+    }
+    /// Non-blocking model lookup from open documents, memory index, or SQLite cache.
+    pub fn cached_model(&self, path: &Path) -> Option<String> {
+        if let Some(doc) = self
+            .documents
+            .values()
+            .find(|f| !f.read_only && f.path == path)
+        {
+            return Some(doc.model.clone());
+        }
+        if let Some(model) = self.indexed.get(path) {
+            return Some(model.clone());
+        }
+        self.db.cached(path).ok().flatten().map(|(_, model)| model)
+    }
+    /// Resolve a skin's model (identifying and caching it if needed).
+    pub fn resolve_skin_model(&mut self, path: &Path) -> Result<String> {
+        if let Some(doc) = self
+            .documents
+            .values()
+            .find(|f| !f.read_only && f.path == path)
+        {
+            return Ok(doc.model.clone());
+        }
+        let (_, model) = self.db.identify_cached(path)?;
+        self.indexed.insert(path.to_owned(), model.clone());
+        Ok(model)
+    }
+    /// Live texture and model for a path that is currently open in an editor tab.
+    pub fn open_skin_snapshot(&self, path: &Path) -> Option<(RgbaImage, String)> {
+        let (&id, file) = self
+            .documents
+            .iter()
+            .find(|(_, f)| !f.read_only && f.path == path)?;
+        let image = self.editor.document(id)?.image().clone();
+        Some((image, file.model.clone()))
     }
     pub fn compatible_paths(&mut self, cape: bool) -> Vec<PathBuf> {
         if self.indexed_version != Some(self.library_version)
