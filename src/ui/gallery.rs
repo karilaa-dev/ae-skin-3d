@@ -1,0 +1,2357 @@
+use super::*;
+use crate::panels::{FileDialog, Thumbnail};
+use gpui_kit::component::{
+    Disableable as _, Sizable as _,
+    button::{Button, ButtonVariants},
+    input::{Input, InputEvent, InputState},
+    menu::{ContextMenuExt, DropdownMenu},
+    switch::Switch,
+};
+use image::{Frame, RgbaImage};
+use mcskin_library::Entry;
+use mcskin_renderer::Camera;
+use mcskin_storage::IconSet;
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::SystemTime,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum GallerySort {
+    #[default]
+    NameAsc,
+    NameDesc,
+    Model,
+}
+
+impl GallerySort {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NameAsc => "Name A–Z",
+            Self::NameDesc => "Name Z–A",
+            Self::Model => "Model",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::NameAsc => Self::NameDesc,
+            Self::NameDesc => Self::Model,
+            Self::Model => Self::NameAsc,
+        }
+    }
+}
+
+pub(super) struct LoadedPreview {
+    pub(super) path: PathBuf,
+    pub(super) modified: Option<SystemTime>,
+    pub(super) image: RgbaImage,
+    pub(super) model_id: String,
+    pub(super) from_open_doc: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PreviewDrag {
+    last: Point<Pixels>,
+    pan: bool,
+}
+
+pub(crate) struct GalleryState {
+    pub(crate) current_folder: Option<PathBuf>,
+    pub(crate) selected_skin: Option<PathBuf>,
+    pub(crate) checked: BTreeSet<PathBuf>,
+    tree_open: bool,
+    tree_expanded: HashSet<PathBuf>,
+    tree_hover_expand: Option<(PathBuf, std::time::Instant)>,
+    search: Entity<InputState>,
+    sort: GallerySort,
+    large_cards: bool,
+    pub(super) camera: Camera,
+    pub(super) head_only: bool,
+    pub(super) outer_layers: bool,
+    pub(super) loaded: Option<LoadedPreview>,
+    loading_key: Option<(PathBuf, Option<SystemTime>)>,
+    pub(super) load_error: Option<String>,
+    pub(super) preview_image: Option<Arc<RenderImage>>,
+    pub(super) preview_size: [u32; 2],
+    pub(super) preview_bounds: Bounds<Pixels>,
+    pub(super) preview_generation: u64,
+    pub(super) rendered_generation: u64,
+    pub(super) preview_drag: Option<PreviewDrag>,
+    _subscription: Subscription,
+}
+
+impl GalleryState {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<EditorWindow>) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter skins…"));
+        let subscription = cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        Self {
+            current_folder: None,
+            selected_skin: None,
+            checked: BTreeSet::new(),
+            tree_open: false,
+            tree_expanded: HashSet::new(),
+            tree_hover_expand: None,
+            search,
+            sort: GallerySort::NameAsc,
+            large_cards: false,
+            camera: default_gallery_camera(false),
+            head_only: false,
+            outer_layers: true,
+            loaded: None,
+            loading_key: None,
+            load_error: None,
+            preview_image: None,
+            preview_size: [0, 0],
+            preview_bounds: Bounds::default(),
+            preview_generation: 1,
+            rendered_generation: 0,
+            preview_drag: None,
+            _subscription: subscription,
+        }
+    }
+
+    pub(crate) fn invalidate_preview(&mut self) {
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+    }
+
+    pub(crate) fn select_skin(&mut self, path: Option<PathBuf>) {
+        if self.selected_skin != path {
+            self.selected_skin = path;
+            self.loaded = None;
+            self.loading_key = None;
+            self.load_error = None;
+            self.invalidate_preview();
+        }
+    }
+
+    pub(crate) fn remap_moved(&mut self, from: &Path, to: &Path) {
+        if let Some(current) = &self.current_folder
+            && let Ok(rel) = current.strip_prefix(from)
+        {
+            self.current_folder = Some(if rel.as_os_str().is_empty() {
+                to.to_owned()
+            } else {
+                to.join(rel)
+            });
+        }
+        if let Some(selected) = &self.selected_skin
+            && let Ok(rel) = selected.strip_prefix(from)
+        {
+            let next = if rel.as_os_str().is_empty() {
+                to.to_owned()
+            } else {
+                to.join(rel)
+            };
+            self.select_skin(Some(next));
+        }
+    }
+
+    pub(super) fn reset_camera(&mut self) {
+        self.camera = default_gallery_camera(self.head_only);
+        self.invalidate_preview();
+    }
+
+    pub(super) fn set_head_only(&mut self, head_only: bool) {
+        if self.head_only != head_only {
+            self.head_only = head_only;
+            self.camera = default_gallery_camera(head_only);
+            self.invalidate_preview();
+        }
+    }
+
+    pub(super) fn begin_preview_drag(&mut self, pos: Point<Pixels>, pan: bool) {
+        self.preview_drag = Some(PreviewDrag { last: pos, pan });
+    }
+
+    pub(super) fn drag_preview(&mut self, pos: Point<Pixels>) -> bool {
+        let Some(drag) = &mut self.preview_drag else {
+            return false;
+        };
+        let dx = f32::from(pos.x - drag.last.x);
+        let dy = f32::from(pos.y - drag.last.y);
+        drag.last = pos;
+        if dx == 0. && dy == 0. {
+            return false;
+        }
+        if drag.pan {
+            self.camera.pan(dx, dy);
+        } else {
+            let width = f32::from(self.preview_bounds.size.width).max(1.);
+            self.camera.orbit_drag(width, dx, dy);
+        }
+        self.invalidate_preview();
+        true
+    }
+
+    pub(super) fn replace_preview_bgra(
+        &mut self,
+        bgra: RgbaImage,
+        generation: u64,
+        w: &mut Window,
+    ) {
+        let image = Arc::new(RenderImage::new(vec![Frame::new(bgra)]));
+        self.rendered_generation = generation;
+        if let Some(old) = self.preview_image.replace(image) {
+            let _ = w.drop_image(old);
+        }
+    }
+
+    pub(super) fn clear_preview_image(&mut self, w: &mut Window) {
+        if let Some(old) = self.preview_image.take() {
+            let _ = w.drop_image(old);
+        }
+    }
+
+    /// Keep current folder, selected skin, checked set and tree expansion valid after library edits.
+    pub(crate) fn reconcile(&mut self, entries: &[Entry], roots: &[PathBuf]) {
+        let existing_dirs: HashSet<&Path> = entries
+            .iter()
+            .filter(|e| e.is_dir)
+            .map(|e| e.path.as_path())
+            .collect();
+        let existing_files: HashSet<&Path> = entries
+            .iter()
+            .filter(|e| !e.is_dir)
+            .map(|e| e.path.as_path())
+            .collect();
+
+        self.tree_expanded
+            .retain(|p| existing_dirs.contains(p.as_path()));
+        for root in roots {
+            self.tree_expanded.insert(root.clone());
+        }
+        self.checked.retain(|p| {
+            existing_files.contains(p.as_path()) || existing_dirs.contains(p.as_path())
+        });
+
+        if let Some(current) = &self.current_folder
+            && !existing_dirs.contains(current.as_path())
+        {
+            self.current_folder = current
+                .ancestors()
+                .skip(1)
+                .find(|a| existing_dirs.contains(a))
+                .map(Path::to_owned)
+                .or_else(|| roots.first().cloned());
+        }
+        if self.current_folder.is_none() {
+            self.current_folder = roots.first().cloned();
+        }
+
+        if let Some(sel) = &self.selected_skin
+            && !existing_files.contains(sel.as_path())
+        {
+            let fallback = self.current_folder.as_deref().and_then(|folder| {
+                entries
+                    .iter()
+                    .find(|e| !e.is_dir && e.path.parent() == Some(folder))
+                    .or_else(|| {
+                        entries
+                            .iter()
+                            .find(|e| !e.is_dir && e.path.starts_with(folder))
+                    })
+                    .map(|e| e.path.clone())
+            });
+            self.select_skin(fallback);
+        }
+    }
+}
+
+fn default_gallery_camera(head_only: bool) -> Camera {
+    let mut camera = Camera::default();
+    camera.orbit(-32., 14.);
+    if head_only {
+        camera.zoom(27.);
+    } else {
+        camera.zoom(4.);
+    }
+    camera
+}
+
+#[derive(Clone)]
+struct GalleryDrag {
+    paths: Vec<PathBuf>,
+    label: String,
+    is_dir: bool,
+    modified: Option<SystemTime>,
+    icons: IconSet,
+}
+
+impl Render for GalleryDrag {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let thumb = (!self.is_dir)
+            .then(|| {
+                let source = Thumbnail::Skin(self.paths[0].clone(), self.modified);
+                window.use_asset::<Thumbnail>(&source, cx).flatten()
+            })
+            .flatten();
+        let theme = cx.theme();
+        let icon = if self.is_dir {
+            crate::assets::icon("folder", self.icons, theme.foreground, 16.)
+        } else {
+            match thumb {
+                Some(thumb) => img(thumb)
+                    .size(ui_size(18.))
+                    .flex_shrink_0()
+                    .rounded(px(2.))
+                    .bg(theme.muted)
+                    .into_any_element(),
+                None => crate::assets::icon("image", self.icons, theme.muted_foreground, 16.),
+            }
+        };
+        let label = if self.paths.len() > 1 {
+            format!("{} (+{} more)", self.label, self.paths.len() - 1)
+        } else {
+            self.label.clone()
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(ui_size(6.))
+            .max_w(ui_size(300.))
+            .bg(theme.popover)
+            .text_color(theme.popover_foreground)
+            .text_size(ui_size(chrome::TEXT))
+            .border_1()
+            .border_color(theme.drag_border)
+            .rounded(ui_size(chrome::RADIUS))
+            .shadow_md()
+            .px_2()
+            .py_1()
+            .child(icon)
+            .child(div().min_w_0().truncate().child(label))
+    }
+}
+
+struct FolderStats {
+    subfolders: usize,
+    total_skins: usize,
+    preview_skins: Vec<(PathBuf, Option<SystemTime>)>,
+}
+
+fn compute_folder_stats(entries: &[Entry]) -> HashMap<PathBuf, FolderStats> {
+    let mut stats: HashMap<PathBuf, FolderStats> = entries
+        .iter()
+        .filter(|e| e.is_dir)
+        .map(|e| {
+            (
+                e.path.clone(),
+                FolderStats {
+                    subfolders: 0,
+                    total_skins: 0,
+                    preview_skins: Vec::new(),
+                },
+            )
+        })
+        .collect();
+
+    for entry in entries {
+        if entry.is_dir {
+            if entry.depth > 0
+                && let Some(parent) = entry.path.parent()
+                && let Some(s) = stats.get_mut(parent)
+            {
+                s.subfolders += 1;
+            }
+        } else {
+            for ancestor in entry.path.ancestors().skip(1) {
+                let Some(s) = stats.get_mut(ancestor) else {
+                    break;
+                };
+                s.total_skins += 1;
+                if s.preview_skins.len() < 4 {
+                    s.preview_skins.push((entry.path.clone(), entry.modified));
+                }
+            }
+        }
+    }
+    stats
+}
+
+fn breadcrumb_trail(current: &Path, roots: &[PathBuf]) -> Vec<(String, PathBuf)> {
+    let root = roots
+        .iter()
+        .filter(|r| current.starts_with(r))
+        .max_by_key(|r| r.components().count());
+    let Some(root) = root else {
+        let label = current
+            .file_name()
+            .unwrap_or(current.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        return vec![(label, current.to_owned())];
+    };
+    let mut trail = vec![(
+        root.file_name()
+            .unwrap_or(root.as_os_str())
+            .to_string_lossy()
+            .into_owned(),
+        root.clone(),
+    )];
+    if let Ok(rel) = current.strip_prefix(root) {
+        let mut cursor = root.clone();
+        for comp in rel.components() {
+            cursor.push(comp);
+            trail.push((
+                comp.as_os_str().to_string_lossy().into_owned(),
+                cursor.clone(),
+            ));
+        }
+    }
+    trail
+}
+
+fn gallery_visible_items<'a>(
+    entries: &'a [Entry],
+    folder: &Path,
+    query: &str,
+    sort: GallerySort,
+    models: &HashMap<&'a Path, String>,
+) -> (Vec<&'a Entry>, Vec<&'a Entry>) {
+    let mut folders = Vec::new();
+    let mut skins = Vec::new();
+
+    if query.is_empty() {
+        for e in entries {
+            if e.path != folder && e.path.parent() == Some(folder) {
+                if e.is_dir {
+                    folders.push(e);
+                } else {
+                    skins.push(e);
+                }
+            }
+        }
+    } else {
+        for e in entries {
+            if e.path != folder
+                && e.path.starts_with(folder)
+                && e.name.to_lowercase().contains(query)
+            {
+                if e.is_dir {
+                    folders.push(e);
+                } else {
+                    skins.push(e);
+                }
+            }
+        }
+    }
+
+    match sort {
+        GallerySort::NameAsc => {
+            folders.sort_by_cached_key(|a| a.name.to_lowercase());
+            skins.sort_by_cached_key(|a| a.name.to_lowercase());
+        }
+        GallerySort::NameDesc => {
+            folders.sort_by_cached_key(|a| std::cmp::Reverse(a.name.to_lowercase()));
+            skins.sort_by_cached_key(|a| std::cmp::Reverse(a.name.to_lowercase()));
+        }
+        GallerySort::Model => {
+            folders.sort_by_cached_key(|a| a.name.to_lowercase());
+            skins.sort_by(|a, b| {
+                let ma = models
+                    .get(a.path.as_path())
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let mb = models
+                    .get(b.path.as_path())
+                    .map(String::as_str)
+                    .unwrap_or("");
+                ma.cmp(mb)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+        }
+    }
+
+    (folders, skins)
+}
+
+fn model_display_label(model_id: &str) -> String {
+    match model_id {
+        "Players/Alex" | "Players/Alex (Minimal)" => "Alex · Slim".into(),
+        "Players/Steve" | "Players/Steve (Minimal)" => "Steve · Classic".into(),
+        "Players/Cape" => "Cape".into(),
+        other => other.rsplit('/').next().unwrap_or(other).to_owned(),
+    }
+}
+
+fn model_short_label(model_id: &str) -> String {
+    match model_id {
+        "Players/Alex" | "Players/Alex (Minimal)" => "Alex (Slim)".into(),
+        "Players/Steve" | "Players/Steve (Minimal)" => "Steve (Classic)".into(),
+        "Players/Cape" => "Cape".into(),
+        other => other.rsplit('/').next().unwrap_or(other).to_owned(),
+    }
+}
+
+fn model_is_slim(model_id: Option<&str>) -> Option<bool> {
+    match model_id? {
+        "Players/Alex" | "Players/Alex (Minimal)" => Some(true),
+        "Players/Steve" | "Players/Steve (Minimal)" => Some(false),
+        _ => None,
+    }
+}
+
+fn relative_display_path(path: &Path, roots: &[PathBuf]) -> String {
+    if let Some(root) = roots
+        .iter()
+        .filter(|r| path.starts_with(r))
+        .max_by_key(|r| r.components().count())
+        && let Ok(rel) = path.strip_prefix(root)
+    {
+        let root_name = root
+            .file_name()
+            .unwrap_or(root.as_os_str())
+            .to_string_lossy();
+        let parts: Vec<_> = std::iter::once(root_name.into_owned())
+            .chain(
+                rel.components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned()),
+            )
+            .collect();
+        return parts.join(" / ");
+    }
+    path.display().to_string()
+}
+
+fn can_drop_onto(sources: &[PathBuf], destination: &Path) -> bool {
+    !sources.is_empty()
+        && sources
+            .iter()
+            .any(|src| src != destination && !destination.starts_with(src))
+}
+
+impl EditorWindow {
+    pub(crate) fn open_gallery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        if self.placement_active() {
+            self.set_placement_tool(None, cx);
+        }
+        self.app.editor.end();
+        self.viewport.end_placement_gesture();
+        self.scenes_open = false;
+        self.scene_rename = None;
+        self.layers_open = false;
+        self.lighting_open = false;
+        self.gallery_open = true;
+
+        for root in &self.app.library {
+            self.gallery.tree_expanded.insert(root.clone());
+        }
+        if self.gallery.current_folder.is_none() {
+            let active_parent = self
+                .app
+                .skin()
+                .filter(|f| !f.read_only)
+                .and_then(|f| f.path.parent())
+                .filter(|p| self.app.library.iter().any(|r| p.starts_with(r)))
+                .map(Path::to_owned);
+            self.gallery.current_folder =
+                active_parent.or_else(|| self.app.library.first().cloned());
+        }
+        if let Some(folder) = &self.gallery.current_folder {
+            for ancestor in folder.ancestors() {
+                if self.app.library.iter().any(|r| ancestor.starts_with(r)) {
+                    self.gallery.tree_expanded.insert(ancestor.to_owned());
+                }
+            }
+        }
+        if self.gallery.selected_skin.is_none() {
+            let active_skin = self
+                .app
+                .skin()
+                .filter(|f| !f.read_only && self.app.library.iter().any(|r| f.path.starts_with(r)))
+                .map(|f| f.path.clone());
+            self.gallery.select_skin(active_skin);
+        }
+        self.gallery.invalidate_preview();
+        self.focus.focus(window, cx);
+        self.scan_if_needed(cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_gallery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.gallery_open = false;
+        self.gallery.preview_drag = None;
+        self.menu = None;
+        self.focus.focus(window, cx);
+        self.changed(cx);
+    }
+
+    fn open_gallery_skin_in_editor(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.app.editor.end();
+        let result = self.app.load_path(path);
+        self.report(result);
+        self.close_gallery(window, cx);
+    }
+
+    fn navigate_gallery_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        self.gallery.current_folder = Some(folder.clone());
+        self.gallery.checked.clear();
+        for ancestor in folder.ancestors() {
+            if self.app.library.iter().any(|r| ancestor.starts_with(r)) {
+                self.gallery.tree_expanded.insert(ancestor.to_owned());
+            }
+        }
+        // If current selection isn't inside the new folder, auto-select the first skin here.
+        let keep_selection = self
+            .gallery
+            .selected_skin
+            .as_ref()
+            .is_some_and(|p| p.parent() == Some(folder.as_path()));
+        if !keep_selection {
+            let first = self
+                .panels
+                .entries
+                .iter()
+                .find(|e| !e.is_dir && e.path.parent() == Some(folder.as_path()))
+                .map(|e| e.path.clone());
+            if first.is_some() {
+                self.gallery.select_skin(first);
+            }
+        }
+        cx.notify();
+    }
+
+    fn drop_gallery_entries(
+        &mut self,
+        sources: &[PathBuf],
+        destination: &Path,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !can_drop_onto(sources, destination) {
+            return;
+        }
+        let moved = self.drag_library_entries(sources, destination, w, cx);
+        if !moved.is_empty() {
+            self.gallery.checked.clear();
+            self.gallery.tree_expanded.insert(destination.to_owned());
+            for (old, new) in &moved {
+                self.gallery.remap_moved(old, new);
+            }
+            cx.notify();
+        }
+    }
+
+    fn ensure_gallery_preview_loaded(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.gallery.selected_skin.clone() else {
+            return;
+        };
+        let modified = self.panels.modified.get(&path).copied();
+
+        // If this skin is open in an editor tab, show its live in-memory texture directly.
+        if let Some((image, model_id)) = self.app.open_skin_snapshot(&path) {
+            let unchanged = self.gallery.loaded.as_ref().is_some_and(|loaded| {
+                loaded.from_open_doc
+                    && loaded.path == path
+                    && loaded.model_id == model_id
+                    && loaded.image.as_raw() == image.as_raw()
+                    && loaded.image.dimensions() == image.dimensions()
+            });
+            if !unchanged {
+                self.gallery.loaded = Some(LoadedPreview {
+                    path,
+                    modified,
+                    image,
+                    model_id,
+                    from_open_doc: true,
+                });
+                self.gallery.load_error = None;
+                self.gallery.loading_key = None;
+                self.gallery.invalidate_preview();
+            }
+            return;
+        }
+
+        if self.gallery.loaded.as_ref().is_some_and(|loaded| {
+            !loaded.from_open_doc && loaded.path == path && loaded.modified == modified
+        }) {
+            return;
+        }
+        let key = (path.clone(), modified);
+        if self.gallery.loading_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.gallery.loading_key = Some(key.clone());
+        let model_id = self
+            .app
+            .resolve_skin_model(&path)
+            .unwrap_or_else(|_| "Players/Steve".to_owned());
+        let load_path = path.clone();
+        let task = cx.background_executor().spawn(async move {
+            let bytes = std::fs::read(&load_path)?;
+            let image = mcskin_editor::decode_png(&bytes)?;
+            anyhow::Ok(image)
+        });
+        cx.spawn(async move |this, cx| {
+            let decoded = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.gallery.loading_key.as_ref() != Some(&key)
+                    || this.gallery.selected_skin.as_ref() != Some(&path)
+                {
+                    return;
+                }
+                this.gallery.loading_key = None;
+                match decoded {
+                    Ok(image) => {
+                        this.gallery.loaded = Some(LoadedPreview {
+                            path,
+                            modified,
+                            image,
+                            model_id,
+                            from_open_doc: false,
+                        });
+                        this.gallery.load_error = None;
+                        this.gallery.invalidate_preview();
+                    }
+                    Err(err) => {
+                        this.gallery.loaded = None;
+                        this.gallery.load_error = Some(format!("{err:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn gallery_header(&self, current_folder: Option<&PathBuf>, cx: &Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let target_dir = current_folder
+            .cloned()
+            .or_else(|| self.app.library.first().cloned());
+
+        let mut actions = div().flex().items_center().gap(px(2.));
+        if let Some(dir) = target_dir.clone() {
+            let dir_new = dir.clone();
+            let dir_folder = dir.clone();
+            let dir_import = dir;
+            actions = actions
+                .child(
+                    self.panel_icon_button("gallery-new-skin", "new", "New skin", false, false, cx)
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            let r = this.new_skin_dialog(Some(dir_new.clone()), w, cx);
+                            this.report(r);
+                            this.changed(cx);
+                        })),
+                )
+                .child(
+                    self.panel_icon_button(
+                        "gallery-new-folder",
+                        "folder-plus",
+                        "New folder",
+                        false,
+                        false,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.begin_dialog(FileDialog::Folder(dir_folder.clone()), w, cx);
+                    })),
+                )
+                .child(
+                    self.panel_icon_button(
+                        "gallery-import",
+                        "import",
+                        "Import skins",
+                        false,
+                        false,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pick_library_paths(Some(dir_import.clone()), cx);
+                    })),
+                )
+                .child(
+                    self.panel_icon_button(
+                        "gallery-download",
+                        "download",
+                        "Download player skin",
+                        false,
+                        false,
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.panels.show_download = true;
+                        this.panels.dialog_error.clear();
+                        this.panels.focus_modal(w, cx);
+                        cx.notify();
+                    })),
+                );
+        }
+
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_4()
+            .py_3()
+            .border_b_1()
+            .border_color(t.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(self.app.tr("Gallery")),
+                    )
+                    .child(chrome::divider(cx).mx_1())
+                    .child(
+                        chrome::button(
+                            "gallery-toggle-tree",
+                            chrome::Look::Ghost,
+                            self.gallery.tree_open,
+                            false,
+                            cx,
+                        )
+                        .aria_toggled(chrome::toggled(self.gallery.tree_open))
+                        .child(self.glyph("sidebar", t.foreground, chrome::LABEL_ICON))
+                        .child(self.app.tr("Folder tree"))
+                        .accessibility_label(self.app.tr("Toggle folder tree"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.gallery.tree_open = !this.gallery.tree_open;
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(actions)
+                    .child(chrome::divider(cx))
+                    .child(
+                        chrome::button(
+                            "back-from-gallery",
+                            chrome::Look::Outline,
+                            false,
+                            false,
+                            cx,
+                        )
+                        .child(self.glyph("arrow-left", t.foreground, chrome::LABEL_ICON))
+                        .child(self.app.tr("Back to editor"))
+                        .accessibility_label(self.app.tr("Back to editor"))
+                        .on_click(cx.listener(|this, _, w, cx| this.close_gallery(w, cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn gallery_folder_tree(
+        &self,
+        current_folder: Option<&PathBuf>,
+        stats: &HashMap<PathBuf, FolderStats>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let t = cx.theme();
+        let drop_bg = t.drop_target;
+        let drop_border = t.drag_border;
+
+        let mut list = div()
+            .id("gallery-tree-list")
+            .role(Role::Tree)
+            .aria_label(self.app.tr("Skin folders"))
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_2()
+            .pb_3();
+
+        let mut hidden_depth: Option<usize> = None;
+        for (idx, entry) in self.panels.entries.iter().enumerate() {
+            if !entry.is_dir {
+                continue;
+            }
+            if hidden_depth.is_some_and(|depth| entry.depth > depth) {
+                continue;
+            }
+            hidden_depth = None;
+            let expanded = self.gallery.tree_expanded.contains(&entry.path);
+            if !expanded {
+                hidden_depth = Some(entry.depth);
+            }
+            let has_subfolders = stats.get(&entry.path).is_some_and(|s| s.subfolders > 0);
+            let skin_count = stats.get(&entry.path).map_or(0, |s| s.total_skins);
+            let selected = current_folder.is_some_and(|c| c == &entry.path);
+            let path = entry.path.clone();
+            let toggle_path = entry.path.clone();
+            let drop_path = entry.path.clone();
+            let file_drop_path = entry.path.clone();
+
+            let chevron = if has_subfolders {
+                chrome::button(
+                    ("gallery-tree-expand", idx),
+                    chrome::Look::Ghost,
+                    false,
+                    false,
+                    cx,
+                )
+                .size(ui_size(18.))
+                .px_0()
+                .child(self.glyph(
+                    if expanded {
+                        "chevron-down"
+                    } else {
+                        "chevron-right"
+                    },
+                    t.muted_foreground,
+                    11.,
+                ))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if !this.gallery.tree_expanded.remove(&toggle_path) {
+                        this.gallery.tree_expanded.insert(toggle_path.clone());
+                    }
+                    cx.notify();
+                }))
+                .into_any_element()
+            } else {
+                div().w(ui_size(18.)).flex_shrink_0().into_any_element()
+            };
+
+            let mut row = chrome::list_row(("gallery-tree-row", idx), selected, cx)
+                .role(Role::TreeItem)
+                .aria_label(entry.name.clone())
+                .gap(ui_size(4.))
+                .pl(ui_size(4. + 12. * entry.depth as f32))
+                .pr(ui_size(6.))
+                .border_1()
+                .border_color(transparent_black())
+                .child(chevron)
+                .child(self.glyph(
+                    if expanded { "folder-open" } else { "folder" },
+                    t.muted_foreground,
+                    14.,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(entry.name.clone()),
+                )
+                .when(skin_count > 0, |row| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(ui_size(11.))
+                            .text_color(t.muted_foreground)
+                            .child(skin_count.to_string()),
+                    )
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.navigate_gallery_folder(path.clone(), cx);
+                }))
+                .drag_over::<GalleryDrag>(move |s, _, _, _| s.bg(drop_bg).border_color(drop_border))
+                .drag_over::<ExternalPaths>(move |s, _, _, _| {
+                    s.bg(drop_bg).border_color(drop_border)
+                })
+                .on_drop(cx.listener(move |this, drag: &GalleryDrag, w, cx| {
+                    this.drop_gallery_entries(&drag.paths, &drop_path, w, cx);
+                }))
+                .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                    this.import_dropped(paths.paths(), &file_drop_path, cx);
+                }));
+
+            if has_subfolders && !expanded {
+                let hover_path = entry.path.clone();
+                row = row.on_drag_move(cx.listener(
+                    move |this, event: &DragMoveEvent<GalleryDrag>, _, cx| {
+                        if !event.bounds.contains(&event.event.position) {
+                            return;
+                        }
+                        if let Some((path, since)) = &this.gallery.tree_hover_expand
+                            && path == &hover_path
+                        {
+                            if since.elapsed() >= std::time::Duration::from_millis(450) {
+                                this.gallery.tree_expanded.insert(hover_path.clone());
+                                this.gallery.tree_hover_expand = None;
+                                cx.notify();
+                            }
+                        } else {
+                            this.gallery.tree_hover_expand =
+                                Some((hover_path.clone(), std::time::Instant::now()));
+                        }
+                    },
+                ));
+            }
+            if entry.depth > 0 {
+                let drag_item = GalleryDrag {
+                    paths: vec![entry.path.clone()],
+                    label: entry.name.clone(),
+                    is_dir: true,
+                    modified: None,
+                    icons: self.app.settings.icons,
+                };
+                row = row.on_drag(drag_item, |item, _, _, cx| cx.new(|_| item.clone()));
+            }
+            list = list.child(row.context_menu(self.entry_menu(entry.path.clone(), true, cx)));
+        }
+
+        let new_parent = current_folder
+            .cloned()
+            .or_else(|| self.app.library.first().cloned());
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .w(ui_size(210.))
+            .h_full()
+            .min_h_0()
+            .bg(t.sidebar)
+            .border_r_1()
+            .border_color(t.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_2()
+                    .child(
+                        div()
+                            .text_size(ui_size(chrome::SMALL_TEXT))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.muted_foreground)
+                            .child(self.app.tr("Folders")),
+                    )
+                    .when_some(new_parent, |head, parent| {
+                        head.child(
+                            self.panel_icon_button(
+                                "gallery-tree-new-folder",
+                                "folder-plus",
+                                "New folder",
+                                false,
+                                false,
+                                cx,
+                            )
+                            .size(ui_size(24.))
+                            .on_click(cx.listener(
+                                move |this, _, w, cx| {
+                                    this.begin_dialog(FileDialog::Folder(parent.clone()), w, cx);
+                                },
+                            )),
+                        )
+                    }),
+            )
+            .child(list)
+            .into_any_element()
+    }
+
+    fn gallery_folder_card(
+        &self,
+        index: usize,
+        entry: &Entry,
+        stats: Option<&FolderStats>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let previews = stats.map(|s| s.preview_skins.as_slice()).unwrap_or(&[]);
+        let thumbs: Vec<Option<Arc<RenderImage>>> = (0..4)
+            .map(|slot| {
+                previews.get(slot).and_then(|(skin_path, modified)| {
+                    window
+                        .use_asset::<Thumbnail>(&Thumbnail::Skin(skin_path.clone(), *modified), cx)
+                        .flatten()
+                })
+            })
+            .collect();
+        let t = cx.theme();
+        let hover = chrome::hover_fill(t);
+        let drop_bg = t.drop_target;
+        let drop_border = t.drag_border;
+        let stage_bg = if self.app.settings.theme == Theme::Light {
+            t.muted
+        } else {
+            t.background.blend(t.foreground.opacity(0.035))
+        };
+        let cell_bg = t.background.blend(t.foreground.opacity(0.06));
+        let path = entry.path.clone();
+        let nav_path = entry.path.clone();
+        let drop_path = entry.path.clone();
+        let file_drop_path = entry.path.clone();
+        let sub_count = stats.map_or(0, |s| s.subfolders);
+        let skin_count = stats.map_or(0, |s| s.total_skins);
+
+        let mut mosaic_row_1 = div().flex().gap(px(4.)).flex_1().min_h_0();
+        let mut mosaic_row_2 = div().flex().gap(px(4.)).flex_1().min_h_0();
+        for (slot, thumb) in thumbs.into_iter().enumerate() {
+            let cell = if previews.get(slot).is_some() {
+                div()
+                    .flex_1()
+                    .h_full()
+                    .rounded(px(4.))
+                    .bg(cell_bg)
+                    .border_1()
+                    .border_color(t.border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden()
+                    .when_some(thumb, |c, thumb| c.child(img(thumb).size(ui_size(28.))))
+            } else {
+                div()
+                    .flex_1()
+                    .h_full()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(t.border.opacity(0.55))
+            };
+            if slot < 2 {
+                mosaic_row_1 = mosaic_row_1.child(cell);
+            } else {
+                mosaic_row_2 = mosaic_row_2.child(cell);
+            }
+        }
+
+        let subtitle = if skin_count == 0 {
+            self.app.tr("Empty")
+        } else if skin_count == 1 {
+            format!("1 {}", self.app.tr("skin"))
+        } else {
+            format!("{skin_count} {}", self.app.tr("skins"))
+        };
+
+        let stage_h = if self.gallery.large_cards { 132. } else { 104. };
+        let drag_item = GalleryDrag {
+            paths: vec![path.clone()],
+            label: entry.name.clone(),
+            is_dir: true,
+            modified: None,
+            icons: self.app.settings.icons,
+        };
+
+        div()
+            .id(("gallery-folder", index))
+            .role(Role::Button)
+            .aria_label(entry.name.clone())
+            .cursor_pointer()
+            .rounded(ui_size(chrome::RADIUS))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.background)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .hover(move |s| s.bg(hover))
+            .drag_over::<GalleryDrag>(move |s, _, _, _| s.bg(drop_bg).border_color(drop_border))
+            .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg).border_color(drop_border))
+            .on_drag(drag_item, |item, _, _, cx| cx.new(|_| item.clone()))
+            .on_drop(cx.listener(move |this, drag: &GalleryDrag, w, cx| {
+                this.drop_gallery_entries(&drag.paths, &drop_path, w, cx);
+            }))
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                this.import_dropped(paths.paths(), &file_drop_path, cx);
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.navigate_gallery_folder(nav_path.clone(), cx);
+            }))
+            .context_menu(self.entry_menu(path.clone(), true, cx))
+            .child(
+                div()
+                    .h(ui_size(stage_h))
+                    .w_full()
+                    .bg(stage_bg)
+                    .border_b_1()
+                    .border_color(t.border)
+                    .p(ui_size(7.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(self.glyph("folder", t.muted_foreground, 14.))
+                            .child(div().flex_1())
+                            .when(sub_count > 0, |row| {
+                                row.child(
+                                    div()
+                                        .px(ui_size(5.))
+                                        .rounded(px(4.))
+                                        .bg(t.muted)
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .text_size(ui_size(10.))
+                                        .text_color(t.muted_foreground)
+                                        .child(format!("{sub_count} sub")),
+                                )
+                            })
+                            .child(
+                                Button::new(("gallery-folder-menu", index))
+                                    .ghost()
+                                    .xsmall()
+                                    .size(ui_size(20.))
+                                    .p_0()
+                                    .accessibility_label(self.app.tr("Folder actions"))
+                                    .child(self.glyph("more", t.muted_foreground, 13.))
+                                    .dropdown_menu(self.entry_menu(path, true, cx)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .flex_1()
+                            .min_h_0()
+                            .child(mosaic_row_1)
+                            .child(mosaic_row_2),
+                    ),
+            )
+            .child(
+                div()
+                    .px(ui_size(8.))
+                    .py(ui_size(6.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(ui_size(12.))
+                            .child(entry.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(ui_size(11.))
+                            .text_color(t.muted_foreground)
+                            .child(subtitle),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn gallery_skin_card(
+        &self,
+        index: usize,
+        entry: &Entry,
+        model_id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let path = entry.path.clone();
+        let slim = model_is_slim(model_id);
+        let thumb = window
+            .use_asset::<Thumbnail>(&Thumbnail::SkinBody(path.clone(), entry.modified, slim), cx)
+            .flatten();
+        let t = cx.theme();
+        let hover = chrome::hover_fill(t);
+        let selected_bg = chrome::pressed_fill(t);
+        let stage_bg = if self.app.settings.theme == Theme::Light {
+            t.muted
+        } else {
+            t.background.blend(t.foreground.opacity(0.05))
+        };
+        let selected = self.gallery.selected_skin.as_ref() == Some(&path);
+        let checked = self.gallery.checked.contains(&path);
+        let any_checked = !self.gallery.checked.is_empty();
+
+        let stage_h = if self.gallery.large_cards { 132. } else { 104. };
+        let sprite_h = if self.gallery.large_cards { 112. } else { 88. };
+        let sprite_w = sprite_h / 2.;
+        let group = SharedString::from(format!("gallery-skin-card-{index}"));
+
+        let drag_paths = if checked {
+            self.gallery.checked.iter().cloned().collect()
+        } else {
+            vec![path.clone()]
+        };
+        let drag_item = GalleryDrag {
+            paths: drag_paths,
+            label: entry.name.clone(),
+            is_dir: false,
+            modified: entry.modified,
+            icons: self.app.settings.icons,
+        };
+
+        let check_path = path.clone();
+        let click_path = path.clone();
+        let subtitle = model_id
+            .map(model_display_label)
+            .unwrap_or_else(|| self.app.tr("Skin"));
+
+        let checkbox = div()
+            .id(("gallery-skin-check", index))
+            .absolute()
+            .top(ui_size(6.))
+            .left(ui_size(6.))
+            .size(ui_size(17.))
+            .rounded(px(4.))
+            .border_1()
+            .border_color(if checked { t.primary } else { t.input })
+            .bg(if checked {
+                t.primary
+            } else {
+                t.background.opacity(0.85)
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .when(!checked && !any_checked, |el| {
+                el.invisible().group_hover(group.clone(), |el| el.visible())
+            })
+            .when(checked, |el| {
+                el.child(crate::assets::icon(
+                    "check",
+                    IconSet::Lucid,
+                    t.primary_foreground,
+                    11.,
+                ))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                if !this.gallery.checked.remove(&check_path) {
+                    this.gallery.checked.insert(check_path.clone());
+                }
+                cx.notify();
+            }));
+
+        div()
+            .id(("gallery-skin", index))
+            .group(group)
+            .role(Role::ListBoxOption)
+            .aria_label(entry.name.clone())
+            .aria_selected(selected)
+            .cursor_pointer()
+            .rounded(ui_size(chrome::RADIUS))
+            .border_1()
+            .border_color(if selected || checked {
+                t.primary
+            } else {
+                t.border
+            })
+            .bg(if selected || checked {
+                selected_bg
+            } else {
+                t.background
+            })
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .when(!selected && !checked, |card| {
+                card.hover(move |s| s.bg(hover))
+            })
+            .on_drag(drag_item, |item, _, _, cx| cx.new(|_| item.clone()))
+            .external_drag_payload(|item: &GalleryDrag, _, _| {
+                Some(ExternalDragPayload::Files(FileDragPaths::new(
+                    item.paths.iter().cloned().map(|p| (p, false)),
+                )))
+            })
+            .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
+                if event.modifiers().control || event.modifiers().platform {
+                    if !this.gallery.checked.remove(&click_path) {
+                        this.gallery.checked.insert(click_path.clone());
+                    }
+                    cx.notify();
+                } else if event.click_count() >= 2 {
+                    this.open_gallery_skin_in_editor(&click_path, w, cx);
+                } else {
+                    this.gallery.select_skin(Some(click_path.clone()));
+                    cx.notify();
+                }
+            }))
+            .context_menu(self.entry_menu(path, false, cx))
+            .child(
+                div()
+                    .relative()
+                    .h(ui_size(stage_h))
+                    .w_full()
+                    .bg(stage_bg)
+                    .border_b_1()
+                    .border_color(t.border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(checkbox)
+                    .child(match thumb {
+                        Some(thumb) => img(thumb)
+                            .w(ui_size(sprite_w))
+                            .h(ui_size(sprite_h))
+                            .into_any_element(),
+                        None => self.glyph("image", t.muted_foreground, 24.),
+                    }),
+            )
+            .child(
+                div()
+                    .px(ui_size(8.))
+                    .py(ui_size(6.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(ui_size(12.))
+                            .child(entry.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(ui_size(11.))
+                            .text_color(t.muted_foreground)
+                            .child(subtitle),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn gallery_inspector(&self, cx: &Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let stage_bg = if self.app.settings.theme == Theme::Light {
+            t.muted
+        } else {
+            t.background.blend(t.foreground.opacity(0.035))
+        };
+
+        let selected = self.gallery.selected_skin.clone();
+        let title = selected
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.app.tr("No skin selected"));
+        let subtitle = selected
+            .as_ref()
+            .map(|p| relative_display_path(p, &self.app.library))
+            .unwrap_or_default();
+
+        let dims_text = self
+            .gallery
+            .loaded
+            .as_ref()
+            .map(|l| format!("{} × {}", l.image.width(), l.image.height()))
+            .unwrap_or_else(|| "—".into());
+        let model_id = self
+            .gallery
+            .loaded
+            .as_ref()
+            .map(|l| l.model_id.as_str())
+            .or_else(|| {
+                selected
+                    .as_ref()
+                    .and_then(|p| self.app.documents.values().find(|d| d.path == *p))
+                    .map(|d| d.model.as_str())
+            });
+        let model_text = model_id
+            .map(model_short_label)
+            .unwrap_or_else(|| "—".into());
+        let folder_text = selected
+            .as_ref()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "—".into());
+
+        let has_head = model_id
+            .and_then(|id| self.app.model(id).ok())
+            .is_none_or(|m| {
+                m.parts
+                    .iter()
+                    .any(|p| matches!(p.kind.as_str(), "Head" | "Helmet"))
+            });
+
+        let header = div()
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .when(!subtitle.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .id("gallery-insp-path")
+                                .truncate()
+                                .text_size(ui_size(chrome::SMALL_TEXT))
+                                .text_color(t.muted_foreground)
+                                .tooltip(chrome::tip(subtitle.clone().into()))
+                                .child(subtitle),
+                        )
+                    }),
+            )
+            .when_some(selected.clone(), |row, path| {
+                row.child(
+                    Button::new("gallery-inspector-more")
+                        .ghost()
+                        .small()
+                        .w(ui_size(chrome::CONTROL))
+                        .h(ui_size(chrome::CONTROL))
+                        .p_0()
+                        .tooltip(self.app.tr("Skin actions"))
+                        .accessibility_label(self.app.tr("Skin actions"))
+                        .child(self.glyph("more", t.foreground, chrome::ICON))
+                        .dropdown_menu(self.entry_menu(path, false, cx)),
+                )
+            });
+
+        let preview_box = div()
+            .relative()
+            .w_full()
+            .flex_1()
+            .min_h(ui_size(240.))
+            .overflow_hidden()
+            .rounded(ui_size(chrome::RADIUS))
+            .border_1()
+            .border_color(t.border)
+            .child(self.gallery_preview_stage(stage_bg, cx))
+            .child(
+                div().absolute().top_2().right_2().child(
+                    chrome::button(
+                        "gallery-reset-camera",
+                        chrome::Look::Outline,
+                        false,
+                        selected.is_none(),
+                        cx,
+                    )
+                    .bg(t.background.opacity(0.9))
+                    .child(self.glyph("reset", t.foreground, chrome::LABEL_ICON))
+                    .child(self.app.tr("Reset"))
+                    .accessibility_label(self.app.tr("Reset camera"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.gallery.reset_camera();
+                        cx.notify();
+                    })),
+                ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_2()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .text_size(ui_size(11.))
+                            .text_color(t.muted_foreground.opacity(0.8))
+                            .child(self.app.tr("Drag to rotate · Scroll to zoom")),
+                    ),
+            );
+
+        let controls = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .flex_wrap()
+            .child(
+                chrome::segmented(true, cx)
+                    .child(
+                        chrome::segment(
+                            "gallery-mode-full",
+                            !self.gallery.head_only || !has_head,
+                            selected.is_none(),
+                            true,
+                            cx,
+                        )
+                        .child(self.app.tr("Full body"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.gallery.set_head_only(false);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        chrome::segment(
+                            "gallery-mode-head",
+                            self.gallery.head_only && has_head,
+                            selected.is_none() || !has_head,
+                            true,
+                            cx,
+                        )
+                        .child(self.app.tr("Head"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.gallery.set_head_only(true);
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(ui_size(chrome::SMALL_TEXT))
+                            .text_color(t.foreground)
+                            .child(self.app.tr("Outer layers")),
+                    )
+                    .child(
+                        Switch::new("gallery-outer-layers")
+                            .small()
+                            .checked(self.gallery.outer_layers)
+                            .disabled(selected.is_none())
+                            .accessibility_label(self.app.tr("Outer layers"))
+                            .on_change(cx.listener(|this, enabled, _, cx| {
+                                this.gallery.outer_layers = *enabled;
+                                this.gallery.invalidate_preview();
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        let metric = |icon: &'static str, label: &str, value: String| {
+            div()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_size(ui_size(11.))
+                        .text_color(t.muted_foreground)
+                        .child(self.glyph(icon, t.muted_foreground, 13.))
+                        .child(self.app.tr(label)),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(ui_size(12.))
+                        .child(value),
+                )
+        };
+
+        let metrics = div()
+            .flex()
+            .items_start()
+            .gap_3()
+            .pt_2()
+            .border_t_1()
+            .border_color(t.border)
+            .child(metric("image", "Texture", dims_text))
+            .child(metric("user", "Model", model_text))
+            .child(metric("folder", "Folder", folder_text));
+
+        let move_path = selected.clone();
+        let open_path = selected.clone();
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                chrome::text_button(
+                    "gallery-move-selected",
+                    chrome::Look::Outline,
+                    self.app.tr("Move to…"),
+                    move_path.is_none(),
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    if let Some(source) = &move_path {
+                        let parent = source.parent().unwrap_or(source).to_owned();
+                        this.begin_dialog(
+                            FileDialog::Move {
+                                source: source.clone(),
+                                parent,
+                            },
+                            w,
+                            cx,
+                        );
+                    }
+                })),
+            )
+            .child(
+                chrome::text_button(
+                    "gallery-open-editor",
+                    chrome::Look::Primary,
+                    self.app.tr("Open in editor"),
+                    open_path.is_none(),
+                    cx,
+                )
+                .flex_1()
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    if let Some(path) = &open_path {
+                        this.open_gallery_skin_in_editor(path, w, cx);
+                    }
+                })),
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .h_full()
+            .min_w_0()
+            .min_h_0()
+            .child(header)
+            .child(preview_box)
+            .child(controls)
+            .child(metrics)
+            .child(footer)
+            .into_any_element()
+    }
+
+    pub(super) fn gallery_page(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.scan_if_needed(cx);
+        if self.gallery.current_folder.is_none() {
+            self.gallery.current_folder = self.app.library.first().cloned();
+        }
+        if self.gallery.selected_skin.is_none()
+            && let Some(folder) = self.gallery.current_folder.as_deref()
+        {
+            let first = self
+                .panels
+                .entries
+                .iter()
+                .find(|e| !e.is_dir && e.path.parent() == Some(folder))
+                .or_else(|| self.panels.entries.iter().find(|e| !e.is_dir))
+                .map(|e| e.path.clone());
+            if first.is_some() {
+                self.gallery.select_skin(first);
+            }
+        }
+        self.ensure_gallery_preview_loaded(cx);
+
+        let (bg, fg, border, muted_fg, popover, input_border, drop_bg, drop_border) = {
+            let t = cx.theme();
+            (
+                t.background,
+                t.foreground,
+                t.border,
+                t.muted_foreground,
+                t.popover,
+                t.input,
+                t.drop_target,
+                t.drag_border,
+            )
+        };
+        let rem = window.rem_size();
+        let viewport_w = f32::from(window.viewport_size().width) / f32::from(rem) * 16.;
+        let compact = viewport_w < 740.;
+        let show_tree = self.gallery.tree_open && !compact;
+        let inspector_w = if compact {
+            0.
+        } else {
+            (viewport_w * 0.39).clamp(320., 460.)
+        };
+        let tree_w = if show_tree { 210. } else { 0. };
+        let grid_w = (viewport_w - inspector_w - tree_w - 32.).max(180.);
+        let min_card = if self.gallery.large_cards { 164. } else { 122. };
+        let cols = ((grid_w / (min_card + 8.)).floor() as u16).clamp(2, 6);
+
+        let current_folder = self.gallery.current_folder.clone();
+        let stats = compute_folder_stats(&self.panels.entries);
+        let query = self.gallery.search.read(cx).value().trim().to_lowercase();
+
+        // Collect fast non-blocking model hints for visible skins
+        let mut model_map: HashMap<&Path, String> = HashMap::new();
+        for entry in &self.panels.entries {
+            if !entry.is_dir
+                && let Some(model) = self.app.cached_model(&entry.path)
+            {
+                model_map.insert(entry.path.as_path(), model);
+            }
+        }
+
+        let (folders, skins) = match &current_folder {
+            Some(folder) => gallery_visible_items(
+                &self.panels.entries,
+                folder,
+                &query,
+                self.gallery.sort,
+                &model_map,
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
+
+        // Breadcrumbs + multi-root switcher when >1 library root exists
+        let mut crumbs = div()
+            .id("gallery-breadcrumbs")
+            .flex()
+            .items_center()
+            .gap(px(3.))
+            .flex_1()
+            .min_w_0()
+            .overflow_x_scroll();
+
+        if let Some(folder) = &current_folder {
+            let trail = breadcrumb_trail(folder, &self.app.library);
+            if trail.len() > 1 {
+                let parent_path = trail[trail.len() - 2].1.clone();
+                let up_drop = parent_path.clone();
+                let up_file_drop = parent_path.clone();
+                crumbs = crumbs.child(
+                    chrome::button("gallery-up", chrome::Look::Outline, false, false, cx)
+                        .h(ui_size(24.))
+                        .px(ui_size(7.))
+                        .mr_1()
+                        .child(self.glyph("arrow-up", fg, 12.))
+                        .child(self.app.tr("Up"))
+                        .drag_over::<GalleryDrag>(move |s, _, _, _| {
+                            s.bg(drop_bg).border_color(drop_border)
+                        })
+                        .drag_over::<ExternalPaths>(move |s, _, _, _| {
+                            s.bg(drop_bg).border_color(drop_border)
+                        })
+                        .on_drop(cx.listener(move |this, drag: &GalleryDrag, w, cx| {
+                            this.drop_gallery_entries(&drag.paths, &up_drop, w, cx);
+                        }))
+                        .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                            this.import_dropped(paths.paths(), &up_file_drop, cx);
+                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.navigate_gallery_folder(parent_path.clone(), cx);
+                        })),
+                );
+            }
+            for (idx, (label, path)) in trail.iter().enumerate() {
+                if idx > 0 {
+                    crumbs = crumbs.child(div().text_color(muted_fg).child(self.glyph(
+                        "chevron-right",
+                        muted_fg,
+                        12.,
+                    )));
+                }
+                let is_last = idx + 1 == trail.len();
+                if is_last {
+                    crumbs = crumbs.child(
+                        div()
+                            .px(ui_size(4.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .whitespace_nowrap()
+                            .child(label.clone()),
+                    );
+                } else {
+                    let nav_p = path.clone();
+                    let drop_p = path.clone();
+                    let file_drop_p = path.clone();
+                    crumbs = crumbs.child(
+                        chrome::button(
+                            ("gallery-crumb", idx),
+                            chrome::Look::Ghost,
+                            false,
+                            false,
+                            cx,
+                        )
+                        .h(ui_size(24.))
+                        .px(ui_size(6.))
+                        .text_color(muted_fg)
+                        .border_1()
+                        .border_color(transparent_black())
+                        .child(label.clone())
+                        .drag_over::<GalleryDrag>(move |s, _, _, _| {
+                            s.bg(drop_bg).border_color(drop_border)
+                        })
+                        .drag_over::<ExternalPaths>(move |s, _, _, _| {
+                            s.bg(drop_bg).border_color(drop_border)
+                        })
+                        .on_drop(cx.listener(move |this, drag: &GalleryDrag, w, cx| {
+                            this.drop_gallery_entries(&drag.paths, &drop_p, w, cx);
+                        }))
+                        .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                            this.import_dropped(paths.paths(), &file_drop_p, cx);
+                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.navigate_gallery_folder(nav_p.clone(), cx);
+                        })),
+                    );
+                }
+            }
+        }
+
+        let mut summary_parts = Vec::new();
+        if !folders.is_empty() {
+            summary_parts.push(if folders.len() == 1 {
+                format!("1 {}", self.app.tr("folder"))
+            } else {
+                format!("{} {}", folders.len(), self.app.tr("folders"))
+            });
+        }
+        summary_parts.push(if skins.len() == 1 {
+            format!("1 {}", self.app.tr("skin"))
+        } else {
+            format!("{} {}", skins.len(), self.app.tr("skins"))
+        });
+        let counts_text = summary_parts.join(" · ");
+
+        // Optional multi-root library tabs when user configured >1 skin folder and tree is closed
+        let root_strip = (self.app.library.len() > 1 && !show_tree).then(|| {
+            let mut row = div()
+                .id("gallery-root-tabs")
+                .flex()
+                .items_center()
+                .gap_1()
+                .overflow_x_scroll();
+            for (idx, root) in self.app.library.iter().enumerate() {
+                let active = current_folder.as_ref().is_some_and(|c| c.starts_with(root));
+                let label = root
+                    .file_name()
+                    .unwrap_or(root.as_os_str())
+                    .to_string_lossy()
+                    .into_owned();
+                let nav_root = root.clone();
+                let drop_root = root.clone();
+                row = row.child(
+                    chrome::button(
+                        ("gallery-root-tab", idx),
+                        chrome::Look::Outline,
+                        active,
+                        false,
+                        cx,
+                    )
+                    .h(ui_size(24.))
+                    .px(ui_size(8.))
+                    .child(self.glyph("library", muted_fg, 12.))
+                    .child(label)
+                    .drag_over::<GalleryDrag>(move |s, _, _, _| {
+                        s.bg(drop_bg).border_color(drop_border)
+                    })
+                    .on_drop(cx.listener(move |this, drag: &GalleryDrag, w, cx| {
+                        this.drop_gallery_entries(&drag.paths, &drop_root, w, cx);
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.navigate_gallery_folder(nav_root.clone(), cx);
+                    })),
+                );
+            }
+            row
+        });
+
+        let filter_row = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div().flex_1().min_w_0().child(
+                    chrome::search_field(Input::new(&self.gallery.search), cx)
+                        .aria_label(self.app.tr("Filter skins")),
+                ),
+            )
+            .child(
+                chrome::button("gallery-sort", chrome::Look::Outline, false, false, cx)
+                    .child(self.glyph(
+                        if self.gallery.sort == GallerySort::NameDesc {
+                            "sort-desc"
+                        } else {
+                            "sort-asc"
+                        },
+                        fg,
+                        14.,
+                    ))
+                    .child(self.app.tr(self.gallery.sort.label()))
+                    .tooltip(chrome::tip(self.app.tr("Cycle sort order").into()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.gallery.sort = this.gallery.sort.next();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                self.panel_icon_button(
+                    "gallery-card-size",
+                    if self.gallery.large_cards {
+                        "zoom-out"
+                    } else {
+                        "zoom-in"
+                    },
+                    if self.gallery.large_cards {
+                        "Smaller cards"
+                    } else {
+                        "Larger cards"
+                    },
+                    false,
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.gallery.large_cards = !this.gallery.large_cards;
+                    cx.notify();
+                })),
+            );
+
+        let mut grid = div()
+            .id("gallery-card-grid")
+            .role(Role::ListBox)
+            .aria_label(self.app.tr("Skins and folders"))
+            .grid()
+            .grid_cols(cols)
+            .gap_2()
+            .content_start()
+            .w_full();
+
+        for (i, folder) in folders.iter().enumerate() {
+            grid = grid.child(self.gallery_folder_card(
+                i,
+                folder,
+                stats.get(&folder.path),
+                window,
+                cx,
+            ));
+        }
+        for (i, skin) in skins.iter().enumerate() {
+            let model_id = model_map.get(skin.path.as_path()).map(String::as_str);
+            grid = grid.child(self.gallery_skin_card(i, skin, model_id, window, cx));
+        }
+
+        let empty_msg = if !self.panels.error.is_empty() {
+            Some(self.panels.error.clone())
+        } else if self.panels.loading && self.panels.entries.is_empty() {
+            Some(self.app.tr("Loading skins…"))
+        } else if folders.is_empty() && skins.is_empty() {
+            Some(if query.is_empty() {
+                self.app
+                    .tr("This folder is empty — drag skins here or create a subfolder.")
+            } else {
+                self.app.tr("No matching skins or folders")
+            })
+        } else {
+            None
+        };
+
+        let mut grid_scroll = div()
+            .id("gallery-grid-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_3()
+            .when(!self.gallery.checked.is_empty(), |el| el.pb(ui_size(58.)))
+            .when_some(empty_msg, |el, msg| {
+                el.child(
+                    div()
+                        .p_4()
+                        .rounded(ui_size(chrome::RADIUS))
+                        .border_1()
+                        .border_color(border)
+                        .text_color(muted_fg)
+                        .child(msg),
+                )
+            })
+            .when(folders.len() + skins.len() > 0, |el| el.child(grid));
+
+        if let Some(dest) = current_folder.clone() {
+            let file_dest = dest.clone();
+            grid_scroll = grid_scroll
+                .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                    this.import_dropped(paths.paths(), &file_dest, cx);
+                }))
+                .on_drop(cx.listener(move |this, drag: &GalleryDrag, w, cx| {
+                    this.drop_gallery_entries(&drag.paths, &dest, w, cx);
+                }));
+        }
+
+        let checked_count = self.gallery.checked.len();
+        let batch_bar = (checked_count > 0).then(|| {
+            let label = if checked_count == 1 {
+                format!("1 {}", self.app.tr("item selected"))
+            } else {
+                format!("{checked_count} {}", self.app.tr("items selected"))
+            };
+            let move_dest = current_folder
+                .clone()
+                .or_else(|| self.app.library.first().cloned());
+            div()
+                .id("gallery-batch-bar")
+                .absolute()
+                .left_3()
+                .right_3()
+                .bottom_3()
+                .h(ui_size(40.))
+                .px_3()
+                .rounded(ui_size(chrome::RADIUS + 2.))
+                .bg(popover)
+                .border_1()
+                .border_color(input_border)
+                .shadow_md()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            chrome::text_button(
+                                "gallery-batch-move",
+                                chrome::Look::Primary,
+                                self.app.tr("Move to…"),
+                                move_dest.is_none(),
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, w, cx| {
+                                    if let Some(parent) = &move_dest {
+                                        let sources: Vec<_> =
+                                            this.gallery.checked.iter().cloned().collect();
+                                        if sources.len() == 1 {
+                                            this.begin_dialog(
+                                                FileDialog::Move {
+                                                    source: sources.into_iter().next().unwrap(),
+                                                    parent: parent.clone(),
+                                                },
+                                                w,
+                                                cx,
+                                            );
+                                        } else if !sources.is_empty() {
+                                            this.begin_dialog(
+                                                FileDialog::MoveBatch {
+                                                    sources,
+                                                    parent: parent.clone(),
+                                                },
+                                                w,
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                },
+                            )),
+                        )
+                        .child(
+                            chrome::text_button(
+                                "gallery-batch-clear",
+                                chrome::Look::Ghost,
+                                self.app.tr("Clear"),
+                                false,
+                                cx,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.gallery.checked.clear();
+                                cx.notify();
+                            })),
+                        ),
+                )
+        });
+
+        let grid_pane = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .when(!compact, |p| p.border_r_1().border_color(border))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(border)
+                    .children(root_strip)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(crumbs)
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(ui_size(chrome::SMALL_TEXT))
+                                    .text_color(muted_fg)
+                                    .child(counts_text),
+                            ),
+                    )
+                    .child(filter_row),
+            )
+            .child(grid_scroll)
+            .children(batch_bar);
+
+        let inspector = div()
+            .when(!compact, |el| el.w(ui_size(inspector_w)).flex_shrink_0())
+            .when(compact, |el| {
+                el.w_full()
+                    .h(ui_size(400.))
+                    .flex_shrink_0()
+                    .border_t_1()
+                    .border_color(border)
+            })
+            .min_h_0()
+            .child(self.gallery_inspector(cx));
+
+        div()
+            .id("gallery-page")
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .bg(bg)
+            .text_color(fg)
+            .text_size(ui_size(chrome::TEXT))
+            .child(self.gallery_header(current_folder.as_ref(), cx))
+            .child(
+                div()
+                    .id("gallery-body")
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .when(compact, |body| body.flex_col().overflow_y_scroll())
+                    .when(show_tree, |body| {
+                        body.child(self.gallery_folder_tree(current_folder.as_ref(), &stats, cx))
+                    })
+                    .child(grid_pane)
+                    .child(inspector),
+            )
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Entry, GallerySort, HashMap, Path, PathBuf, breadcrumb_trail, can_drop_onto,
+        compute_folder_stats, gallery_visible_items,
+    };
+
+    fn entry(path: &str, depth: usize, is_dir: bool) -> Entry {
+        let p = PathBuf::from(path);
+        let name = if is_dir { p.file_name() } else { p.file_stem() }
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        Entry {
+            path: p,
+            name,
+            is_dir,
+            depth,
+            modified: None,
+        }
+    }
+
+    #[test]
+    fn nested_folder_stats_roll_up_descendant_skins_and_direct_subfolders() {
+        let entries = vec![
+            entry("Skins", 0, true),
+            entry("Skins/PvP", 1, true),
+            entry("Skins/PvP/Ranked", 2, true),
+            entry("Skins/PvP/Ranked/Eclipse.png", 3, false),
+            entry("Skins/PvP/Ranked/Frost.png", 3, false),
+            entry("Skins/PvP/Rogue.png", 2, false),
+            entry("Skins/Popitosik.png", 1, false),
+        ];
+        let stats = compute_folder_stats(&entries);
+        let root = &stats[Path::new("Skins")];
+        assert_eq!(root.subfolders, 1);
+        assert_eq!(root.total_skins, 4);
+        assert_eq!(root.preview_skins.len(), 4);
+
+        let pvp = &stats[Path::new("Skins/PvP")];
+        assert_eq!(pvp.subfolders, 1);
+        assert_eq!(pvp.total_skins, 3);
+        assert_eq!(pvp.preview_skins.len(), 3);
+
+        let ranked = &stats[Path::new("Skins/PvP/Ranked")];
+        assert_eq!(ranked.subfolders, 0);
+        assert_eq!(ranked.total_skins, 2);
+    }
+
+    #[test]
+    fn breadcrumbs_trace_nested_folders_from_library_root() {
+        let roots = vec![PathBuf::from("/lib/Skins")];
+        let trail = breadcrumb_trail(Path::new("/lib/Skins/PvP/Ranked"), &roots);
+        assert_eq!(
+            trail,
+            vec![
+                ("Skins".into(), PathBuf::from("/lib/Skins")),
+                ("PvP".into(), PathBuf::from("/lib/Skins/PvP")),
+                ("Ranked".into(), PathBuf::from("/lib/Skins/PvP/Ranked")),
+            ]
+        );
+    }
+
+    #[test]
+    fn gallery_items_list_direct_children_and_search_recursively() {
+        let entries = vec![
+            entry("Skins", 0, true),
+            entry("Skins/PvP", 1, true),
+            entry("Skins/PvP/Ranked", 2, true),
+            entry("Skins/PvP/Ranked/Eclipse.png", 3, false),
+            entry("Skins/Popitosik.png", 1, false),
+        ];
+        let models = HashMap::new();
+        let (folders, skins) = gallery_visible_items(
+            &entries,
+            Path::new("Skins"),
+            "",
+            GallerySort::NameAsc,
+            &models,
+        );
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].name, "PvP");
+        assert_eq!(skins.len(), 1);
+        assert_eq!(skins[0].name, "Popitosik");
+
+        let (q_folders, q_skins) = gallery_visible_items(
+            &entries,
+            Path::new("Skins"),
+            "eclipse",
+            GallerySort::NameAsc,
+            &models,
+        );
+        assert!(q_folders.is_empty());
+        assert_eq!(q_skins.len(), 1);
+        assert_eq!(q_skins[0].name, "Eclipse");
+    }
+
+    #[test]
+    fn drop_validation_blocks_dropping_folder_into_itself_or_descendant() {
+        assert!(!can_drop_onto(
+            &[PathBuf::from("Skins/PvP")],
+            Path::new("Skins/PvP")
+        ));
+        assert!(!can_drop_onto(
+            &[PathBuf::from("Skins/PvP")],
+            Path::new("Skins/PvP/Ranked")
+        ));
+        assert!(can_drop_onto(
+            &[PathBuf::from("Skins/PvP")],
+            Path::new("Skins/Roleplay")
+        ));
+    }
+}

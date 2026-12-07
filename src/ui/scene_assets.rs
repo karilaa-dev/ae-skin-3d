@@ -58,6 +58,7 @@ impl EditorWindow {
         }
         self.app.editor.end();
         self.viewport.end_placement_gesture();
+        self.gallery_open = false;
         self.scenes_open = true;
         self.layers_open = false;
         self.lighting_open = false;

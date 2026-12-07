@@ -78,6 +78,7 @@ impl Action {
             Open => "open",
             Import | CustomModel | PaletteFile(false) => "import",
             OpenScenes => "grass",
+            OpenGallery => "gallery",
             SelectScene(scene) => match scene {
                 SceneId::Studio => "view-3d",
                 SceneId::Superflat => "grid",
@@ -267,6 +268,7 @@ impl EditorWindow {
         let active_model = self.app.skin().map(|skin| skin.model.as_str());
         let checked = match &action {
             SelectScene(id) => *id == s.active_scene(),
+            OpenGallery => self.gallery_open,
             Mode(mode) => self.view_mode() == *mode,
             Place(tool) => self.placement_tool == Some(*tool),
             TimePreset(time) => s.scene_time == *time,
@@ -388,6 +390,7 @@ impl EditorWindow {
                 ],
             ],
             super::Menu::View => vec![
+                vec![("Skin gallery", OpenGallery)],
                 vec![
                     ("Zoom interface in", InterfaceZoom(Zoom::In)),
                     ("Zoom interface out", InterfaceZoom(Zoom::Out)),

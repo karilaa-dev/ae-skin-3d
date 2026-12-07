@@ -28,6 +28,7 @@ pub(super) enum Action {
     InterfaceZoom(shortcuts::Zoom),
     Settings,
     OpenScenes,
+    OpenGallery,
     SelectScene(mcskin_storage::SceneId),
     SceneSettings(mcskin_storage::SceneId),
     Download,
@@ -133,7 +134,10 @@ impl EditorWindow {
         use mcskin_editor::Tool as T;
         if self.walkthrough_active() {
             // Native menus can dispatch directly, without a canvas input event.
-            if matches!(action, Mode(_) | OpenScenes | SelectScene(_) | Settings) {
+            if matches!(
+                action,
+                Mode(_) | OpenScenes | OpenGallery | SelectScene(_) | Settings
+            ) {
                 self.exit_walkthrough(cx);
             } else {
                 return;
@@ -168,7 +172,9 @@ impl EditorWindow {
             | LanguageEditor | Shortcuts | Settings | Download | Capes | Update | AutoUpdate
             | HelpLink(_) | Licenses | Menu(_) | PartPanel | Incremental | SwatchEdit
             | SwatchAdd | SwatchRemove | ResizeExact | Capture(_) | CustomModel | BrushFile
-            | PaletteFile(_) | OpenScenes | SelectScene(_) | SceneSettings(_) => false,
+            | PaletteFile(_) | OpenScenes | OpenGallery | SelectScene(_) | SceneSettings(_) => {
+                false
+            }
             Tool(_) | SavedBrush(_) | CircleBrush(_) | BrushPreset(_) | Brush(_)
             | EffectMode(_) | Swap => self.viewport.has_hover(),
             _ => true,
@@ -196,6 +202,7 @@ impl EditorWindow {
                 Shortcuts => self.shortcuts.open = true,
                 Settings => self.panels.show_settings = true,
                 OpenScenes => self.open_scenes(w, cx),
+                OpenGallery => self.open_gallery(w, cx),
                 SelectScene(id) => self.select_scene(id, cx),
                 SceneSettings(scene) => self.open_scene_settings_for(scene, cx),
                 Download => self.panels.show_download = true,

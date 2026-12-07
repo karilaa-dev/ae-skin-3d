@@ -7,7 +7,7 @@ use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu};
 mod scene;
 mod settings;
 mod thumbnails;
-use thumbnails::Thumbnail;
+pub(crate) use thumbnails::Thumbnail;
 
 use crate::{
     assets::icon,
@@ -36,11 +36,18 @@ enum Page {
 }
 
 #[derive(Clone)]
-enum FileDialog {
+pub(crate) enum FileDialog {
     Rename(PathBuf),
     Folder(PathBuf),
     Delete(PathBuf),
-    Move { source: PathBuf, parent: PathBuf },
+    Move {
+        source: PathBuf,
+        parent: PathBuf,
+    },
+    MoveBatch {
+        sources: Vec<PathBuf>,
+        parent: PathBuf,
+    },
 }
 
 pub(crate) struct PanelState {
@@ -58,9 +65,9 @@ pub(crate) struct PanelState {
     cape_search: Entity<InputState>,
     name: Entity<InputState>,
     username: Entity<InputState>,
-    entries: Vec<Entry>,
-    dirs: HashSet<PathBuf>,
-    modified: HashMap<PathBuf, std::time::SystemTime>,
+    pub(crate) entries: Vec<Entry>,
+    pub(crate) dirs: HashSet<PathBuf>,
+    pub(crate) modified: HashMap<PathBuf, std::time::SystemTime>,
     visible: Vec<usize>,
     filtered_query: Option<String>,
     filtered_expansion: HashSet<PathBuf>,
@@ -75,8 +82,8 @@ pub(crate) struct PanelState {
     move_expanded: HashSet<PathBuf>,
     selected: Option<PathBuf>,
     version: Option<u64>,
-    loading: bool,
-    error: String,
+    pub(crate) loading: bool,
+    pub(crate) error: String,
     sort_reverse: bool,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
@@ -84,7 +91,7 @@ pub(crate) struct PanelState {
     pub(crate) dialog_error: String,
     downloading: bool,
     selected_cape: Option<usize>,
-    move_return: Option<PathBuf>,
+    move_return: Option<Vec<PathBuf>>,
     save_settings_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -256,7 +263,7 @@ impl Render for DraggedPath {
 }
 
 impl EditorWindow {
-    fn scan_if_needed(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn scan_if_needed(&mut self, cx: &mut Context<Self>) {
         let version = self.app.library_version;
         if self.panels.version == Some(version) {
             return;
@@ -326,6 +333,13 @@ impl EditorWindow {
                 for (path, stamp) in &this.panels.modified {
                     if modified.get(path) != Some(stamp) {
                         cx.remove_asset::<Thumbnail>(&Thumbnail::Skin(path.clone(), Some(*stamp)));
+                        for slim in [None, Some(true), Some(false)] {
+                            cx.remove_asset::<Thumbnail>(&Thumbnail::SkinBody(
+                                path.clone(),
+                                Some(*stamp),
+                                slim,
+                            ));
+                        }
                     }
                 }
                 this.panels.modified = modified;
@@ -333,6 +347,8 @@ impl EditorWindow {
                 this.panels.filtered_query = None;
                 this.panels.loading = false;
                 this.panels.error = error;
+                this.gallery
+                    .reconcile(&this.panels.entries, &this.app.library);
                 cx.notify();
             });
         })
@@ -343,7 +359,7 @@ impl EditorWindow {
         icon(key, self.app.settings.icons, color, size)
     }
 
-    fn is_entry_dir(&self, path: &Path) -> bool {
+    pub(crate) fn is_entry_dir(&self, path: &Path) -> bool {
         self.panels.dirs.contains(path)
             || self.app.library.iter().any(|r| r == path)
             || (!self.panels.modified.contains_key(path) && path.is_dir())
@@ -439,6 +455,13 @@ impl EditorWindow {
                 div()
                     .flex()
                     .gap(px(2.))
+                    .child(self.explore_button(
+                        "open-gallery",
+                        "Skin gallery",
+                        "gallery",
+                        cx,
+                        |this, w, cx| this.open_gallery(w, cx),
+                    ))
                     .child(self.explore_button(
                         "refresh-library",
                         "Refresh library",
@@ -881,6 +904,81 @@ impl EditorWindow {
         cx.notify();
     }
 
+    pub(crate) fn move_entry_auto_suffix(
+        &mut self,
+        source: &Path,
+        parent: &Path,
+    ) -> anyhow::Result<PathBuf> {
+        let mut dest = parent.join(source.file_name().unwrap_or_default());
+        if !source.is_dir() && dest.exists() {
+            let base_stem = source.file_stem().unwrap_or_default().to_string_lossy();
+            let suffix = self.app.tr("Moved");
+            let mut stem = format!("{base_stem} - {suffix}");
+            dest = parent.join(format!("{stem}.png"));
+            let mut n = 2u32;
+            while dest.exists() {
+                stem = format!("{base_stem} - {suffix} ({n})");
+                dest = parent.join(format!("{stem}.png"));
+                n += 1;
+            }
+            self.app.move_named(source, parent, &stem).map(|_| dest)
+        } else {
+            self.app.move_to(source, parent).map(|_| dest)
+        }
+    }
+
+    pub(crate) fn drag_library_entries(
+        &mut self,
+        sources: &[PathBuf],
+        parent: &Path,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<(PathBuf, PathBuf)> {
+        let copy = w.modifiers().control || (cfg!(target_os = "macos") && w.modifiers().alt);
+        let mut moved = Vec::new();
+        for source in sources {
+            if source == parent || parent.starts_with(source) {
+                continue;
+            }
+            if !copy && source.parent() == Some(parent) {
+                continue;
+            }
+            let result = if copy {
+                self.app.copy_to(source, parent)
+            } else {
+                self.move_entry_auto_suffix(source, parent)
+            };
+            match result {
+                Ok(path) => {
+                    self.panels.selected = Some(path.clone());
+                    self.panels.expanded.insert(parent.to_owned());
+                    moved.push((source.clone(), path));
+                }
+                Err(e) => self.report(Err(e)),
+            }
+        }
+        if !moved.is_empty() {
+            let verb = if copy { "Copied" } else { "Moved" };
+            let target_name = parent
+                .file_name()
+                .unwrap_or(parent.as_os_str())
+                .to_string_lossy();
+            self.app.status = if moved.len() == 1 {
+                let name = moved[0]
+                    .1
+                    .file_stem()
+                    .or_else(|| moved[0].1.file_name())
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                format!("{verb} {name} to {target_name}")
+            } else {
+                format!("{verb} {} items to {target_name}", moved.len())
+            };
+            self.changed(cx);
+        }
+        moved
+    }
+
     fn drag_library_entry(
         &mut self,
         source: &Path,
@@ -888,44 +986,15 @@ impl EditorWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let copy = w.modifiers().control || (cfg!(target_os = "macos") && w.modifiers().alt);
-        if source == parent || parent.starts_with(source) {
-            return;
-        }
-        if !copy && source.parent() == Some(parent) {
-            return;
-        }
-        let result = if copy {
-            self.app.copy_to(source, parent)
-        } else {
-            let mut dest = parent.join(source.file_name().unwrap_or_default());
-            if !source.is_dir() && dest.exists() {
-                let base_stem = source.file_stem().unwrap_or_default().to_string_lossy();
-                let suffix = self.app.tr("Moved");
-                let mut stem = format!("{base_stem} - {suffix}");
-                dest = parent.join(format!("{stem}.png"));
-                let mut n = 2u32;
-                while dest.exists() {
-                    stem = format!("{base_stem} - {suffix} ({n})");
-                    dest = parent.join(format!("{stem}.png"));
-                    n += 1;
-                }
-                self.app.move_named(source, parent, &stem).map(|_| dest)
-            } else {
-                self.app.move_to(source, parent).map(|_| dest)
-            }
-        };
-        match result {
-            Ok(path) => {
-                self.panels.selected = Some(path);
-                self.panels.expanded.insert(parent.to_owned());
-            }
-            Err(e) => self.report(Err(e)),
-        }
-        self.changed(cx);
+        let _ = self.drag_library_entries(&[source.to_owned()], parent, w, cx);
     }
 
-    fn import_dropped(&mut self, paths: &[PathBuf], parent: &Path, cx: &mut Context<Self>) {
+    pub(crate) fn import_dropped(
+        &mut self,
+        paths: &[PathBuf],
+        parent: &Path,
+        cx: &mut Context<Self>,
+    ) {
         let mut imported = 0;
         let mut errors = vec![];
         for file in paths {
@@ -953,7 +1022,11 @@ impl EditorWindow {
         self.changed(cx);
     }
 
-    fn pick_library_paths(&mut self, destination: Option<PathBuf>, cx: &mut Context<Self>) {
+    pub(crate) fn pick_library_paths(
+        &mut self,
+        destination: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         let library = destination.is_none();
         self.prompt_paths(
             PathPromptOptions {
