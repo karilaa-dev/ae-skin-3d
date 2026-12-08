@@ -13,7 +13,7 @@ const MAX_NBT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_REGION_CELLS: usize = 16 * 1024 * 1024;
 const MAX_SOLID_BLOCKS: usize = 2 * 1024 * 1024;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BlockState {
     pub name: String,
     pub properties: BTreeMap<String, String>,
@@ -57,6 +57,10 @@ impl Litematic {
 
     pub fn block_entities(&self) -> impl Iterator<Item = ([i32; 3], &Compound)> {
         self.block_entities.iter().map(|(&pos, data)| (pos, data))
+    }
+
+    pub(crate) fn block_entity(&self, pos: [i32; 3]) -> Option<&Compound> {
+        self.block_entities.get(&pos)
     }
 
     pub fn entities(&self) -> &[SchematicEntity] {
@@ -271,7 +275,7 @@ fn vector(parent: &Compound, field: &str) -> Result<[i32; 3]> {
     Ok(result)
 }
 
-fn read_state(mut entry: Compound) -> Result<BlockState> {
+pub(crate) fn read_state(mut entry: Compound) -> Result<BlockState> {
     let Some(Value::String(mut name)) = entry.remove("Name") else {
         bail!("Block state is missing its name")
     };
@@ -291,7 +295,23 @@ fn read_state(mut entry: Compound) -> Result<BlockState> {
             properties.insert(key, value);
         }
     }
-    Ok(BlockState { name, properties })
+    // DataFixers renamed these vanilla IDs between schematic versions. Keep the
+    // properties so the modern model, tint, collision and block entity agree.
+    let renamed = match name.as_str() {
+        "minecraft:chain" => "minecraft:iron_chain",
+        "minecraft:grass" if properties.contains_key("snowy") => "minecraft:grass_block",
+        "minecraft:grass" => "minecraft:short_grass",
+        "minecraft:grass_path" => "minecraft:dirt_path",
+        "minecraft:sign" => "minecraft:oak_sign",
+        "minecraft:wall_sign" => "minecraft:oak_wall_sign",
+        "minecraft:flowing_water" => "minecraft:water",
+        "minecraft:flowing_lava" => "minecraft:lava",
+        _ => return Ok(BlockState { name, properties }),
+    };
+    Ok(BlockState {
+        name: renamed.into(),
+        properties,
+    })
 }
 
 #[cfg(test)]
@@ -300,6 +320,31 @@ mod tests {
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use valence_nbt::compound;
+
+    #[test]
+    fn renamed_palette_blocks_keep_their_properties_and_namespaces() {
+        for (name, expected) in [
+            ("chain", "minecraft:iron_chain"),
+            ("minecraft:grass", "minecraft:short_grass"),
+            ("minecraft:grass_path", "minecraft:dirt_path"),
+            ("minecraft:sign", "minecraft:oak_sign"),
+            ("minecraft:wall_sign", "minecraft:oak_wall_sign"),
+            ("minecraft:flowing_water", "minecraft:water"),
+            ("minecraft:flowing_lava", "minecraft:lava"),
+            ("example:chain", "example:chain"),
+        ] {
+            assert_eq!(
+                read_state(compound! { "Name" => name }).unwrap().name,
+                expected
+            );
+        }
+        let state = read_state(compound! {
+            "Name" => "minecraft:grass", "Properties" => compound! { "snowy" => "true" }
+        })
+        .unwrap();
+        assert_eq!(state.name, "minecraft:grass_block");
+        assert_eq!(state.properties["snowy"], "true");
+    }
 
     fn coords([x, y, z]: [i32; 3]) -> Compound {
         compound! { "x" => x, "y" => y, "z" => z }
@@ -368,6 +413,29 @@ mod tests {
             scene.entities()[1].data.get("id"),
             Some(&Value::String("minecraft:armor_stand".into()))
         );
+    }
+
+    #[test]
+    fn saved_piston_cargo_mesh_uses_its_fractional_world_position() {
+        let mut r = region([-2, 4, 8], [1; 3], vec![0]);
+        r.insert(
+            "BlockStatePalette",
+            List::Compound(vec![compound! { "Name" => "minecraft:moving_piston" }]),
+        );
+        r.insert(
+            "TileEntities",
+            List::Compound(vec![compound! {
+                "x" => 0, "y" => 0, "z" => 0, "id" => "minecraft:piston",
+                "blockState" => compound! {"Name" => "minecraft:stone"},
+                "facing" => 5, "extending" => 1i8, "progress" => 0.5f32,
+            }]),
+        );
+        let scene = Litematic::from_bytes(&schematic(compound! { "r" => r })).unwrap();
+        let mesh = crate::WorldMesh::from_litematic(&scene).unwrap();
+        assert_eq!(mesh.chunks.len(), 1);
+        assert_eq!(mesh.chunks[0].quads.len(), 6);
+        assert_eq!(mesh.chunks[0].min.to_array(), [-2.5, 4., 8.]);
+        assert_eq!(mesh.chunks[0].max.to_array(), [-1.5, 5., 9.]);
     }
 
     #[test]

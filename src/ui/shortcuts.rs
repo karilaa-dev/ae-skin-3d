@@ -372,11 +372,7 @@ impl EditorWindow {
         }
         if self.scenes_open {
             if k.key == "escape" && !self.panels.modal_open() && !w.has_active_dialog(cx) {
-                if self.scene_rename.is_some() {
-                    self.cancel_scene_rename(w, cx);
-                } else {
-                    self.close_scenes(w, cx);
-                }
+                self.close_scenes(w, cx);
                 cx.stop_propagation();
             }
             return;

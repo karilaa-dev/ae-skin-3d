@@ -149,7 +149,7 @@ fn scene_file_stem(path: &Path) -> String {
         .into_owned()
 }
 
-pub(super) fn custom_scene_title(path: &Path, name: Option<&str>) -> String {
+pub(crate) fn custom_scene_title(path: &Path, name: Option<&str>) -> String {
     name.map_or_else(|| scene_file_stem(path), str::to_owned)
 }
 
@@ -481,6 +481,7 @@ impl EditorWindow {
                 .map(|group| {
                     group
                         .into_iter()
+                        .filter(|(_, action)| self.action_visible(action))
                         .map(|(label, action)| self.menu_entry(self.app.tr(label), action))
                         .collect()
                 })

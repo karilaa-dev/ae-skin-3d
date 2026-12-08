@@ -48,6 +48,9 @@ impl Document {
     pub fn image(&self) -> &RgbaImage {
         &self.pixels
     }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
     pub fn is_dirty(&self) -> bool {
         self.revision != self.saved_revision
     }

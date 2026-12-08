@@ -654,13 +654,15 @@ impl Session {
         Ok(model)
     }
     /// Live texture and model for a path that is currently open in an editor tab.
-    pub fn open_skin_snapshot(&self, path: &Path) -> Option<(RgbaImage, String)> {
+    pub fn open_skin_document(
+        &self,
+        path: &Path,
+    ) -> Option<(DocId, &mcskin_editor::Document, &str)> {
         let (&id, file) = self
             .documents
             .iter()
             .find(|(_, f)| !f.read_only && f.path == path)?;
-        let image = self.editor.document(id)?.image().clone();
-        Some((image, file.model.clone()))
+        Some((id, self.editor.document(id)?, &file.model))
     }
     pub fn compatible_paths(&mut self, cape: bool) -> Vec<PathBuf> {
         if self.indexed_version != Some(self.library_version)

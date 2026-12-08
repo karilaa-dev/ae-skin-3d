@@ -64,12 +64,12 @@ pub(super) fn background(
 
 pub(super) fn composite_bgra(
     target: &mut RgbaImage,
-    sheet: Sheet,
+    [x, y, w, h]: [f32; 4],
     image: &RgbaImage,
     grid: Option<[u8; 4]>,
 ) {
-    let [x, y, w, h] = sheet.rect;
-    let [dx, dy] = [sheet.dims[0] as f32 / w, sheet.dims[1] as f32 / h];
+    let (iw, ih) = (image.width() as f32, image.height() as f32);
+    let [dx, dy] = [iw / w, ih / h];
     let grid = grid.map(to_bgra);
     let (tw, th) = target.dimensions();
     let (src_w, src) = (image.width() as usize, image.as_raw().as_chunks::<4>().0);
@@ -81,14 +81,14 @@ pub(super) fn composite_bgra(
     );
     for py in y0..bottom {
         let vf = (py as f32 + 0.5 - y) * dy;
-        if !(0.0..sheet.dims[1] as f32).contains(&vf) {
+        if !(0.0..ih).contains(&vf) {
             continue;
         }
         let grid_y = grid.is_some() && vf.fract() < dy;
         let (src_row, dst_row) = (vf as usize * src_w, py as usize * tw as usize);
         for px in x0..right {
             let uf = (px as f32 + 0.5 - x) * dx;
-            if !(0.0..sheet.dims[0] as f32).contains(&uf) {
+            if !(0.0..iw).contains(&uf) {
                 continue;
             }
             let c = to_bgra(src[src_row + uf as usize]);
@@ -237,12 +237,12 @@ mod tests {
     fn translucent_grid_and_guide_colors_leave_interior_pixels_intact() {
         let mut target = background([8, 8], [0, 0, 0, 255], None);
         let texture = RgbaImage::from_pixel(2, 2, image::Rgba([50, 120, 200, 255]));
-        let sheet = Sheet {
-            id: 1,
-            dims: [2, 2],
-            rect: [0., 0., 8., 8.],
-        };
-        composite_bgra(&mut target, sheet, &texture, Some([250, 120, 0, 128]));
+        composite_bgra(
+            &mut target,
+            [0., 0., 8., 8.],
+            &texture,
+            Some([250, 120, 0, 128]),
+        );
         assert_eq!(target.get_pixel(4, 2).0, to_bgra([150, 120, 100, 255]));
         assert_eq!(target.get_pixel(1, 1).0, to_bgra(texture.get_pixel(0, 0).0));
 

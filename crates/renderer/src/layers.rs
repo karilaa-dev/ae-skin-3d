@@ -54,16 +54,13 @@ pub(crate) fn append(
     pose: Mat4,
     img: &RgbaImage,
     opts: &Options,
+    first_person: bool,
     base: Face,
     out: &mut Vec<Face>,
 ) {
     let size = [img.width(), img.height()];
     // 3D Skin Layers uses firstPersonPixelScaling for the hand's sleeve.
-    let pixel_scale = if opts.first_person.is_some() {
-        1.1
-    } else {
-        opts.pixel_scale
-    };
+    let pixel_scale = if first_person { 1.1 } else { opts.pixel_scale };
     let scales = [opts.head_scale, opts.body_width, pixel_scale].map(f32::to_bits);
     let alphas = || {
         part.faces.iter().flat_map(|f| {

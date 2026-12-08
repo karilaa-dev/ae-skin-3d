@@ -1,5 +1,5 @@
 use crate::{
-    Model, Part, layers,
+    Model, Part, WalkPerspective, layers,
     model::Quad,
     world::{RayPurpose, WorldMesh, intersects_box},
 };
@@ -136,6 +136,10 @@ impl Camera {
     pub fn with_walk_view(mut self, view: crate::WalkView) -> Self {
         self.walk = Some(view);
         self
+    }
+
+    pub fn set_look(&mut self, yaw: f32, pitch: f32) {
+        self.look = Vec2::new(yaw, pitch);
     }
 
     pub fn reset_look(&mut self) {
@@ -313,6 +317,7 @@ pub struct Scene<'a> {
     rotation: Quat,
     bounds: OnceLock<(Vec3, f32)>,
     fixed_anchor: Option<Vec3>,
+    walk_camera_distance: OnceLock<f32>,
     pub(crate) accessory: Option<(&'a Model, &'a RgbaImage, f32)>,
 }
 
@@ -383,6 +388,7 @@ impl<'a> Scene<'a> {
             rotation: Quat::IDENTITY,
             bounds: OnceLock::new(),
             fixed_anchor: None,
+            walk_camera_distance: OnceLock::new(),
         }
     }
 
@@ -396,6 +402,7 @@ impl<'a> Scene<'a> {
         locked: bool,
     ) -> Self {
         self.feet = Vec3::from_array(feet);
+        self.walk_camera_distance.take();
         self.world = Some(PlacedWorld {
             mesh,
             ticks,
@@ -421,11 +428,16 @@ impl<'a> Scene<'a> {
 
     pub fn with_camera(mut self, camera: &'a Camera) -> Self {
         self.camera = camera;
+        self.walk_camera_distance.take();
+        self.bounds.take();
         self
     }
 
     /// The orbit anchor to preserve while manipulating the player in the viewport.
     pub fn camera_anchor(&self) -> [f32; 3] {
+        if let Some(walk) = self.camera.walk {
+            return walk.feet.map(|v| v as f32);
+        }
         if let Some(anchor) = self.fixed_anchor {
             return anchor.to_array();
         }
@@ -438,9 +450,7 @@ impl<'a> Scene<'a> {
     }
 
     pub(crate) fn player_eye(&self) -> Vec3 {
-        if let Some(walk) = self.camera.walk
-            && self.hand().is_some()
-        {
+        if let Some(walk) = self.camera.walk {
             return Vec3::from_array(walk.feet.map(|n| n as f32)) + Vec3::Y * walk.eye_height;
         }
         self.feet + self.rotation * (Vec3::Y * 1.62)
@@ -453,6 +463,13 @@ impl<'a> Scene<'a> {
     }
 
     pub(crate) fn hand(&self) -> Option<Hand> {
+        if self
+            .camera
+            .walk
+            .is_some_and(|walk| walk.perspective != WalkPerspective::FirstPerson)
+        {
+            return None;
+        }
         self.options.first_person.filter(|_| {
             self.model
                 .supports_first_person(self.image.dimensions().into())
@@ -604,6 +621,42 @@ impl<'a> Scene<'a> {
         if self.hand().is_some() {
             return Mat4::IDENTITY;
         }
+        if let Some(walk) = self.camera.walk {
+            let (yaw, pitch) = if walk.perspective == WalkPerspective::InFront {
+                (walk.yaw + std::f32::consts::PI, -walk.pitch)
+            } else {
+                (walk.yaw, walk.pitch)
+            };
+            let distance = *self.walk_camera_distance.get_or_init(|| {
+                // Camera.getMaxZoom probes the eight corners of a 0.2-block box.
+                let Some(world) = &self.world else { return 4. };
+                let (sy, cy) = yaw.sin_cos();
+                let (sp, cp) = pitch.sin_cos();
+                let behind = Vec3::new(sy * cp, sp, -cy * cp);
+                let eye = self.player_eye();
+                let mut distance = 4.;
+                for i in 0..8 {
+                    let offset =
+                        Vec3::new((i & 1) as f32, ((i >> 1) & 1) as f32, ((i >> 2) & 1) as f32)
+                            * 0.2
+                            - Vec3::splat(0.1);
+                    let segment = behind * distance;
+                    if let Some(t) = world
+                        .intersections(eye + offset, segment, true)
+                        .reduce(f32::min)
+                    {
+                        distance = distance.min((segment * t + offset).length());
+                    }
+                }
+                distance
+            });
+            return translation(0., 0., -distance * PIXELS_PER_BLOCK)
+                * Mat4::from_rotation_x(pitch)
+                * Mat4::from_rotation_y(std::f32::consts::PI + yaw)
+                * translation(0., -walk.eye_height * PIXELS_PER_BLOCK, 0.)
+                * Mat4::from_scale(MODEL_AXES)
+                * translation(0., -self.bounds().1, 0.);
+        }
         let c = self.camera;
         translation(c.offset.x, c.offset.y, -c.distance)
             * Mat4::from_rotation_x(std::f32::consts::PI + c.pitch)
@@ -650,12 +703,12 @@ impl<'a> Scene<'a> {
     }
 
     fn projection(&self, [w, h]: [u32; 2], first_person_fov: f32) -> Mat4 {
-        let (fov, near): (f32, f32) = if self.hand().is_some() {
+        let (fov, near): (f32, f32) = if self.camera.walk.is_some() || self.hand().is_some() {
             (first_person_fov, 0.8)
         } else {
             (45., 8.)
         };
-        Mat4::perspective_rh(
+        let projection = Mat4::perspective_rh(
             fov.to_radians(),
             w.max(1) as f32 / h.max(1) as f32,
             near,
@@ -664,13 +717,31 @@ impl<'a> Scene<'a> {
             } else {
                 512.
             },
-        )
+        );
+        let Some(walk) = self.camera.walk else {
+            return projection;
+        };
+        // GameRenderer.bobView translates in blocks before rotating the view.
+        let (sin, cos) = walk.bob_phase.sin_cos();
+        let bob = walk.bob_amplitude;
+        projection
+            * translation(
+                sin * bob * 0.5 * PIXELS_PER_BLOCK,
+                -(cos * bob).abs() * PIXELS_PER_BLOCK,
+                0.,
+            )
+            * rz(sin * bob * 3.)
+            * rx(((walk.bob_phase - 0.2).cos() * bob).abs() * 5.)
     }
 
     pub(crate) fn vp(&self, size: [u32; 2]) -> Mat4 {
         // Camera.calculateHudFov and GameRenderer use 70 degrees for the idle hand.
         // Skin rendering and picking share this projection at every world FOV.
-        self.projection(size, 70.) * self.view()
+        if self.camera.walk.is_some() && self.hand().is_none() {
+            self.world_projection(size) * self.view()
+        } else {
+            self.projection(size, 70.) * self.view()
+        }
     }
 
     pub(crate) fn faces(&self) -> Vec<Face> {
@@ -759,7 +830,15 @@ impl<'a> Scene<'a> {
                     && image.width() != 0
                     && image.height() != 0;
                 if use_layers {
-                    layers::append(part, pose, image, self.options, prototype, &mut faces);
+                    layers::append(
+                        part,
+                        pose,
+                        image,
+                        self.options,
+                        hand.is_some(),
+                        prototype,
+                        &mut faces,
+                    );
                 }
                 for quad in &part.faces {
                     faces.push(Face {
@@ -772,13 +851,19 @@ impl<'a> Scene<'a> {
                 }
             }
         }
-        let shift = (self.feet - anchor) * MODEL_AXES * PIXELS_PER_BLOCK;
-        if hand.is_none() && (shift != Vec3::ZERO || self.rotation != Quat::IDENTITY) {
+        let (feet, rotation) = self.camera.walk.map_or((self.feet, self.rotation), |walk| {
+            (
+                Vec3::from_array(walk.feet.map(|v| v as f32)),
+                Quat::from_rotation_y(-walk.yaw),
+            )
+        });
+        let shift = (feet - anchor) * MODEL_AXES * PIXELS_PER_BLOCK;
+        if hand.is_none() && (shift != Vec3::ZERO || rotation != Quat::IDENTITY) {
             let pivot = Vec3::Y * self.bounds().1;
             let axes = Mat4::from_scale(MODEL_AXES);
             let transform = Mat4::from_translation(pivot + shift)
                 * axes
-                * Mat4::from_quat(self.rotation)
+                * Mat4::from_quat(rotation)
                 * axes
                 * Mat4::from_translation(-pivot);
             // Part-local layer geometry is cached; apply the placement to the

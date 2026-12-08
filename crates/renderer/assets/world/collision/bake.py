@@ -3,6 +3,7 @@
 Source: https://piston-data.mojang.com/v1/objects/33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c/server.jar
 The server and its libraries are temporary inputs. collision.json.gz contains only
 the extracted registered collision boxes, property lookups and ground friction.
+defaults.json.gz supplies the registered default block properties for rendering.
 """
 
 import gzip
@@ -31,11 +32,15 @@ with TemporaryDirectory() as tmp, ZipFile(source) as server:
         and n.endswith(".jar")
     ]
     target = Path(tmp) / "collision.json"
+    defaults = Path(tmp) / "defaults.json"
     subprocess.run(
-        ["java", "-cp", os.pathsep.join(jars), str(here / "Dump.java"), str(target)],
+        ["java", "-cp", os.pathsep.join(jars), str(here / "Dump.java"), str(target), str(defaults)],
         cwd=tmp,
         check=True,
     )
     (here / "collision.json.gz").write_bytes(
         gzip.compress(target.read_bytes(), mtime=0)
+    )
+    (here.parent / "defaults.json.gz").write_bytes(
+        gzip.compress(defaults.read_bytes(), mtime=0)
     )

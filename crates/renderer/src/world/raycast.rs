@@ -64,11 +64,13 @@ fn face_hit(quad: &WorldQuad, from: Vec3, segment: Vec3, purpose: RayPurpose) ->
         let atlas = world_atlas();
         let mut uv = quad.uv[a] * (1. - u - v) + quad.uv[b] * u + quad.uv[c] * v;
         if quad.tiled {
-            let tiles = Vec2::new(atlas.width() as f32, atlas.height() as f32) / 16.;
             let corners = [Vec2::ZERO, Vec2::Y, Vec2::ONE, Vec2::X];
             let local = corners[a] * (1. - u - v) + corners[b] * u + corners[c] * v;
             let size = Vec2::new(quad.p[3].distance(quad.p[0]), quad.p[1].distance(quad.p[0]));
-            uv = ((uv * tiles).floor() + (local * size).fract()) / tiles;
+            let tile = (local * size).fract();
+            uv = quad.uv[0]
+                + (quad.uv[3] - quad.uv[0]) * tile.x
+                + (quad.uv[1] - quad.uv[0]) * tile.y;
         }
         let px = (uv.x * atlas.width() as f32) as u32;
         let py = (uv.y * atlas.height() as f32) as u32;
@@ -160,7 +162,9 @@ mod tests {
                 .reduce(f32::max)
                 .unwrap()
         };
-        assert!((hit(RayPurpose::Placement) - 0.875).abs() < 0.001);
+        // The source gets a tenfold weight beside two empty neighbors at each corner.
+        let source_height = (8. / 9.) * 10. / 12. - 0.001;
+        assert!((hit(RayPurpose::Placement) - source_height).abs() < 0.001);
         assert!(hit(RayPurpose::Painting).abs() < 0.001);
     }
 }

@@ -3,12 +3,29 @@ use flate2::read::GzDecoder;
 use glam::{Vec2, Vec3};
 use image::RgbaImage;
 use serde_json::Value;
-use std::{collections::HashMap, io::Read, sync::LazyLock};
+use std::{borrow::Cow, collections::HashMap, io::Read, sync::LazyLock};
 
 type Rule = (Value, Vec<(usize, u32)>);
 pub(super) struct Library {
     rules: HashMap<String, Vec<Rule>>,
+    defaults: HashMap<String, HashMap<String, String>>,
     pub models: Vec<Model>,
+    pub fluids: [Sprite; 5],
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Sprite {
+    origin: Vec2,
+    size: Vec2,
+}
+
+impl Sprite {
+    pub(super) fn uv(self, local: Vec2) -> Vec2 {
+        atlas_uv(
+            self.origin + local.clamp(Vec2::splat(0.0001), Vec2::splat(0.9999)) * self.size,
+            0,
+        )
+    }
 }
 
 pub(super) struct Model {
@@ -35,7 +52,6 @@ pub(super) struct ModelFace {
 /// Block UVs, entity skins and sign glyphs share one texture binding.
 pub(super) struct Atlas {
     pub image: RgbaImage,
-    block_size: [u32; 2],
     entity_x: u32,
     sign_x: u32,
 }
@@ -51,7 +67,6 @@ pub(super) static ATLAS: LazyLock<Atlas> = LazyLock::new(|| {
     let signs = decode(include_bytes!("../../assets/world/signs.png"));
     // A single horizontal row keeps all three sheets within WebGL 2's
     // guaranteed 2048-pixel texture extent. Each sheet keeps its own stride.
-    let block_size = blocks.dimensions().into();
     let entity_x = blocks.width();
     let sign_x = entity_x + entities.width();
     let mut image = RgbaImage::new(
@@ -63,7 +78,6 @@ pub(super) static ATLAS: LazyLock<Atlas> = LazyLock::new(|| {
     image::imageops::replace(&mut image, &signs, sign_x.into(), 0);
     Atlas {
         image,
-        block_size,
         entity_x,
         sign_x,
     }
@@ -87,22 +101,30 @@ pub(super) fn entity_alpha([x, y]: [u32; 2]) -> u8 {
 }
 
 pub(super) static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
-    let [tiles_wide, tiles_high] = ATLAS.block_size.map(|size| size / 16);
-    let alpha: Vec<_> = (0..tiles_wide * tiles_high)
-        .map(|tile| {
-            let x = (tile % tiles_wide) * 16;
-            let y = (tile / tiles_wide) * 16;
-            (0..16).any(|v| {
-                (0..16).any(|u| (1..255).contains(&ATLAS.image.get_pixel(x + u, y + v)[3]))
-            })
-        })
-        .collect();
     let mut bytes = Vec::new();
     GzDecoder::new(include_bytes!("../../assets/world/models.bin.gz").as_slice())
         .read_to_end(&mut bytes)
         .expect("bundled block geometry");
     let mut models = Vec::new();
-    let mut data = bytes.as_slice();
+    let sprite_count = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
+    let table_end = 2 + sprite_count * 8;
+    let sprites: Vec<_> = bytes[2..table_end]
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|entry| {
+            let px = |i| f32::from(u16::from_le_bytes([entry[i], entry[i + 1]]));
+            Sprite {
+                origin: Vec2::new(px(0), px(2)),
+                size: Vec2::new(px(4), px(6)),
+            }
+        })
+        .collect();
+    let fluids = std::array::from_fn(|i| {
+        let start = table_end + 2 * i;
+        sprites[u16::from_le_bytes([bytes[start], bytes[start + 1]]) as usize]
+    });
+    let mut data = &bytes[table_end + 10..];
     while !data.is_empty() {
         let face_count = u16::from_le_bytes([data[0], data[1]]) as usize;
         let opaque_cube = data[2] & 1 != 0;
@@ -121,14 +143,10 @@ pub(super) static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
                     coordinate(3 * i + 2),
                 )
             });
-            let tile = u16::from_le_bytes([data[40], data[41]]) as u32;
-            let origin = Vec2::new((tile % tiles_wide) as f32, (tile / tiles_wide) as f32);
+            let sprite = u16::from_le_bytes([data[40], data[41]]) as usize;
             let uv = std::array::from_fn(|i| {
                 let local = Vec2::new(coordinate(12 + 2 * i), coordinate(13 + 2 * i));
-                atlas_uv(
-                    (origin + local.clamp(Vec2::splat(0.0001), Vec2::splat(0.9999))) * 16.,
-                    0,
-                )
+                sprites[sprite].uv(local)
             });
             let normal = (p[1] - p[0]).cross(p[3] - p[0]).normalize_or_zero();
             // Java's nearest cardinal direction supplies the sampling plane.
@@ -157,9 +175,9 @@ pub(super) static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
             faces.push(ModelFace {
                 p,
                 uv,
-                cull: (data[42] < 6).then_some(data[42] as usize),
+                cull: (data[42] & 7 < 6).then_some((data[42] & 7) as usize),
                 tinted: data[43] & 1 != 0,
-                translucent: alpha[tile as usize],
+                translucent: data[42] & 8 != 0,
                 normal,
                 direction,
                 planar,
@@ -180,7 +198,16 @@ pub(super) static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
         include_bytes!("../../assets/world/states.json.gz").as_slice(),
     ))
     .expect("bundled blockstate definitions");
-    Library { rules, models }
+    let defaults = serde_json::from_reader(GzDecoder::new(
+        include_bytes!("../../assets/world/defaults.json.gz").as_slice(),
+    ))
+    .expect("registered block state defaults");
+    Library {
+        rules,
+        defaults,
+        models,
+        fluids,
+    }
 });
 
 fn matches_rule(predicate: &Value, state: &BlockState) -> bool {
@@ -205,6 +232,8 @@ fn matches_rule(predicate: &Value, state: &BlockState) -> bool {
 }
 
 pub(super) struct Material {
+    pub fluid: Option<super::fluid::Fluid>,
+    pub water_overlay: bool,
     pub physics: super::collision::BlockPhysics,
     pub choices: Vec<Vec<(usize, u32)>>,
     pub opaque: bool,
@@ -221,19 +250,27 @@ pub(super) struct Material {
 impl Material {
     pub fn new(state: &BlockState) -> Self {
         let name = state.name.strip_prefix("minecraft:").unwrap_or(&state.name);
+        let mut resolved = Cow::Borrowed(state);
+        if let Some(defaults) = LIBRARY.defaults.get(name) {
+            for (key, value) in defaults {
+                if !state.properties.contains_key(key) {
+                    resolved
+                        .to_mut()
+                        .properties
+                        .insert(key.clone(), value.clone());
+                }
+            }
+        }
+        let state = resolved.as_ref();
         let definitions = LIBRARY
             .rules
             .get(name)
             .unwrap_or(&LIBRARY.rules["_missing"]);
-        let mut choices: Vec<_> = definitions
+        let choices: Vec<_> = definitions
             .iter()
             .filter(|(predicate, _)| matches_rule(predicate, state))
             .map(|(_, choices)| choices.clone())
             .collect();
-        // Older files can omit properties introduced by newer versions of the block.
-        if choices.is_empty() {
-            choices.extend(definitions.first().map(|(_, choices)| choices.clone()));
-        }
         let opaque = choices.iter().any(|variants| {
             variants
                 .iter()
@@ -290,7 +327,7 @@ impl Material {
             0
         };
         let tint = match name {
-            "water" | "bubble_column" => [63, 118, 228],
+            "water" | "bubble_column" | "water_cauldron" => [63, 118, 228],
             "spruce_leaves" => [97, 153, 97],
             "birch_leaves" => [128, 167, 85],
             "lily_pad" => [32, 128, 48],
@@ -302,12 +339,23 @@ impl Material {
                     ((power * power * 0.6 - 0.7).max(0.) * 255.) as u8,
                 ]
             }
-            "vine" => [119, 171, 47],
-            n if n.ends_with("_leaves") => [119, 171, 47],
-            _ => [145, 189, 89], // Plains at temperature 0.8 and downfall 0.4.
+            "vine" | "oak_leaves" | "jungle_leaves" | "acacia_leaves" | "dark_oak_leaves"
+            | "mangrove_leaves" => [119, 171, 47],
+            "leaf_litter" => [163, 117, 70],
+            "attached_melon_stem" | "attached_pumpkin_stem" => [224, 199, 28],
+            "melon_stem" | "pumpkin_stem" => {
+                let age = level(state, "age").min(7);
+                [age * 32, 255 - age * 8, age * 4]
+            }
+            "large_fern" | "tall_grass" | "fern" | "short_grass" | "potted_fern" | "bush"
+            | "grass_block" | "pink_petals" | "wildflowers" | "sugar_cane" => [145, 189, 89],
+            // Java leaves an unregistered tint white (e.g. the pink cherry canopy).
+            _ => [255; 3],
         };
         let merge = name.contains("glass") || matches!(name, "water" | "lava" | "ice");
         Self {
+            fluid: super::fluid::Fluid::from_state(name, state),
+            water_overlay: name.ends_with("glass") || name.ends_with("_leaves") || name == "ice",
             physics: super::collision::BlockPhysics::from_state(state),
             choices,
             opaque,
@@ -499,12 +547,46 @@ mod atlas_tests {
     }
 
     #[test]
+    fn fractional_model_uvs_keep_every_sign_texel_and_unprefixed_materials_resolve() {
+        let model = |name: &str| {
+            let material = Material::new(&BlockState {
+                name: format!("minecraft:{name}"),
+                properties: Default::default(),
+            });
+            &LIBRARY.models[material.choices[0][0].0]
+        };
+        let atlas = &ATLAS.image;
+        let size = Vec2::new(atlas.width() as f32, atlas.height() as f32);
+        let sign = model("oak_sign")
+            .faces
+            .iter()
+            .find(|f| f.normal.y > 0.99)
+            .unwrap();
+        // The sign board's top strip spans [0,0,12,1] on a 32px texture.
+        let span = (sign.uv[2] - sign.uv[0]).abs() * size;
+        assert_eq!(span.round().as_uvec2().to_array(), [24, 2]);
+        let origin = (sign.uv[0] * size).floor().as_uvec2();
+        assert_eq!(
+            atlas.get_pixel(origin.x + 1, origin.y + 1).0,
+            [103, 80, 44, 255]
+        );
+
+        let core = model("heavy_core")
+            .faces
+            .iter()
+            .find(|f| f.normal.y > 0.99)
+            .unwrap();
+        let origin = (core.uv[0] * size).floor().as_uvec2();
+        assert_eq!(atlas.get_pixel(origin.x, origin.y).0, [146, 153, 171, 255]);
+        assert!(model("glass").faces.iter().all(|f| f.translucent));
+    }
+
+    #[test]
     fn world_sheets_fit_downlevel_limits_and_sample_the_original_pixels() {
         assert!(ATLAS.image.width().max(ATLAS.image.height()) <= 2048);
-        let blocks = check_sheet(include_bytes!("../../assets/world/blocks.png"), |p| {
+        check_sheet(include_bytes!("../../assets/world/blocks.png"), |p| {
             atlas_uv(p, 0)
         });
-        assert_eq!(ATLAS.block_size, [blocks.width(), blocks.height()]);
         let entities = check_sheet(include_bytes!("../../assets/world/entities.png"), entity_uv);
         for alpha in [0, 255] {
             let (x, y, _) = entities

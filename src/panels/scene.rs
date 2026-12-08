@@ -1,16 +1,47 @@
 use super::*;
-use crate::ui::TransformProperty;
+use crate::ui::{TransformProperty, custom_scene_title};
 use gpui_kit::component::switch::Switch;
 use mcskin_storage::SceneId;
 
 impl EditorWindow {
-    pub(crate) fn open_scene_settings_for(&mut self, id: SceneId, cx: &mut Context<Self>) {
+    pub(crate) fn open_scene_settings_for(
+        &mut self,
+        id: SceneId,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.panels.scene_settings_target.as_ref() != Some(&id) {
             self.finish_scene_placement();
+            if let SceneId::Custom(path) = &id {
+                let name = custom_scene_title(path, self.app.settings.custom_scene_name(&id));
+                self.panels
+                    .name
+                    .update(cx, |field, cx| field.set_value(name, w, cx));
+            }
             self.panels.scene_settings_target = Some(id);
         }
         self.panels.dialog_error.clear();
         cx.notify();
+    }
+
+    pub(super) fn submit_scene_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id @ SceneId::Custom(path)) = &self.panels.scene_settings_target {
+            let name = self.panels.name.read(cx).value();
+            if name.trim() != custom_scene_title(path, self.app.settings.custom_scene_name(id)) {
+                let mut settings = self.app.settings.clone();
+                let saved = settings
+                    .rename_custom_scene(id, &name)
+                    .and_then(|_| settings.save(&self.app.paths.settings));
+                if let Err(error) = saved {
+                    self.panels.dialog_error = self.app.tr(&error.to_string());
+                    self.panels.name.read(cx).focus_handle(cx).focus(w, cx);
+                    cx.notify();
+                    return;
+                }
+                self.app.settings = settings;
+            }
+        }
+        self.close_panels(w, cx);
     }
 
     pub(super) fn finish_scene_placement(&mut self) {
@@ -39,6 +70,17 @@ impl EditorWindow {
             .flex_col()
             .gap_3()
             .min_h_0();
+        if matches!(id, SceneId::Custom(_)) {
+            let label = self.app.tr("Scene name");
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(chrome::section_title(label.clone()))
+                    .child(chrome::field(Input::new(&self.panels.name)).aria_label(label)),
+            );
+        }
         if id == &SceneId::Studio {
             body = body.child(self.app.tr("This scene uses your viewport settings."));
         } else if !self.app.settings.minecraft_lighting {
@@ -133,7 +175,7 @@ impl EditorWindow {
                     false,
                     cx,
                 )
-                .on_click(cx.listener(|this, _, w, cx| this.close_panels(w, cx))),
+                .on_click(cx.listener(|this, _, w, cx| this.submit_scene_settings(w, cx))),
             );
         (body.into_any_element(), footer.into_any_element())
     }

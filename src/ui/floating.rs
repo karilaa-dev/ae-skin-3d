@@ -1,7 +1,7 @@
 //! Controls over the edge-to-edge canvas in the floating layout.
 use super::{
     chrome::{self, ICON_BUTTON, Look},
-    controls::{Action, DISPLAY_TOGGLES},
+    controls::Action,
     *,
 };
 
@@ -184,10 +184,9 @@ impl EditorWindow {
             .max_h_full()
             .overflow_y_scroll()
             .children(
-                DISPLAY_TOGGLES
-                    .iter()
+                self.display_toggles()
                     .filter(|(_, _, a)| !texture || !matches!(a, Action::Layers | Action::Lighting))
-                    .map(|(k, l, a)| self.display_toggle(k, l, a.clone(), cx)),
+                    .map(|(k, l, a)| self.display_toggle(k, l, a, cx)),
             );
         if !texture {
             display = display

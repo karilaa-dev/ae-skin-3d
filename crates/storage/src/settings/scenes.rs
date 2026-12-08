@@ -141,6 +141,23 @@ impl Settings {
             .and_then(|entry| entry.display_name.as_deref())
     }
 
+    pub fn remove_custom_scene(&mut self, id: &SceneId) -> bool {
+        let SceneId::Custom(path) = id else {
+            return false;
+        };
+        let Some(index) = self.scene_catalog.iter().position(|entry| &entry.id == id) else {
+            return false;
+        };
+        if self.active_scene() == *id {
+            self.activate_scene(&SceneId::Studio);
+        }
+        self.scene_catalog.remove(index);
+        if self.litematic_path.as_ref() == Some(path) {
+            self.litematic_path = None;
+        }
+        true
+    }
+
     pub fn rename_custom_scene(&mut self, id: &SceneId, name: &str) -> Result<()> {
         ensure!(
             matches!(id, SceneId::Custom(_)),
