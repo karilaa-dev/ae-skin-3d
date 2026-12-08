@@ -318,6 +318,7 @@ pub struct Scene<'a> {
     bounds: OnceLock<(Vec3, f32)>,
     fixed_anchor: Option<Vec3>,
     walk_camera_distance: OnceLock<f32>,
+    avatar_pose: OnceLock<crate::avatar::AvatarPose>,
     pub(crate) accessory: Option<(&'a Model, &'a RgbaImage, f32)>,
 }
 
@@ -389,6 +390,7 @@ impl<'a> Scene<'a> {
             bounds: OnceLock::new(),
             fixed_anchor: None,
             walk_camera_distance: OnceLock::new(),
+            avatar_pose: OnceLock::new(),
         }
     }
 
@@ -428,6 +430,7 @@ impl<'a> Scene<'a> {
 
     pub fn with_camera(mut self, camera: &'a Camera) -> Self {
         self.camera = camera;
+        self.avatar_pose.take();
         self.walk_camera_distance.take();
         self.bounds.take();
         self
@@ -485,6 +488,21 @@ impl<'a> Scene<'a> {
     }
 
     fn pose(&self, model: &Model, part: &Part, spread: Option<f32>) -> Option<Mat4> {
+        if let Some(walk) = self.camera.walk
+            && walk.perspective != WalkPerspective::FirstPerson
+        {
+            let avatar = self.avatar_pose.get_or_init(|| {
+                crate::avatar::AvatarPose::new(
+                    walk,
+                    self.options.first_person.unwrap_or(Hand::Right),
+                    self.options.hand_swing,
+                )
+            });
+            return Some(match spread {
+                Some(s) => avatar.accessory(accessory_pose(model, part, s)),
+                None => avatar.part(part),
+            });
+        }
         if let Some(s) = spread {
             return Some(accessory_pose(model, part, s));
         }
@@ -695,6 +713,10 @@ impl<'a> Scene<'a> {
     }
 
     pub(crate) fn world_projection(&self, size: [u32; 2]) -> Mat4 {
+        self.sky_projection(size) * self.view_bob()
+    }
+
+    pub(crate) fn sky_projection(&self, size: [u32; 2]) -> Mat4 {
         let fov = f32::from(self.options.first_person_fov.clamp(30, 110));
         self.projection(
             size,
@@ -708,7 +730,7 @@ impl<'a> Scene<'a> {
         } else {
             (45., 8.)
         };
-        let projection = Mat4::perspective_rh(
+        Mat4::perspective_rh(
             fov.to_radians(),
             w.max(1) as f32 / h.max(1) as f32,
             near,
@@ -717,20 +739,21 @@ impl<'a> Scene<'a> {
             } else {
                 512.
             },
-        );
+        )
+    }
+
+    fn view_bob(&self) -> Mat4 {
         let Some(walk) = self.camera.walk else {
-            return projection;
+            return Mat4::IDENTITY;
         };
         // GameRenderer.bobView translates in blocks before rotating the view.
         let (sin, cos) = walk.bob_phase.sin_cos();
         let bob = walk.bob_amplitude;
-        projection
-            * translation(
-                sin * bob * 0.5 * PIXELS_PER_BLOCK,
-                -(cos * bob).abs() * PIXELS_PER_BLOCK,
-                0.,
-            )
-            * rz(sin * bob * 3.)
+        translation(
+            sin * bob * 0.5 * PIXELS_PER_BLOCK,
+            -(cos * bob).abs() * PIXELS_PER_BLOCK,
+            0.,
+        ) * rz(sin * bob * 3.)
             * rx(((walk.bob_phase - 0.2).cos() * bob).abs() * 5.)
     }
 
@@ -740,7 +763,7 @@ impl<'a> Scene<'a> {
         if self.camera.walk.is_some() && self.hand().is_none() {
             self.world_projection(size) * self.view()
         } else {
-            self.projection(size, 70.) * self.view()
+            self.projection(size, 70.) * self.view_bob() * self.view()
         }
     }
 
@@ -830,15 +853,26 @@ impl<'a> Scene<'a> {
                     && image.width() != 0
                     && image.height() != 0;
                 if use_layers {
+                    // Keep the voxel mesh in its rest pose while the limbs animate.
+                    // Rebuilding pixel adjacency on each frame is expensive on HD skins.
+                    let animated = self.avatar_pose.get().is_some();
+                    let start = faces.len();
                     layers::append(
                         part,
-                        pose,
+                        if animated { part.pose } else { pose },
                         image,
                         self.options,
                         hand.is_some(),
                         prototype,
                         &mut faces,
                     );
+                    if animated {
+                        let transform = pose * part.pose.inverse();
+                        for face in &mut faces[start..] {
+                            face.quad = face.quad.transformed(transform);
+                            face.normal = transform.transform_vector3(face.normal);
+                        }
+                    }
                 }
                 for quad in &part.faces {
                     faces.push(Face {
@@ -854,23 +888,35 @@ impl<'a> Scene<'a> {
         let (feet, rotation) = self.camera.walk.map_or((self.feet, self.rotation), |walk| {
             (
                 Vec3::from_array(walk.feet.map(|v| v as f32)),
-                Quat::from_rotation_y(-walk.yaw),
+                Quat::from_rotation_y(-walk.body_yaw),
             )
         });
         let shift = (feet - anchor) * MODEL_AXES * PIXELS_PER_BLOCK;
-        if hand.is_none() && (shift != Vec3::ZERO || rotation != Quat::IDENTITY) {
-            let pivot = Vec3::Y * self.bounds().1;
+        if hand.is_none()
+            && (self.camera.walk.is_some() || shift != Vec3::ZERO || rotation != Quat::IDENTITY)
+        {
+            let ground = self.bounds().1;
+            // LivingEntityRenderer places the animated model at a fixed root.
+            // Using the lowest moving foot as the anchor would lift the torso on each step.
+            let (rest_ground, scale, crouch_drop) =
+                self.camera.walk.map_or((ground, 1., 0.), |walk| {
+                    (
+                        1.501 * PIXELS_PER_BLOCK,
+                        0.9375,
+                        if walk.crouching { 2. } else { 0. },
+                    )
+                });
             let axes = Mat4::from_scale(MODEL_AXES);
-            let transform = Mat4::from_translation(pivot + shift)
-                * axes
-                * Mat4::from_quat(rotation)
-                * axes
-                * Mat4::from_translation(-pivot);
+            let rotate = axes * Mat4::from_quat(rotation) * axes;
+            let transform = Mat4::from_translation(Vec3::Y * (ground + crouch_drop) + shift)
+                * rotate
+                * Mat4::from_scale(Vec3::splat(scale))
+                * Mat4::from_translation(Vec3::NEG_Y * rest_ground);
             // Part-local layer geometry is cached; apply the placement to the
             // emitted geometry so editing a transform also moves cached voxels.
             for face in &mut faces[player_start..] {
                 face.quad = face.quad.transformed(transform);
-                face.normal = transform.transform_vector3(face.normal);
+                face.normal = rotate.transform_vector3(face.normal);
             }
         }
         faces

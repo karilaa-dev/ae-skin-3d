@@ -415,11 +415,11 @@ impl EditorWindow {
                     .text_color(cx.theme().muted_foreground)
                     .child(self.app.tr("Double-click a value to reset its axis.")),
             )
-            .child(self.scene_reset_controls(&source, cx))
+            .child(self.placement_reset_controls(&source, cx))
             .into_any_element()
     }
 
-    pub(super) fn scene_reset_controls(&self, scene: &SceneId, cx: &Context<Self>) -> Div {
+    fn placement_reset_controls(&self, scene: &SceneId, cx: &Context<Self>) -> Div {
         let mut controls = div().flex().flex_col().gap_1().mt_2();
         for (property, icon, label) in [
             (

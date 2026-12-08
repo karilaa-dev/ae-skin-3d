@@ -281,7 +281,8 @@ impl WorldRenderer {
         let forward = rotation.transform_vector3(Vec3::NEG_Z).normalize();
         let uniforms = WorldUniforms {
             clip_from_world: self.clip_from_world.to_cols_array_2d(),
-            ray_from_clip: (rotation * proj.inverse()).to_cols_array_2d(),
+            // Sky directions follow the camera's look and FOV, independent of footstep bob.
+            ray_from_clip: (rotation * scene.sky_projection(size).inverse()).to_cols_array_2d(),
             eye: eye.extend(if bgra { 1. } else { 0. }).to_array(),
             sun: Vec3::from_array(light.sun_direction)
                 .extend(light.stars)

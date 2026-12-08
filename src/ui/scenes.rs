@@ -88,10 +88,6 @@ impl EditorWindow {
             .accessibility_label(import)
             .on_click(cx.listener(|this, _, _, cx| this.choose_litematic(cx))),
         );
-        if active.supports_rotation() {
-            catalog = catalog.child(self.scene_reset_controls(&active, cx));
-        }
-
         let mut identity = div().min_w_0().flex_1().flex().flex_col().gap_1().child(
             div()
                 .text_xl()

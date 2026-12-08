@@ -42,6 +42,8 @@ pub struct WalkInput {
     pub sprint: bool,
     pub jump: bool,
     pub crouch: bool,
+    /// Whether the empty-hand attack is currently in progress.
+    pub swinging: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,6 +75,11 @@ pub struct WalkView {
     pub perspective: WalkPerspective,
     pub bob_phase: f32,
     pub bob_amplitude: f32,
+    pub body_yaw: f32,
+    pub gait_position: f32,
+    pub gait_speed: f32,
+    pub crouching: bool,
+    pub age_in_ticks: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -91,6 +98,12 @@ pub struct WalkController {
     distance_step: f32,
     bob: f32,
     previous_bob: f32,
+    previous_body_yaw: f32,
+    body_yaw: f32,
+    previous_gait_speed: f32,
+    gait_speed: f32,
+    gait_position: f32,
+    age_ticks: u32,
     pose: WalkPose,
     fall_distance: f64,
     eye_height: f32,
@@ -128,6 +141,12 @@ impl WalkController {
             distance_step: 0.,
             bob: 0.,
             previous_bob: 0.,
+            previous_body_yaw: yaw,
+            body_yaw: yaw,
+            previous_gait_speed: 0.,
+            gait_speed: 0.,
+            gait_position: 0.,
+            age_ticks: 0,
             pose: WalkPose::Standing,
             fall_distance: 0.,
             eye_height: WalkPose::Standing.eye_height(),
@@ -199,6 +218,11 @@ impl WalkController {
         self.bob = 0.;
         self.previous_bob = 0.;
         self.distance_step = 0.;
+        self.previous_body_yaw = view.body_yaw;
+        self.body_yaw = view.body_yaw;
+        self.previous_gait_speed = 0.;
+        self.gait_speed = 0.;
+        self.gait_position = view.gait_position;
         self.forward_held = false;
         self.sprinting = false;
         self.sprint_window = 0;
@@ -235,6 +259,18 @@ impl WalkController {
             bob_phase: -std::f32::consts::PI
                 * (self.walk_distance + self.distance_step * alpha as f32),
             bob_amplitude: self.previous_bob + (self.bob - self.previous_bob) * alpha as f32,
+            body_yaw: self.previous_body_yaw
+                + wrap_angle(self.body_yaw - self.previous_body_yaw) * alpha as f32,
+            gait_position: self.gait_position - self.gait_speed * (1. - alpha as f32),
+            gait_speed: self.previous_gait_speed
+                + (self.gait_speed - self.previous_gait_speed) * alpha as f32,
+            crouching: self.pose == WalkPose::Crouching,
+            // Idle arm movement only needs to redraw the visible full-body model.
+            age_in_ticks: if self.perspective == WalkPerspective::FirstPerson {
+                0.
+            } else {
+                self.age_ticks as f32 + alpha as f32
+            },
             yaw: self.look.x,
             pitch: self.look.y,
             eye_height: self.previous_eye_height
@@ -336,6 +372,36 @@ impl WalkController {
         }
     }
 
+    fn animate_player(&mut self, [dx, _, dz]: [f64; 3], swinging: bool) {
+        let horizontal = dx.hypot(dz) as f32;
+        // LivingEntity.calculateEntityAnimation and WalkAnimationState.update.
+        self.previous_gait_speed = self.gait_speed;
+        self.gait_speed += ((horizontal * 4.).min(1.) - self.gait_speed) * 0.4;
+        self.gait_position += self.gait_speed;
+        self.age_ticks = self.age_ticks.wrapping_add(1);
+
+        // LivingEntity.tickHeadTurn turns the body toward its path. Backpedaling
+        // keeps it facing forward, while attacking turns it toward the crosshair.
+        let target = if swinging {
+            self.look.x
+        } else if dx * dx + dz * dz > 0.0025000002 {
+            let direction = dz.atan2(dx) as f32 - std::f32::consts::FRAC_PI_2;
+            let difference = (wrap_angle(self.look.x) - direction).abs().to_degrees();
+            if difference > 95. && difference < 265. {
+                direction - std::f32::consts::PI
+            } else {
+                direction
+            }
+        } else {
+            self.body_yaw
+        };
+        self.previous_body_yaw = self.body_yaw;
+        self.body_yaw += wrap_angle(target - self.body_yaw) * 0.3;
+        let head = wrap_angle(self.look.x - self.body_yaw);
+        let limit = 50_f32.to_radians();
+        self.body_yaw = wrap_angle(self.body_yaw + head - head.clamp(-limit, limit));
+    }
+
     fn tick(&mut self, input: WalkInput, mesh: &WorldMesh) {
         self.previous = self.feet;
         self.previous_fov = self.fov;
@@ -430,6 +496,7 @@ impl WalkController {
         self.distance_step =
             (movement.displacement[0].hypot(movement.displacement[2]) * 0.6) as f32;
         self.walk_distance += self.distance_step;
+        self.animate_player(movement.displacement, input.swinging);
         self.feet = DVec3::from_array(movement.feet);
         self.grounded = movement.grounded;
         for (component, blocked) in movement.blocked.into_iter().enumerate() {
@@ -473,6 +540,10 @@ impl WalkController {
             self.perspective = perspective;
         }
     }
+}
+
+pub(crate) fn wrap_angle(angle: f32) -> f32 {
+    (angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
 }
 
 #[cfg(test)]
@@ -766,6 +837,23 @@ mod tests {
         assert_eq!(player.view().bob_amplitude, 0.);
         player.advance(TICK, WalkInput::default(), &WORLD);
         assert_eq!(player.feet.to_array(), view.feet);
+    }
+
+    #[test]
+    fn avatar_stride_and_body_turn_use_tick_displacement_and_partial_ticks() {
+        let mut player = WalkController::new([0.; 3], 0., 0.);
+        player.animate_player([0.2, 0., 0.], false);
+        player.accumulated = TICK / 2;
+        let view = player.view();
+        assert!((view.gait_speed - 0.16).abs() < 1e-6);
+        assert!((view.gait_position - 0.16).abs() < 1e-6);
+        assert!((view.body_yaw.to_degrees() + 13.5).abs() < 1e-4);
+        assert_eq!(view.age_in_ticks, 0.);
+        player.cycle_perspective();
+        assert_eq!(player.view().age_in_ticks, 1.5);
+        player.set_heading([0.3, 0.1]);
+        player.animate_player([0.; 3], true);
+        assert!(player.body_yaw > view.body_yaw - 13.5_f32.to_radians());
     }
 
     #[test]

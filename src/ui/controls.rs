@@ -103,7 +103,7 @@ const DISPLAY_TOGGLES: [(&str, &str, Action); 4] = [
 fn tool_hint(tool: Option<Tool>, mode: ViewMode) -> Option<&'static str> {
     match tool {
         None if mode == ViewMode::Texture => Some("Drag to pan, scroll to zoom"),
-        None if mode == ViewMode::FirstPerson => Some("Drag to look around · Click to punch"),
+        None if mode == ViewMode::FirstPerson => Some("Drag to look around"),
         None => Some("Drag to orbit, middle-drag to pan, scroll to zoom"),
         Some(Tool::Dropper) => {
             Some("Click to pick the primary color, right-click for the secondary")

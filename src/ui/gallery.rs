@@ -15,7 +15,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant, SystemTime},
+    time::{Instant, SystemTime},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -23,7 +23,6 @@ pub(super) enum GallerySort {
     #[default]
     NameAsc,
     NameDesc,
-    Model,
 }
 
 impl GallerySort {
@@ -31,15 +30,13 @@ impl GallerySort {
         match self {
             Self::NameAsc => "Name A–Z",
             Self::NameDesc => "Name Z–A",
-            Self::Model => "Model",
         }
     }
 
     fn next(self) -> Self {
         match self {
             Self::NameAsc => Self::NameDesc,
-            Self::NameDesc => Self::Model,
-            Self::Model => Self::NameAsc,
+            Self::NameDesc => Self::NameAsc,
         }
     }
 }
@@ -59,35 +56,6 @@ pub(super) enum PreviewMode {
     SkinMap,
 }
 
-#[derive(Default)]
-pub(super) struct PreviewAnimation {
-    start: Option<Instant>,
-    elapsed: Duration,
-}
-
-impl PreviewAnimation {
-    pub(super) fn playing(&self) -> bool {
-        self.start.is_some()
-    }
-
-    pub(super) fn elapsed(&self) -> Duration {
-        self.elapsed + self.start.map_or(Duration::ZERO, |start| start.elapsed())
-    }
-
-    fn pause(&mut self) {
-        self.elapsed = self.elapsed();
-        self.start = None;
-    }
-
-    fn toggle(&mut self) {
-        if self.playing() {
-            self.pause();
-        } else {
-            self.start = Some(Instant::now());
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct PreviewDrag {
     last: Point<Pixels>,
@@ -103,9 +71,12 @@ pub(crate) struct GalleryState {
     tree_hover_expand: Option<(PathBuf, std::time::Instant)>,
     search: Entity<InputState>,
     sort: GallerySort,
+    model_filter: Option<String>,
     pub(super) camera: Camera,
+    pub(super) map_view: sheet::SheetView,
+    pub(super) map_grid: bool,
     pub(super) preview_mode: PreviewMode,
-    pub(super) animation: PreviewAnimation,
+    pub(super) animation_start: Option<Instant>,
     pub(super) lighting: bool,
     preview_width: Option<Rems>,
     pub(super) outer_layers: bool,
@@ -122,7 +93,7 @@ pub(crate) struct GalleryState {
 }
 
 impl GalleryState {
-    pub(super) fn new(window: &mut Window, cx: &mut Context<EditorWindow>) -> Self {
+    pub(super) fn new(map_grid: bool, window: &mut Window, cx: &mut Context<EditorWindow>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter skins…"));
         let subscription = cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -138,9 +109,12 @@ impl GalleryState {
             tree_hover_expand: None,
             search,
             sort: GallerySort::NameAsc,
+            model_filter: None,
             camera: default_gallery_camera(false),
+            map_view: sheet::SheetView::default(),
+            map_grid,
             preview_mode: PreviewMode::Body,
-            animation: PreviewAnimation::default(),
+            animation_start: None,
             lighting: true,
             preview_width: None,
             outer_layers: true,
@@ -167,6 +141,8 @@ impl GalleryState {
             self.loaded = None;
             self.loading_key = None;
             self.load_error = None;
+            self.map_view = sheet::SheetView::default();
+            self.preview_drag = None;
             self.invalidate_preview();
         }
     }
@@ -194,7 +170,11 @@ impl GalleryState {
     }
 
     pub(super) fn reset_camera(&mut self) {
-        self.camera = default_gallery_camera(self.preview_mode == PreviewMode::Head);
+        if self.preview_mode == PreviewMode::SkinMap {
+            self.map_view = sheet::SheetView::default();
+        } else {
+            self.camera = default_gallery_camera(self.preview_mode == PreviewMode::Head);
+        }
         self.invalidate_preview();
     }
 
@@ -202,9 +182,7 @@ impl GalleryState {
         if self.preview_mode != mode {
             self.preview_mode = mode;
             self.preview_drag = None;
-            if mode == PreviewMode::SkinMap {
-                self.animation.pause();
-            }
+            self.animation_start = None;
             self.reset_camera();
         }
     }
@@ -213,17 +191,27 @@ impl GalleryState {
         self.preview_drag = Some(PreviewDrag { last: pos, pan });
     }
 
+    pub(super) fn map_delta(&self, delta: Point<Pixels>) -> [f32; 2] {
+        let bounds = self.preview_bounds.size;
+        [
+            f32::from(delta.x) * self.preview_size[0] as f32 / f32::from(bounds.width).max(1.),
+            f32::from(delta.y) * self.preview_size[1] as f32 / f32::from(bounds.height).max(1.),
+        ]
+    }
+
     pub(super) fn drag_preview(&mut self, pos: Point<Pixels>) -> bool {
         let Some(drag) = &mut self.preview_drag else {
             return false;
         };
-        let dx = f32::from(pos.x - drag.last.x);
-        let dy = f32::from(pos.y - drag.last.y);
+        let delta = pos - drag.last;
+        let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
         drag.last = pos;
         if dx == 0. && dy == 0. {
             return false;
         }
-        if drag.pan {
+        if self.preview_mode == PreviewMode::SkinMap {
+            self.map_view.pan_by(self.map_delta(delta));
+        } else if drag.pan {
             self.camera.pan(dx, dy);
         } else {
             let width = f32::from(self.preview_bounds.size.width).max(1.);
@@ -311,7 +299,7 @@ fn default_gallery_camera(head_only: bool) -> Camera {
     let mut camera = Camera::default();
     camera.orbit(-32., 14.);
     if head_only {
-        camera.zoom(27.);
+        camera.zoom(24.);
     } else {
         camera.zoom(4.);
     }
@@ -469,33 +457,29 @@ fn gallery_visible_items<'a>(
     folder: &Path,
     query: &str,
     sort: GallerySort,
+    model_filter: Option<&str>,
     models: &HashMap<&'a Path, String>,
 ) -> (Vec<&'a Entry>, Vec<&'a Entry>) {
     let mut folders = Vec::new();
     let mut skins = Vec::new();
 
-    if query.is_empty() {
-        for e in entries {
-            if e.path != folder && e.path.parent() == Some(folder) {
-                if e.is_dir {
-                    folders.push(e);
-                } else {
-                    skins.push(e);
-                }
-            }
+    for entry in entries {
+        let in_scope = if query.is_empty() {
+            entry.path.parent() == Some(folder)
+        } else {
+            entry.path != folder
+                && entry.path.starts_with(folder)
+                && entry.name.to_lowercase().contains(query)
+        };
+        if !in_scope {
+            continue;
         }
-    } else {
-        for e in entries {
-            if e.path != folder
-                && e.path.starts_with(folder)
-                && e.name.to_lowercase().contains(query)
-            {
-                if e.is_dir {
-                    folders.push(e);
-                } else {
-                    skins.push(e);
-                }
-            }
+        if entry.is_dir {
+            folders.push(entry);
+        } else if model_filter
+            .is_none_or(|id| models.get(entry.path.as_path()).is_some_and(|m| m == id))
+        {
+            skins.push(entry);
         }
     }
 
@@ -507,21 +491,6 @@ fn gallery_visible_items<'a>(
         GallerySort::NameDesc => {
             folders.sort_by_cached_key(|a| std::cmp::Reverse(a.name.to_lowercase()));
             skins.sort_by_cached_key(|a| std::cmp::Reverse(a.name.to_lowercase()));
-        }
-        GallerySort::Model => {
-            folders.sort_by_cached_key(|a| a.name.to_lowercase());
-            skins.sort_by(|a, b| {
-                let ma = models
-                    .get(a.path.as_path())
-                    .map(String::as_str)
-                    .unwrap_or("");
-                let mb = models
-                    .get(b.path.as_path())
-                    .map(String::as_str)
-                    .unwrap_or("");
-                ma.cmp(mb)
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            });
         }
     }
 
@@ -539,11 +508,32 @@ fn model_display_label(model_id: &str) -> String {
 
 fn model_short_label(model_id: &str) -> String {
     match model_id {
-        "Players/Alex" | "Players/Alex (Minimal)" => "Alex (Slim)".into(),
-        "Players/Steve" | "Players/Steve (Minimal)" => "Steve (Classic)".into(),
+        "Players/Alex" => "Alex (Slim)".into(),
+        "Players/Alex (Minimal)" => "Alex (Slim, Minimal)".into(),
+        "Players/Steve" => "Steve (Classic)".into(),
+        "Players/Steve (Minimal)" => "Steve (Classic, Minimal)".into(),
         "Players/Cape" => "Cape".into(),
         other => other.rsplit('/').next().unwrap_or(other).to_owned(),
     }
+}
+
+fn model_filter_choices(ids: BTreeSet<&String>) -> Vec<(String, String)> {
+    let mut by_label = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for id in ids {
+        by_label.entry(model_short_label(id)).or_default().push(id);
+    }
+    let mut choices = Vec::new();
+    for (label, ids) in by_label {
+        let duplicate = ids.len() > 1;
+        for id in ids {
+            let name = match id.rsplit_once('/') {
+                Some((parent, _)) if duplicate => format!("{label} · {parent}"),
+                _ => label.clone(),
+            };
+            choices.push((id.clone(), name));
+        }
+    }
+    choices
 }
 
 fn model_is_slim(model_id: Option<&str>) -> Option<bool> {
@@ -633,7 +623,7 @@ impl EditorWindow {
 
     pub(super) fn close_gallery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.gallery_open = false;
-        self.gallery.animation.pause();
+        self.gallery.animation_start = None;
         self.gallery.preview_drag = None;
         self.menu = None;
         self.focus.focus(window, cx);
@@ -1482,7 +1472,7 @@ impl EditorWindow {
             .into_any_element()
     }
 
-    fn gallery_inspector(&self, cx: &Context<Self>) -> AnyElement {
+    fn gallery_inspector(&mut self, cx: &Context<Self>) -> AnyElement {
         let t = cx.theme();
         let stage_bg = if self.app.settings.theme == Theme::Light {
             t.muted
@@ -1536,6 +1526,9 @@ impl EditorWindow {
             })
             .unwrap_or(false)
         });
+        if self.gallery.preview_mode == PreviewMode::Head && !has_head {
+            self.gallery.set_preview_mode(PreviewMode::Body);
+        }
 
         let header = div()
             .flex()
@@ -1584,8 +1577,24 @@ impl EditorWindow {
             });
 
         let skin_map = self.gallery.preview_mode == PreviewMode::SkinMap;
-        let playing = self.gallery.animation.playing();
-        let play_label = self.app.tr(if playing { "Pause" } else { "Play" });
+        let playing = self.gallery.animation_start.is_some();
+        let overlay_button = |id: &'static str, icon, label: &str, pressed| {
+            let label = SharedString::from(self.app.tr(label));
+            let ring = t.ring;
+            gpui_kit::base::Button::new(id)
+                .size(ui_size(chrome::CONTROL))
+                .flex_shrink_0()
+                .rounded(ui_size(chrome::RADIUS))
+                .selected(pressed)
+                .disabled(selected.is_none())
+                .accessibility_label(label.clone())
+                .tooltip(chrome::tip(label))
+                .when(selected.is_some(), |b| {
+                    b.cursor_pointer().hover(|s| s.opacity(0.75))
+                })
+                .focus_visible(move |s| s.shadow(chrome::focus_ring(ring)))
+                .child(self.glyph(icon, t.foreground, chrome::ICON))
+        };
         let preview_box = div()
             .relative()
             .w_full()
@@ -1596,75 +1605,77 @@ impl EditorWindow {
             .border_1()
             .border_color(t.border)
             .child(self.gallery_preview_stage(stage_bg, cx))
+            .child(
+                div().absolute().top_2().right_2().child(
+                    chrome::button(
+                        "gallery-reset-camera",
+                        chrome::Look::Outline,
+                        false,
+                        selected.is_none(),
+                        cx,
+                    )
+                    .bg(t.background.opacity(0.9))
+                    .child(self.glyph("reset", t.foreground, chrome::LABEL_ICON))
+                    .child(self.app.tr("Reset"))
+                    .accessibility_label(self.app.tr(if skin_map {
+                        "Fit skin map"
+                    } else {
+                        "Reset camera"
+                    }))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.gallery.reset_camera();
+                        cx.notify();
+                    })),
+                ),
+            )
             .when(!skin_map, |stage| {
                 stage
-                    .child(
-                        div().absolute().top_2().right_2().child(
-                            chrome::button(
-                                "gallery-reset-camera",
-                                chrome::Look::Outline,
-                                false,
-                                selected.is_none(),
-                                cx,
-                            )
-                            .bg(t.background.opacity(0.9))
-                            .child(self.glyph("reset", t.foreground, chrome::LABEL_ICON))
-                            .child(self.app.tr("Reset"))
-                            .accessibility_label(self.app.tr("Reset camera"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.gallery.reset_camera();
-                                cx.notify();
-                            })),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left_2()
-                            .bottom_2()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .rounded(ui_size(chrome::RADIUS))
-                            .bg(t.background.opacity(0.9))
-                            .child(
-                                chrome::button(
+                    .when(self.gallery.preview_mode == PreviewMode::Body, |stage| {
+                        stage.child(
+                            div().absolute().left_2().bottom_2().child(
+                                overlay_button(
                                     "gallery-play",
-                                    chrome::Look::Outline,
+                                    if playing { "pause" } else { "play" },
+                                    if playing { "Pause" } else { "Play" },
                                     playing,
-                                    selected.is_none(),
-                                    cx,
-                                )
-                                .accessibility_label(play_label.clone())
-                                .child(play_label)
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.gallery.animation.toggle();
-                                        this.gallery.invalidate_preview();
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                self.panel_icon_button(
-                                    "gallery-lighting",
-                                    "lighting",
-                                    "Minecraft lighting",
-                                    self.gallery.lighting,
-                                    selected.is_none(),
-                                    cx,
                                 )
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
-                                        this.gallery.lighting = !this.gallery.lighting;
+                                        this.gallery.animation_start = this
+                                            .gallery
+                                            .animation_start
+                                            .is_none()
+                                            .then(Instant::now);
                                         this.gallery.invalidate_preview();
                                         cx.notify();
                                     },
                                 )),
                             ),
+                        )
+                    })
+                    .child(
+                        div().absolute().right_2().bottom_2().child(
+                            overlay_button(
+                                "gallery-lighting",
+                                "brightness",
+                                "Minecraft lighting",
+                                self.gallery.lighting,
+                            )
+                            .when(!self.gallery.lighting, |b| b.opacity(0.48))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.gallery.lighting = !this.gallery.lighting;
+                                this.gallery.invalidate_preview();
+                                cx.notify();
+                            })),
+                        ),
                     )
             });
 
+        let switch_label = self.app.tr(if skin_map {
+            "Grid and guides"
+        } else {
+            "Outer layers"
+        });
         let controls = div()
             .flex()
             .items_center()
@@ -1676,8 +1687,7 @@ impl EditorWindow {
                     .child(
                         chrome::segment(
                             "gallery-mode-full",
-                            !skin_map
-                                && (self.gallery.preview_mode == PreviewMode::Body || !has_head),
+                            self.gallery.preview_mode == PreviewMode::Body,
                             selected.is_none(),
                             true,
                             cx,
@@ -1720,19 +1730,33 @@ impl EditorWindow {
                         div()
                             .text_size(ui_size(chrome::SMALL_TEXT))
                             .text_color(t.foreground)
-                            .child(self.app.tr("Outer layers")),
+                            .child(switch_label.clone()),
                     )
                     .child(
-                        Switch::new("gallery-outer-layers")
-                            .small()
-                            .checked(self.gallery.outer_layers)
-                            .disabled(skin_map || selected.is_none())
-                            .accessibility_label(self.app.tr("Outer layers"))
-                            .on_change(cx.listener(|this, enabled, _, cx| {
-                                this.gallery.outer_layers = *enabled;
+                        Switch::new(if skin_map {
+                            "gallery-map-grid"
+                        } else {
+                            "gallery-outer-layers"
+                        })
+                        .small()
+                        .checked(if skin_map {
+                            self.gallery.map_grid
+                        } else {
+                            self.gallery.outer_layers
+                        })
+                        .disabled(selected.is_none())
+                        .accessibility_label(switch_label)
+                        .on_change(cx.listener(
+                            move |this, enabled, _, cx| {
+                                if skin_map {
+                                    this.gallery.map_grid = *enabled;
+                                } else {
+                                    this.gallery.outer_layers = *enabled;
+                                }
                                 this.gallery.invalidate_preview();
                                 cx.notify();
-                            })),
+                            },
+                        )),
                     ),
             );
 
@@ -1835,6 +1859,60 @@ impl EditorWindow {
             .into_any_element()
     }
 
+    fn gallery_model_filter_button(
+        &self,
+        models: &HashMap<&Path, String>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let filter = self.gallery.model_filter.clone();
+        let all = self.app.tr("All models");
+        let label = self.app.tr("Filter by model");
+        let models = model_filter_choices(models.values().chain(filter.iter()).collect());
+        let button_text = models
+            .iter()
+            .find_map(|(id, name)| (Some(id) == filter.as_ref()).then_some(name))
+            .unwrap_or(&all)
+            .clone();
+        let choices: Vec<_> = std::iter::once((None, all))
+            .chain(models.into_iter().map(|(id, name)| (Some(id), name)))
+            .collect();
+        let owner = cx.weak_entity();
+        Button::new("gallery-model-filter")
+            .small()
+            .h(ui_size(chrome::CONTROL))
+            .child(self.glyph("model", cx.theme().foreground, 14.))
+            .child(
+                div()
+                    .min_w_0()
+                    .max_w(ui_size(128.))
+                    .truncate()
+                    .child(button_text.clone()),
+            )
+            .accessibility_label(format!("{label} · {button_text}"))
+            .tooltip(label)
+            .dropdown_menu(move |mut menu, _, _| {
+                for (id, name) in &choices {
+                    let owner = owner.clone();
+                    let id = id.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(name.clone())
+                            .checked(id == filter)
+                            .on_click(move |_, _, cx| {
+                                let _ = owner.update(cx, |this, cx| {
+                                    if this.gallery.model_filter != id {
+                                        this.gallery.model_filter = id.clone();
+                                        this.gallery.checked.clear();
+                                        cx.notify();
+                                    }
+                                });
+                            }),
+                    );
+                }
+                menu.scrollable(true)
+            })
+            .into_any_element()
+    }
+
     pub(super) fn gallery_page(
         &mut self,
         window: &mut Window,
@@ -1844,22 +1922,6 @@ impl EditorWindow {
         if self.gallery.current_folder.is_none() {
             self.gallery.current_folder = self.app.library.first().cloned();
         }
-        if self.gallery.selected_skin.is_none()
-            && let Some(folder) = self.gallery.current_folder.as_deref()
-        {
-            let first = self
-                .panels
-                .entries
-                .iter()
-                .find(|e| !e.is_dir && e.path.parent() == Some(folder))
-                .or_else(|| self.panels.entries.iter().find(|e| !e.is_dir))
-                .map(|e| e.path.clone());
-            if first.is_some() {
-                self.gallery.select_skin(first);
-            }
-        }
-        self.ensure_gallery_preview_loaded(cx);
-
         let (bg, fg, border, muted_fg, popover, input_border, drop_bg, drop_border) = {
             let t = cx.theme();
             (
@@ -1900,10 +1962,20 @@ impl EditorWindow {
                 folder,
                 &query,
                 self.gallery.sort,
+                self.gallery.model_filter.as_deref(),
                 &model_map,
             ),
             None => (Vec::new(), Vec::new()),
         };
+        if self.gallery.selected_skin.is_none()
+            || (self.gallery.model_filter.is_some()
+                && !skins
+                    .iter()
+                    .any(|skin| self.gallery.selected_skin.as_ref() == Some(&skin.path)))
+        {
+            self.gallery
+                .select_skin(skins.first().map(|entry| entry.path.clone()));
+        }
 
         // Breadcrumbs + multi-root switcher when >1 library root exists
         let mut crumbs = div()
@@ -2071,16 +2143,19 @@ impl EditorWindow {
         let maps_label = self.app.tr("Show 2D skin maps");
         let show_maps = self.app.settings.gallery_skin_maps;
         let owner = cx.weak_entity();
+        let filter_button = self.gallery_model_filter_button(&model_map, cx);
         let filter_row = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_2()
             .child(
-                div().flex_1().min_w_0().child(
+                div().flex_1().min_w(ui_size(110.)).child(
                     chrome::search_field(Input::new(&self.gallery.search), cx)
                         .aria_label(self.app.tr("Filter skins")),
                 ),
             )
+            .child(filter_button)
             .child(
                 chrome::button("gallery-sort", chrome::Look::Outline, false, false, cx)
                     .child(self.glyph(
@@ -2166,7 +2241,7 @@ impl EditorWindow {
         } else if self.panels.loading && self.panels.entries.is_empty() {
             Some(self.app.tr("Loading skins…"))
         } else if folders.is_empty() && skins.is_empty() {
-            Some(if query.is_empty() {
+            Some(if query.is_empty() && self.gallery.model_filter.is_none() {
                 self.app
                     .tr("This folder is empty — drag skins here or create a subfolder.")
             } else {
@@ -2330,6 +2405,7 @@ impl EditorWindow {
             .child(grid_scroll)
             .children(batch_bar);
 
+        self.ensure_gallery_preview_loaded(cx);
         let inspector = self.gallery_inspector(cx);
         let panes = if compact {
             div()
@@ -2504,6 +2580,7 @@ mod tests {
             Path::new("Skins"),
             "",
             GallerySort::NameAsc,
+            None,
             &models,
         );
         assert_eq!(folders.len(), 1);
@@ -2516,11 +2593,74 @@ mod tests {
             Path::new("Skins"),
             "eclipse",
             GallerySort::NameAsc,
+            None,
             &models,
         );
         assert!(q_folders.is_empty());
         assert_eq!(q_skins.len(), 1);
         assert_eq!(q_skins[0].name, "Eclipse");
+    }
+
+    #[test]
+    fn model_filter_labels_identify_legacy_skins_and_names_shared_by_models() {
+        let ids = [
+            "Players/Alex",
+            "Players/Alex (Minimal)",
+            "Custom/Wolf",
+            "Mobs/Wolf",
+        ]
+        .map(String::from);
+        let choices = super::model_filter_choices(ids.iter().collect());
+        let labels = choices
+            .iter()
+            .map(|(_, label)| label.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            labels,
+            [
+                "Alex (Slim)",
+                "Alex (Slim, Minimal)",
+                "Wolf · Custom",
+                "Wolf · Mobs"
+            ]
+        );
+    }
+
+    #[test]
+    fn model_filter_keeps_folders_and_combines_with_search_and_name_order() {
+        let entries = [
+            entry("Skins/Sub", 1, true),
+            entry("Skins/Pup.png", 1, false),
+            entry("Skins/Pup 2.png", 1, false),
+            entry("Skins/Sub/Pup 3.png", 2, false),
+        ];
+        let mut models = HashMap::from([
+            (entries[1].path.as_path(), "Mobs/Wolf".to_owned()),
+            (entries[2].path.as_path(), "Players/Alex".to_owned()),
+        ]);
+        let filtered = |query, models: &_| {
+            gallery_visible_items(
+                &entries,
+                Path::new("Skins"),
+                query,
+                GallerySort::NameDesc,
+                Some("Mobs/Wolf"),
+                models,
+            )
+        };
+        let (folders, skins) = filtered("", &models);
+        assert_eq!(folders[0].name, "Sub");
+        assert_eq!(
+            skins.iter().map(|e| &e.name[..]).collect::<Vec<_>>(),
+            ["Pup"]
+        );
+        models.insert(entries[3].path.as_path(), "Mobs/Wolf".to_owned());
+        let (_, skins) = filtered("pup", &models);
+        assert_eq!(
+            skins.iter().map(|e| &e.name[..]).collect::<Vec<_>>(),
+            ["Pup 3", "Pup"]
+        );
+        assert_eq!(GallerySort::NameAsc.next().next(), GallerySort::NameAsc);
     }
 
     #[test]
