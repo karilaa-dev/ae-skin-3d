@@ -28,7 +28,7 @@ impl Board {
         let degrees = if wall {
             match state.properties.get("facing").map(String::as_str) {
                 Some("west") => 90.,
-                Some("north") => 180.,
+                Some("north") | None => 180.,
                 Some("east") => 270.,
                 _ => 0.,
             }

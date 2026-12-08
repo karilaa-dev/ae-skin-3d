@@ -223,6 +223,7 @@ impl EditorWindow {
             }
         }
         if dialog {
+            self.forget_walk_placement(source);
             self.app.settings.set_scene_options(source, options);
             self.save_preferences_debounced(self.app.settings.active_scene() == *source, cx);
         } else {
@@ -414,7 +415,57 @@ impl EditorWindow {
                     .text_color(cx.theme().muted_foreground)
                     .child(self.app.tr("Double-click a value to reset its axis.")),
             )
+            .child(self.scene_reset_controls(&source, cx))
             .into_any_element()
+    }
+
+    pub(super) fn scene_reset_controls(&self, scene: &SceneId, cx: &Context<Self>) -> Div {
+        let mut controls = div().flex().flex_col().gap_1().mt_2();
+        for (property, icon, label) in [
+            (
+                TransformProperty::Rotation,
+                "rotate-axis",
+                "Reset orientation",
+            ),
+            (
+                TransformProperty::Position,
+                "move-axis",
+                "Reset coordinates",
+            ),
+        ] {
+            let position = property == TransformProperty::Position;
+            if position && !scene.supports_placement() || !scene.supports_rotation() {
+                continue;
+            }
+            let disabled = position && !self.scene_assets.can_place_skin(scene);
+            let id = scene.clone();
+            controls = controls.child(
+                chrome::button(label, chrome::Look::Outline, false, disabled, cx)
+                    .justify_start()
+                    .child(self.glyph(icon, cx.theme().foreground, chrome::LABEL_ICON))
+                    .child(self.app.tr(label))
+                    .accessibility_label(self.app.tr(label))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if id != this.app.settings.active_scene() {
+                            return;
+                        }
+                        let mut options = this.app.settings.scene_options(&id);
+                        if position {
+                            let Some(mesh) = this.scene_assets.loaded_custom_mesh(&id) else {
+                                return;
+                            };
+                            options.set_position(mesh.spawn());
+                        } else {
+                            options.rotation = [0.; 3];
+                        }
+                        this.forget_walk_placement(&id);
+                        this.app.settings.set_scene_options(&id, options);
+                        this.frame_scene_player();
+                        this.persist(cx);
+                    })),
+            );
+        }
+        controls
     }
 }
 

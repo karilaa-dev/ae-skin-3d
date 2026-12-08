@@ -6,7 +6,20 @@ use std::{path::PathBuf, sync::Arc, time::SystemTime};
 pub(crate) enum Thumbnail {
     Skin(PathBuf, Option<SystemTime>),
     SkinBody(PathBuf, Option<SystemTime>, Option<bool>),
+    SkinMap(PathBuf, Option<SystemTime>),
     Cape(usize),
+}
+
+fn load_skin(path: PathBuf) -> Option<RgbaImage> {
+    Some(
+        image::ImageReader::open(path)
+            .ok()?
+            .with_guessed_format()
+            .ok()?
+            .decode()
+            .ok()?
+            .into_rgba8(),
+    )
 }
 
 fn detect_slim_arm(image: &RgbaImage) -> bool {
@@ -99,23 +112,11 @@ impl Asset for Thumbnail {
         async move {
             let (pixels, width, height) = match source {
                 Thumbnail::Skin(path, _) => {
-                    let image = image::ImageReader::open(path)
-                        .ok()?
-                        .with_guessed_format()
-                        .ok()?
-                        .decode()
-                        .ok()?
-                        .into_rgba8();
+                    let image = load_skin(path)?;
                     (head(&image)?, 64, 64)
                 }
                 Thumbnail::SkinBody(path, _, slim) => {
-                    let image = image::ImageReader::open(path)
-                        .ok()?
-                        .with_guessed_format()
-                        .ok()?
-                        .decode()
-                        .ok()?
-                        .into_rgba8();
+                    let image = load_skin(path)?;
                     let slim = slim.unwrap_or_else(|| detect_slim_arm(&image));
                     let body = full_body(&image, slim)?;
                     let (tw, th) = if body.width() == body.height() {
@@ -124,6 +125,13 @@ impl Asset for Thumbnail {
                         (96, 192)
                     };
                     (body, tw, th)
+                }
+                Thumbnail::SkinMap(path, _) => {
+                    let image = load_skin(path)?;
+                    let (width, height) = image.dimensions();
+                    let longest = u64::from(width.max(height)).max(1);
+                    let scale = |n| (u64::from(n) * 256 / longest).max(1) as u32;
+                    (image, scale(width), scale(height))
                 }
                 Thumbnail::Cape(index) => {
                     let cape = mcskin_library::OFFICIAL_CAPES.get(index)?;

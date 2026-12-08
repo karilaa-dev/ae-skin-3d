@@ -307,6 +307,33 @@ fn custom_scene_rename_persists_without_changing_the_import_or_placement() -> Re
 }
 
 #[test]
+fn deleting_a_custom_scene_survives_reload_and_preserves_the_source() -> Result<()> {
+    let directory = tempdir()?;
+    let settings = directory.path().join("settings.json");
+    let path = directory.path().join("House.litematic");
+    fs::write(&path, b"original schematic")?;
+    let house = SceneId::Custom(path.clone());
+    let mut s = Settings::default();
+    for other in [Some(SceneId::Plains), None] {
+        s.register_custom_scene(path.clone(), [0., 8., 0.]);
+        s.activate_scene(&house);
+        if let Some(id) = &other {
+            s.activate_scene(id);
+        }
+        assert!(!s.remove_custom_scene(&SceneId::Plains));
+        assert!(s.remove_custom_scene(&house));
+        assert!(!s.remove_custom_scene(&house));
+        s.save(&settings)?;
+        s = Settings::load(&settings)?;
+        assert_eq!(s.active_scene(), other.unwrap_or(SceneId::Studio));
+        assert!(s.litematic_path.is_none());
+        assert_eq!(s.custom_scene_paths().count(), 0);
+    }
+    assert_eq!(fs::read(&path)?, b"original schematic");
+    Ok(())
+}
+
+#[test]
 fn migrates_previous_schematic_even_when_another_scene_is_active() -> Result<()> {
     let tmp = tempdir()?;
     let file = tmp.path().join("settings.json");
@@ -465,6 +492,23 @@ fn minecraft_first_person_field_of_view_defaults_and_bounds() -> Result<()> {
         settings.save(&path)?;
         assert_eq!(Settings::load(&path)?.first_person_fov, expected);
     }
+    Ok(())
+}
+
+#[test]
+fn disabling_skin_layers_mod_clears_raised_layers_across_restarts() -> Result<()> {
+    let tmp = tempdir()?;
+    let path = tmp.path().join("settings.json");
+    fs::write(&path, br#"{"skin_layers_3d":true}"#)?;
+    let mut settings = Settings::load(&path)?;
+    assert!(settings.skin_layers_mod && settings.skin_layers_3d);
+    settings.set_skin_layers_mod(false);
+    assert!(!settings.skin_layers_3d);
+    settings.save(&path)?;
+    let mut restored = Settings::load(&path)?;
+    assert!(!restored.skin_layers_mod);
+    restored.set_skin_layers_mod(true);
+    assert!(!restored.skin_layers_3d);
     Ok(())
 }
 

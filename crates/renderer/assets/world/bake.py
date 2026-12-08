@@ -18,6 +18,10 @@ from zipfile import ZipFile
 
 from PIL import Image
 
+import block_attachments
+import special_blocks
+import special_static
+
 OUT = Path(__file__).resolve().parent
 jar = ZipFile(sys.argv[1])
 ROOT = "assets/minecraft/"
@@ -46,21 +50,46 @@ def clean(name):
     return name.removeprefix("minecraft:")
 
 
+def first_frame(path):
+    im = Image.open(io.BytesIO(jar.read(path))).convert("RGBA")
+    # An unanimated rectangular entity skin uses the entire sheet.
+    if path + ".mcmeta" not in jar.NameToInfo:
+        return im
+    animation = json.loads(jar.read(path + ".mcmeta")).get("animation")
+    if animation is None:
+        return im
+    size = min(im.size)
+    width = animation.get("width", im.width if "height" in animation else size)
+    height = animation.get("height", im.height if "width" in animation else size)
+    frame = (animation.get("frames") or [0])[0]
+    index = frame["index"] if isinstance(frame, dict) else frame
+    row, col = divmod(index, im.width // width)
+    return im.crop((col * width, row * height, (col + 1) * width, (row + 1) * height))
+
+
 def tile(name):
     name = clean(name)
     if name not in tiles_by_name:
-        path = ROOT + "textures/" + name + ".png"
-        if path not in jar.NameToInfo:
-            return 0
-        im = Image.open(io.BytesIO(jar.read(path))).convert("RGBA")
-        im = im.crop((0, 0, im.width, min(im.height, im.width)))
+        im = special_blocks.special_image(name, jar) or special_static.special_texture(name, jar)
+        if im is None:
+            path = ROOT + "textures/" + name + ".png"
+            if path not in jar.NameToInfo:
+                return 0
+            im = first_frame(path)
         tiles_by_name[name] = len(tiles)
-        tiles.append(im.resize((16, 16), Image.Resampling.NEAREST))
+        tiles.append(im)
     return tiles_by_name[name]
 
 
 @cache
 def model(name):
+    special = (
+        special_blocks.special_model(name)
+        or special_static.special_model(name)
+        or block_attachments.model(name)
+    )
+    if special is not None:
+        return special
     path = "models/" + name
     if ROOT + path + ".json" not in jar.NameToInfo:
         return {}, [], True
@@ -76,11 +105,29 @@ def model(name):
 
 
 def tex(textures, key):
+    # Face textures name slots, with an optional '#' prefix in vanilla JSON.
+    if not key.startswith("#") and key in textures:
+        key = "#" + key
     visited = set()
     while isinstance(key, str) and key.startswith("#") and key not in visited:
         visited.add(key)
         key = textures.get(key[1:], "")
-    return tile(key["sprite"] if isinstance(key, dict) else key)
+    if isinstance(key, dict):
+        return tile(key["sprite"]), key.get("force_translucent", False)
+    return tile(key), False
+
+
+@cache
+def alpha_range(tile_id, rect):
+    # The Java renderer assigns a render pass per face's UV rectangle.
+    im = tiles[tile_id]
+    u0, v0, u1, v1 = rect
+    x = min(im.width - 1, max(0, math.floor(u0 * im.width / 16)))
+    y = min(im.height - 1, max(0, math.floor(v0 * im.height / 16)))
+    right = max(x + 1, min(im.width, math.ceil(u1 * im.width / 16)))
+    bottom = max(y + 1, min(im.height, math.ceil(v1 * im.height / 16)))
+    alpha = im.crop((x, y, right, bottom)).getchannel("A").histogram()
+    return not any(alpha[:255]), any(alpha[1:255])
 
 
 def rotate(p, axis, degrees, origin=(0, 0, 0), rescale=False):
@@ -90,7 +137,7 @@ def rotate(p, axis, degrees, origin=(0, 0, 0), rescale=False):
     p = [a - b for a, b in zip(p, origin)]
     a, b = p[i], p[j]
     c, s = math.cos(math.radians(degrees)), math.sin(math.radians(degrees))
-    k = 1 / c if rescale else 1
+    k = 1 / max(abs(c), abs(s)) if rescale else 1
     p[i], p[j] = k * (a * c - b * s), k * (a * s + b * c)
     return [a + b for a, b in zip(p, origin)]
 
@@ -116,6 +163,18 @@ def auto_uv(d, p):
     ][d]
 
 
+@cache
+def locked_uv_axes(face, x, y):
+    dest = direction(face, x, y)
+    unit = list(itertools.product((0, 16), repeat=3))
+    projected = [auto_uv(dest, turn(unit[k], x, y, (8, 8, 8))) for k in corners[face]]
+    # The transformed unit face maps each source U/V axis to a signed cardinal axis.
+    origin = tuple(round(coord) for coord in projected[0])
+    u_axis = tuple(round((a - b) / 16) for a, b in zip(projected[3], origin))
+    v_axis = tuple(round((a - b) / 16) for a, b in zip(projected[1], origin))
+    return origin, u_axis, v_axis
+
+
 def cube(texture):
     return {
         "from": [0, 0, 0],
@@ -124,86 +183,29 @@ def cube(texture):
     }
 
 
-CHEST_SKINS = {
-    "chest": "normal",
-    "trapped_chest": "trapped",
-    "ender_chest": "ender",
-    "copper_chest": "copper",
-    "exposed_copper_chest": "copper_exposed",
-    "weathered_copper_chest": "copper_weathered",
-    "oxidized_copper_chest": "copper_oxidized",
-}
-
-
-@cache
-def chest(skin):
-    # The chest renderer maps its base, lid and latch cuboids to a 64x64 entity sheet.
-    image = Image.open(
-        io.BytesIO(jar.read(ROOT + "textures/entity/chest/" + skin + ".png"))
-    ).convert("RGBA")
-    elements = []
-    for part, low, high, v in [
-        ("base", [1, 0, 1], [15, 10, 15], 19),
-        ("lid", [1, 9, 1], [15, 14, 15], 0),
-        ("latch", [7, 7, 0], [9, 11, 1], 0),
-    ]:
-        w, h, d = [b - a for a, b in zip(low, high)]
-        rects = [
-            (d + w, v, w, d),
-            (d, v, w, d),
-            (d, v + d, w, h),
-            (2 * d + w, v + d, w, h),
-            (0, v + d, d, h),
-            (d + w, v + d, d, h),
-        ]
-        surfaces = {}
-        for direction, (u, t, width, height) in zip(faces, rects):
-            key = f"generated/{skin}_{part}_{direction}"
-            crop = image.crop((u, t, u + width, t + height)).resize(
-                (16, 16), Image.Resampling.NEAREST
-            )
-            tiles_by_name[key] = len(tiles)
-            tiles.append(crop)
-            surfaces[direction] = {"texture": key, "uv": [0, 0, 16, 16]}
-        elements.append({"from": low, "to": high, "faces": surfaces})
-    return elements
-
-
 models, model_ids = [], {}
 
 
 @cache
 def bake(name, x=0, y=0, uvlock=False):
     textures, elements, ambient = model(name)
+    # Fluids are meshed against their neighbors at runtime. Invisible vanilla
+    # models (light, moving piston, early upper crops) have no scene faces.
+    if name == "block/__missing":
+        elements = [cube("#particle")]
     if not elements:
         ambient = False
-        # Fluids and block entities have no baked item/block faces in the vanilla model.
-        # Preserve their occupied space with the particle material.
-        if name.split("/")[-1] in CHEST_SKINS:
-            elements = chest(CHEST_SKINS[name.split("/")[-1]])
-        elif name in (
-            "block/air",
-            "block/light",
-            "block/structure_void",
-            "block/barrier",
-        ):
-            elements = []
-        else:
-            element = cube("#particle")
-            if name in ("block/water", "block/lava"):
-                element["to"][1] = 14
-                if name == "block/water":
-                    for face in element["faces"].values():
-                        face["tintindex"] = 0
-            elements = [element]
     baked = bytearray()
     solid = False
     cube_shape = False
     for e in elements:
         a, b = e["from"], e["to"]
-        vertices = list(itertools.product(*zip(a, b)))
+        vertices = e.get("vertices") or list(itertools.product(*zip(a, b)))
         rot = e.get("rotation", {})
-        full = a == [0, 0, 0] and b == [16, 16, 16] and len(e["faces"]) == 6 and not rot
+        full = (
+            a == [0, 0, 0] and b == [16, 16, 16] and len(e["faces"]) == 6
+            and not rot and "vertices" not in e
+        )
         cube_shape |= full
         override = e.get("shade_direction_override")
         shade = 1 + direction(faces.index(override), x, y) if override else 0
@@ -216,18 +218,15 @@ def bake(name, x=0, y=0, uvlock=False):
             else:
                 uv = [auto_uv(d, v) for v in p]
             rotation = face.get("rotation", 0) // 90
-            if uvlock and (x or y):
-                # Anchor face texture orientation in world space. Project the transformed
-                # corners of a unit cube to find its new upper-left corner.
-                dest = direction(d, x, y)
-                unit = list(itertools.product((0, 16), repeat=3))
-                orientation = [
-                    auto_uv(dest, turn(unit[k], x, y, (8, 8, 8))) for k in corners[d]
-                ]
-                rotation -= min(
-                    range(4), key=lambda i: sum(abs(c) for c in orientation[i])
-                )
             uv = [uv[(i + rotation) % 4] for i in range(4)]
+            if uvlock and (x or y):
+                # FaceBakery transforms each UV around the sprite center. Rotating
+                # just the corner indices samples the wrong part of a partial face.
+                origin, u_axis, v_axis = locked_uv_axes(d, x, y)
+                uv = [
+                    tuple(origin[k] + u * u_axis[k] + v * v_axis[k] for k in range(2))
+                    for u, v in uv
+                ]
             if rot and "axis" in rot:
                 p = [
                     rotate(
@@ -246,19 +245,23 @@ def bake(name, x=0, y=0, uvlock=False):
                         for v in p
                     ]
             p = [turn(v, x, y, (8, 8, 8)) for v in p]
-            tile_id = tex(textures, face["texture"])
-            full &= tiles[tile_id].getextrema()[3][0] == 255
+            tile_id, forced = tex(textures, face["texture"])
+            if tile_id == 0 and name != "block/__missing":
+                raise ValueError(f"Unresolved texture {face['texture']} in {name}")
+            us, vs = zip(*uv)
+            opaque, translucent = alpha_range(tile_id, (min(us), min(vs), max(us), max(vs)))
+            full &= opaque and not forced
             cull = (
                 direction(faces.index(face["cullface"]), x, y)
                 if "cullface" in face
-                else -1
+                else 7
             )
             vals = [round(c * 256) for v in p + uv for c in v]
             baked += struct.pack(
                 "<20hHbB",
                 *vals,
                 tile_id,
-                cull,
+                cull | (int(forced or translucent) << 3),
                 int(face.get("tintindex", -1) >= 0)
                 | (shade << 1)
                 | (e.get("light_emission", 0) << 4),
@@ -298,11 +301,13 @@ for path in sorted(jar.namelist()):
         continue
     state = json.loads(jar.read(path))
     block_name = path[len(prefix) : -5]
-    if block_name.removeprefix("waxed_") in CHEST_SKINS:
-        model_name = clean(state["variants"][""]["model"])
+    special = special_blocks.special_variants(block_name, state) or special_static.special_variants(
+        block_name, state, jar
+    )
+    if special is not None:
         rows = [
-            [{"facing": direction}, [[bake(model_name, 0, i * 90), 1]]]
-            for i, direction in enumerate(("north", "east", "south", "west"))
+            [predicate, [[bake(model_name, 0, degrees), 1]]]
+            for predicate, model_name, degrees in special
         ]
     elif "variants" in state:
         rows = [
@@ -311,19 +316,44 @@ for path in sorted(jar.namelist()):
         ]
     else:
         rows = [[r.get("when", {}), choices(r["apply"])] for r in state["multipart"]]
-    rules[path[len(prefix) : -5]] = rows
+    rows.extend(
+        [predicate, [[bake(model_name, 0, y), 1]]]
+        for predicate, model_name, y in block_attachments.rules(block_name)
+    )
+    rules[block_name] = rows
 
 
 def write_gz(name, data):
     (OUT / name).write_bytes(gzip.compress(data, mtime=0))
 
 
-write_gz("models.bin.gz", b"".join(models))
 write_gz("states.json.gz", json.dumps(rules, separators=(",", ":")).encode())
-side = math.ceil(math.sqrt(len(tiles)))
-atlas = Image.new("RGBA", (side * 16, side * 16))
-for i, im in enumerate(tiles):
-    atlas.paste(im, ((i % side) * 16, (i // side) * 16))
+# Pack native-resolution sprites in rows. Sorting by height keeps rows dense
+# and the fixed width leaves room for the adjacent entity and sign sheets.
+fluid_sprites = [tile("block/" + name) for name in (
+    "water_still", "water_flow", "water_overlay", "lava_still", "lava_flow"
+)]
+banner_sprites = special_blocks.banner_sprites(jar, tile)
+width = 640
+x, y, row_height = 0, 0, 0
+rects = [None] * len(tiles)
+for i in sorted(range(len(tiles)), key=lambda i: tiles[i].height, reverse=True):
+    w, h = tiles[i].size
+    if x + w > width:
+        x, y, row_height = 0, y + row_height, 0
+    rects[i] = x, y, w, h
+    x += w
+    row_height = max(row_height, h)
+(OUT / "banner-patterns.json").write_text(json.dumps(
+    {k: rects[v] for k, v in banner_sprites.items()}, separators=(",", ":")
+))
+if y + row_height > 2048:
+    raise ValueError("Packed world sprites exceed the WebGL2 texture limit")
+atlas = Image.new("RGBA", (width, y + row_height))
+for im, (x, y, _, _) in zip(tiles, rects):
+    atlas.paste(im, (x, y))
+sprites = struct.pack("<H", len(rects)) + b"".join(struct.pack("<4H", *r) for r in rects)
+write_gz("models.bin.gz", sprites + struct.pack("<5H", *fluid_sprites) + b"".join(models))
 atlas.save(OUT / "blocks.png", optimize=True)
 sky = Image.new("RGBA", (256, 288))
 for texture, position in [
@@ -335,5 +365,5 @@ for texture, position in [
     sky.paste(Image.open(io.BytesIO(jar.read(path))).convert("RGBA"), position)
 sky.save(OUT.parent / "world-sky.png", optimize=True)
 print(
-    f"{len(rules)} blocks, {len(models)} distinct models, {len(tiles)} tiles in {side} columns"
+    f"{len(rules)} blocks, {len(models)} distinct models, {len(tiles)} sprites in {atlas.size}"
 )

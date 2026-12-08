@@ -45,9 +45,12 @@ impl<'a> Legacy<'a> {
         }
         flags!(render_benchmark:"RenderBenchmark", infinite_mouse:"InfiniteMouse", pencil_incremental:"PencilIncremental", dodge_burn_incremental:"DodgeBurnIncremental", darken_lighten_incremental:"DarkenLightenIncremental", grass:"Grass", ghost:"Ghost", auto_update:"AutoUpdate",grid:"GridEnabled",
             texture_overlay:"TextureOverlay", checkerboard:"AlphaCheckerboard", use_texture_bases:"UseTextureBases",
-            square_color_picker:"UseSquareColorPicker", skin_layers_3d:"SkinLayers3D", layer_fast_render:"SkinLayerFastRender",
+            square_color_picker:"UseSquareColorPicker", layer_fast_render:"SkinLayerFastRender",
             minecraft_lighting:"MinecraftLighting", light_surroundings:"PreviewLightSurroundings",
             first_person_left_hand:"FirstPersonLeftHand");
+        if next.skin_layers_mod {
+            flags!(skin_layers_3d:"SkinLayers3D");
+        }
         merge!(
             explorer_row_height,
             self.number("TreeViewHeight")

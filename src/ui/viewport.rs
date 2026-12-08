@@ -4,6 +4,7 @@ use placement::{Handles, PlacementDrag};
 
 use super::{
     cube,
+    gallery::PreviewMode,
     sheet::{self, Sheet},
     *,
 };
@@ -292,7 +293,7 @@ impl EditorWindow {
         self.viewport.invalidate_pane(Pane::Model);
     }
 
-    fn with_model<T>(&self, name: &str, read: impl FnOnce(&Model) -> T) -> Result<T> {
+    pub(super) fn with_model<T>(&self, name: &str, read: impl FnOnce(&Model) -> T) -> Result<T> {
         let mut cache = self.viewport.models.borrow_mut();
         if cache.0 != self.app.library_version {
             cache.0 = self.app.library_version;
@@ -339,6 +340,9 @@ impl EditorWindow {
     }
     fn visible_model(&self) -> Result<Model> {
         let mut model = self.pane_model()?;
+        if let Some(walk) = &self.walkthrough {
+            walk.pose_model(&mut model);
+        }
         for part in &mut model.parts {
             part.visible ^= self.hidden.contains(&part.name);
         }
@@ -482,18 +486,19 @@ impl EditorWindow {
         );
         for sheet in self.sheets(size) {
             let image = self.display_texture(sheet.id, hover).unwrap();
-            sheet::composite_bgra(&mut pixels, sheet, image, s.grid.then_some(s.grid_color));
+            sheet::composite_bgra(
+                &mut pixels,
+                sheet.rect,
+                image,
+                s.grid.then_some(s.grid_color),
+            );
             let overlay = s
                 .overlay
                 .as_deref()
                 .filter(|_| s.texture_overlay)
                 .and_then(|n| self.overlay_image(n));
             if let Some(img) = overlay {
-                let guide = Sheet {
-                    dims: [img.width(), img.height()],
-                    ..sheet
-                };
-                sheet::composite_bgra(&mut pixels, guide, &img, None);
+                sheet::composite_bgra(&mut pixels, sheet.rect, &img, None);
             } else if s.texture_overlay {
                 let line_color = sheet::to_bgra(s.guide_line_color);
                 let text_color = sheet::to_bgra(s.guide_text_color);
@@ -815,7 +820,7 @@ impl EditorWindow {
             .parts
             .iter()
             .any(|p| matches!(p.kind.as_str(), "Head" | "Helmet"));
-        let head_only = self.gallery.head_only && has_head;
+        let head_only = self.gallery.preview_mode == PreviewMode::Head && has_head;
         let outer_layers = self.gallery.outer_layers;
         for part in &mut model.parts {
             if head_only && !matches!(part.kind.as_str(), "Head" | "Helmet") {
@@ -826,8 +831,16 @@ impl EditorWindow {
             }
         }
         let image = loaded.image.clone();
-        let camera = self.gallery.camera;
+        let mut camera = self.gallery.camera;
+        let elapsed = self.gallery.animation.elapsed().as_secs_f32();
+        if model.is_player() {
+            model.pose_walk(elapsed * 5.2, 1.);
+        } else {
+            // Models without a player rig turn on the preview stand.
+            camera.orbit(elapsed * 40., 0.);
+        }
         let mut opts = self.render_options();
+        opts.lighting = self.gallery.lighting;
         opts.grass = false;
         opts.ghost = false;
         opts.first_person = None;
@@ -845,10 +858,17 @@ impl EditorWindow {
             let (renderer, rendered) = worker.await;
             let _ = this.update_in(cx, |this, w, cx| {
                 this.viewport.renderer = Some(renderer);
+                if !this.gallery_open || this.gallery.preview_generation != gen_id {
+                    cx.notify();
+                    return;
+                }
                 match rendered {
                     Ok(bgra) => {
                         this.viewport.failed = None;
                         this.gallery.replace_preview_bgra(bgra, gen_id, w);
+                        if this.gallery.animation.playing() {
+                            this.gallery.invalidate_preview();
+                        }
                     }
                     Err(error) => {
                         let msg = format!("{error:#}");
@@ -879,13 +899,28 @@ impl EditorWindow {
             self.gallery.invalidate_preview();
         }
         self.gallery.preview_bounds = bounds;
-        if self.gallery.loaded.is_some()
-            && self.gallery.rendered_generation != self.gallery.preview_generation
-            && let Err(error) = self.gallery_model_frame(size, bg, w, cx)
-        {
-            self.viewport.failed = Some(format!("{error:#}"));
-            self.gallery.rendered_generation = self.gallery.preview_generation;
+        let Some(loaded) = self.gallery.loaded.as_ref() else {
             self.gallery.clear_preview_image(w);
+            return None;
+        };
+        if self.gallery.rendered_generation != self.gallery.preview_generation {
+            if self.gallery.preview_mode == PreviewMode::SkinMap {
+                // Fit the complete atlas, including rectangular legacy skins, with nearest-neighbor sampling.
+                let (iw, ih) = (loaded.image.width() as f32, loaded.image.height() as f32);
+                let [sw, sh] = size.map(|n| n as f32);
+                let fit = (sw / iw).min(sh / ih) * 0.9;
+                let (width, height) = (iw * fit, ih * fit);
+                let rect = [(sw - width) * 0.5, (sh - height) * 0.5, width, height];
+                let bg = sheet::to_bgra(bg.map(|v| (v * 255.).round() as u8));
+                let mut pixels = sheet::background(size, bg, None);
+                sheet::composite_bgra(&mut pixels, rect, &loaded.image, None);
+                self.gallery
+                    .replace_preview_bgra(pixels, self.gallery.preview_generation, w);
+            } else if let Err(error) = self.gallery_model_frame(size, bg, w, cx) {
+                self.viewport.failed = Some(format!("{error:#}"));
+                self.gallery.rendered_generation = self.gallery.preview_generation;
+                self.gallery.clear_preview_image(w);
+            }
         }
         self.gallery.preview_image.clone()
     }
@@ -894,18 +929,25 @@ impl EditorWindow {
         let rgb = stage_bg.to_rgb();
         let bg = [rgb.r, rgb.g, rgb.b, 1.];
         let weak = cx.weak_entity();
+        let skin_map = self.gallery.preview_mode == PreviewMode::SkinMap;
         let mut stage = div()
-            .id("gallery-3d-preview")
+            .id("gallery-skin-preview")
             .relative()
             .size_full()
-            .cursor(if self.gallery.preview_drag.is_some() {
+            .cursor(if skin_map {
+                CursorStyle::Arrow
+            } else if self.gallery.preview_drag.is_some() {
                 CursorStyle::ClosedHand
             } else {
                 CursorStyle::OpenHand
             })
             .bg(stage_bg)
             .role(Role::Image)
-            .aria_label(self.app.tr("Skin 3D preview"))
+            .aria_label(self.app.tr(if skin_map {
+                "Skin map"
+            } else {
+                "Skin 3D preview"
+            }))
             .child(
                 canvas(
                     move |bounds, w, cx| {
@@ -922,13 +964,13 @@ impl EditorWindow {
                 )
                 .size_full(),
             );
-        if self.gallery.preview_image.is_none() {
-            let msg = if let Some(err) = &self.viewport.failed {
+        if self.gallery.loaded.is_none() || (self.gallery.preview_image.is_none() && !skin_map) {
+            let msg = if let Some(err) = &self.gallery.load_error {
                 err.clone()
-            } else if let Some(err) = &self.gallery.load_error {
+            } else if !skin_map && let Some(err) = &self.viewport.failed {
                 err.clone()
             } else if self.gallery.selected_skin.is_some() {
-                self.app.tr("Loading 3D preview…")
+                self.app.tr("Loading preview…")
             } else {
                 self.app.tr("Select a skin to preview")
             };
@@ -943,6 +985,9 @@ impl EditorWindow {
                     .text_color(cx.theme().muted_foreground)
                     .child(msg),
             );
+        }
+        if skin_map {
+            return stage.into_any_element();
         }
         for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
             stage = stage
@@ -1028,7 +1073,7 @@ impl EditorWindow {
                         }
                         if let Some((cube_img, s)) = cube {
                             let rect = Bounds::new(point(b.right() - s, b.top()), size(s, s));
-                            let _ = w.paint_image(rect, b, Corners::default(), cube_img, 0, false);
+                            let _ = w.paint_image(b, rect, Corners::default(), cube_img, 0, false);
                         }
                     },
                 )

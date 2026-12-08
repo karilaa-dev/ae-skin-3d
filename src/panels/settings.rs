@@ -47,10 +47,14 @@ impl EditorWindow {
         for (page, key, label) in [
             (Page::Appearance, "settings", "Appearance"),
             (Page::Canvas, "grid", "Canvas"),
+            (Page::Mods, "controls", "Mods"),
             (Page::Layers, "skin-layers", "3D skin layers"),
             (Page::Lighting, "lighting", "Lighting"),
             (Page::Library, "library", "Library"),
         ] {
+            if page == Page::Layers && !self.app.settings.skin_layers_mod {
+                continue;
+            }
             let active = self.panels.page == page;
             nav = nav.child(
                 chrome::button(
@@ -297,6 +301,36 @@ impl EditorWindow {
                             |s, enabled| s.light_surroundings = enabled,
                         ))
                     });
+            }
+            Page::Mods => {
+                body = body
+                    .child(self.flag(
+                        "3D Skin Layers",
+                        s.skin_layers_mod,
+                        cx,
+                        Settings::set_skin_layers_mod,
+                    ))
+                    .child(
+                        div().flex().child(
+                            chrome::text_button(
+                                "skin-layers-project",
+                                chrome::Look::Ghost,
+                                self.app.tr("Original mod on Modrinth"),
+                                false,
+                                cx,
+                            )
+                            .role(Role::Link)
+                            .child(icon(
+                                "external",
+                                IconSet::Lucid,
+                                cx.theme().foreground,
+                                chrome::LABEL_ICON,
+                            ))
+                            .on_click(|_, _, cx| {
+                                cx.open_url("https://modrinth.com/mod/3dskinlayers")
+                            }),
+                        ),
+                    );
             }
             Page::Layers => {
                 // The layer shape settings turn inactive while raised layers are off.

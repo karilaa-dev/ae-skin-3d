@@ -206,6 +206,27 @@ impl Model {
         )
     }
 
+    /// Apply one frame of a walk cycle to a fresh copy of the player model.
+    /// Each Techne part rotates about its own attachment point, including its outer layer.
+    pub fn pose_walk(&mut self, phase: f32, strength: f32) {
+        let strength = strength.clamp(0., 1.);
+        let swing = 0.65 * strength * phase.sin();
+        let nod = 0.12 * strength * (phase * 0.5).sin();
+        for part in &mut self.parts {
+            let rotation = match part.kind.as_str() {
+                "RightArm" | "RightArmArmor" | "LeftLeg" | "LeftLegArmor" => {
+                    Mat4::from_rotation_x(swing)
+                }
+                "LeftArm" | "LeftArmArmor" | "RightLeg" | "RightLegArmor" => {
+                    Mat4::from_rotation_x(-swing)
+                }
+                "Head" | "Helmet" => Mat4::from_rotation_y(nod),
+                _ => continue,
+            };
+            part.pose *= rotation;
+        }
+    }
+
     pub fn supports_first_person(&self, [width, height]: [u32; 2]) -> bool {
         self.is_player()
             && width > 0
@@ -342,5 +363,33 @@ impl Part {
                 * Mat4::from_rotation_y(ry)
                 * Mat4::from_rotation_x(rx),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_walk_rotates_limbs_and_clothing_together_around_their_joints() {
+        for id in ["Players/Steve", "Players/Alex"] {
+            let neutral = Model::builtin(id).unwrap();
+            let mut walking = neutral.clone();
+            walking.pose_walk(std::f32::consts::FRAC_PI_2, 1.);
+            for (rest, posed) in neutral.parts.iter().zip(&walking.parts) {
+                assert_eq!(rest.pose.w_axis, posed.pose.w_axis, "{}", rest.name);
+            }
+            let pose = |kind: &str| walking.parts.iter().find(|p| p.kind == kind).unwrap().pose;
+            for (limb, armor) in [
+                ("LeftArm", "LeftArmArmor"),
+                ("RightArm", "RightArmArmor"),
+                ("RightLeg", "RightLegArmor"),
+                ("LeftLeg", "LeftLegArmor"),
+            ] {
+                assert_eq!(pose(limb), pose(armor));
+            }
+            assert!(pose("LeftArm").y_axis.z * pose("LeftLeg").y_axis.z < 0.);
+            assert!(pose("RightArm").y_axis.z * pose("LeftArm").y_axis.z < 0.);
+        }
     }
 }

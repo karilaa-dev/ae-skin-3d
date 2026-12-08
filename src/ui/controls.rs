@@ -92,7 +92,7 @@ pub(super) const VIEW_MODES: [(&str, &str, ViewMode); 4] = [
 ];
 
 /// Display toggles that sit beside the view modes, in the order they fold away.
-pub(super) const DISPLAY_TOGGLES: [(&str, &str, Action); 4] = [
+const DISPLAY_TOGGLES: [(&str, &str, Action); 4] = [
     ("skin-layers", "Raised outer layer", Action::Layers),
     ("lighting", "Minecraft lighting", Action::Lighting),
     ("skin-cape", "Skin + Cape", Action::Combine),
@@ -129,9 +129,24 @@ pub(super) const TOOLS: &[(&str, &str, Option<Tool>)] = &[
 ];
 
 impl EditorWindow {
+    pub(super) fn action_visible(&self, action: &Action) -> bool {
+        !matches!(action, Action::Layers) || self.app.settings.skin_layers_mod
+    }
+
+    pub(super) fn display_toggles(
+        &self,
+    ) -> impl Iterator<Item = (&'static str, &'static str, Action)> + '_ {
+        DISPLAY_TOGGLES
+            .into_iter()
+            .filter(|(_, _, action)| self.action_visible(action))
+    }
+
     pub(super) fn act(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
         use self::Action::*;
         use mcskin_editor::Tool as T;
+        if !self.action_visible(&action) {
+            return;
+        }
         if self.walkthrough_active() {
             // Native menus can dispatch directly, without a canvas input event.
             if matches!(
@@ -204,7 +219,7 @@ impl EditorWindow {
                 OpenScenes => self.open_scenes(w, cx),
                 OpenGallery => self.open_gallery(w, cx),
                 SelectScene(id) => self.select_scene(id, cx),
-                SceneSettings(scene) => self.open_scene_settings_for(scene, cx),
+                SceneSettings(scene) => self.open_scene_settings_for(scene, w, cx),
                 Download => self.panels.show_download = true,
                 Capes => self.panels.show_capes = true,
                 Update => crate::updates::check(true, w, cx),
@@ -800,10 +815,11 @@ impl EditorWindow {
         // Widths in unzoomed pixels: padding, save, divider, history, divider, tools.
         const TOOLS_END: f32 = 10. + 62. + 17. + 94. + 17. + 286.;
         const MODES: f32 = 4. * 30. + 3. * 2. + 4.;
-        const TOGGLES: f32 = 4. * ICON_BUTTON + 3. * 2.;
         const END: f32 = 8. + 17. + 10.;
         // Display toggles fold into a menu first, then the view modes into a dropdown.
-        let fold_toggles = room < TOOLS_END + MODES + END + TOGGLES;
+        let toggle_count = self.display_toggles().count() as f32;
+        let toggle_width = toggle_count * ICON_BUTTON + (toggle_count - 1.) * 2.;
+        let fold_toggles = room < TOOLS_END + MODES + END + toggle_width;
         let fold_modes = fold_toggles && room < TOOLS_END + MODES + END + ICON_BUTTON;
         // At the narrowest windows the bar wraps rather than scroll the menus away.
         let wrap = fold_modes && room < TOOLS_END + 45. + END + ICON_BUTTON;
@@ -849,9 +865,10 @@ impl EditorWindow {
                 .flex()
                 .items_center()
                 .gap(px(2.))
-                .children(DISPLAY_TOGGLES.iter().map(|(key, label, action)| {
-                    self.display_toggle(key, label, action.clone(), cx)
-                }))
+                .children(
+                    self.display_toggles()
+                        .map(|(key, label, action)| self.display_toggle(key, label, action, cx)),
+                )
                 .into_any_element()
         };
         div()
@@ -1661,9 +1678,9 @@ impl EditorWindow {
                 .iter()
                 .map(|&(_, label, mode)| (self.app.tr(label), Mode(mode)))
                 .collect(),
-            super::Menu::Display => DISPLAY_TOGGLES
-                .iter()
-                .map(|(_, label, action)| (self.app.tr(label), action.clone()))
+            super::Menu::Display => self
+                .display_toggles()
+                .map(|(_, label, action)| (self.app.tr(label), action))
                 .collect(),
             super::Menu::Brushes => self.brush_presets(),
             super::Menu::Overlays => {

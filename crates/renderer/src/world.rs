@@ -1,10 +1,14 @@
 //! Block geometry and lighting in Minecraft coordinates (X east, Y up, Z south).
+mod banners;
 mod collision;
 pub use collision::PlayerMove;
 mod entities;
+mod fluid;
 mod light;
 mod materials;
 mod objects;
+mod pistons;
+mod pots;
 mod raycast;
 mod signs;
 pub(crate) use raycast::{RayPurpose, intersects_box};
@@ -87,10 +91,16 @@ impl WorldMesh {
         let cells = schematic
             .blocks()
             .map(|(p, state)| {
+                let pot = (state.name == "minecraft:decorated_pot")
+                    .then(|| pots::patterns(schematic.block_entity(p)));
                 let id = *palette_ids
-                    .entry(std::ptr::from_ref(state))
+                    .entry((std::ptr::from_ref(state), pot))
                     .or_insert_with(|| {
-                        materials.push(Material::new(state));
+                        let material = match pot {
+                            Some(patterns) => Material::new(&pots::render_state(state, patterns)),
+                            None => Material::new(state),
+                        };
+                        materials.push(material);
                         materials.len() - 1
                     });
                 (p, id)
@@ -100,7 +110,15 @@ impl WorldMesh {
         let midpoint = |axis: usize| {
             0.5 * (f64::from(schematic.min[axis]) + f64::from(schematic.max[axis]) + 1.)
         };
-        let mut mesh = Self::build(cells, &materials, [midpoint(0), midpoint(2)], false)?;
+        let moving = pistons::collect(schematic, &mut materials);
+        let mut mesh = Self::build_blocks(
+            cells,
+            &materials,
+            [midpoint(0), midpoint(2)],
+            false,
+            &moving,
+        )?;
+        banners::append(&mut mesh, schematic)?;
         signs::append(&mut mesh, schematic)?;
         entities::append(&mut mesh, schematic)?;
         ensure!(
@@ -136,6 +154,16 @@ impl WorldMesh {
         center: [f64; 2],
         plains: bool,
     ) -> Result<Self> {
+        Self::build_blocks(cells, materials, center, plains, &[])
+    }
+
+    fn build_blocks(
+        cells: HashMap<Cell, usize>,
+        materials: &[Material],
+        center: [f64; 2],
+        plains: bool,
+        moving: &[pistons::Part],
+    ) -> Result<Self> {
         let mut light = LightField::default();
         let mut sources = Vec::new();
         for (&p, &id) in &cells {
@@ -162,20 +190,58 @@ impl WorldMesh {
         let mut count = 0;
         let mut best = f64::INFINITY;
         let mut spawn = [center[0] as f32, 0., center[1] as f32];
-        for (&cell, &id) in &cells {
+        let mut push = |cell: Cell, quad: WorldQuad| -> Result<()> {
+            count += 1;
+            ensure!(
+                count <= MAX_FACES,
+                "Schematic exceeds the limit of 320,000 visible block faces"
+            );
+            let chunk = chunks
+                .entry(cell.map(|v| v.div_euclid(16)))
+                .or_insert_with(|| WorldChunk {
+                    is_entity: false,
+                    min: Vec3::splat(f32::INFINITY),
+                    max: Vec3::splat(f32::NEG_INFINITY),
+                    quads: Vec::new(),
+                });
+            for point in quad.p {
+                chunk.min = chunk.min.min(point);
+                chunk.max = chunk.max.max(point)
+            }
+            if quad.normal.y > 0.99 && !quad.translucent {
+                let midpoint = (quad.p[0] + quad.p[2]) * 0.5;
+                let distance = (f64::from(midpoint.x) - center[0]).powi(2)
+                    + (f64::from(midpoint.z) - center[1]).powi(2);
+                if distance < best || (distance == best && midpoint.y > spawn[1]) {
+                    best = distance;
+                    spawn = midpoint.to_array();
+                }
+            }
+            chunk.quads.push(quad);
+            Ok(())
+        };
+        let stationary = cells
+            .iter()
+            .map(|(&cell, &id)| (cell, Vec3::from_array(cell.map(|v| v as f32)), id, false));
+        let moving = moving
+            .iter()
+            .map(|part| (part.sample, part.origin, part.material, true));
+        for (cell, origin, id, is_moving) in stationary.chain(moving) {
             let mut random = position_seed(cell);
-            let [x, y, z] = cell;
-            let origin = Vec3::new(x as f32, y as f32, z as f32);
             let m = &materials[id];
             let neighbor = DIRECTIONS.map(|d| std::array::from_fn(|i| cell[i] + d[i]));
             let hidden = neighbor.map(|n| {
-                cells.get(&n).is_some_and(|&other| {
-                    materials[other].opaque
-                        || (m.merge.is_some() && materials[other].merge == m.merge)
-                })
+                !is_moving
+                    && cells.get(&n).is_some_and(|&other| {
+                        materials[other].opaque
+                            || (m.merge.is_some() && materials[other].merge == m.merge)
+                    })
             });
             if m.opaque && hidden.into_iter().all(|v| v) {
                 continue;
+            }
+            if !is_moving && let Some(fluid) = m.fluid {
+                fluid.draw(cell, &cells, materials, &light, |quad| push(cell, quad))?;
             }
             let mut face_cache: smooth::FaceCache = [None; 12];
             let mut ambient = None;
@@ -202,14 +268,9 @@ impl WorldMesh {
                     }
                     // The plains continue below the visible surface, without
                     // drawing a floating platform underside around the horizon.
-                    if plains && y <= -3 && face.cull != Some(1) {
+                    if plains && cell[1] <= -3 && face.cull != Some(1) {
                         continue;
                     }
-                    count += 1;
-                    ensure!(
-                        count <= MAX_FACES,
-                        "Schematic exceeds the limit of 320,000 visible block faces"
-                    );
                     let p = face.p.map(|v| v + origin);
                     let cubic = face.boundary || (face.planar && m.full_shape);
                     let surface = face.cull.map_or(
@@ -239,39 +300,21 @@ impl WorldMesh {
                     } else {
                         [CornerLight::flat(sky_light, block_light); 4]
                     };
-                    let chunk = chunks
-                        .entry(cell.map(|v| v.div_euclid(16)))
-                        .or_insert_with(|| WorldChunk {
-                            is_entity: false,
-                            min: Vec3::splat(f32::INFINITY),
-                            max: Vec3::splat(f32::NEG_INFINITY),
-                            quads: Vec::new(),
-                        });
-                    for point in p {
-                        chunk.min = chunk.min.min(point);
-                        chunk.max = chunk.max.max(point)
-                    }
-                    if face.normal.y > 0.99 && !face.translucent {
-                        let midpoint = (p[0] + p[2]) * 0.5;
-                        let distance = (f64::from(midpoint.x) - center[0]).powi(2)
-                            + (f64::from(midpoint.z) - center[1]).powi(2);
-                        if distance < best || (distance == best && midpoint.y > spawn[1]) {
-                            best = distance;
-                            spawn = midpoint.to_array();
-                        }
-                    }
-                    chunk.quads.push(WorldQuad {
-                        p,
-                        uv: face.uv,
-                        normal: face.normal,
-                        tint: if face.tinted { m.tint } else { [1.; 3] },
-                        shade: face.shade,
-                        smooth,
-                        sky_light,
-                        block_light,
-                        translucent: face.translucent,
-                        tiled: false,
-                    });
+                    push(
+                        cell,
+                        WorldQuad {
+                            p,
+                            uv: face.uv,
+                            normal: face.normal,
+                            tint: if face.tinted { m.tint } else { [1.; 3] },
+                            shade: face.shade,
+                            smooth,
+                            sky_light,
+                            block_light,
+                            translucent: face.translucent,
+                            tiled: false,
+                        },
+                    )?;
                 }
             }
         }
@@ -407,6 +450,29 @@ mod tests {
     }
 
     #[test]
+    fn omitted_properties_use_registered_defaults_without_adding_multipart_geometry() {
+        let partial = material("oak_stairs", &[("facing", "south")]);
+        let complete = material(
+            "oak_stairs",
+            &[
+                ("facing", "south"),
+                ("half", "bottom"),
+                ("shape", "straight"),
+            ],
+        );
+        assert_eq!(partial.choices.len(), 1);
+        assert_eq!(partial.choices, complete.choices);
+        assert_ne!(partial.choices, material("oak_stairs", &[]).choices);
+        assert_eq!(material("cobblestone_wall", &[]).choices.len(), 1);
+        assert!(
+            material("cobblestone_wall", &[("up", "false")])
+                .choices
+                .is_empty()
+        );
+        assert_eq!(material("light", &[]).emission, 15);
+    }
+
+    #[test]
     fn placement_frames_the_player_inside_walls_and_keeps_open_views() {
         use crate::{Camera, Model, Options, Scene};
         use std::sync::Arc;
@@ -502,13 +568,6 @@ mod tests {
         assert_eq!(mesh.spawn(), [0.5, 0.5, 0.5]);
         assert_eq!(mesh.light_at([2.5, 0., 0.5]), (15, 13));
         assert_eq!(mesh.light_at([1.5, 0., 0.5]), (15, 14));
-        let water = material("water", &[]);
-        assert!(
-            LIBRARY.models[water.choices[0][0].0]
-                .faces
-                .iter()
-                .all(|f| f.translucent)
-        );
     }
 
     #[test]

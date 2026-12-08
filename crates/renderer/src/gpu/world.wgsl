@@ -123,6 +123,8 @@ struct BlockVertex {
     @location(1) color: vec3<f32>,
     @location(2) offset: vec3<f32>,
     @location(3) tile_uv: vec2<f32>,
+    @location(4) @interpolate(flat) tile_origin: vec2<f32>,
+    @location(5) @interpolate(flat) tile_axes: vec4<f32>,
 
 }
 // Java's sample_lightmap filters the 16 by 16 lookup at fractional levels.
@@ -153,14 +155,14 @@ fn smooth_light(packed: u32) -> vec3<f32> {
         tile_uv = size * array<vec2<f32>,4>(vec2<f32>(0,0), vec2<f32>(0,1),
                                            vec2<f32>(1,1), vec2<f32>(1,0))[corner];
     }
-    return BlockVertex(world.clip_from_world * vec4<f32>(p,1.0),uv,color,p-world.eye.xyz,tile_uv);
+    return BlockVertex(world.clip_from_world * vec4<f32>(p,1.0),uv,color,p-world.eye.xyz,tile_uv,
+                       face.uv01.xy,vec4<f32>(face.uv23.zw - face.uv01.xy, face.uv01.zw - face.uv01.xy));
 }
 @fragment fn block_fs(input: BlockVertex) -> @location(0) vec4<f32> {
     var uv = input.uv;
     if input.tile_uv.x >= 0.0 {
-        // Repeat inside a single 16px atlas tile across a merged terrain face.
-        let tiles = vec2<f32>(textureDimensions(atlas)) / 16.0;
-        uv = (floor(uv * tiles) + fract(input.tile_uv)) / tiles;
+        let local = fract(input.tile_uv);
+        uv = input.tile_origin + local.x * input.tile_axes.xy + local.y * input.tile_axes.zw;
     }
     let texel = textureSample(atlas, nearest, uv);
     if texel.a < 0.01 { discard; }

@@ -84,6 +84,16 @@ pub enum EditorLayout {
     Floating,
 }
 
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GalleryCardSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+    ExtraLarge,
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ViewMode {
@@ -154,6 +164,8 @@ pub struct Settings {
     pub swatch_palette: String,
     pub grid: bool,
     pub explorer_row_height: u16,
+    pub gallery_card_size: GalleryCardSize,
+    pub gallery_skin_maps: bool,
     pub preview_skin_tabs: bool,
     pub grass: bool,
     pub ghost: bool,
@@ -183,6 +195,7 @@ pub struct Settings {
     pub preview_resolution: u16,
     pub first_person_left_hand: bool,
     pub first_person_fov: u8,
+    pub skin_layers_mod: bool,
     pub skin_layers_3d: bool,
     pub square_color_picker: bool,
     pub background_color: [u8; 4],
@@ -239,6 +252,8 @@ impl Default for Settings {
             swatch_palette: String::new(),
             grid: false,
             explorer_row_height: 25,
+            gallery_card_size: GalleryCardSize::Medium,
+            gallery_skin_maps: false,
             preview_skin_tabs: true,
             grass: true,
             ghost: false,
@@ -262,6 +277,7 @@ impl Default for Settings {
             preview_resolution: 100,
             first_person_left_hand: false,
             first_person_fov: 70,
+            skin_layers_mod: true,
             skin_layers_3d: false,
             square_color_picker: true,
             background_color: [135, 206, 235, 255],
@@ -286,6 +302,11 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn set_skin_layers_mod(&mut self, enabled: bool) {
+        self.skin_layers_mod = enabled;
+        self.skin_layers_3d &= enabled;
+    }
+
     pub fn set_minecraft_lighting(&mut self, enabled: bool) {
         if enabled && !self.minecraft_lighting && self.scene.has_time() {
             self.scene_light_locked = true;
@@ -315,6 +336,7 @@ impl Settings {
         let mut settings: Self = serde_json::from_reader(BufReader::new(file))
             .with_context(|| format!("Invalid settings in {}", path.display()))?;
         settings.interface_zoom = settings.interface_zoom.clamp(75, 200);
+        settings.set_skin_layers_mod(settings.skin_layers_mod);
         settings.layer_parts &= 63;
         settings.pixel_scale = settings.pixel_scale.clamp(1.001, 1.4);
         settings.head_scale = settings.head_scale.clamp(1.001, 1.25);

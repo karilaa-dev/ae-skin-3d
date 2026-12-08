@@ -44,7 +44,7 @@ and the bundled Techne models. Rebuild the atlases with Pillow and these scripts
 python crates/renderer/assets/world/bake.py path/to/26.3-client.jar
 python crates/renderer/assets/world/bake_sign_font.py path/to/26.3-client.jar
 python crates/renderer/assets/world/bake_entities.py path/to/26.3-client.jar
-Block collision shapes and ground friction come from the 26.3 server,
+Block state defaults, collision shapes and ground friction come from the 26.3 server,
 SHA-1 33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c. Regenerate with JDK 25 and
 python crates/renderer/assets/world/collision/bake.py path/to/26.3-server.jar
 https://piston-meta.mojang.com/v1/packages/1b9e8c024b5f63994b6fe842d1adec0ea25bc264/26.3.json

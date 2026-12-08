@@ -320,7 +320,7 @@ fn rgb(color: u32) -> [f32; 3] {
     [16, 8, 0].map(|shift| ((color >> shift) & 255) as f32 / 255.)
 }
 
-fn wool_tint(tag: &Compound) -> [f32; 3] {
+pub(super) fn dye_tint(tag: &Compound) -> [f32; 3] {
     let color = value(tag, &["Color", "color"]);
     let dye = string(tag, &["color"])
         .and_then(|name| DYES.iter().find(|(s, _)| *s == name))
@@ -451,7 +451,7 @@ fn draw_entity(
         if !flag(tag, &["Invisible", "invisible"]) {
             instance.draw(skin, Layer::Body, [1.; 3], faces)?;
             if id == "sheep" && !flag(tag, &["Sheared", "sheared"]) {
-                instance.draw(&SKINS["sheep_wool"], Layer::Wool, wool_tint(tag), faces)?;
+                instance.draw(&SKINS["sheep_wool"], Layer::Wool, dye_tint(tag), faces)?;
             }
         }
         if matches!(

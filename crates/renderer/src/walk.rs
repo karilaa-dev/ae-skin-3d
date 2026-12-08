@@ -1,6 +1,6 @@
-//! Temporary first-person movement through a schematic. Simulation uses blocks
+//! Walking and flight through a schematic. Simulation uses blocks
 //! per 20 Hz tick; the render camera interpolates between completed ticks.
-use crate::WorldMesh;
+use crate::{WorldMesh, world::PlayerMove};
 use glam::{DVec2, DVec3, Vec2};
 use std::time::Duration;
 
@@ -44,6 +44,24 @@ pub struct WalkInput {
     pub crouch: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WalkPerspective {
+    #[default]
+    FirstPerson,
+    Behind,
+    InFront,
+}
+
+impl WalkPerspective {
+    fn next(self) -> Self {
+        match self {
+            Self::FirstPerson => Self::Behind,
+            Self::Behind => Self::InFront,
+            Self::InFront => Self::FirstPerson,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WalkView {
     pub feet: [f64; 3],
@@ -52,9 +70,12 @@ pub struct WalkView {
     pub pitch: f32,
     pub fov_multiplier: f32,
     pub eye_height: f32,
+    pub perspective: WalkPerspective,
+    pub bob_phase: f32,
+    pub bob_amplitude: f32,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct WalkController {
     entry: DVec3,
     feet: DVec3,
@@ -64,6 +85,12 @@ pub struct WalkController {
     accumulated: Duration,
     grounded: bool,
     flying: bool,
+    noclip: bool,
+    perspective: WalkPerspective,
+    walk_distance: f32,
+    distance_step: f32,
+    bob: f32,
+    previous_bob: f32,
     pose: WalkPose,
     fall_distance: f64,
     eye_height: f32,
@@ -95,6 +122,12 @@ impl WalkController {
             accumulated: Duration::ZERO,
             grounded: false,
             flying: false,
+            noclip: false,
+            perspective: WalkPerspective::FirstPerson,
+            walk_distance: 0.,
+            distance_step: 0.,
+            bob: 0.,
+            previous_bob: 0.,
             pose: WalkPose::Standing,
             fall_distance: 0.,
             eye_height: WalkPose::Standing.eye_height(),
@@ -116,10 +149,76 @@ impl WalkController {
         crate::scene::turn_head(&mut self.look, dx, dy);
     }
 
+    pub fn cycle_perspective(&mut self) {
+        self.perspective = self.perspective.next();
+    }
+
+    pub fn noclip(&self) -> bool {
+        self.noclip
+    }
+
+    pub fn toggle_noclip(&mut self, mesh: &WorldMesh) {
+        if self.noclip {
+            // Re-enable collisions only where the player's box fits.
+            let Some(feet) = mesh.walk_spawn(self.feet.to_array()) else {
+                return;
+            };
+            self.feet = DVec3::from_array(feet);
+            self.previous = self.feet;
+            self.pose = if mesh.can_stand_at(feet) {
+                WalkPose::Standing
+            } else {
+                WalkPose::Crouching
+            };
+        }
+        self.noclip = !self.noclip;
+        self.flying = self.noclip;
+        self.grounded = false;
+        self.velocity = DVec3::ZERO;
+        self.fall_distance = 0.;
+        self.toggle_flight = false;
+        self.flight_window = 0;
+    }
+
+    /// Freeze at the interpolated position shown when mouse capture ended.
+    /// Keep the flight mode and camera choice, discarding held keys and momentum.
+    pub fn pause(&mut self) {
+        let view = self.view();
+        self.feet = DVec3::from_array(view.feet);
+        self.previous = self.feet;
+        self.accumulated = Duration::ZERO;
+        self.velocity = if self.grounded {
+            DVec3::NEG_Y * GRAVITY * 0.98
+        } else {
+            DVec3::ZERO
+        };
+        self.eye_height = view.eye_height;
+        self.previous_eye_height = view.eye_height;
+        self.fov = view.fov_multiplier;
+        self.previous_fov = self.fov;
+        self.bob = 0.;
+        self.previous_bob = 0.;
+        self.distance_step = 0.;
+        self.forward_held = false;
+        self.sprinting = false;
+        self.sprint_window = 0;
+        self.pending_jump = false;
+        self.toggle_flight = false;
+        self.flight_window = 0;
+        self.jump_delay = 0;
+    }
+
+    pub fn set_heading(&mut self, [yaw, pitch]: [f32; 2]) {
+        self.look = Vec2::new(yaw, pitch);
+    }
+
     /// A fresh Space-down edge from the native input stream. Record it even
     /// when the key is released before the next 20 Hz physics tick.
     pub fn press_jump(&mut self) {
         self.pending_jump = true;
+        if self.noclip {
+            return;
+        }
         if self.flight_window > 0 {
             self.toggle_flight = !self.toggle_flight;
             self.flight_window = 0;
@@ -132,6 +231,10 @@ impl WalkController {
         let alpha = self.accumulated.as_secs_f64() / TICK.as_secs_f64();
         WalkView {
             feet: self.previous.lerp(self.feet, alpha).to_array(),
+            perspective: self.perspective,
+            bob_phase: -std::f32::consts::PI
+                * (self.walk_distance + self.distance_step * alpha as f32),
+            bob_amplitude: self.previous_bob + (self.bob - self.previous_bob) * alpha as f32,
             yaw: self.look.x,
             pitch: self.look.y,
             eye_height: self.previous_eye_height
@@ -151,14 +254,21 @@ impl WalkController {
                 .reduce(f64::min)
                 .unwrap_or(self.entry.y);
             self.void_level = Some(bottom - 64.);
-            if !mesh.can_stand_at(self.feet.to_array()) {
+            if !self.noclip && !mesh.can_stand_at(self.feet.to_array()) {
                 self.pose = WalkPose::Crouching;
                 self.eye_height = self.pose.eye_height();
                 self.previous_eye_height = self.eye_height;
             }
-            self.grounded = mesh
-                .move_player_in_pose(self.feet.to_array(), [0., -1e-5, 0.], false, 0., self.pose)
-                .grounded;
+            self.grounded = !self.flying
+                && mesh
+                    .move_player_in_pose(
+                        self.feet.to_array(),
+                        [0., -1e-5, 0.],
+                        false,
+                        0.,
+                        self.pose,
+                    )
+                    .grounded;
             if self.grounded {
                 self.velocity.y = -GRAVITY * 0.98;
             }
@@ -177,7 +287,9 @@ impl WalkController {
     fn update_pose(&mut self, shift: bool, mesh: &WorldMesh) {
         // A released Shift cannot expand the player's box through a ceiling.
         self.pose = if (!self.flying && shift)
-            || (self.pose == WalkPose::Crouching && !mesh.can_stand_at(self.feet.to_array()))
+            || (!self.noclip
+                && self.pose == WalkPose::Crouching
+                && !mesh.can_stand_at(self.feet.to_array()))
         {
             WalkPose::Crouching
         } else {
@@ -228,6 +340,14 @@ impl WalkController {
         self.previous = self.feet;
         self.previous_fov = self.fov;
         self.previous_eye_height = self.eye_height;
+        self.previous_bob = self.bob;
+        // AbstractClientPlayer.updateBob runs before travel, using residual velocity.
+        let bob_target = if self.grounded && !self.flying {
+            self.velocity.x.hypot(self.velocity.z).min(0.1) as f32
+        } else {
+            0.
+        };
+        self.bob += (bob_target - self.bob) * 0.4;
         let toggled = std::mem::take(&mut self.toggle_flight);
         if toggled {
             self.flying = !self.flying;
@@ -291,13 +411,25 @@ impl WalkController {
         } else {
             self.velocity
         };
-        let movement = mesh.move_player_in_pose(
-            self.feet.to_array(),
-            delta.to_array(),
-            self.grounded,
-            STEP_HEIGHT,
-            self.pose,
-        );
+        let movement = if self.noclip {
+            PlayerMove {
+                feet: (self.feet + delta).to_array(),
+                displacement: delta.to_array(),
+                blocked: [false; 3],
+                grounded: false,
+            }
+        } else {
+            mesh.move_player_in_pose(
+                self.feet.to_array(),
+                delta.to_array(),
+                self.grounded,
+                STEP_HEIGHT,
+                self.pose,
+            )
+        };
+        self.distance_step =
+            (movement.displacement[0].hypot(movement.displacement[2]) * 0.6) as f32;
+        self.walk_distance += self.distance_step;
         self.feet = DVec3::from_array(movement.feet);
         self.grounded = movement.grounded;
         for (component, blocked) in movement.blocked.into_iter().enumerate() {
@@ -335,8 +467,10 @@ impl WalkController {
 
         // Schematics have no terrain beyond their borders. Recover a walker
         // who falls 64 blocks below the build, using the same temporary entry.
-        if self.void_level.is_some_and(|bottom| self.feet.y < bottom) {
+        if !self.noclip && self.void_level.is_some_and(|bottom| self.feet.y < bottom) {
+            let perspective = self.perspective;
             *self = Self::new(self.entry.to_array(), self.look.x, self.look.y);
+            self.perspective = perspective;
         }
     }
 }
@@ -346,13 +480,13 @@ mod tests {
     use super::*;
     use crate::{Camera, Hand, Model, Options, Scene, litematic::Litematic};
     use glam::Vec3;
-    use std::sync::LazyLock;
+    use std::sync::{Arc, LazyLock};
 
-    static WORLD: LazyLock<WorldMesh> = LazyLock::new(|| {
+    static WORLD: LazyLock<Arc<WorldMesh>> = LazyLock::new(|| {
         let file =
             Litematic::from_bytes(include_bytes!("../tests/fixtures/scene-details.litematic"))
                 .unwrap();
-        WorldMesh::from_litematic(&file).unwrap()
+        Arc::new(WorldMesh::from_litematic(&file).unwrap())
     });
 
     fn walking() -> WalkController {
@@ -580,6 +714,102 @@ mod tests {
             player.advance(TICK, exit, &WORLD);
         }
         assert!(!player.grounded && player.feet.y < 0.);
+    }
+
+    #[test]
+    fn noclip_crosses_the_floor_and_can_restore_collisions_inside_it() {
+        let mut player = walking();
+        player.toggle_noclip(&WORLD);
+        for _ in 0..3 {
+            player.advance(
+                TICK,
+                WalkInput {
+                    crouch: true,
+                    ..Default::default()
+                },
+                &WORLD,
+            );
+        }
+        assert!(player.noclip() && player.flying);
+        assert!(player.feet.y > 0. && player.feet.y < 1.);
+        assert!(!WORLD.can_stand_at(player.feet.to_array()));
+        player.toggle_noclip(&WORLD);
+        assert!(!player.noclip() && !player.flying);
+        assert_eq!(player.feet.y, 1.);
+        for _ in 0..4 {
+            player.advance(TICK, WalkInput::default(), &WORLD);
+        }
+        assert!(player.grounded);
+        assert_eq!(player.feet.y, 1.);
+    }
+
+    #[test]
+    fn bob_uses_java_tick_amplitude_and_pause_freezes_the_interpolated_pose() {
+        let mut player = walking();
+        player.advance(
+            TICK * 2 + TICK / 2,
+            WalkInput {
+                forward: true,
+                ..Default::default()
+            },
+            &WORLD,
+        );
+        let view = player.view();
+        let residual = 0.098 * 0.6 * 0.91;
+        assert!((view.bob_amplitude - residual * 0.4 * 0.5).abs() < 1e-6);
+        let second_step = residual + 0.098;
+        let distance = (0.098 + second_step * 1.5) * 0.6;
+        assert!((view.bob_phase + std::f32::consts::PI * distance).abs() < 1e-6);
+        player.pause();
+        assert_eq!(player.view().feet, view.feet);
+        assert_eq!(player.view().yaw, view.yaw);
+        assert_eq!(player.view().bob_amplitude, 0.);
+        player.advance(TICK, WalkInput::default(), &WORLD);
+        assert_eq!(player.feet.to_array(), view.feet);
+    }
+
+    #[test]
+    fn f5_cameras_frame_opposite_sides_of_the_walking_skin_and_clear_the_floor() {
+        let model = Model::builtin("Players/Steve").unwrap();
+        let texture = model.default_texture().unwrap();
+        let options = Options {
+            first_person: Some(Hand::Right),
+            ..Default::default()
+        };
+        let mut player = WalkController::new([1.5, 1., 4.5], 0., 0.);
+        let mut hits = Vec::new();
+        for (perspective, offset) in [
+            (WalkPerspective::Behind, -4.),
+            (WalkPerspective::InFront, 4.),
+        ] {
+            player.cycle_perspective();
+            assert_eq!(player.view().perspective, perspective);
+            let cam = Camera::default().with_walk_view(player.view());
+            let scene = Scene::new(&model, &texture, &cam, &options);
+            assert!(scene.hand().is_none());
+            let eye = (scene.view() * scene.model_from_world())
+                .inverse()
+                .transform_point3(Vec3::ZERO);
+            assert!(eye.distance(scene.player_eye() + Vec3::Z * offset) < 1e-5);
+            hits.push(
+                scene
+                    .pick([256, 256], [128., 128.])
+                    .expect("camera points at the skin")
+                    .pixel,
+            );
+        }
+        assert_ne!(hits[0], hits[1]);
+        player.cycle_perspective();
+        assert_eq!(player.view().perspective, WalkPerspective::FirstPerson);
+        player.set_heading([0., -std::f32::consts::FRAC_PI_2]);
+        player.cycle_perspective();
+        let cam = Camera::default().with_walk_view(player.view());
+        let scene =
+            Scene::new(&model, &texture, &cam, &options).with_world(&WORLD, [0.; 3], 6000, true);
+        let eye = (scene.view() * scene.model_from_world())
+            .inverse()
+            .transform_point3(Vec3::ZERO);
+        assert!(eye.y > 0.9 && eye.y < 1.1, "{eye:?}");
     }
 
     #[test]

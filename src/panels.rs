@@ -30,6 +30,7 @@ use std::{
 enum Page {
     Appearance,
     Canvas,
+    Mods,
     Layers,
     Lighting,
     Library,
@@ -114,7 +115,11 @@ impl PanelState {
         subscriptions.push(
             cx.subscribe_in(&name, window, |this, _, event: &InputEvent, w, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.submit_file_dialog(w, cx);
+                    if this.panels.dialog.is_some() {
+                        this.submit_file_dialog(w, cx);
+                    } else if this.panels.scene_settings_target.is_some() {
+                        this.submit_scene_settings(w, cx);
+                    }
                 }
             }),
         );
@@ -333,6 +338,10 @@ impl EditorWindow {
                 for (path, stamp) in &this.panels.modified {
                     if modified.get(path) != Some(stamp) {
                         cx.remove_asset::<Thumbnail>(&Thumbnail::Skin(path.clone(), Some(*stamp)));
+                        cx.remove_asset::<Thumbnail>(&Thumbnail::SkinMap(
+                            path.clone(),
+                            Some(*stamp),
+                        ));
                         for slim in [None, Some(true), Some(false)] {
                             cx.remove_asset::<Thumbnail>(&Thumbnail::SkinBody(
                                 path.clone(),

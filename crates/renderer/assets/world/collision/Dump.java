@@ -24,6 +24,7 @@ class Dump {
         var shapes = new ArrayList<List<List<Double>>>();
         var ids = new LinkedHashMap<List<List<Double>>, Integer>();
         var blocks = new TreeMap<String, Object>();
+        var modelDefaults = new TreeMap<String, Object>();
         for (Block block : BuiltInRegistries.BLOCK) {
             var states = block.getStateDefinition().getPossibleStates();
             var stateIds = new IdentityHashMap<BlockState, Integer>();
@@ -56,7 +57,15 @@ class Dump {
             }
             String name = BuiltInRegistries.BLOCK.getKey(block).getPath();
             blocks.put(name, List.of(block.getFriction(), stateIds.get(block.defaultBlockState()), defaults, variants));
+            var registered = new TreeMap<String, String>();
+            for (Property<?> property : block.getStateDefinition().getProperties()) {
+                registered.put(property.getName(), value(block.defaultBlockState(), property));
+            }
+            if (!registered.isEmpty()) {
+                modelDefaults.put(name, registered);
+            }
         }
         Files.writeString(Path.of(args[0]), new Gson().toJson(List.of(shapes, blocks)));
+        Files.writeString(Path.of(args[1]), new Gson().toJson(modelDefaults));
     }
 }

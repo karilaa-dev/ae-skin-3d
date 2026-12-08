@@ -12,6 +12,7 @@ pub(crate) use lifecycle::{CloseWindow, OpenSettings, QuitApplication, startup_m
 mod model_dialog;
 mod model_picker;
 mod navigation;
+pub(crate) use navigation::custom_scene_title;
 mod parts;
 mod placement;
 mod scene_assets;
@@ -35,7 +36,10 @@ use gpui_kit::{prelude::*, *};
 use mcskin_editor::{Brush, PaintOptions};
 use mcskin_storage::{EditorLayout, Theme, ViewMode};
 pub(crate) use placement::{PlacementTool, TransformInputs, TransformProperty};
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::PathBuf,
+};
 use viewport::Viewport;
 
 /// A layout dimension expressed in pixels at the default 16-pixel rem.
@@ -104,12 +108,12 @@ pub(crate) struct EditorWindow {
     observed_model_notice: Option<i64>,
     viewport: Viewport,
     walkthrough: Option<walkthrough::Walkthrough>,
+    paused_walks: HashMap<(mcskin_storage::SceneId, mcskin_editor::DocId), walkthrough::PausedWalk>,
     walk_pointer_cache: walk_pointer::WalkPointerCache,
     scene_assets: scene_assets::SceneAssets,
     scenes_open: bool,
     pub(crate) gallery_open: bool,
     pub(crate) gallery: gallery::GalleryState,
-    scene_rename: Option<scenes::SceneRename>,
     placement_tool: Option<PlacementTool>,
     placement_anchor: Option<[f32; 3]>,
     placement_inspector: Option<TransformInputs>,
@@ -197,12 +201,12 @@ impl EditorWindow {
             observed_model_notice: None,
             viewport: Viewport::new(cx),
             walkthrough: None,
+            paused_walks: HashMap::new(),
             walk_pointer_cache: Default::default(),
             scene_assets: Default::default(),
             scenes_open: false,
             gallery_open: false,
             gallery,
-            scene_rename: None,
             placement_tool: None,
             placement_anchor: None,
             placement_inspector: None,
