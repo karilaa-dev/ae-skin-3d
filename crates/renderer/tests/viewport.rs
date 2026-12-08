@@ -607,3 +607,42 @@ fn day_and_noon_render_the_sun_at_the_vanilla_elevations() {
     assert!(eastern_sky[0] < 150 && overhead_sky[0] < eastern_sky[0]);
     assert_eq!((eastern_sky[2], overhead_sky[2]), (255, 255));
 }
+
+#[test]
+#[ignore = "requires a graphics adapter"]
+fn walking_bobs_the_foreground_while_the_sky_tracks_only_the_look_direction() {
+    use mcskin_renderer::{WalkController, WalkView, WorldMesh};
+    use std::sync::Arc;
+
+    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+    let model = Model::builtin("Players/Steve").unwrap();
+    let skin = model.default_texture().unwrap();
+    let world = Arc::new(WorldMesh::superflat());
+    let feet = world.spawn();
+    let options = Options {
+        first_person: Some(Hand::Right),
+        ..Options::default()
+    };
+    let still =
+        WalkController::new(feet.map(f64::from), -std::f32::consts::FRAC_PI_2, -0.20).view();
+    let mut render = |view: WalkView| {
+        let camera = Camera::default().with_walk_view(view);
+        let scene =
+            Scene::new(&model, &skin, &camera, &options).with_world(&world, feet, 1000, true);
+        renderer.render(&scene, [180, 128]).unwrap()
+    };
+    let idle = render(still);
+    let stride = render(WalkView {
+        bob_phase: 1.2,
+        bob_amplitude: 0.1,
+        ..still
+    });
+    let turned = render(WalkView {
+        yaw: still.yaw + 1.,
+        ..still
+    });
+    let sky = |frame: &RgbaImage| image::imageops::crop_imm(frame, 0, 0, 180, 42).to_image();
+    assert_eq!(sky(&idle), sky(&stride));
+    assert_ne!(sky(&idle), sky(&turned));
+    assert_ne!(idle, stride);
+}

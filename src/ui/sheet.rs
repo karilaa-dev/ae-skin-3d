@@ -3,6 +3,48 @@ use mcskin_editor::DocId;
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy)]
+pub(super) struct SheetView {
+    pub zoom: f32,
+    pub pan: [f32; 2],
+}
+
+impl Default for SheetView {
+    fn default() -> Self {
+        Self {
+            zoom: 1.,
+            pan: [0.; 2],
+        }
+    }
+}
+
+impl SheetView {
+    /// Keep the same texel under the pointer. The anchor is relative to the viewport center.
+    pub fn zoom_at(&mut self, steps: f32, anchor: [f32; 2]) {
+        let old = self.zoom;
+        self.zoom = (old * 1.15_f32.powf(steps)).clamp(0.05, 150.);
+        let factor = self.zoom / old;
+        self.pan = std::array::from_fn(|i| anchor[i] - (anchor[i] - self.pan[i]) * factor);
+    }
+
+    pub fn pan_by(&mut self, delta: [f32; 2]) {
+        self.pan = std::array::from_fn(|i| self.pan[i] + delta[i]);
+    }
+
+    pub fn atlas_rect(self, size: [u32; 2], image: [u32; 2]) -> [f32; 4] {
+        let [sw, sh] = size.map(|v| v as f32);
+        let [iw, ih] = image.map(|v| v as f32);
+        let fit = (sw / iw).min(sh / ih) * 0.9 * self.zoom;
+        let (width, height) = (iw * fit, ih * fit);
+        [
+            (sw - width) * 0.5 + self.pan[0],
+            (sh - height) * 0.5 + self.pan[1],
+            width,
+            height,
+        ]
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Sheet {
     pub id: DocId,
     pub dims: [u32; 2],
@@ -22,16 +64,16 @@ impl Sheet {
             (v * self.dims[1] as f32) as u32,
         ])
     }
-    pub fn project(self, rect: [u32; 4]) -> [i32; 4] {
-        let [x, y, w, h] = self.rect;
-        [
-            x + w * rect[0] as f32 / self.dims[0] as f32,
-            y + h * rect[1] as f32 / self.dims[1] as f32,
-            x + w * rect[2] as f32 / self.dims[0] as f32,
-            y + h * rect[3] as f32 / self.dims[1] as f32,
-        ]
-        .map(|n| n.round() as i32)
-    }
+}
+
+pub(super) fn project([x, y, w, h]: [f32; 4], dims: [u32; 2], rect: [u32; 4]) -> [i32; 4] {
+    [
+        x + w * rect[0] as f32 / dims[0] as f32,
+        y + h * rect[1] as f32 / dims[1] as f32,
+        x + w * rect[2] as f32 / dims[0] as f32,
+        y + h * rect[3] as f32 / dims[1] as f32,
+    ]
+    .map(|n| n.round() as i32)
 }
 
 pub(super) fn to_bgra([r, g, b, a]: [u8; 4]) -> [u8; 4] {
@@ -216,6 +258,30 @@ overlays!(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn map_zoom_keeps_the_panned_texel_under_the_pointer() {
+        let mut view = SheetView::default();
+        let size = [640, 320];
+        let image = [128, 64];
+        let [x, y, width, height] = view.atlas_rect(size, image);
+        assert_eq!(width / height, 2.);
+        view.pan_by([12., -7.]);
+        let [mx, my, ..] = view.atlas_rect(size, image);
+        assert_eq!([mx - x, my - y], [12., -7.]);
+        let pointer = [size[0] as f32 * 0.75, size[1] as f32 * 0.25];
+        let uv = [(pointer[0] - mx) / width, (pointer[1] - my) / height];
+        let anchor = std::array::from_fn(|i| pointer[i] - size[i] as f32 * 0.5);
+        view.zoom_at(6., anchor);
+        let [nx, ny, nw, nh] = view.atlas_rect(size, image);
+        assert!(nw > width && nh > height);
+        assert!((nx + uv[0] * nw - pointer[0]).abs() < 0.001);
+        assert!((ny + uv[1] * nh - pointer[1]).abs() < 0.001);
+        view.zoom_at(1000., anchor);
+        assert_eq!(view.zoom, 150.);
+        view.zoom_at(-1000., anchor);
+        assert_eq!(view.zoom, 0.05);
+    }
 
     #[test]
     fn checkerboard_repeats_the_two_configured_colors() {

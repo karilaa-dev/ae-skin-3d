@@ -31,15 +31,6 @@ pub(super) struct PausedWalk {
     placement: ([f32; 3], [f32; 3]),
 }
 
-impl Walkthrough {
-    pub(super) fn pose_model(&self, model: &mut mcskin_renderer::Model) {
-        let view = self.player.view();
-        if view.perspective != WalkPerspective::FirstPerson {
-            model.pose_walk(view.bob_phase, view.bob_amplitude / 0.1);
-        }
-    }
-}
-
 fn movement_key(input: &mut WalkInput, key: &str, pressed: bool) {
     match key {
         "w" => input.forward = pressed,
@@ -219,8 +210,9 @@ impl EditorWindow {
             self.exit_walkthrough(cx);
             return;
         }
-        let walk = self.walkthrough.as_mut().unwrap();
         let now = Instant::now();
+        let swinging = self.swing_phase(now) > 0.;
+        let walk = self.walkthrough.as_mut().unwrap();
         let before = walk.player.view();
         let ([dx, dy], punched) = match walk.pointer.input() {
             Ok(input) => input,
@@ -231,6 +223,7 @@ impl EditorWindow {
             }
         };
         walk.player.look_drag(dx, dy);
+        walk.input.swinging = swinging;
         walk.input.sprint = w.modifiers().control;
         walk.input.crouch = w.modifiers().shift;
         walk.player

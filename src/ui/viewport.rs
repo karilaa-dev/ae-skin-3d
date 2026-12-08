@@ -170,8 +170,7 @@ pub(super) struct Viewport {
     hover_generation: u64,
     hover_image: Option<RgbaImage>,
     pub camera: Camera,
-    zoom: f32,
-    pan: [f32; 2],
+    sheet_view: sheet::SheetView,
     renderer: Option<Renderer>,
     generations: [u64; 2],
     surfaces: [Surface; 2],
@@ -218,7 +217,6 @@ impl Viewport {
         })
         .detach();
         Self {
-            zoom: 1.,
             generations: [1, 1],
             ..Default::default()
         }
@@ -245,8 +243,7 @@ impl Viewport {
     pub fn reset(&mut self, combined: bool) {
         self.clear_swing();
         self.camera.reset_scene(combined);
-        self.zoom = 1.;
-        self.pan = [0.; 2];
+        self.sheet_view = sheet::SheetView::default();
     }
     pub fn invalidate(&mut self) {
         self.clear_hover();
@@ -340,9 +337,6 @@ impl EditorWindow {
     }
     fn visible_model(&self) -> Result<Model> {
         let mut model = self.pane_model()?;
-        if let Some(walk) = &self.walkthrough {
-            walk.pose_model(&mut model);
-        }
         for part in &mut model.parts {
             part.visible ^= self.hidden.contains(&part.name);
         }
@@ -368,11 +362,7 @@ impl EditorWindow {
                 },
             ),
             first_person_fov: s.first_person_fov,
-            hand_swing: self
-                .viewport
-                .swing
-                .and_then(|s| s.phase(Instant::now()))
-                .unwrap_or(0.),
+            hand_swing: self.swing_phase(Instant::now()),
             fast_layers: s.layer_fast_render,
             pixel_scale: s.pixel_scale,
             head_scale: s.head_scale,
@@ -420,10 +410,10 @@ impl EditorWindow {
         let width = docs.iter().map(|(_, _, b)| b[0]).max().unwrap_or(1) as f32;
         let height = docs.iter().map(|(_, _, b)| b[1]).sum::<u32>() as f32
             + docs.len().saturating_sub(1) as f32 * 2.;
-        let scale =
-            (w as f32 * 0.86 / width).min(h as f32 * 0.84 / height.max(1.)) * self.viewport.zoom;
-        let x = w as f32 / 2. + self.viewport.pan[0];
-        let mut y = (h as f32 - height * scale) / 2. + self.viewport.pan[1];
+        let scale = (w as f32 * 0.86 / width).min(h as f32 * 0.84 / height.max(1.))
+            * self.viewport.sheet_view.zoom;
+        let x = w as f32 / 2. + self.viewport.sheet_view.pan[0];
+        let mut y = (h as f32 - height * scale) / 2. + self.viewport.sheet_view.pan[1];
         docs.into_iter()
             .map(|(id, dims, b)| {
                 let sheet = Sheet {
@@ -476,6 +466,33 @@ impl EditorWindow {
         Some(self.app.editor.document(id)?.image())
     }
 
+    fn draw_atlas_guides(
+        &self,
+        pixels: &mut RgbaImage,
+        model_id: &str,
+        dims: [u32; 2],
+        rect: [f32; 4],
+    ) {
+        let s = &self.app.settings;
+        if let Some(overlay) = s
+            .overlay
+            .as_deref()
+            .and_then(|name| self.overlay_image(name))
+        {
+            sheet::composite_bgra(pixels, rect, &overlay, None);
+        } else {
+            let line_color = sheet::to_bgra(s.guide_line_color);
+            let text_color = sheet::to_bgra(s.guide_text_color);
+            let _ = self.with_model(model_id, |model| {
+                for (label, bounds) in model.uv_faces(dims) {
+                    let projected = sheet::project(rect, dims, bounds);
+                    sheet::line_rect(pixels, projected, line_color, s.guide_line_size);
+                    sheet::label(pixels, &label, projected, text_color, s.guide_text_size);
+                }
+            });
+        }
+    }
+
     fn draw_sheet_bgra(&self, size: [u32; 2], hover: bool) -> RgbaImage {
         let s = &self.app.settings;
         let mut pixels = sheet::background(
@@ -492,26 +509,17 @@ impl EditorWindow {
                 image,
                 s.grid.then_some(s.grid_color),
             );
-            let overlay = s
-                .overlay
-                .as_deref()
-                .filter(|_| s.texture_overlay)
-                .and_then(|n| self.overlay_image(n));
-            if let Some(img) = overlay {
-                sheet::composite_bgra(&mut pixels, sheet.rect, &img, None);
-            } else if s.texture_overlay {
-                let line_color = sheet::to_bgra(s.guide_line_color);
-                let text_color = sheet::to_bgra(s.guide_text_color);
-                let _ = self.with_model(&self.app.documents[&sheet.id].model, |model| {
-                    for (label, bounds) in model.uv_faces(sheet.dims) {
-                        let rect = sheet.project(bounds);
-                        sheet::line_rect(&mut pixels, rect, line_color, s.guide_line_size);
-                        sheet::label(&mut pixels, &label, rect, text_color, s.guide_text_size);
-                    }
-                });
+            if s.texture_overlay {
+                self.draw_atlas_guides(
+                    &mut pixels,
+                    &self.app.documents[&sheet.id].model,
+                    sheet.dims,
+                    sheet.rect,
+                );
             }
             if self.app.combined {
-                let [x, y, r, b] = sheet.project([0, 0, sheet.dims[0], sheet.dims[1]]);
+                let [x, y, r, b] =
+                    sheet::project(sheet.rect, sheet.dims, [0, 0, sheet.dims[0], sheet.dims[1]]);
                 if self.app.active == Some(sheet.id) {
                     sheet::line_rect(
                         &mut pixels,
@@ -832,12 +840,14 @@ impl EditorWindow {
         }
         let image = loaded.image.clone();
         let mut camera = self.gallery.camera;
-        let elapsed = self.gallery.animation.elapsed().as_secs_f32();
-        if model.is_player() {
-            model.pose_walk(elapsed * 5.2, 1.);
-        } else {
-            // Models without a player rig turn on the preview stand.
-            camera.orbit(elapsed * 40., 0.);
+        if let Some(start) = self.gallery.animation_start {
+            let elapsed = start.elapsed().as_secs_f32();
+            if model.is_player() {
+                model.pose_walk(elapsed * 5.2, 1.);
+            } else {
+                // Models without a player rig turn on the preview stand.
+                camera.orbit(elapsed * 40., 0.);
+            }
         }
         let mut opts = self.render_options();
         opts.lighting = self.gallery.lighting;
@@ -866,7 +876,7 @@ impl EditorWindow {
                     Ok(bgra) => {
                         this.viewport.failed = None;
                         this.gallery.replace_preview_bgra(bgra, gen_id, w);
-                        if this.gallery.animation.playing() {
+                        if this.gallery.animation_start.is_some() {
                             this.gallery.invalidate_preview();
                         }
                     }
@@ -906,14 +916,20 @@ impl EditorWindow {
         if self.gallery.rendered_generation != self.gallery.preview_generation {
             if self.gallery.preview_mode == PreviewMode::SkinMap {
                 // Fit the complete atlas, including rectangular legacy skins, with nearest-neighbor sampling.
-                let (iw, ih) = (loaded.image.width() as f32, loaded.image.height() as f32);
-                let [sw, sh] = size.map(|n| n as f32);
-                let fit = (sw / iw).min(sh / ih) * 0.9;
-                let (width, height) = (iw * fit, ih * fit);
-                let rect = [(sw - width) * 0.5, (sh - height) * 0.5, width, height];
-                let bg = sheet::to_bgra(bg.map(|v| (v * 255.).round() as u8));
-                let mut pixels = sheet::background(size, bg, None);
-                sheet::composite_bgra(&mut pixels, rect, &loaded.image, None);
+                let dims = [loaded.image.width(), loaded.image.height()];
+                let rect = self.gallery.map_view.atlas_rect(size, dims);
+                let settings = &self.app.settings;
+                let bg = sheet::to_bgra(settings.background_color);
+                let checker = settings
+                    .checkerboard
+                    .then(|| settings.checkerboard_colors.map(sheet::to_bgra));
+                let mut pixels = sheet::background(size, bg, checker);
+                let grid = (self.gallery.map_grid && rect[2] / loaded.image.width() as f32 >= 2.)
+                    .then_some(settings.grid_color);
+                sheet::composite_bgra(&mut pixels, rect, &loaded.image, grid);
+                if self.gallery.map_grid {
+                    self.draw_atlas_guides(&mut pixels, &loaded.model_id, dims, rect);
+                }
                 self.gallery
                     .replace_preview_bgra(pixels, self.gallery.preview_generation, w);
             } else if let Err(error) = self.gallery_model_frame(size, bg, w, cx) {
@@ -934,9 +950,7 @@ impl EditorWindow {
             .id("gallery-skin-preview")
             .relative()
             .size_full()
-            .cursor(if skin_map {
-                CursorStyle::Arrow
-            } else if self.gallery.preview_drag.is_some() {
+            .cursor(if self.gallery.preview_drag.is_some() {
                 CursorStyle::ClosedHand
             } else {
                 CursorStyle::OpenHand
@@ -965,14 +979,14 @@ impl EditorWindow {
                 .size_full(),
             );
         if self.gallery.loaded.is_none() || (self.gallery.preview_image.is_none() && !skin_map) {
-            let msg = if let Some(err) = &self.gallery.load_error {
+            let msg = if self.gallery.selected_skin.is_none() {
+                self.app.tr("Select a skin to preview")
+            } else if let Some(err) = &self.gallery.load_error {
                 err.clone()
             } else if !skin_map && let Some(err) = &self.viewport.failed {
                 err.clone()
-            } else if self.gallery.selected_skin.is_some() {
-                self.app.tr("Loading preview…")
             } else {
-                self.app.tr("Select a skin to preview")
+                self.app.tr("Loading preview…")
             };
             stage = stage.child(
                 div()
@@ -985,9 +999,6 @@ impl EditorWindow {
                     .text_color(cx.theme().muted_foreground)
                     .child(msg),
             );
-        }
-        if skin_map {
-            return stage.into_any_element();
         }
         for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
             stage = stage
@@ -1027,7 +1038,13 @@ impl EditorWindow {
                     ScrollDelta::Lines(p) => p.y,
                     ScrollDelta::Pixels(p) => f32::from(p.y) / 36.,
                 };
-                this.gallery.camera.zoom(steps);
+                if this.gallery.preview_mode == PreviewMode::SkinMap {
+                    let from_center = e.position - this.gallery.preview_bounds.center();
+                    let anchor = this.gallery.map_delta(from_center);
+                    this.gallery.map_view.zoom_at(steps, anchor);
+                } else {
+                    this.gallery.camera.zoom(steps);
+                }
                 this.gallery.invalidate_preview();
                 cx.notify();
                 cx.stop_propagation();
@@ -1238,13 +1255,8 @@ impl EditorWindow {
         }
         let surface = &self.viewport.surfaces[1];
         let at = surface.local(pos);
-        let old = self.viewport.zoom;
-        self.viewport.zoom = (old * 1.15_f32.powf(steps)).clamp(0.05, 150.);
-        let factor = self.viewport.zoom / old;
-        for i in 0..2 {
-            let offset = at[i] - surface.size[i] as f32 * 0.5;
-            self.viewport.pan[i] = offset - (offset - self.viewport.pan[i]) * factor;
-        }
+        let anchor = std::array::from_fn(|i| at[i] - surface.size[i] as f32 * 0.5);
+        self.viewport.sheet_view.zoom_at(steps, anchor);
     }
     fn pointer_down(
         &mut self,
@@ -1280,9 +1292,6 @@ impl EditorWindow {
             _ if e.modifiers.shift => Gesture::Pan,
             _ => Gesture::Orbit,
         };
-        if e.button == MouseButton::Left && matches!(gesture, Gesture::Look) && self.camera_tool {
-            self.air_punch(w, cx);
-        }
         self.viewport.drag = Some(Drag {
             pane,
             gesture: gesture.clone(),
@@ -1327,7 +1336,17 @@ impl EditorWindow {
         cx.stop_propagation();
     }
 
+    pub(super) fn swing_phase(&self, now: Instant) -> f32 {
+        self.viewport
+            .swing
+            .and_then(|swing| swing.phase(now))
+            .unwrap_or(0.)
+    }
+
     pub(super) fn air_punch(&mut self, w: &Window, cx: &mut Context<Self>) {
+        if !self.walkthrough_active() {
+            return;
+        }
         let Some(swing) = ArmSwing::start(self.viewport.swing, Instant::now()) else {
             return;
         };
@@ -1341,7 +1360,7 @@ impl EditorWindow {
         };
         self.viewport.invalidate_pane(Pane::Model);
         cx.notify();
-        if self.view_mode() == ViewMode::FirstPerson && swing.phase(Instant::now()).is_some() {
+        if self.walkthrough_active() && swing.phase(Instant::now()).is_some() {
             let editor = cx.weak_entity();
             w.on_next_frame(move |w, cx| {
                 let _ = editor.update(cx, |this, cx| this.punch_frame(start, w, cx));
@@ -1385,7 +1404,7 @@ impl EditorWindow {
             }
             Gesture::Pan if moved => {
                 if pane == Pane::Sheet {
-                    self.viewport.pan = [self.viewport.pan[0] + dx, self.viewport.pan[1] + dy];
+                    self.viewport.sheet_view.pan_by([dx, dy]);
                 } else {
                     self.viewport.camera.pan(dx, dy);
                 }
@@ -1480,8 +1499,7 @@ impl EditorWindow {
                                 delta[1],
                             ),
                             Gesture::Pan if drag.pane == Pane::Sheet => {
-                                this.viewport.pan[0] += delta[0];
-                                this.viewport.pan[1] += delta[1];
+                                this.viewport.sheet_view.pan_by(delta);
                             }
                             Gesture::Pan => this.viewport.camera.pan(delta[0], delta[1]),
                             Gesture::Zoom => this.zoom_pane(drag.pane, -delta[1] / 16., pos),

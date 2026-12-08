@@ -184,7 +184,7 @@ impl EditorWindow {
         };
         let parameter_controls = sliders::ParameterControls::new(window, cx);
         let panels = PanelState::new(window, cx);
-        let gallery = gallery::GalleryState::new(window, cx);
+        let gallery = gallery::GalleryState::new(app.settings.grid, window, cx);
         let sidebar_rows = cx.new(|_| ResizableState::default());
         cx.observe(&sidebar_rows, |_, _, cx| cx.notify()).detach();
         crate::updates::check(false, window, cx);
