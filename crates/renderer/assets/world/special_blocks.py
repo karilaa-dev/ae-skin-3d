@@ -1,4 +1,4 @@
-"""Static 26.3 block entity meshes using the vanilla ModelPart cuboid layout."""
+"""Static 26.4 block entity meshes using the vanilla ModelPart cuboid layout."""
 
 import io
 import json
@@ -159,7 +159,7 @@ def banner(color, placement):
 
 
 def banner_sprites(jar, tile):
-    # Keep destinations for the 26.3 pattern registry and sources for the
+    # Keep destinations for the 26.4 pattern registry and sources for the
     # colored flag faces so a saved pattern can reuse its banner's exact mesh.
     sprites = {"cloth/"+color: tile("generated/banner/"+color) for color in DYE}
     prefix = "data/minecraft/banner_pattern/"

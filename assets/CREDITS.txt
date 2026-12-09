@@ -39,12 +39,12 @@ https://piston-meta.mojang.com/v1/packages/c2edce3f2e7ea75b0bb0cdf778c6876aa00f2
 
 Minecraft Java Edition block models, block and entity textures, sign artwork,
 bitmap font, paintings, clouds, sun and full moon © Mojang Studios / Microsoft.
-Scene assets use the official 26.3 client, SHA-1 e877b6a07acd633fb3bb475002175cec036e7b87,
+Scene assets use the official 26.4 client, SHA-1 4c2bf9e253762186ec9d85a4583ace96caa2a82e,
 and the bundled Techne models. Rebuild the atlases with Pillow and these scripts.
-python crates/renderer/assets/world/bake.py path/to/26.3-client.jar
-python crates/renderer/assets/world/bake_sign_font.py path/to/26.3-client.jar
-python crates/renderer/assets/world/bake_entities.py path/to/26.3-client.jar
-Block state defaults, collision shapes and ground friction come from the 26.3 server,
-SHA-1 33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c. Regenerate with JDK 25 and
-python crates/renderer/assets/world/collision/bake.py path/to/26.3-server.jar
-https://piston-meta.mojang.com/v1/packages/1b9e8c024b5f63994b6fe842d1adec0ea25bc264/26.3.json
+python crates/renderer/assets/world/bake.py path/to/26.4-client.jar
+python crates/renderer/assets/world/bake_sign_font.py path/to/26.4-client.jar
+python crates/renderer/assets/world/bake_entities.py path/to/26.4-client.jar
+Block state defaults, collision shapes and ground friction come from the 26.4 server,
+SHA-1 61082a6d523bb729ae1e775a0c3c74bdee576c27. Regenerate with JDK 25 and
+python crates/renderer/assets/world/collision/bake.py path/to/26.4-server.jar
+https://piston-meta.mojang.com/v1/packages/f28593f100192e4ff35c66734d29aad86fc7afd8/26.4.json

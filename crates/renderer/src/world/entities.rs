@@ -231,7 +231,9 @@ impl Instance<'_> {
                 )
             {
                 Mat4::from_rotation_x(self.pitch)
-            } else if matches!(self.id, "zombie" | "drowned" | "husk") && name.contains("Arm") {
+            } else if matches!(self.id, "zombie" | "drowned" | "husk" | "frostbite")
+                && name.contains("Arm")
+            {
                 Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2)
             } else {
                 Mat4::IDENTITY
@@ -460,6 +462,7 @@ fn draw_entity(
                 | "zombie"
                 | "husk"
                 | "drowned"
+                | "frostbite"
                 | "skeleton"
                 | "stray"
                 | "wither_skeleton"

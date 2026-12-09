@@ -1,6 +1,6 @@
-"""Usage: python bake.py /path/to/26.3-server.jar (requires JDK 25 on PATH).
+"""Usage: python bake.py /path/to/26.4-server.jar (requires JDK 25 on PATH).
 
-Source: https://piston-data.mojang.com/v1/objects/33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c/server.jar
+Source: https://piston-data.mojang.com/v1/objects/61082a6d523bb729ae1e775a0c3c74bdee576c27/server.jar
 The server and its libraries are temporary inputs. collision.json.gz contains only
 the extracted registered collision boxes, property lookups and ground friction.
 defaults.json.gz supplies the registered default block properties for rendering.
@@ -20,9 +20,9 @@ source = Path(sys.argv[1])
 with source.open("rb") as stream:
     if (
         hashlib.file_digest(stream, "sha1").hexdigest()
-        != "33680f5f2ac32864d6d7cf5e56a705fdb3e05f4c"
+        != "61082a6d523bb729ae1e775a0c3c74bdee576c27"
     ):
-        raise SystemExit("Expected the official Minecraft 26.3 server jar")
+        raise SystemExit("Expected the official Minecraft 26.4 server jar")
 
 with TemporaryDirectory() as tmp, ZipFile(source) as server:
     jars = [

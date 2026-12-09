@@ -1,4 +1,4 @@
-//! Player collision against the registered 26.3 block-state shapes.
+//! Player collision against the registered 26.4 block-state shapes.
 //! Coordinates use Minecraft blocks and +Y up. Physics uses double precision.
 use super::{Cell, WorldMesh};
 use crate::{litematic::BlockState, walk::WalkPose};

@@ -1,7 +1,7 @@
 """Bake static block geometry, first-frame textures and state rules from a vanilla client jar.
 
-Usage: python bake.py path/to/26.3-client.jar (requires Pillow).
-Source: https://piston-data.mojang.com/v1/objects/e877b6a07acd633fb3bb475002175cec036e7b87/client.jar
+Usage: python bake.py path/to/26.4-client.jar (requires Pillow).
+Source: https://piston-data.mojang.com/v1/objects/4c2bf9e253762186ec9d85a4583ace96caa2a82e/client.jar
 Minecraft block textures, sky artwork and models are copyright Mojang Studios / Microsoft.
 """
 
@@ -142,12 +142,13 @@ def rotate(p, axis, degrees, origin=(0, 0, 0), rescale=False):
     return [a + b for a, b in zip(p, origin)]
 
 
-def turn(p, x, y, origin):
-    return rotate(rotate(p, "x", -x, origin), "y", -y, origin)
+def turn(p, x, y, origin, z=0):
+    # Variant rotations compose as Z * Y * X, so the z quadrant applies last.
+    return rotate(rotate(rotate(p, "x", -x, origin), "y", -y, origin), "z", -z, origin)
 
 
-def direction(d, x, y):
-    v = turn(normals[d], x, y, (0, 0, 0))
+def direction(d, x, y, z=0):
+    v = turn(normals[d], x, y, (0, 0, 0), z)
     return normals.index(tuple(round(i) for i in v))
 
 
@@ -164,10 +165,10 @@ def auto_uv(d, p):
 
 
 @cache
-def locked_uv_axes(face, x, y):
-    dest = direction(face, x, y)
+def locked_uv_axes(face, x, y, z):
+    dest = direction(face, x, y, z)
     unit = list(itertools.product((0, 16), repeat=3))
-    projected = [auto_uv(dest, turn(unit[k], x, y, (8, 8, 8))) for k in corners[face]]
+    projected = [auto_uv(dest, turn(unit[k], x, y, (8, 8, 8), z)) for k in corners[face]]
     # The transformed unit face maps each source U/V axis to a signed cardinal axis.
     origin = tuple(round(coord) for coord in projected[0])
     u_axis = tuple(round((a - b) / 16) for a, b in zip(projected[3], origin))
@@ -187,7 +188,7 @@ models, model_ids = [], {}
 
 
 @cache
-def bake(name, x=0, y=0, uvlock=False):
+def bake(name, x=0, y=0, uvlock=False, z=0):
     textures, elements, ambient = model(name)
     # Fluids are meshed against their neighbors at runtime. Invisible vanilla
     # models (light, moving piston, early upper crops) have no scene faces.
@@ -208,7 +209,7 @@ def bake(name, x=0, y=0, uvlock=False):
         )
         cube_shape |= full
         override = e.get("shade_direction_override")
-        shade = 1 + direction(faces.index(override), x, y) if override else 0
+        shade = 1 + direction(faces.index(override), x, y, z) if override else 0
         for dir_name, face in e["faces"].items():
             d = faces.index(dir_name)
             p = [vertices[i] for i in corners[d]]
@@ -219,10 +220,10 @@ def bake(name, x=0, y=0, uvlock=False):
                 uv = [auto_uv(d, v) for v in p]
             rotation = face.get("rotation", 0) // 90
             uv = [uv[(i + rotation) % 4] for i in range(4)]
-            if uvlock and (x or y):
+            if uvlock and (x or y or z):
                 # FaceBakery transforms each UV around the sprite center. Rotating
                 # just the corner indices samples the wrong part of a partial face.
-                origin, u_axis, v_axis = locked_uv_axes(d, x, y)
+                origin, u_axis, v_axis = locked_uv_axes(d, x, y, z)
                 uv = [
                     tuple(origin[k] + u * u_axis[k] + v * v_axis[k] for k in range(2))
                     for u, v in uv
@@ -244,7 +245,7 @@ def bake(name, x=0, y=0, uvlock=False):
                         rotate(v, axis, rot.get(axis, 0), rot.get("origin", (8, 8, 8)))
                         for v in p
                     ]
-            p = [turn(v, x, y, (8, 8, 8)) for v in p]
+            p = [turn(v, x, y, (8, 8, 8), z) for v in p]
             tile_id, forced = tex(textures, face["texture"])
             if tile_id == 0 and name != "block/__missing":
                 raise ValueError(f"Unresolved texture {face['texture']} in {name}")
@@ -252,7 +253,7 @@ def bake(name, x=0, y=0, uvlock=False):
             opaque, translucent = alpha_range(tile_id, (min(us), min(vs), max(us), max(vs)))
             full &= opaque and not forced
             cull = (
-                direction(faces.index(face["cullface"]), x, y)
+                direction(faces.index(face["cullface"]), x, y, z)
                 if "cullface" in face
                 else 7
             )
@@ -286,7 +287,11 @@ def choices(apply):
     return [
         [
             bake(
-                clean(m["model"]), m.get("x", 0), m.get("y", 0), m.get("uvlock", False)
+                clean(m["model"]),
+                m.get("x", 0),
+                m.get("y", 0),
+                m.get("uvlock", False),
+                m.get("z", 0),
             ),
             m.get("weight", 1),
         ]

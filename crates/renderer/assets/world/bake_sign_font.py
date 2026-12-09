@@ -1,4 +1,4 @@
-"""Bake the vanilla bitmap providers used for sign text. Pass the 26.3 client JAR."""
+"""Bake the vanilla bitmap providers used for sign text. Pass the 26.4 client JAR."""
 import gzip
 import io
 import json
