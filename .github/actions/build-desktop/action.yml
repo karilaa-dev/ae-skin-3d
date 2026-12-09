@@ -64,20 +64,7 @@ runs:
         python tests/macos_package.py "dist/$ASSET"
         export MCSKIN3D_TEST_MAC_DMG="$PWD/dist/$ASSET"
         cargo test --workspace --locked --profile ci-test --lib packaged_dmg_stages_verified_app -- --ignored
-    - name: Upload tested executable for Windows signing
-      if: runner.os == 'Windows' && env.AE_SKIN_BUILD_CHANNEL != ''
-      uses: actions/upload-artifact@v7
-      with:
-        name: windows-signing-input
-        path: dist/${{ env.ASSET }}
-        if-no-files-found: error
-    - name: Upload tested binary for macOS signing
-      if: runner.os == 'macOS' && github.event_name != 'pull_request'
-      uses: actions/upload-artifact@v7
-      with:
-        name: macos-signing-input
-        path: target/release/ae-skin-3d
-        if-no-files-found: error
+    # The workflow signs and uploads Windows channel builds and macOS pushes.
     - name: Upload native download
       if: >-
         runner.os == 'Linux' ||
