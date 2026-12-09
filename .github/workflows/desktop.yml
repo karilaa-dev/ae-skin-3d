@@ -22,7 +22,8 @@ defaults:
 env:
   CARGO_TARGET_DIR: target
   RUSTC_WRAPPER: sccache
-  SCCACHE_GHA_ENABLED: 'false'
+  # Share compiler outputs between runs through the GitHub Actions cache.
+  SCCACHE_GHA_ENABLED: 'true'
 
 jobs:
   identify:
@@ -56,16 +57,23 @@ jobs:
           fi
 
   build-windows:
-    name: Build and test Windows x64
+    name: Build, test and sign Windows x64
     needs: identify
     runs-on: windows-2025
+    # Only signing builds may use the Azure-trusted OIDC identity.
+    environment: ${{ needs.identify.outputs.channel != '' && 'windows' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     env:
       # Keep rustc and sccache command lines below the native Windows length limit.
       CARGO_TARGET_DIR: C:/t
       RUST_HOST_TARGET: x86_64-pc-windows-msvc
-      ASSET: &windows_asset ae-skin-3d-windows-x86_64${{ needs.identify.outputs.nightly_suffix }}.exe
+      ASSET: ae-skin-3d-windows-x86_64${{ needs.identify.outputs.nightly_suffix }}.exe
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/build-desktop
         env: &build_identity
           AE_SKIN_BUILD_RUN: ${{ needs.identify.outputs.channel && github.run_number || '' }}
@@ -73,30 +81,16 @@ jobs:
           AE_SKIN_BUILD_UTC: ${{ needs.identify.outputs.utc }}
           AE_SKIN_BUILD_TAG: ${{ github.ref_type == 'tag' && needs.identify.outputs.channel && github.ref_name || '' }}
           AE_SKIN_NIGHTLY_DATE: ${{ needs.identify.outputs.nightly_date }}
-
-  sign-windows:
-    name: Sign the Windows download
-    needs: [identify, build-windows]
-    if: needs.identify.outputs.channel != ''
-    runs-on: windows-2025
-    environment: windows
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      ASSET: *windows_asset
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: windows-signing-input
-          path: dist
+      # Only main nightlies and release tags have a channel and are signed.
       - name: Sign in to Azure with GitHub OIDC
+        if: needs.identify.outputs.channel != ''
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID || secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID || secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID || secrets.AZURE_SUBSCRIPTION_ID }}
       - name: Sign and timestamp the release executable
+        if: needs.identify.outputs.channel != ''
         uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
         with:
           endpoint: https://eus.codesigning.azure.net
@@ -107,6 +101,7 @@ jobs:
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
       - name: Verify the Authenticode signature and timestamp
+        if: needs.identify.outputs.channel != ''
         shell: pwsh
         run: |
           $signature = Get-AuthenticodeSignature -LiteralPath "dist/$env:ASSET"
@@ -114,6 +109,7 @@ jobs:
             throw "Expected a valid timestamped signature on $env:ASSET. $($signature.StatusMessage)"
           }
       - name: Upload signed Windows download
+        if: needs.identify.outputs.channel != ''
         uses: actions/upload-artifact@v7
         with:
           path: dist/${{ env.ASSET }}
@@ -121,9 +117,10 @@ jobs:
           if-no-files-found: error
 
   build-macos:
-    name: Build and test macOS ARM64
+    name: Build, test and sign macOS ARM64
     needs: identify
-    runs-on: macos-26
+    runs-on: xcode-27
+    environment: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'macos-signing' || '' }}
     env:
       RUST_HOST_TARGET: aarch64-apple-darwin
       ASSET: ae-skin-3d-macos-aarch64${{ needs.identify.outputs.nightly_suffix }}.dmg
@@ -131,6 +128,25 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/build-desktop
         env: *build_identity
+      - name: Sign and notarize the app and disk image
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: bash packaging/sign-macos.sh "$CARGO_TARGET_DIR/release/ae-skin-3d" "dist/$ASSET"
+      - name: Verify the notarized download and installed app
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        run: python tests/macos_package.py --signed "dist/$ASSET"
+      - name: Upload signed macOS download
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/${{ env.ASSET }}
+          archive: false
+          if-no-files-found: error
 
   build-linux:
     name: Build and test Linux x64
@@ -139,51 +155,18 @@ jobs:
     environment: linux
     env:
       RUST_HOST_TARGET: x86_64-unknown-linux-gnu
-      SCCACHE_GHA_ENABLED: 'true'
       ASSET: ae-skin-3d-linux-x86_64${{ needs.identify.outputs.nightly_suffix }}.AppImage
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/build-desktop
         env: *build_identity
-
-  sign-macos:
-    name: Sign and notarize the macOS download
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    needs: [identify, build-macos]
-    runs-on: macos-26
-    environment: macos-signing
-    env:
-      ASSET: ae-skin-3d-macos-aarch64${{ needs.identify.outputs.nightly_suffix }}.dmg
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.13'
-      - uses: actions/download-artifact@v8
-        with:
-          name: macos-signing-input
-          path: input
-      - name: Sign and notarize the app and disk image
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-        run: bash packaging/sign-macos.sh input/ae-skin-3d "dist/$ASSET"
-      - name: Verify the notarized download and installed app
-        run: python tests/macos_package.py --signed "dist/$ASSET"
-      - name: Upload signed macOS download
-        uses: actions/upload-artifact@v7
-        with:
-          path: dist/${{ env.ASSET }}
-          archive: false
-          if-no-files-found: error
 
   publish:
     name: Publish GitHub release
     if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')))
-    needs: [identify, sign-windows, sign-macos, build-linux]
+    needs: [identify, build-windows, build-macos, build-linux]
     concurrency:
       group: desktop-publish-${{ github.ref }}
       cancel-in-progress: false
