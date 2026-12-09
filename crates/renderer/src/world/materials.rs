@@ -352,10 +352,13 @@ impl Material {
             // Java leaves an unregistered tint white (e.g. the pink cherry canopy).
             _ => [255; 3],
         };
-        let merge = name.contains("glass") || matches!(name, "water" | "lava" | "ice");
+        let merge =
+            name.contains("glass") || matches!(name, "water" | "lava" | "ice" | "brittle_ice");
         Self {
             fluid: super::fluid::Fluid::from_state(name, state),
-            water_overlay: name.ends_with("glass") || name.ends_with("_leaves") || name == "ice",
+            water_overlay: name.ends_with("glass")
+                || name.ends_with("_leaves")
+                || matches!(name, "ice" | "brittle_ice"),
             physics: super::collision::BlockPhysics::from_state(state),
             choices,
             opaque,
@@ -500,7 +503,7 @@ fn emission(name: &str, state: &BlockState) -> u8 {
         }
         "sculk_catalyst" => 6,
         "amethyst_cluster" => 5,
-        "large_amethyst_bud" => 4,
+        "large_amethyst_bud" | "ice_crystal" => 4,
         "medium_amethyst_bud" | "firefly_bush" => 2,
         "brown_mushroom"
         | "brewing_stand"
@@ -579,6 +582,46 @@ mod atlas_tests {
         let origin = (core.uv[0] * size).floor().as_uvec2();
         assert_eq!(atlas.get_pixel(origin.x, origin.y).0, [146, 153, 171, 255]);
         assert!(model("glass").faces.iter().all(|f| f.translucent));
+    }
+
+    #[test]
+    fn minecraft_26_4_blocks_resolve_with_z_rotations_light_and_ice_merging() {
+        let material = |name: &str, properties: &[(&str, &str)]| {
+            Material::new(&BlockState {
+                name: format!("minecraft:{name}"),
+                properties: properties
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            })
+        };
+        for name in [
+            "icicle",
+            "ice_crystal",
+            "brittle_ice",
+            "snow_bricks",
+            "calcite_pillar",
+        ] {
+            assert!(LIBRARY.rules.contains_key(name), "{name} has no blockstate");
+        }
+        assert!(material("packed_ice_bricks", &[]).opaque);
+        // An upward icicle is the downward model turned 180 degrees about Z,
+        // so the top texel row moves from the block's top to its floor.
+        let top_row_height = |direction: &str| {
+            let icicle = material(
+                "icicle",
+                &[("thickness", "tip"), ("vertical_direction", direction)],
+            );
+            let face = &LIBRARY.models[icicle.choices[0][0].0].faces[0];
+            let top = (0..4)
+                .min_by(|&a, &b| face.uv[a].y.total_cmp(&face.uv[b].y))
+                .unwrap();
+            face.p[top].y
+        };
+        assert!(top_row_height("down") > 0.5 && top_row_height("up") < 0.5);
+        assert_eq!(material("ice_crystal", &[]).emission, 4);
+        let brittle = material("brittle_ice", &[("age", "2")]);
+        assert!(brittle.water_overlay && brittle.merge.as_deref() == Some("brittle_ice"));
     }
 
     #[test]
