@@ -26,9 +26,14 @@ runs:
       run: |
         sudo apt-get update
         sudo apt-get install -y clang cmake pkg-config libfontconfig1-dev libfreetype6-dev libx11-dev libx11-xcb-dev libxi-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev libwayland-dev libssl-dev libasound2-dev libvulkan-dev mesa-vulkan-drivers libxdo-dev xdotool xvfb xauth dbus-daemon python3-pil xdg-desktop-portal xdg-desktop-portal-gtk
-    - name: Build release
+    - name: Build release and test binaries
       shell: bash
-      run: cargo build --workspace --locked --release
+      run: |
+        # The release link uses one core, so compile the tests beside it.
+        cargo test --workspace --locked --profile ci-test --no-run &
+        tests=$!
+        cargo build --workspace --locked --release
+        wait "$tests"
     - name: Test workspace
       shell: bash
       run: cargo test --workspace --locked --profile ci-test
