@@ -66,6 +66,8 @@ jobs:
       ASSET: &windows_asset ae-skin-3d-windows-x86_64${{ needs.identify.outputs.nightly_suffix }}.exe
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/build-desktop
         env: &build_identity
           AE_SKIN_BUILD_RUN: ${{ needs.identify.outputs.channel && github.run_number || '' }}
@@ -143,6 +145,8 @@ jobs:
       ASSET: ae-skin-3d-linux-x86_64${{ needs.identify.outputs.nightly_suffix }}.AppImage
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/build-desktop
         env: *build_identity
 
