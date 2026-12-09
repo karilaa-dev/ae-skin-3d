@@ -44,6 +44,7 @@ for key, model, texture in [
     ("ender_dragon", "Mobs/Dragon", "enderdragon/dragon"),
     ("enderman", "Mobs/Enderman", "enderman/enderman"),
     ("endermite", "Mobs/EnderMite", "endermite/endermite"),
+    ("frostbite", "Players/Steve", "zombie/frostbite"),
     ("ghast", "Mobs/Ghast", None),
     ("glow_squid", "Mobs/Squid", "squid/glow_squid"),
     ("guardian", "Mobs/Guardian", "guardian/guardian"),
