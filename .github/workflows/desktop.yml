@@ -60,7 +60,8 @@ jobs:
     name: Build, test and sign Windows x64
     needs: identify
     runs-on: windows-2025
-    environment: windows
+    # Only signing builds may use the Azure-trusted OIDC identity.
+    environment: ${{ needs.identify.outputs.channel != '' && 'windows' || '' }}
     permissions:
       contents: read
       id-token: write
@@ -119,7 +120,7 @@ jobs:
     name: Build, test and sign macOS ARM64
     needs: identify
     runs-on: xcode-27
-    environment: macos-signing
+    environment: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'macos-signing' || '' }}
     env:
       RUST_HOST_TARGET: aarch64-apple-darwin
       ASSET: ae-skin-3d-macos-aarch64${{ needs.identify.outputs.nightly_suffix }}.dmg
