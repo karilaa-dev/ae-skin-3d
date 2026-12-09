@@ -22,7 +22,8 @@ defaults:
 env:
   CARGO_TARGET_DIR: target
   RUSTC_WRAPPER: sccache
-  SCCACHE_GHA_ENABLED: 'false'
+  # Share compiler outputs between runs through the GitHub Actions cache.
+  SCCACHE_GHA_ENABLED: 'true'
 
 jobs:
   identify:
@@ -141,7 +142,6 @@ jobs:
     environment: linux
     env:
       RUST_HOST_TARGET: x86_64-unknown-linux-gnu
-      SCCACHE_GHA_ENABLED: 'true'
       ASSET: ae-skin-3d-linux-x86_64${{ needs.identify.outputs.nightly_suffix }}.AppImage
     steps:
       - uses: actions/checkout@v7

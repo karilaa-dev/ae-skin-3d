@@ -31,7 +31,7 @@ runs:
       run: cargo build --workspace --locked --release
     - name: Test workspace
       shell: bash
-      run: cargo test --workspace --locked --release
+      run: cargo test --workspace --locked --profile ci-test
     - name: Prepare desktop download
       shell: bash
       run: |
@@ -47,7 +47,7 @@ runs:
       shell: bash
       run: |
         export XDG_RUNTIME_DIR="$(mktemp -d)"
-        cargo test --workspace --locked --release --test viewport -- --ignored
+        cargo test --workspace --locked --profile ci-test --test viewport -- --ignored
         image="$PWD/dist/$ASSET"
         unpacked=$(mktemp -d)
         (cd "$unpacked" && "$image" --appimage-extract > /dev/null)
@@ -58,7 +58,7 @@ runs:
       run: |
         python tests/macos_package.py "dist/$ASSET"
         export MCSKIN3D_TEST_MAC_DMG="$PWD/dist/$ASSET"
-        cargo test --locked --release -p mcskin-library --lib packaged_dmg_stages_verified_app -- --ignored
+        cargo test --workspace --locked --profile ci-test --lib packaged_dmg_stages_verified_app -- --ignored
     - name: Upload tested executable for Windows signing
       if: runner.os == 'Windows' && env.AE_SKIN_BUILD_CHANNEL != ''
       uses: actions/upload-artifact@v7
