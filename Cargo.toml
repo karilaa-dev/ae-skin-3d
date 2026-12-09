@@ -47,6 +47,12 @@ opt-level = 3
 [profile.release.package.mcskin-renderer]
 opt-level = 3
 
+# CI tests keep release optimizations but skip the single-unit whole-program link.
+[profile.ci-test]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+
 [build-dependencies]
 embed-resource = "3"
 
