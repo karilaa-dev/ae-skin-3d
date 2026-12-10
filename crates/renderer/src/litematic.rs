@@ -75,6 +75,10 @@ impl Litematic {
         &self.grid
     }
 
+    pub(crate) fn take_grid(&mut self) -> BlockGrid {
+        std::mem::replace(&mut self.grid, BlockGrid::new())
+    }
+
     pub(crate) fn states(&self) -> &[BlockState] {
         &self.states
     }
@@ -102,7 +106,6 @@ impl Litematic {
         let mut state_ids: HashMap<BlockState, u32> = HashMap::new();
         let mut remaining_cells = MAX_REGION_CELLS;
         let mut deferred: Vec<DeferredRegion> = Vec::new();
-        let mut pending_tiles: Vec<([i32; 3], Compound)> = Vec::new();
         let mut writer = LayerWriter::new();
 
         {
@@ -140,17 +143,17 @@ impl Litematic {
                             }
                             let rname = nbt.read_string()?;
                             ensure!(rtag == TAG_COMPOUND, "Invalid schematic region {rname:?}");
+                            let region_index = region_count;
                             region_count += 1;
                             scene
                                 .read_region_pass1(
                                     &mut nbt,
-                                    &rname,
+                                    region_index,
                                     can_reopen,
                                     &mut state_ids,
                                     &mut remaining_cells,
                                     &mut writer,
                                     &mut deferred,
-                                    &mut pending_tiles,
                                 )
                                 .with_context(|| format!("Region {rname:?}"))?;
                         }
@@ -164,14 +167,15 @@ impl Litematic {
         }
 
         if !deferred.is_empty() {
-            let mut by_name: HashMap<String, DeferredRegion> = deferred
+            let mut by_index: HashMap<usize, DeferredRegion> = deferred
                 .into_iter()
-                .map(|r| (r.name.clone(), r))
+                .map(|r| (r.index, r))
                 .collect();
             let source = open().context("Could not reopen the .litematic file")?;
             let mut nbt = NbtStream::new(source);
             ensure!(nbt.read_u8()? == TAG_COMPOUND, "Invalid schematic NBT");
             let _ = nbt.read_string()?;
+            let mut pass2_region_index = 0usize;
             loop {
                 let tag = nbt.read_u8()?;
                 if tag == TAG_END {
@@ -185,10 +189,17 @@ impl Litematic {
                             break;
                         }
                         let rname = nbt.read_string()?;
-                        if let Some(meta) = by_name.remove(&rname) {
+                        let idx = pass2_region_index;
+                        pass2_region_index += 1;
+                        if let Some(meta) = by_index.remove(&idx) {
                             scene
                                 .stream_deferred_region(&mut nbt, &meta, &mut writer)
                                 .with_context(|| format!("Region {rname:?}"))?;
+                            for (position, data) in meta.tiles {
+                                if scene.grid.contains(position) {
+                                    scene.block_entities.insert(position, data);
+                                }
+                            }
                         } else {
                             nbt.skip_payload(rtag, 0)?;
                         }
@@ -198,13 +209,12 @@ impl Litematic {
                 }
             }
             nbt.finish_gzip()?;
+            ensure!(
+                by_index.is_empty(),
+                "Schematic changed while reading deferred regions"
+            );
         }
 
-        for (position, data) in pending_tiles {
-            if scene.grid.contains(position) {
-                scene.block_entities.insert(position, data);
-            }
-        }
         Ok(scene)
     }
 
@@ -212,13 +222,12 @@ impl Litematic {
     fn read_region_pass1<R: Read>(
         &mut self,
         nbt: &mut NbtStream<R>,
-        region_name: &str,
+        region_index: usize,
         can_reopen: bool,
         state_ids: &mut HashMap<BlockState, u32>,
         remaining_cells: &mut usize,
         writer: &mut LayerWriter,
         deferred: &mut Vec<DeferredRegion>,
-        pending_tiles: &mut Vec<([i32; 3], Compound)>,
     ) -> Result<()> {
         let mut pos: Option<[i32; 3]> = None;
         let mut size: Option<[i32; 3]> = None;
@@ -249,7 +258,8 @@ impl Litematic {
                     let elem = nbt.read_u8()?;
                     let len = nbt.read_i32()?;
                     ensure!(len > 0 && elem == TAG_COMPOUND, "Empty block state palette");
-                    let mut pal = Vec::with_capacity(len as usize);
+                    let cap = nbt.capped_capacity(len as usize, 1)?;
+                    let mut pal = Vec::with_capacity(cap);
                     for _ in 0..len {
                         let entry = nbt.read_compound(0, false)?;
                         let state = read_state(entry)?;
@@ -298,13 +308,7 @@ impl Litematic {
                         nbt.skip_bytes(word_count as u64 * 8)?;
                         deferred_word_count = Some(word_count);
                     } else {
-                        ensure!(
-                            (word_count as u64) * 8 <= MAX_NBT_BYTES,
-                            "Schematic exceeds the uncompressed limit"
-                        );
-                        let mut words = vec![0u64; word_count];
-                        nbt.read_u64_be_slice(&mut words)?;
-                        buffered_words = Some(words);
+                        buffered_words = Some(nbt.read_u64_be_vec(word_count)?);
                     }
                 }
                 "TileEntities" => {
@@ -312,7 +316,8 @@ impl Litematic {
                         let elem = nbt.read_u8()?;
                         let len = nbt.read_i32()?;
                         if len > 0 && elem == TAG_COMPOUND {
-                            tile_entries.reserve(len as usize);
+                            let cap = nbt.capped_capacity(len as usize, 1)?;
+                            tile_entries.reserve(cap);
                             for _ in 0..len {
                                 tile_entries.push(nbt.read_compound(0, true)?);
                             }
@@ -330,7 +335,8 @@ impl Litematic {
                         let elem = nbt.read_u8()?;
                         let len = nbt.read_i32()?;
                         if len > 0 && elem == TAG_COMPOUND {
-                            entity_entries.reserve(len as usize);
+                            let cap = nbt.capped_capacity(len as usize, 1)?;
+                            entity_entries.reserve(cap);
                             for _ in 0..len {
                                 entity_entries.push(nbt.read_compound(0, false)?);
                             }
@@ -353,6 +359,7 @@ impl Litematic {
         let palette = palette.context("Missing block state palette")?;
         ensure!(!palette.is_empty(), "Empty block state palette");
 
+        let mut region_deferred = false;
         let (min, dims) = if streamed_blocks {
             let (min, _, dims) = region_bounds(pos, size)?;
             (min, dims)
@@ -383,10 +390,12 @@ impl Litematic {
             let min = geom.min;
             let dims = geom.dims;
             deferred.push(DeferredRegion {
-                name: region_name.to_owned(),
+                index: region_index,
                 geom,
                 palette,
+                tiles: Vec::new(),
             });
+            region_deferred = true;
             (min, dims)
         } else {
             bail!("Missing packed block states");
@@ -405,12 +414,10 @@ impl Litematic {
             if let Some(Value::Compound(inner)) = data.remove("TileNBT") {
                 data = inner;
             }
-            if deferred.is_empty() {
-                if self.grid.contains(position) {
-                    self.block_entities.insert(position, data);
-                }
-            } else {
-                pending_tiles.push((position, data));
+            if region_deferred {
+                deferred.last_mut().unwrap().tiles.push((position, data));
+            } else if self.grid.contains(position) {
+                self.block_entities.insert(position, data);
             }
         }
 
@@ -528,9 +535,10 @@ impl RegionGeometry {
 }
 
 struct DeferredRegion {
-    name: String,
+    index: usize,
     geom: RegionGeometry,
     palette: Vec<Option<u32>>,
+    tiles: Vec<([i32; 3], Compound)>,
 }
 
 fn region_bounds(pos: [i32; 3], size: [i32; 3]) -> Result<([i32; 3], [i32; 3], [usize; 3])> {
@@ -671,7 +679,9 @@ fn unpack_region_words(
                     let wx = min_x + x as i32;
                     let cx = wx.div_euclid(16);
                     let lx = wx.rem_euclid(16) as usize;
-                    if writer.write(grid, cx, cz, yz_local | lx, raw_id) && has_tiles {
+                    if writer.write(grid, cx, cz, yz_local | lx, raw_id, MAX_SOLID_BLOCKS)?
+                        && has_tiles
+                    {
                         block_entities.remove(&[wx, wy, wz]);
                     }
                 }
@@ -709,6 +719,19 @@ impl<R: Read> NbtStream<R> {
             reader: BufReader::with_capacity(64 * 1024, GzDecoder::new(reader)),
             bytes_read: 0,
         }
+    }
+
+    fn remaining_bytes(&self) -> u64 {
+        MAX_NBT_BYTES.saturating_sub(self.bytes_read)
+    }
+
+    fn capped_capacity(&self, len: usize, min_elem_bytes: usize) -> Result<usize> {
+        let needed = (len as u64).saturating_mul(min_elem_bytes as u64);
+        ensure!(
+            needed <= self.remaining_bytes(),
+            "Schematic exceeds the uncompressed limit"
+        );
+        Ok(len.min(4096))
     }
 
     fn count(&mut self, n: u64) -> Result<()> {
@@ -818,8 +841,26 @@ impl<R: Read> NbtStream<R> {
         Ok(())
     }
 
+    fn read_u64_be_vec(&mut self, count: usize) -> Result<Vec<u64>> {
+        let cap = self.capped_capacity(count, 8)?;
+        let mut out = Vec::with_capacity(cap);
+        let mut chunk = [0u64; 4096];
+        let mut remaining = count;
+        while remaining > 0 {
+            let take = remaining.min(chunk.len());
+            self.read_u64_be_slice(&mut chunk[..take])?;
+            out.extend_from_slice(&chunk[..take]);
+            remaining -= take;
+        }
+        Ok(out)
+    }
+
     fn read_string(&mut self) -> Result<String> {
         let len = usize::from(self.read_u16()?);
+        ensure!(
+            len as u64 <= self.remaining_bytes(),
+            "Schematic exceeds the uncompressed limit"
+        );
         let mut bytes = vec![0u8; len];
         self.read_exact(&mut bytes)?;
         decode_java_utf8(bytes)
@@ -951,9 +992,17 @@ impl<R: Read> NbtStream<R> {
             TAG_BYTE_ARRAY => {
                 let len = self.read_i32()?;
                 ensure!(len >= 0, "Invalid schematic NBT");
-                let mut bytes = vec![0u8; len as usize];
-                self.read_exact(&mut bytes)?;
-                Value::ByteArray(bytes.into_iter().map(|b| b as i8).collect())
+                let cap = self.capped_capacity(len as usize, 1)?;
+                let mut out = Vec::with_capacity(cap);
+                let mut buf = [0u8; 4096];
+                let mut remaining = len as usize;
+                while remaining > 0 {
+                    let take = remaining.min(buf.len());
+                    self.read_exact(&mut buf[..take])?;
+                    out.extend(buf[..take].iter().map(|&b| b as i8));
+                    remaining -= take;
+                }
+                Value::ByteArray(out)
             }
             TAG_STRING => Value::String(self.read_string()?),
             TAG_LIST => Value::List(self.read_list(depth)?),
@@ -961,7 +1010,8 @@ impl<R: Read> NbtStream<R> {
             TAG_INT_ARRAY => {
                 let len = self.read_i32()?;
                 ensure!(len >= 0, "Invalid schematic NBT");
-                let mut vals = Vec::with_capacity(len as usize);
+                let cap = self.capped_capacity(len as usize, 4)?;
+                let mut vals = Vec::with_capacity(cap);
                 for _ in 0..len {
                     vals.push(self.read_i32()?);
                 }
@@ -970,7 +1020,8 @@ impl<R: Read> NbtStream<R> {
             TAG_LONG_ARRAY => {
                 let len = self.read_i32()?;
                 ensure!(len >= 0, "Invalid schematic NBT");
-                let mut vals = Vec::with_capacity(len as usize);
+                let cap = self.capped_capacity(len as usize, 8)?;
+                let mut vals = Vec::with_capacity(cap);
                 for _ in 0..len {
                     vals.push(self.read_i64()?);
                 }
@@ -987,52 +1038,62 @@ impl<R: Read> NbtStream<R> {
             return Ok(List::End);
         }
         let n = len as usize;
+        let min_elem_bytes = match elem {
+            TAG_END => 0,
+            TAG_BYTE | TAG_COMPOUND => 1,
+            TAG_SHORT | TAG_STRING => 2,
+            TAG_INT | TAG_FLOAT | TAG_BYTE_ARRAY | TAG_INT_ARRAY | TAG_LONG_ARRAY => 4,
+            TAG_LIST => 5,
+            TAG_LONG | TAG_DOUBLE => 8,
+            _ => bail!("Invalid schematic NBT"),
+        };
+        let cap = self.capped_capacity(n, min_elem_bytes)?;
         Ok(match elem {
             TAG_END => List::End,
             TAG_BYTE => {
-                let mut out = Vec::with_capacity(n);
+                let mut out = Vec::with_capacity(cap);
                 for _ in 0..n {
                     out.push(self.read_i8()?);
                 }
                 List::Byte(out)
             }
             TAG_SHORT => {
-                let mut out = Vec::with_capacity(n);
+                let mut out = Vec::with_capacity(cap);
                 for _ in 0..n {
                     out.push(self.read_i16()?);
                 }
                 List::Short(out)
             }
             TAG_INT => {
-                let mut out = Vec::with_capacity(n);
+                let mut out = Vec::with_capacity(cap);
                 for _ in 0..n {
                     out.push(self.read_i32()?);
                 }
                 List::Int(out)
             }
             TAG_LONG => {
-                let mut out = Vec::with_capacity(n);
+                let mut out = Vec::with_capacity(cap);
                 for _ in 0..n {
                     out.push(self.read_i64()?);
                 }
                 List::Long(out)
             }
             TAG_FLOAT => {
-                let mut out = Vec::with_capacity(n);
+                let mut out = Vec::with_capacity(cap);
                 for _ in 0..n {
                     out.push(self.read_f32()?);
                 }
                 List::Float(out)
             }
             TAG_DOUBLE => {
-                let mut out = Vec::with_capacity(n);
+                let mut out = Vec::with_capacity(cap);
                 for _ in 0..n {
                     out.push(self.read_f64()?);
                 }
                 List::Double(out)
             }
             TAG_BYTE_ARRAY => {
-                let mut out = Vec::with_capacity(n);
+                let mut out = Vec::with_capacity(cap);
                 for _ in 0..n {
                     let Value::ByteArray(v) = self.read_value(TAG_BYTE_ARRAY, depth + 1, false)?
                     else {
@@ -1043,28 +1104,28 @@ impl<R: Read> NbtStream<R> {
                 List::ByteArray(out)
             }
             TAG_STRING => {
-                let mut out = Vec::with_capacity(n);
+                let mut out = Vec::with_capacity(cap);
                 for _ in 0..n {
                     out.push(self.read_string()?);
                 }
                 List::String(out)
             }
             TAG_LIST => {
-                let mut out = Vec::with_capacity(n);
+                let mut out = Vec::with_capacity(cap);
                 for _ in 0..n {
                     out.push(self.read_list(depth + 1)?);
                 }
                 List::List(out)
             }
             TAG_COMPOUND => {
-                let mut out = Vec::with_capacity(n);
+                let mut out = Vec::with_capacity(cap);
                 for _ in 0..n {
                     out.push(self.read_compound(depth + 1, false)?);
                 }
                 List::Compound(out)
             }
             TAG_INT_ARRAY => {
-                let mut out = Vec::with_capacity(n);
+                let mut out = Vec::with_capacity(cap);
                 for _ in 0..n {
                     let Value::IntArray(v) = self.read_value(TAG_INT_ARRAY, depth + 1, false)?
                     else {
@@ -1075,7 +1136,7 @@ impl<R: Read> NbtStream<R> {
                 List::IntArray(out)
             }
             TAG_LONG_ARRAY => {
-                let mut out = Vec::with_capacity(n);
+                let mut out = Vec::with_capacity(cap);
                 for _ in 0..n {
                     let Value::LongArray(v) = self.read_value(TAG_LONG_ARRAY, depth + 1, false)?
                     else {
@@ -1459,5 +1520,80 @@ mod tests {
         assert_eq!(scene.block([0, 0, 0]).unwrap().name, "minecraft:stone");
         assert_eq!(scene.min, [0, 0, 0]);
         assert_eq!(scene.max, [519, 239, 519]);
+    }
+
+    #[test]
+    fn rejects_crafted_huge_nbt_lengths_without_oom() {
+        use std::io::Write;
+        fn write_str(w: &mut impl Write, s: &str) {
+            w.write_all(&(s.len() as u16).to_be_bytes()).unwrap();
+            w.write_all(s.as_bytes()).unwrap();
+        }
+        // Tiny gzipped file claiming 0x7FFF_FFFF TileEntities compounds (would OOM-abort if pre-reserved).
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&[TAG_COMPOUND]).unwrap();
+        write_str(&mut encoder, "");
+        encoder.write_all(&[TAG_INT]).unwrap();
+        write_str(&mut encoder, "Version");
+        encoder.write_all(&6_i32.to_be_bytes()).unwrap();
+        encoder.write_all(&[TAG_COMPOUND]).unwrap();
+        write_str(&mut encoder, "Regions");
+        encoder.write_all(&[TAG_COMPOUND]).unwrap();
+        write_str(&mut encoder, "bad");
+        encoder.write_all(&[TAG_LIST]).unwrap();
+        write_str(&mut encoder, "TileEntities");
+        encoder.write_all(&[TAG_COMPOUND]).unwrap();
+        encoder.write_all(&i32::MAX.to_be_bytes()).unwrap();
+        encoder.write_all(&[TAG_END, TAG_END, TAG_END]).unwrap();
+        let gz = encoder.finish().unwrap();
+        assert!(Litematic::from_bytes(&gz).is_err());
+
+        // Tiny gzipped file claiming 250M BlockStates longs before metadata (within MAX_NBT_BYTES, EOF immediately).
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&[TAG_COMPOUND]).unwrap();
+        write_str(&mut encoder, "");
+        encoder.write_all(&[TAG_INT]).unwrap();
+        write_str(&mut encoder, "Version");
+        encoder.write_all(&6_i32.to_be_bytes()).unwrap();
+        encoder.write_all(&[TAG_COMPOUND]).unwrap();
+        write_str(&mut encoder, "Regions");
+        encoder.write_all(&[TAG_COMPOUND]).unwrap();
+        write_str(&mut encoder, "bad");
+        encoder.write_all(&[TAG_LONG_ARRAY]).unwrap();
+        write_str(&mut encoder, "BlockStates");
+        encoder.write_all(&250_000_000_i32.to_be_bytes()).unwrap();
+        encoder.write_all(&[TAG_END, TAG_END, TAG_END]).unwrap();
+        let gz = encoder.finish().unwrap();
+        assert!(Litematic::from_bytes(&gz).is_err());
+    }
+
+    #[test]
+    fn wide_sparse_region_merges_across_slab_flushes() {
+        // 1200 x 2 x 1200 spans 75*75 = 5625 XZ chunks (> LayerWriter::MAX_ACTIVE_SLABS = 1024),
+        // exercising early slab flushes and merging when y=1 revisits flushed chunks.
+        let mut grid = BlockGrid::new();
+        let mut writer = LayerWriter::new();
+        writer.set_layer(0, &mut grid, MAX_SOLID_BLOCKS).unwrap();
+        for cz in 0..40 {
+            for cx in 0..40 {
+                writer
+                    .write(&mut grid, cx, cz, local_index(0, 0, 0), 1, MAX_SOLID_BLOCKS)
+                    .unwrap();
+            }
+        }
+        // Revisit y=1 in chunks that were flushed early during the first pass.
+        for cz in 0..40 {
+            for cx in 0..40 {
+                writer
+                    .write(&mut grid, cx, cz, local_index(0, 1, 0), 2, MAX_SOLID_BLOCKS)
+                    .unwrap();
+            }
+        }
+        writer.flush(&mut grid, MAX_SOLID_BLOCKS).unwrap();
+        assert_eq!(grid.len(), 3200);
+        assert_eq!(grid.get([0, 0, 0]), Some(0));
+        assert_eq!(grid.get([0, 1, 0]), Some(1));
+        assert_eq!(grid.get([39 * 16, 0, 39 * 16]), Some(0));
+        assert_eq!(grid.get([39 * 16, 1, 39 * 16]), Some(1));
     }
 }

@@ -7,7 +7,10 @@ use crate::{
 use anyhow::{Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
-use std::{ops::Range, sync::Arc};
+use std::{
+    ops::Range,
+    sync::{Arc, Weak},
+};
 use wgpu::*;
 
 #[repr(C)]
@@ -75,7 +78,7 @@ impl GpuChunk {
 }
 
 struct UploadedWorld {
-    source: Arc<WorldMesh>,
+    source: Weak<WorldMesh>,
     vertices: Buffer,
     chunks: Vec<GpuChunk>,
     translucent: Range<u32>,
@@ -175,10 +178,16 @@ impl WorldRenderer {
         }
     }
 
-    pub fn clear(&mut self) {
-        self.uploaded = None;
-        self.clip_from_world = Mat4::IDENTITY;
-        self.show_mobs = true;
+    pub fn prune_dropped(&mut self) {
+        if self
+            .uploaded
+            .as_ref()
+            .is_some_and(|w| w.source.strong_count() == 0)
+        {
+            self.uploaded = None;
+            self.clip_from_world = Mat4::IDENTITY;
+            self.show_mobs = true;
+        }
     }
 
     pub fn upload(
@@ -190,7 +199,7 @@ impl WorldRenderer {
         if self
             .uploaded
             .as_ref()
-            .is_some_and(|w| Arc::ptr_eq(&w.source, source))
+            .is_some_and(|w| w.source.as_ptr() == Arc::as_ptr(source) && w.source.strong_count() > 0)
         {
             return Ok(());
         }
@@ -242,7 +251,7 @@ impl WorldRenderer {
             start = end;
         }
         self.uploaded = Some(UploadedWorld {
-            source: source.clone(),
+            source: Arc::downgrade(source),
             vertices,
             chunks,
             translucent: start..start,
@@ -268,10 +277,14 @@ impl WorldRenderer {
             self.clip_from_world = projection;
             self.show_mobs = scene.options.show_mobs;
             let uploaded = self.uploaded.as_mut().unwrap();
+            let source_mesh = uploaded
+                .source
+                .upgrade()
+                .expect("active scene holds WorldMesh");
             // The back-to-front order also matters within a chunk, e.g. when
             // looking through differently colored panes. Reuse it while painting.
             let mut visible = Vec::new();
-            for (chunk, source) in uploaded.chunks.iter().zip(&uploaded.source.chunks) {
+            for (chunk, source) in uploaded.chunks.iter().zip(&source_mesh.chunks) {
                 if (!chunk.is_mob || self.show_mobs)
                     && !chunk.translucent_indices.is_empty()
                     && chunk.visible(projection)

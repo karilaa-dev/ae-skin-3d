@@ -922,7 +922,8 @@ pub(super) fn append(mesh: &mut WorldMesh, schematic: &Litematic) -> Result<()> 
         .flat_map(|c| &c.quads)
         .any(|q| q.normal.y > 0.99 && !q.translucent);
     let center = Vec3::from_array(mesh.spawn());
-    let mut nearest = f32::INFINITY;
+    let mut nearest_entity = (f32::INFINITY, None);
+    let mut nearest_mob = (f32::INFINITY, None);
     let mut faces = ObjectFaces::new(mesh, ChunkKind::Entity);
     for entity in schematic.entities() {
         let position = Vec3::from_array(entity.position.map(|v| v as f32));
@@ -931,12 +932,20 @@ pub(super) fn append(mesh: &mut WorldMesh, schematic: &Litematic) -> Result<()> 
         if !has_surface && before != faces.remaining() {
             let offset = position - center;
             let distance = offset.x * offset.x + offset.z * offset.z;
-            if distance < nearest {
-                nearest = distance;
+            let id = string(&entity.data, &["id"]).unwrap_or("");
+            let slot = if is_mob(id) {
+                &mut nearest_mob
+            } else {
+                &mut nearest_entity
+            };
+            if distance < slot.0 {
                 // Leave room for the player's skin beside the subject, at its saved elevation.
-                mesh.spawn = (position + Vec3::X * 1.25).to_array();
+                *slot = (distance, Some((position + Vec3::X * 1.25).to_array()));
             }
         }
+    }
+    if let Some(spawn) = nearest_entity.1.or(nearest_mob.1) {
+        mesh.spawn = spawn;
     }
     faces.finish(mesh);
     Ok(())

@@ -22,10 +22,11 @@ use image::RgbaImage;
 use light::LightField;
 use materials::{LIBRARY, Material};
 pub use smooth::CornerLight;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const MAX_FACES: usize = 4_000_000;
 const MAX_BLOCK_LIGHT_CELLS: usize = 64_000_000;
+const MAX_LIGHT_SOURCES: usize = 2_000_000;
 type Cell = [i32; 3];
 const DIRECTIONS: [Cell; 6] = [
     [0, -1, 0],
@@ -105,9 +106,19 @@ pub fn world_atlas() -> &'static RgbaImage {
 
 impl WorldMesh {
     pub fn from_litematic(schematic: &Litematic) -> Result<Self> {
+        let cells = schematic.grid().clone();
+        Self::build_from_litematic(schematic, cells)
+    }
+
+    /// Build a world mesh by consuming a `Litematic`, moving its voxel grid without cloning.
+    pub fn from_owned_litematic(mut schematic: Litematic) -> Result<Self> {
+        let cells = schematic.take_grid();
+        Self::build_from_litematic(&schematic, cells)
+    }
+
+    fn build_from_litematic(schematic: &Litematic, mut cells: BlockGrid) -> Result<Self> {
         let states = schematic.states();
         let mut materials: Vec<Material> = states.iter().map(Material::new).collect();
-        let mut cells = schematic.grid().clone();
 
         // Decorated pots with custom sherds override their cell's material ID.
         let mut pot_ids: HashMap<(usize, [&str; 4]), usize> = HashMap::new();
@@ -187,24 +198,32 @@ impl WorldMesh {
     ) -> Result<Self> {
         let mut light = LightField::default();
         let mut sources = Vec::new();
+        let mut visually_opaque_chunks: HashSet<Cell> = HashSet::new();
         for (coord, chunk) in cells.chunks() {
             if let Some(raw) = chunk.uniform_raw() {
                 if raw == 0 {
                     continue;
                 }
                 let m = &materials[(raw - 1) as usize];
+                if m.opaque || m.occluder_full == 0b11_1111 {
+                    visually_opaque_chunks.insert(coord);
+                }
                 if m.dampening == 15 && m.barriers == 0 && m.emission == 0 {
                     light.add_opaque_chunk_full(coord);
                     continue;
                 }
             }
             let base = coord.map(|c| c * 16);
+            let mut visual_opaque_count = 0u16;
             for idx in 0..4096 {
                 let raw = chunk.get_raw(idx);
                 if raw == 0 {
                     continue;
                 }
                 let m = &materials[(raw - 1) as usize];
+                if m.opaque || m.occluder_full == 0b11_1111 {
+                    visual_opaque_count += 1;
+                }
                 let [lx, ly, lz] = index_to_local(idx);
                 let p = [base[0] + lx as i32, base[1] + ly as i32, base[2] + lz as i32];
                 if m.dampening == 15 {
@@ -216,8 +235,23 @@ impl WorldMesh {
                     light.add_barriers(p, m.barriers);
                 }
                 if m.emission > 0 {
-                    sources.push((p, m.emission));
+                    let enclosed = m.opaque
+                        && DIRECTIONS.iter().all(|d| {
+                            cells
+                                .get([p[0] + d[0], p[1] + d[1], p[2] + d[2]])
+                                .is_some_and(|nid| materials[nid].opaque)
+                        });
+                    if !enclosed {
+                        ensure!(
+                            sources.len() < MAX_LIGHT_SOURCES,
+                            "Schematic exceeds the limit of {MAX_LIGHT_SOURCES} block-light sources"
+                        );
+                        sources.push((p, m.emission));
+                    }
                 }
+            }
+            if visual_opaque_count == 4096 {
+                visually_opaque_chunks.insert(coord);
             }
         }
         light.propagate(sources, MAX_BLOCK_LIGHT_CELLS)?;
@@ -261,7 +295,7 @@ impl WorldMesh {
                 if m.opaque
                     && m.fluid.is_none()
                     && DIRECTIONS.iter().all(|d| {
-                        light.is_chunk_opaque_full([
+                        visually_opaque_chunks.contains(&[
                             coord[0] + d[0],
                             coord[1] + d[1],
                             coord[2] + d[2],
@@ -1181,5 +1215,30 @@ mod tests {
     fn light_propagation_stops_at_the_budget() {
         let mut field = LightField::default();
         assert!(field.propagate(vec![([0; 3], 15)], 16).is_err());
+    }
+
+    #[test]
+    fn stone_chunk_enclosed_by_tinted_glass_is_not_skipped() {
+        // Tinted glass blocks skylight (dampening = 15) but is visually translucent,
+        // so a uniform stone chunk surrounded by tinted-glass chunks must still render.
+        let mut grid = BlockGrid::new();
+        let full_stone = [1u32; 4096];
+        let full_tinted = [2u32; 4096];
+        grid.put_chunk([0, 0, 0], &full_stone);
+        for d in DIRECTIONS {
+            grid.put_chunk(d, &full_tinted);
+        }
+        let mats = [material("stone", &[]), material("tinted_glass", &[])];
+        let mesh = WorldMesh::build_blocks(grid, &mats, [8., 8.], false, &[]).unwrap();
+        let opaque_quads: usize = mesh
+            .chunks
+            .iter()
+            .flat_map(|c| &c.quads)
+            .filter(|q| !q.translucent)
+            .count();
+        assert!(
+            opaque_quads >= 6,
+            "stone faces visible through tinted glass were falsely culled ({opaque_quads})"
+        );
     }
 }

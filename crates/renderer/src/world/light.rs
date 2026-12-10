@@ -30,11 +30,6 @@ impl OpaqueChunk {
     }
 
     #[inline]
-    fn is_full(&self) -> bool {
-        matches!(self, Self::Full)
-    }
-
-    #[inline]
     fn set(&mut self, idx: usize) {
         if let Self::Bits { words, count } = self {
             let word = &mut words[idx >> 6];
@@ -119,11 +114,6 @@ impl LightField {
         for entry in col.iter_mut() {
             *entry = (*entry).max(top_y);
         }
-    }
-
-    #[inline]
-    pub fn is_chunk_opaque_full(&self, coord: Cell) -> bool {
-        self.opaque.get(&coord).is_some_and(OpaqueChunk::is_full)
     }
 
     #[inline]

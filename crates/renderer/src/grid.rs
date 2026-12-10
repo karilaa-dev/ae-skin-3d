@@ -489,19 +489,23 @@ impl ExactSizeIterator for BlockGridIter<'_> {
 }
 
 /// Streaming single-Y-layer chunk staging buffer used while unpacking Litematica regions.
-/// Holds only the active 16-block-tall horizontal chunk slice and recycles its 16 KB slabs.
+/// Caps active 16 KB slabs so wide sparse regions stay within ~16 MiB of scratch memory.
 pub(crate) struct LayerWriter {
     cy: Option<i32>,
     active: HashMap<[i32; 2], Box<[u32; 4096]>>,
     pool: Vec<Box<[u32; 4096]>>,
+    pending_delta: isize,
 }
 
 impl LayerWriter {
+    const MAX_ACTIVE_SLABS: usize = 1024;
+
     pub fn new() -> Self {
         Self {
             cy: None,
             active: HashMap::new(),
             pool: Vec::new(),
+            pending_delta: 0,
         }
     }
 
@@ -522,13 +526,17 @@ impl LayerWriter {
     #[inline]
     pub fn write(
         &mut self,
-        grid: &BlockGrid,
+        grid: &mut BlockGrid,
         cx: i32,
         cz: i32,
         local: usize,
         raw_id: u32,
-    ) -> bool {
+        max_blocks: usize,
+    ) -> anyhow::Result<bool> {
         let cy = self.cy.expect("layer selected before writing");
+        if !self.active.contains_key(&[cx, cz]) && self.active.len() >= Self::MAX_ACTIVE_SLABS {
+            self.flush_active(grid, max_blocks)?;
+        }
         let buf = self.active.entry([cx, cz]).or_insert_with(|| {
             let mut slab = self.pool.pop().unwrap_or_else(|| Box::new([0u32; 4096]));
             if let Some(existing) = grid.chunk([cx, cy, cz]) {
@@ -538,13 +546,24 @@ impl LayerWriter {
             }
             slab
         });
-        let replaced = buf[local] != 0;
+        let prev = buf[local];
+        let replaced = prev != 0;
+        if prev == 0 && raw_id != 0 {
+            self.pending_delta += 1;
+            anyhow::ensure!(
+                (grid.len() as isize + self.pending_delta) as usize <= max_blocks,
+                "Schematic exceeds the {} million solid-block limit",
+                max_blocks / 1_000_000
+            );
+        } else if prev != 0 && raw_id == 0 {
+            self.pending_delta -= 1;
+        }
         buf[local] = raw_id;
-        replaced
+        Ok(replaced)
     }
 
-    pub fn flush(&mut self, grid: &mut BlockGrid, max_blocks: usize) -> anyhow::Result<()> {
-        let Some(cy) = self.cy.take() else {
+    fn flush_active(&mut self, grid: &mut BlockGrid, max_blocks: usize) -> anyhow::Result<()> {
+        let Some(cy) = self.cy else {
             return Ok(());
         };
         for ([cx, cz], slab) in self.active.drain() {
@@ -558,6 +577,13 @@ impl LayerWriter {
                 max_blocks / 1_000_000
             );
         }
+        self.pending_delta = 0;
+        Ok(())
+    }
+
+    pub fn flush(&mut self, grid: &mut BlockGrid, max_blocks: usize) -> anyhow::Result<()> {
+        self.flush_active(grid, max_blocks)?;
+        self.cy = None;
         Ok(())
     }
 }

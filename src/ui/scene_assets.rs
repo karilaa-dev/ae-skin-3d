@@ -55,31 +55,42 @@ impl SceneSetup {
 
 struct SchematicReader {
     file: File,
-    digest: Option<std::sync::Arc<std::sync::Mutex<Sha256>>>,
+    digest: std::sync::Arc<std::sync::Mutex<Sha256>>,
 }
 
 impl Read for SchematicReader {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let count = self.file.read(buffer)?;
-        if let Some(digest) = &self.digest {
-            digest.lock().unwrap().update(&buffer[..count]);
-        }
+        self.digest.lock().unwrap().update(&buffer[..count]);
         Ok(count)
     }
 }
 
 fn read_schematic(path: &Path) -> Result<(WorldMesh, [u8; 32])> {
-    let digest = std::sync::Arc::new(std::sync::Mutex::new(Sha256::new()));
-    let mut first_pass = true;
+    let mut pass_digests: Vec<std::sync::Arc<std::sync::Mutex<Sha256>>> = Vec::new();
     let schematic = Litematic::from_reopenable(|| {
         let file = File::open(path)?;
-        let hash = first_pass.then(|| digest.clone());
-        first_pass = false;
-        Ok(SchematicReader { file, digest: hash })
+        let digest = std::sync::Arc::new(std::sync::Mutex::new(Sha256::new()));
+        pass_digests.push(digest.clone());
+        Ok(SchematicReader { file, digest })
     })
     .map_err(anyhow::Error::msg)?;
-    let hash = digest.lock().unwrap().clone().finalize().into();
-    Ok((WorldMesh::from_litematic(&schematic)?, hash))
+    let hash: [u8; 32] = pass_digests
+        .first()
+        .context("Could not read the .litematic file")?
+        .lock()
+        .unwrap()
+        .clone()
+        .finalize()
+        .into();
+    for digest in pass_digests.iter().skip(1) {
+        let pass_hash: [u8; 32] = digest.lock().unwrap().clone().finalize().into();
+        anyhow::ensure!(
+            pass_hash == hash,
+            "Schematic file changed while loading"
+        );
+    }
+    Ok((WorldMesh::from_owned_litematic(schematic)?, hash))
 }
 
 impl EditorWindow {

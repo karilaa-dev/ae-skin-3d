@@ -507,7 +507,7 @@ impl Renderer {
                 ambient = 1.;
             }
         } else {
-            self.world.clear();
+            self.world.prune_dropped();
         }
         let background_light = if opts.lighting && opts.surroundings {
             ambient
