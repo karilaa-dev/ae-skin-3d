@@ -35,10 +35,13 @@ impl WorldMesh {
         from: Vec3,
         segment: Vec3,
         purpose: RayPurpose,
+        show_mobs: bool,
     ) -> impl Iterator<Item = (f32, Vec3)> + '_ {
         self.chunks
             .iter()
-            .filter(move |c| purpose != RayPurpose::Placement || !c.is_entity)
+            .filter(move |c| {
+                (purpose != RayPurpose::Placement || !c.is_entity()) && (show_mobs || !c.is_mob())
+            })
             .filter(move |c| intersects_box(c.min, c.max, from, segment, 1.))
             .flat_map(|c| &c.quads)
             .filter_map(move |q| face_hit(q, from, segment, purpose).map(|t| (t, q.normal)))
@@ -125,7 +128,7 @@ mod tests {
                 let from = Vec3::new((x as f32 + 0.5) / 16., 2., (z as f32 + 0.5) / 16.);
                 let segment = -Vec3::Y * 4.;
                 let (t, n) = mesh
-                    .ray_hits(from, segment, RayPurpose::Placement)
+                    .ray_hits(from, segment, RayPurpose::Placement, true)
                     .min_by(|a, b| a.0.total_cmp(&b.0))
                     .unwrap();
                 let y = (from + segment * t).y;
@@ -157,7 +160,7 @@ mod tests {
         let from = Vec3::new(0.5, 2., 0.5);
         let segment = Vec3::NEG_Y * 4.;
         let hit = |mode| {
-            mesh.ray_hits(from, segment, mode)
+            mesh.ray_hits(from, segment, mode, true)
                 .map(|(t, _)| (from + t * segment).y)
                 .reduce(f32::max)
                 .unwrap()

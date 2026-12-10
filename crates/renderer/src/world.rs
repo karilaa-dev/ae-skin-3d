@@ -14,6 +14,7 @@ mod signs;
 pub(crate) use raycast::{RayPurpose, intersects_box};
 mod smooth;
 mod superflat;
+use crate::grid::{BlockChunk, BlockGrid, chunk_coord, index_to_local, local_index};
 use crate::litematic::{BlockState, Litematic};
 use anyhow::{Result, ensure};
 use glam::{Vec2, Vec3};
@@ -23,7 +24,8 @@ use materials::{LIBRARY, Material};
 pub use smooth::CornerLight;
 use std::collections::HashMap;
 
-const MAX_FACES: usize = 320_000;
+const MAX_FACES: usize = 4_000_000;
+const MAX_BLOCK_LIGHT_CELLS: usize = 64_000_000;
 type Cell = [i32; 3];
 const DIRECTIONS: [Cell; 6] = [
     [0, -1, 0],
@@ -61,11 +63,28 @@ impl WorldQuad {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ChunkKind {
+    Blocks,
+    Entity,
+    Mob,
+}
+
 pub struct WorldChunk {
-    pub(super) is_entity: bool,
+    pub(crate) kind: ChunkKind,
     pub min: Vec3,
     pub max: Vec3,
     pub quads: Vec<WorldQuad>,
+}
+
+impl WorldChunk {
+    pub(crate) fn is_entity(&self) -> bool {
+        self.kind != ChunkKind::Blocks
+    }
+
+    pub(crate) fn is_mob(&self) -> bool {
+        self.kind == ChunkKind::Mob
+    }
 }
 
 pub struct WorldMesh {
@@ -86,26 +105,28 @@ pub fn world_atlas() -> &'static RgbaImage {
 
 impl WorldMesh {
     pub fn from_litematic(schematic: &Litematic) -> Result<Self> {
-        let mut materials = Vec::new();
-        let mut palette_ids = HashMap::new();
-        let cells = schematic
-            .blocks()
-            .map(|(p, state)| {
-                let pot = (state.name == "minecraft:decorated_pot")
-                    .then(|| pots::patterns(schematic.block_entity(p)));
-                let id = *palette_ids
-                    .entry((std::ptr::from_ref(state), pot))
-                    .or_insert_with(|| {
-                        let material = match pot {
-                            Some(patterns) => Material::new(&pots::render_state(state, patterns)),
-                            None => Material::new(state),
-                        };
-                        materials.push(material);
-                        materials.len() - 1
-                    });
-                (p, id)
-            })
-            .collect();
+        let states = schematic.states();
+        let mut materials: Vec<Material> = states.iter().map(Material::new).collect();
+        let mut cells = schematic.grid().clone();
+
+        // Decorated pots with custom sherds override their cell's material ID.
+        let mut pot_ids: HashMap<(usize, [&str; 4]), usize> = HashMap::new();
+        for (pos, data) in schematic.block_entities() {
+            let Some(base_id) = cells.get(pos) else {
+                continue;
+            };
+            let state = &states[base_id];
+            if state.name != "minecraft:decorated_pot" {
+                continue;
+            }
+            let patterns = pots::patterns(Some(data));
+            let mat_id = *pot_ids.entry((base_id, patterns)).or_insert_with(|| {
+                materials.push(Material::new(&pots::render_state(state, patterns)));
+                materials.len() - 1
+            });
+            cells.set(pos, mat_id);
+        }
+
         // Use the midpoint of the declared region bounds even with signed offsets.
         let midpoint = |axis: usize| {
             0.5 * (f64::from(schematic.min[axis]) + f64::from(schematic.max[axis]) + 1.)
@@ -154,11 +175,11 @@ impl WorldMesh {
         center: [f64; 2],
         plains: bool,
     ) -> Result<Self> {
-        Self::build_blocks(cells, materials, center, plains, &[])
+        Self::build_blocks(BlockGrid::from_map(cells), materials, center, plains, &[])
     }
 
     fn build_blocks(
-        cells: HashMap<Cell, usize>,
+        cells: BlockGrid,
         materials: &[Material],
         center: [f64; 2],
         plains: bool,
@@ -166,48 +187,53 @@ impl WorldMesh {
     ) -> Result<Self> {
         let mut light = LightField::default();
         let mut sources = Vec::new();
-        for (&p, &id) in &cells {
-            let m = &materials[id];
-            if m.dampening == 15 {
-                light.add_opaque(p)
-            } else if m.dampening != 0 {
-                light.filter_skylight(p)
+        for (coord, chunk) in cells.chunks() {
+            if let Some(raw) = chunk.uniform_raw() {
+                if raw == 0 {
+                    continue;
+                }
+                let m = &materials[(raw - 1) as usize];
+                if m.dampening == 15 && m.barriers == 0 && m.emission == 0 {
+                    light.add_opaque_chunk_full(coord);
+                    continue;
+                }
             }
-            if m.barriers != 0 {
-                light.add_barriers(p, m.barriers);
-            }
-            if m.emission > 0 {
-                sources.push((p, m.emission))
+            let base = coord.map(|c| c * 16);
+            for idx in 0..4096 {
+                let raw = chunk.get_raw(idx);
+                if raw == 0 {
+                    continue;
+                }
+                let m = &materials[(raw - 1) as usize];
+                let [lx, ly, lz] = index_to_local(idx);
+                let p = [base[0] + lx as i32, base[1] + ly as i32, base[2] + lz as i32];
+                if m.dampening == 15 {
+                    light.add_opaque(p);
+                } else if m.dampening != 0 {
+                    light.filter_skylight(p);
+                }
+                if m.barriers != 0 {
+                    light.add_barriers(p, m.barriers);
+                }
+                if m.emission > 0 {
+                    sources.push((p, m.emission));
+                }
             }
         }
-        light.propagate(sources, 2_000_000)?;
+        light.propagate(sources, MAX_BLOCK_LIGHT_CELLS)?;
+
         let lighter = smooth::BlockLighter {
             field: &light,
             cells: &cells,
             materials,
         };
-        let mut chunks: HashMap<Cell, WorldChunk> = HashMap::new();
-        let mut count = 0;
+
+        let mut chunks_out: Vec<WorldChunk> = Vec::new();
+        let mut moving_chunks: HashMap<Cell, WorldChunk> = HashMap::new();
+        let mut total_faces = 0usize;
         let mut best = f64::INFINITY;
         let mut spawn = [center[0] as f32, 0., center[1] as f32];
-        let mut push = |cell: Cell, quad: WorldQuad| -> Result<()> {
-            count += 1;
-            ensure!(
-                count <= MAX_FACES,
-                "Schematic exceeds the limit of 320,000 visible block faces"
-            );
-            let chunk = chunks
-                .entry(cell.map(|v| v.div_euclid(16)))
-                .or_insert_with(|| WorldChunk {
-                    is_entity: false,
-                    min: Vec3::splat(f32::INFINITY),
-                    max: Vec3::splat(f32::NEG_INFINITY),
-                    quads: Vec::new(),
-                });
-            for point in quad.p {
-                chunk.min = chunk.min.min(point);
-                chunk.max = chunk.max.max(point)
-            }
+        let mut consider_spawn = |quad: &WorldQuad| {
             if quad.normal.y > 0.99 && !quad.translucent {
                 let midpoint = (quad.p[0] + quad.p[2]) * 0.5;
                 let distance = (f64::from(midpoint.x) - center[0]).powi(2)
@@ -217,32 +243,249 @@ impl WorldMesh {
                     spawn = midpoint.to_array();
                 }
             }
-            chunk.quads.push(quad);
-            Ok(())
         };
-        let stationary = cells
-            .iter()
-            .map(|(&cell, &id)| (cell, Vec3::from_array(cell.map(|v| v as f32)), id, false));
-        let moving = moving
-            .iter()
-            .map(|part| (part.sample, part.origin, part.material, true));
-        for (cell, origin, id, is_moving) in stationary.chain(moving) {
-            let mut random = position_seed(cell);
-            let m = &materials[id];
-            let neighbor = DIRECTIONS.map(|d| std::array::from_fn(|i| cell[i] + d[i]));
-            let hidden = neighbor.map(|n| {
-                !is_moving
-                    && cells.get(&n).is_some_and(|&other| {
-                        materials[other].opaque
-                            || (m.merge.is_some() && materials[other].merge == m.merge)
+
+        // Process chunks in deterministic sorted order for cache locality in skylight sampling
+        // and repeatable draw order.
+        let chunk_coords = cells.sorted_chunk_coords();
+        let mut merger = ChunkGreedyMerger::new();
+        let mut scratch = Box::new([0u32; 4096]);
+
+        for coord in chunk_coords {
+            let chunk = cells.chunk(coord).expect("sorted coord present");
+            // O(1) skip for completely interior uniform opaque chunks.
+            if let Some(raw) = chunk.uniform_raw()
+                && raw != 0
+            {
+                let m = &materials[(raw - 1) as usize];
+                if m.opaque
+                    && m.fluid.is_none()
+                    && DIRECTIONS.iter().all(|d| {
+                        light.is_chunk_opaque_full([
+                            coord[0] + d[0],
+                            coord[1] + d[1],
+                            coord[2] + d[2],
+                        ])
                     })
+                {
+                    continue;
+                }
+            }
+
+            let base = coord.map(|c| c * 16);
+            let neighbor_chunks: [Option<&BlockChunk>; 6] = DIRECTIONS.map(|d| {
+                cells.chunk([coord[0] + d[0], coord[1] + d[1], coord[2] + d[2]])
             });
-            if m.opaque && hidden.into_iter().all(|v| v) {
-                continue;
+            chunk.unpack(&mut scratch);
+
+            merger.clear();
+            let mut raw_quads: Vec<WorldQuad> = Vec::new();
+
+            for idx in 0..4096 {
+                let raw = scratch[idx];
+                if raw == 0 {
+                    continue;
+                }
+                let id = (raw - 1) as usize;
+                let m = &materials[id];
+                let [lx, ly, lz] = index_to_local(idx);
+                let cell = [base[0] + lx as i32, base[1] + ly as i32, base[2] + lz as i32];
+
+                // Fast local/adjacent chunk lookup for the 6 cardinal neighbors.
+                let neighbor_mats: [Option<&Material>; 6] = [
+                    if ly > 0 {
+                        let r = scratch[idx - 256];
+                        (r != 0).then(|| &materials[(r - 1) as usize])
+                    } else {
+                        neighbor_chunks[0]
+                            .map(|c| c.get_raw(local_index(lx, 15, lz)))
+                            .filter(|&r| r != 0)
+                            .map(|r| &materials[(r - 1) as usize])
+                    },
+                    if ly < 15 {
+                        let r = scratch[idx + 256];
+                        (r != 0).then(|| &materials[(r - 1) as usize])
+                    } else {
+                        neighbor_chunks[1]
+                            .map(|c| c.get_raw(local_index(lx, 0, lz)))
+                            .filter(|&r| r != 0)
+                            .map(|r| &materials[(r - 1) as usize])
+                    },
+                    if lz > 0 {
+                        let r = scratch[idx - 16];
+                        (r != 0).then(|| &materials[(r - 1) as usize])
+                    } else {
+                        neighbor_chunks[2]
+                            .map(|c| c.get_raw(local_index(lx, ly, 15)))
+                            .filter(|&r| r != 0)
+                            .map(|r| &materials[(r - 1) as usize])
+                    },
+                    if lz < 15 {
+                        let r = scratch[idx + 16];
+                        (r != 0).then(|| &materials[(r - 1) as usize])
+                    } else {
+                        neighbor_chunks[3]
+                            .map(|c| c.get_raw(local_index(lx, ly, 0)))
+                            .filter(|&r| r != 0)
+                            .map(|r| &materials[(r - 1) as usize])
+                    },
+                    if lx > 0 {
+                        let r = scratch[idx - 1];
+                        (r != 0).then(|| &materials[(r - 1) as usize])
+                    } else {
+                        neighbor_chunks[4]
+                            .map(|c| c.get_raw(local_index(15, ly, lz)))
+                            .filter(|&r| r != 0)
+                            .map(|r| &materials[(r - 1) as usize])
+                    },
+                    if lx < 15 {
+                        let r = scratch[idx + 1];
+                        (r != 0).then(|| &materials[(r - 1) as usize])
+                    } else {
+                        neighbor_chunks[5]
+                            .map(|c| c.get_raw(local_index(0, ly, lz)))
+                            .filter(|&r| r != 0)
+                            .map(|r| &materials[(r - 1) as usize])
+                    },
+                ];
+
+                let hidden_full = std::array::from_fn::<_, 6, _>(|d| {
+                    neighbor_mats[d].is_some_and(|other| {
+                        other.opaque
+                            || other.occluder_full & (1 << (d ^ 1)) != 0
+                            || (m.merge.is_some() && other.merge == m.merge)
+                    })
+                });
+                if m.opaque && hidden_full.into_iter().all(|v| v) {
+                    continue;
+                }
+
+                if let Some(fluid) = m.fluid {
+                    fluid.draw(cell, &cells, materials, &light, |quad| {
+                        consider_spawn(&quad);
+                        raw_quads.push(quad);
+                        Ok(())
+                    })?;
+                }
+
+                let origin = Vec3::from_array(cell.map(|v| v as f32));
+                let neighbor_cells = DIRECTIONS.map(|d| [cell[0] + d[0], cell[1] + d[1], cell[2] + d[2]]);
+                let mut random = position_seed(cell);
+                let mut face_cache: smooth::FaceCache = [None; 12];
+                let mut ambient = None;
+
+                for variants in &m.choices {
+                    let weight = variants.iter().map(|pair| pair.1).sum::<u32>().max(1);
+                    let mut selection = random % weight;
+                    let model_id = variants
+                        .iter()
+                        .find_map(|&(id, weight)| {
+                            if selection < weight {
+                                Some(id)
+                            } else {
+                                selection -= weight;
+                                None
+                            }
+                        })
+                        .expect("nonempty weighted model list");
+                    random = random.rotate_left(13) ^ 0x9e3779b9;
+                    let model = &LIBRARY.models[model_id];
+                    let use_ao = *ambient.get_or_insert(m.emission == 0 && model.ambient_occlusion);
+                    for face in &model.faces {
+                        if face.cull.is_some_and(|d| hidden_full[d]) {
+                            continue;
+                        }
+                        if let Some(rect) = face.footprint
+                            && neighbor_mats[face.direction]
+                                .is_some_and(|other| other.occludes(face.direction ^ 1, rect))
+                        {
+                            continue;
+                        }
+                        // The plains continue below the visible surface, without
+                        // drawing a floating platform underside around the horizon.
+                        if plains && cell[1] <= -3 && face.cull != Some(1) {
+                            continue;
+                        }
+                        let p = face.p.map(|v| v + origin);
+                        let cubic = face.boundary || (face.planar && m.full_shape);
+                        let surface = face.cull.map_or(
+                            if cubic {
+                                neighbor_cells[face.direction]
+                            } else {
+                                cell
+                            },
+                            |d| neighbor_cells[d],
+                        );
+                        let (sky_light, local_block) = if m.fullbright {
+                            (15, 15)
+                        } else {
+                            light.sample(surface)
+                        };
+                        let block_light = local_block
+                            .max(m.emission)
+                            .saturating_add(face.emission)
+                            .min(15);
+                        let smooth = if use_ao {
+                            lighter
+                                .face(cell, face, cubic, &mut face_cache)
+                                .map(|mut c| {
+                                    c.block = c.block.saturating_add(face.emission * 16).min(240);
+                                    c
+                                })
+                        } else {
+                            [CornerLight::flat(sky_light, block_light); 4]
+                        };
+                        let quad = WorldQuad {
+                            p,
+                            uv: face.uv,
+                            normal: face.normal,
+                            tint: if face.tinted { m.tint } else { [1.; 3] },
+                            shade: face.shade,
+                            smooth,
+                            sky_light,
+                            block_light,
+                            translucent: face.translucent,
+                            tiled: false,
+                        };
+                        consider_spawn(&quad);
+                        if !merger.try_insert(base, &quad) {
+                            raw_quads.push(quad);
+                        }
+                    }
+                }
             }
-            if !is_moving && let Some(fluid) = m.fluid {
-                fluid.draw(cell, &cells, materials, &light, |quad| push(cell, quad))?;
+
+            merger.finish(base, &mut raw_quads);
+            if !raw_quads.is_empty() {
+                total_faces += raw_quads.len();
+                ensure!(
+                    total_faces <= MAX_FACES,
+                    "Schematic exceeds the limit of {MAX_FACES} visible block faces"
+                );
+                let mut min = Vec3::splat(f32::INFINITY);
+                let mut max = Vec3::splat(f32::NEG_INFINITY);
+                for q in &raw_quads {
+                    for point in q.p {
+                        min = min.min(point);
+                        max = max.max(point);
+                    }
+                }
+                chunks_out.push(WorldChunk {
+                    kind: ChunkKind::Blocks,
+                    min,
+                    max,
+                    quads: raw_quads,
+                });
             }
+        }
+
+        // Moving piston cargo (fractional coordinates, never culled or merged).
+        for part in moving {
+            let cell = part.sample;
+            let origin = part.origin;
+            let m = &materials[part.material];
+            let neighbor_cells = DIRECTIONS.map(|d| [cell[0] + d[0], cell[1] + d[1], cell[2] + d[2]]);
+            let mut random = position_seed(cell);
             let mut face_cache: smooth::FaceCache = [None; 12];
             let mut ambient = None;
             for variants in &m.choices {
@@ -263,23 +506,15 @@ impl WorldMesh {
                 let model = &LIBRARY.models[model_id];
                 let use_ao = *ambient.get_or_insert(m.emission == 0 && model.ambient_occlusion);
                 for face in &model.faces {
-                    if face.cull.is_some_and(|d| hidden[d]) {
-                        continue;
-                    }
-                    // The plains continue below the visible surface, without
-                    // drawing a floating platform underside around the horizon.
-                    if plains && cell[1] <= -3 && face.cull != Some(1) {
-                        continue;
-                    }
                     let p = face.p.map(|v| v + origin);
                     let cubic = face.boundary || (face.planar && m.full_shape);
                     let surface = face.cull.map_or(
                         if cubic {
-                            neighbor[face.direction]
+                            neighbor_cells[face.direction]
                         } else {
                             cell
                         },
-                        |d| neighbor[d],
+                        |d| neighbor_cells[d],
                     );
                     let (sky_light, local_block) = if m.fullbright {
                         (15, 15)
@@ -300,29 +535,48 @@ impl WorldMesh {
                     } else {
                         [CornerLight::flat(sky_light, block_light); 4]
                     };
-                    push(
-                        cell,
-                        WorldQuad {
-                            p,
-                            uv: face.uv,
-                            normal: face.normal,
-                            tint: if face.tinted { m.tint } else { [1.; 3] },
-                            shade: face.shade,
-                            smooth,
-                            sky_light,
-                            block_light,
-                            translucent: face.translucent,
-                            tiled: false,
-                        },
-                    )?;
+                    let quad = WorldQuad {
+                        p,
+                        uv: face.uv,
+                        normal: face.normal,
+                        tint: if face.tinted { m.tint } else { [1.; 3] },
+                        shade: face.shade,
+                        smooth,
+                        sky_light,
+                        block_light,
+                        translucent: face.translucent,
+                        tiled: false,
+                    };
+                    consider_spawn(&quad);
+                    total_faces += 1;
+                    ensure!(
+                        total_faces <= MAX_FACES,
+                        "Schematic exceeds the limit of {MAX_FACES} visible block faces"
+                    );
+                    let chunk = moving_chunks
+                        .entry(chunk_coord(cell))
+                        .or_insert_with(|| WorldChunk {
+                            kind: ChunkKind::Blocks,
+                            min: Vec3::splat(f32::INFINITY),
+                            max: Vec3::splat(f32::NEG_INFINITY),
+                            quads: Vec::new(),
+                        });
+                    for point in quad.p {
+                        chunk.min = chunk.min.min(point);
+                        chunk.max = chunk.max.max(point);
+                    }
+                    chunk.quads.push(quad);
                 }
             }
         }
-        // Stable draw order matters for coplanar cutouts and repeatable previews.
-        let mut chunks: Vec<_> = chunks.into_iter().collect();
-        chunks.sort_unstable_by_key(|(key, _)| *key);
+        if !moving_chunks.is_empty() {
+            let mut extra: Vec<_> = moving_chunks.into_iter().collect();
+            extra.sort_unstable_by_key(|(key, _)| *key);
+            chunks_out.extend(extra.into_iter().map(|(_, chunk)| chunk));
+        }
+
         Ok(Self {
-            chunks: chunks.into_iter().map(|(_, chunk)| chunk).collect(),
+            chunks: chunks_out,
             collision: collision::CollisionSpace::blocks(
                 cells,
                 materials.iter().map(|m| m.physics).collect(),
@@ -330,6 +584,206 @@ impl WorldMesh {
             light: SceneLight::Blocks(Box::new(light)),
             spawn,
         })
+    }
+}
+
+/// Identifies a coplanar, identically shaded opaque unit-square face family inside a 16×16×16 chunk.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MergeKey {
+    u_dir: u8,
+    v_dir: u8,
+    plane_q: i32,
+    uv: [[u32; 2]; 4],
+    tint: [u32; 3],
+    shade: u32,
+    sky_light: u8,
+    block_light: u8,
+    smooth: [u8; 3],
+}
+
+struct MergeSlice {
+    u_dir: u8,
+    v_dir: u8,
+    plane_world: f32,
+    template: WorldQuad,
+    rows: [u16; 16],
+}
+
+/// Greedy-merges coplanar flat-lit opaque unit quads per 16×16×16 chunk using `tiled = true`.
+struct ChunkGreedyMerger {
+    index: HashMap<MergeKey, usize>,
+    slices: Vec<MergeSlice>,
+}
+
+impl ChunkGreedyMerger {
+    fn new() -> Self {
+        Self {
+            index: HashMap::new(),
+            slices: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.index.clear();
+        self.slices.clear();
+    }
+
+    fn try_insert(&mut self, base: Cell, q: &WorldQuad) -> bool {
+        if q.translucent
+            || q.smooth[0] != q.smooth[1]
+            || q.smooth[0] != q.smooth[2]
+            || q.smooth[0] != q.smooth[3]
+        {
+            return false;
+        }
+        let du = q.p[3] - q.p[0];
+        let dv = q.p[1] - q.p[0];
+        if (q.p[2] - (q.p[0] + du + dv)).length_squared() > 1e-6 {
+            return false;
+        }
+        let (Some(u_dir), Some(v_dir)) = (cardinal_unit(du), cardinal_unit(dv)) else {
+            return false;
+        };
+        let u_axis = (u_dir / 2) as usize;
+        let v_axis = (v_dir / 2) as usize;
+        if u_axis == v_axis {
+            return false;
+        }
+        // Tiled shader reconstructs UV2 from UV0 + (UV3 - UV0) + (UV1 - UV0).
+        if ((q.uv[0] + q.uv[2]) - (q.uv[1] + q.uv[3])).length_squared() > 1e-8 {
+            return false;
+        }
+        let n_axis = 3 - u_axis - v_axis;
+        let u_lo = q.p[0][u_axis].min(q.p[3][u_axis]) - base[u_axis] as f32;
+        let v_lo = q.p[0][v_axis].min(q.p[1][v_axis]) - base[v_axis] as f32;
+        let lu = u_lo.round();
+        let lv = v_lo.round();
+        if (u_lo - lu).abs() > 1e-4 || (v_lo - lv).abs() > 1e-4 {
+            return false;
+        }
+        let (lu, lv) = (lu as i32, lv as i32);
+        if !(0..16).contains(&lu) || !(0..16).contains(&lv) {
+            return false;
+        }
+        let plane_q = ((q.p[0][n_axis] - base[n_axis] as f32) * 4096.0).round() as i32;
+        let key = MergeKey {
+            u_dir,
+            v_dir,
+            plane_q,
+            uv: q.uv.map(|v| [v.x.to_bits(), v.y.to_bits()]),
+            tint: q.tint.map(f32::to_bits),
+            shade: q.shade.to_bits(),
+            sky_light: q.sky_light,
+            block_light: q.block_light,
+            smooth: [q.smooth[0].sky, q.smooth[0].block, q.smooth[0].ambient],
+        };
+        let bit = 1u16 << (lu as u32);
+        if let Some(&slot) = self.index.get(&key) {
+            let slice = &mut self.slices[slot];
+            if slice.rows[lv as usize] & bit != 0 {
+                return false;
+            }
+            slice.rows[lv as usize] |= bit;
+            return true;
+        }
+        let mut rows = [0u16; 16];
+        rows[lv as usize] = bit;
+        let slot = self.slices.len();
+        self.slices.push(MergeSlice {
+            u_dir,
+            v_dir,
+            plane_world: q.p[0][n_axis],
+            template: WorldQuad {
+                p: q.p,
+                uv: q.uv,
+                normal: q.normal,
+                tint: q.tint,
+                shade: q.shade,
+                smooth: q.smooth,
+                sky_light: q.sky_light,
+                block_light: q.block_light,
+                translucent: false,
+                tiled: false,
+            },
+            rows,
+        });
+        self.index.insert(key, slot);
+        true
+    }
+
+    fn finish(&mut self, base: Cell, out: &mut Vec<WorldQuad>) {
+        for slice in self.slices.drain(..) {
+            let mut rows = slice.rows;
+            let u_axis = (slice.u_dir / 2) as usize;
+            let u_neg = slice.u_dir & 1 != 0;
+            let v_axis = (slice.v_dir / 2) as usize;
+            let v_neg = slice.v_dir & 1 != 0;
+            let n_axis = 3 - u_axis - v_axis;
+            let du = cardinal_vec(slice.u_dir);
+            let dv = cardinal_vec(slice.v_dir);
+            let t = &slice.template;
+
+            for v in 0..16usize {
+                while rows[v] != 0 {
+                    let u0 = rows[v].trailing_zeros() as usize;
+                    let shifted = rows[v] >> u0;
+                    let w = (!shifted).trailing_zeros().min((16 - u0) as u32) as usize;
+                    let run_mask = (((1u32 << w) - 1) << u0) as u16;
+                    let mut h = 1usize;
+                    while v + h < 16 && (rows[v + h] & run_mask) == run_mask {
+                        h += 1;
+                    }
+                    for row in &mut rows[v..v + h] {
+                        *row &= !run_mask;
+                    }
+                    let mut p0 = Vec3::ZERO;
+                    p0[n_axis] = slice.plane_world;
+                    p0[u_axis] = (base[u_axis] + u0 as i32 + if u_neg { w as i32 } else { 0 }) as f32;
+                    p0[v_axis] = (base[v_axis] + v as i32 + if v_neg { h as i32 } else { 0 }) as f32;
+                    let eu = du * w as f32;
+                    let ev = dv * h as f32;
+                    out.push(WorldQuad {
+                        p: [p0, p0 + ev, p0 + eu + ev, p0 + eu],
+                        uv: t.uv,
+                        normal: t.normal,
+                        tint: t.tint,
+                        shade: t.shade,
+                        smooth: t.smooth,
+                        sky_light: t.sky_light,
+                        block_light: t.block_light,
+                        translucent: false,
+                        tiled: w > 1 || h > 1,
+                    });
+                }
+            }
+        }
+        self.index.clear();
+    }
+}
+
+#[inline]
+fn cardinal_unit(v: Vec3) -> Option<u8> {
+    let a = v.abs();
+    if (a.x - 1.).abs() < 1e-4 && a.y < 1e-4 && a.z < 1e-4 {
+        Some(if v.x > 0. { 0 } else { 1 })
+    } else if (a.y - 1.).abs() < 1e-4 && a.x < 1e-4 && a.z < 1e-4 {
+        Some(if v.y > 0. { 2 } else { 3 })
+    } else if (a.z - 1.).abs() < 1e-4 && a.x < 1e-4 && a.y < 1e-4 {
+        Some(if v.z > 0. { 4 } else { 5 })
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn cardinal_vec(dir: u8) -> Vec3 {
+    match dir {
+        0 => Vec3::X,
+        1 => Vec3::NEG_X,
+        2 => Vec3::Y,
+        3 => Vec3::NEG_Y,
+        4 => Vec3::Z,
+        _ => Vec3::NEG_Z,
     }
 }
 
@@ -449,6 +903,10 @@ mod tests {
         })
     }
 
+    fn quad_area(q: &WorldQuad) -> f32 {
+        (q.p[1] - q.p[0]).cross(q.p[3] - q.p[0]).length()
+    }
+
     #[test]
     fn omitted_properties_use_registered_defaults_without_adding_multipart_geometry() {
         let partial = material("oak_stairs", &[("facing", "south")]);
@@ -546,11 +1004,145 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(mesh.chunks.iter().map(|c| c.quads.len()).sum::<usize>(), 10);
+        let quads: Vec<_> = mesh.chunks.iter().flat_map(|c| &c.quads).collect();
+        let total_area: f32 = quads.iter().map(|q| quad_area(q)).sum();
+        assert!((total_area - 10.).abs() < 1e-4, "area={total_area}");
+        assert!(quads.len() <= 10);
         assert_eq!(mesh.spawn(), [-1.5, 4., -0.5]);
         assert_eq!(mesh.light_at([-1.5, 3.5, -0.5]), (0, 0));
         assert_eq!(mesh.light_at(mesh.spawn()), (15, 0));
         assert_eq!(mesh.light_at([-1.5, f32::MIN, -0.5]), (14, 0));
+    }
+
+    #[test]
+    fn adjacent_slabs_and_stairs_cull_hidden_touching_faces() {
+        // Two adjacent bottom oak slabs must not emit their shared internal seam at x=1.
+        let slabs = WorldMesh::build(
+            HashMap::from([([0, 0, 0], 0), ([1, 0, 0], 0)]),
+            &[material("oak_slab", &[("type", "bottom")])],
+            [1., 0.5],
+            false,
+        )
+        .unwrap();
+        let has_internal_x1 = slabs
+            .chunks
+            .iter()
+            .flat_map(|c| &c.quads)
+            .any(|q| q.normal.x.abs() > 0.99 && q.p.iter().all(|p| (p.x - 1.).abs() < 1e-4));
+        assert!(!has_internal_x1, "touching slab edges should be culled");
+
+        // A bottom slab next to a top slab does NOT share an edge; both stay visible.
+        let mismatched = WorldMesh::build(
+            HashMap::from([([0, 0, 0], 0), ([1, 0, 0], 1)]),
+            &[
+                material("oak_slab", &[("type", "bottom")]),
+                material("oak_slab", &[("type", "top")]),
+            ],
+            [1., 0.5],
+            false,
+        )
+        .unwrap();
+        let internal_x1_count = mismatched
+            .chunks
+            .iter()
+            .flat_map(|c| &c.quads)
+            .filter(|q| q.normal.x.abs() > 0.99 && q.p.iter().all(|p| (p.x - 1.).abs() < 1e-4))
+            .count();
+        assert_eq!(internal_x1_count, 2);
+
+        // A bottom slab directly on top of a top slab culls both touching horizontal faces at y=1.
+        let stacked = WorldMesh::build(
+            HashMap::from([([0, 0, 0], 0), ([0, 1, 0], 1)]),
+            &[
+                material("oak_slab", &[("type", "top")]),
+                material("oak_slab", &[("type", "bottom")]),
+            ],
+            [0.5, 0.5],
+            false,
+        )
+        .unwrap();
+        let has_internal_y1 = stacked
+            .chunks
+            .iter()
+            .flat_map(|c| &c.quads)
+            .any(|q| q.normal.y.abs() > 0.99 && q.p.iter().all(|p| (p.y - 1.).abs() < 1e-4));
+        assert!(!has_internal_y1, "stacked top+bottom slab seam should be culled");
+
+        // Adjacent matching stairs cull their shared L-shaped side faces.
+        let stairs = WorldMesh::build(
+            HashMap::from([([0, 0, 0], 0), ([0, 0, 1], 0)]),
+            &[material(
+                "oak_stairs",
+                &[("facing", "east"), ("half", "bottom"), ("shape", "straight")],
+            )],
+            [0.5, 1.0],
+            false,
+        )
+        .unwrap();
+        let has_internal_z1 = stairs
+            .chunks
+            .iter()
+            .flat_map(|c| &c.quads)
+            .any(|q| q.normal.z.abs() > 0.99 && q.p.iter().all(|p| (p.z - 1.).abs() < 1e-4));
+        assert!(!has_internal_z1, "touching stair side faces should be culled");
+
+        // Cutout/transparent blocks (oak leaves, glass) must NOT cull opaque faces behind them.
+        let behind_cutout = WorldMesh::build(
+            HashMap::from([([0, 0, 0], 0), ([1, 0, 0], 1), ([0, 0, 1], 2)]),
+            &[
+                material("oak_slab", &[("type", "bottom")]),
+                material("oak_leaves", &[]),
+                material("glass", &[]),
+            ],
+            [0.5, 0.5],
+            false,
+        )
+        .unwrap();
+        let slab_east = behind_cutout
+            .chunks
+            .iter()
+            .flat_map(|c| &c.quads)
+            .any(|q| q.normal.x > 0.99 && q.p.iter().all(|p| (p.x - 1.).abs() < 1e-4));
+        let slab_south = behind_cutout
+            .chunks
+            .iter()
+            .flat_map(|c| &c.quads)
+            .any(|q| q.normal.z > 0.99 && q.p.iter().all(|p| (p.z - 1.).abs() < 1e-4));
+        assert!(slab_east && slab_south);
+    }
+
+    #[test]
+    fn flat_slab_floor_merges_into_single_tiled_quad_per_chunk() {
+        let mut cells = HashMap::new();
+        for x in 0..16 {
+            for z in 0..16 {
+                cells.insert([x, 0, z], 0);
+            }
+        }
+        let mesh = WorldMesh::build(
+            cells,
+            &[material("smooth_stone_slab", &[("type", "bottom")])],
+            [8., 8.],
+            false,
+        )
+        .unwrap();
+        let tops: Vec<_> = mesh
+            .chunks
+            .iter()
+            .flat_map(|c| &c.quads)
+            .filter(|q| q.normal.y > 0.99)
+            .collect();
+        assert_eq!(tops.len(), 1);
+        assert!(tops[0].tiled);
+        assert!((quad_area(tops[0]) - 256.).abs() < 1e-3);
+        // Only the 64 perimeter side edges remain (0 internal seams between the 256 slabs).
+        let sides = mesh
+            .chunks
+            .iter()
+            .flat_map(|c| &c.quads)
+            .filter(|q| q.normal.y.abs() < 0.5)
+            .count();
+        assert_eq!(sides, 64);
     }
 
     #[test]

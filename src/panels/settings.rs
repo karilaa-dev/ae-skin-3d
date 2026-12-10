@@ -213,6 +213,14 @@ impl EditorWindow {
                             |s, enabled| s.grass = enabled,
                         ))
                     })
+                    .when(s.scene == mcskin_storage::SceneKind::Litematica, |body| {
+                        body.child(self.flag(
+                            "Show mobs",
+                            s.scene_show_mobs,
+                            cx,
+                            |s, enabled| s.scene_show_mobs = enabled,
+                        ))
+                    })
                     .child(self.flag(
                         "Show hidden parts translucently",
                         s.ghost,

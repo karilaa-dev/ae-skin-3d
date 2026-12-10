@@ -160,10 +160,14 @@ async fn viewport_device() -> Result<(Device, Queue)> {
     });
     let mut errors = Vec::new();
     for adapter in adapters {
+        let adapter_limits = adapter.limits();
+        let mut required_limits =
+            Limits::downlevel_defaults().using_resolution(adapter_limits.clone());
+        required_limits.max_buffer_size = adapter_limits.max_buffer_size;
         let result = adapter
             .request_device(&DeviceDescriptor {
                 label: Some("AE Skin 3D viewport"),
-                required_limits: Limits::downlevel_defaults().using_resolution(adapter.limits()),
+                required_limits,
                 ..Default::default()
             })
             .await;
@@ -502,6 +506,8 @@ impl Renderer {
                     .to_array();
                 ambient = 1.;
             }
+        } else {
+            self.world.clear();
         }
         let background_light = if opts.lighting && opts.surroundings {
             ambient

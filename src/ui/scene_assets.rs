@@ -55,27 +55,31 @@ impl SceneSetup {
 
 struct SchematicReader {
     file: File,
-    digest: Sha256,
+    digest: Option<std::sync::Arc<std::sync::Mutex<Sha256>>>,
 }
 
 impl Read for SchematicReader {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let count = self.file.read(buffer)?;
-        self.digest.update(&buffer[..count]);
+        if let Some(digest) = &self.digest {
+            digest.lock().unwrap().update(&buffer[..count]);
+        }
         Ok(count)
     }
 }
 
 fn read_schematic(path: &Path) -> Result<(WorldMesh, [u8; 32])> {
-    let mut source = SchematicReader {
-        file: File::open(path)?,
-        digest: Sha256::new(),
-    };
-    let schematic = Litematic::from_reader(&mut source).map_err(anyhow::Error::msg)?;
-    Ok((
-        WorldMesh::from_litematic(&schematic)?,
-        source.digest.finalize().into(),
-    ))
+    let digest = std::sync::Arc::new(std::sync::Mutex::new(Sha256::new()));
+    let mut first_pass = true;
+    let schematic = Litematic::from_reopenable(|| {
+        let file = File::open(path)?;
+        let hash = first_pass.then(|| digest.clone());
+        first_pass = false;
+        Ok(SchematicReader { file, digest: hash })
+    })
+    .map_err(anyhow::Error::msg)?;
+    let hash = digest.lock().unwrap().clone().finalize().into();
+    Ok((WorldMesh::from_litematic(&schematic)?, hash))
 }
 
 impl EditorWindow {
@@ -245,6 +249,9 @@ impl EditorWindow {
             self.placement_inspector = None;
             self.placement_tool = None;
         }
+        self.scene_assets
+            .meshes
+            .retain(|key, _| !matches!(key, SceneId::Custom(_)) || key == id);
         self.app.settings.activate_scene(id);
         if self.placement_active() || switching || id.supports_rotation() {
             self.frame_scene_player();

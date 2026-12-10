@@ -1,6 +1,7 @@
 mod avatar;
 pub mod daylight;
 mod gpu;
+mod grid;
 mod layers;
 pub mod litematic;
 mod model;

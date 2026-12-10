@@ -113,7 +113,7 @@ struct Face {
     @location(3) p3: vec3<f32>,
     @location(4) uv01: vec4<f32>,
     @location(5) uv23: vec4<f32>,
-    @location(6) tint_shade: vec4<f32>,
+    @location(6) tint_shade: u32,
     @location(7) light: u32,
     @location(8) corners: vec4<u32>,
 }
@@ -148,7 +148,8 @@ fn smooth_light(packed: u32) -> vec3<f32> {
     if world.sky.w > 0.5 {
         light = smooth_light(face.corners[corner]);
     }
-    let color = face.tint_shade.rgb * face.tint_shade.a * light;
+    let tint_shade = unpack4x8unorm(face.tint_shade);
+    let color = tint_shade.rgb * tint_shade.a * light;
     var tile_uv = vec2<f32>(-1.0);
     if (face.light & 256u) != 0u {
         let size = vec2<f32>(length(face.p3-face.p0), length(face.p1-face.p0));

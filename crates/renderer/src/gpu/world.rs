@@ -28,9 +28,14 @@ struct WorldUniforms {
 struct FaceInstance {
     position: [[f32; 3]; 4],
     uv: [[f32; 2]; 4],
-    tint_shade: [f32; 4],
+    tint_shade: u32,
     light: u32,
     corners: [u32; 4],
+}
+
+fn pack_unorm4([r, g, b, a]: [f32; 4]) -> u32 {
+    let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u32;
+    byte(r) | (byte(g) << 8) | (byte(b) << 16) | (byte(a) << 24)
 }
 
 impl From<&WorldQuad> for FaceInstance {
@@ -39,7 +44,7 @@ impl From<&WorldQuad> for FaceInstance {
         Self {
             position: q.p.map(|v| v.to_array()),
             uv: q.uv.map(|v| v.to_array()),
-            tint_shade: [r, g, b, q.shade],
+            tint_shade: pack_unorm4([r, g, b, q.shade]),
             corners: q.smooth.map(|c| c.packed()),
             light: (u32::from(q.tiled) << 8)
                 | (u32::from(q.sky_light.min(15)) * 16 + u32::from(q.block_light.min(15))),
@@ -50,6 +55,7 @@ impl From<&WorldQuad> for FaceInstance {
 struct GpuChunk {
     min: Vec3,
     max: Vec3,
+    is_mob: bool,
     opaque: Range<u32>,
     translucent_indices: Vec<usize>,
 }
@@ -83,6 +89,7 @@ pub(super) struct WorldRenderer {
     translucent: RenderPipeline,
     uploaded: Option<UploadedWorld>,
     clip_from_world: Mat4,
+    show_mobs: bool,
 }
 
 impl WorldRenderer {
@@ -106,7 +113,7 @@ impl WorldRenderer {
             source: ShaderSource::Wgsl(include_str!("world.wgsl").into()),
         });
         let attributes = vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x3,3=>Float32x3,
-            4=>Float32x4,5=>Float32x4,6=>Float32x4,7=>Uint32,8=>Uint32x4];
+            4=>Float32x4,5=>Float32x4,6=>Uint32,7=>Uint32,8=>Uint32x4];
         let face_layout = [Some(VertexBufferLayout {
             array_stride: size_of::<FaceInstance>() as u64,
             step_mode: VertexStepMode::Instance,
@@ -164,7 +171,14 @@ impl WorldRenderer {
             translucent: pipeline(false, true),
             uploaded: None,
             clip_from_world: Mat4::IDENTITY,
+            show_mobs: true,
         }
+    }
+
+    pub fn clear(&mut self) {
+        self.uploaded = None;
+        self.clip_from_world = Mat4::IDENTITY;
+        self.show_mobs = true;
     }
 
     pub fn upload(
@@ -197,25 +211,29 @@ impl WorldRenderer {
             mapped_at_creation: false,
         });
         let mut start = 0;
-        let mut chunks = Vec::new();
+        let mut chunks = Vec::with_capacity(source.chunks.len());
+        let mut staging = Vec::new();
         for chunk in &source.chunks {
-            let data: Vec<_> = chunk
-                .quads
-                .iter()
-                .filter(|q| !q.translucent)
-                .map(FaceInstance::from)
-                .collect();
-            if !data.is_empty() {
+            staging.clear();
+            staging.extend(
+                chunk
+                    .quads
+                    .iter()
+                    .filter(|q| !q.translucent)
+                    .map(FaceInstance::from),
+            );
+            if !staging.is_empty() {
                 queue.write_buffer(
                     &vertices,
                     u64::from(start) * size_of::<FaceInstance>() as u64,
-                    bytemuck::cast_slice(&data),
+                    bytemuck::cast_slice(&staging),
                 );
             }
-            let end = start + data.len() as u32;
+            let end = start + staging.len() as u32;
             chunks.push(GpuChunk {
                 min: chunk.min,
                 max: chunk.max,
+                is_mob: chunk.is_mob(),
                 opaque: start..end,
                 translucent_indices: (0..chunk.quads.len())
                     .filter(|&i| chunk.quads[i].translucent)
@@ -246,14 +264,18 @@ impl WorldRenderer {
         let projection = proj * view;
         let inverse_view = view.inverse();
         let eye = inverse_view.transform_point3(Vec3::ZERO);
-        if self.clip_from_world != projection {
+        if self.clip_from_world != projection || self.show_mobs != scene.options.show_mobs {
             self.clip_from_world = projection;
+            self.show_mobs = scene.options.show_mobs;
             let uploaded = self.uploaded.as_mut().unwrap();
             // The back-to-front order also matters within a chunk, e.g. when
             // looking through differently colored panes. Reuse it while painting.
             let mut visible = Vec::new();
             for (chunk, source) in uploaded.chunks.iter().zip(&uploaded.source.chunks) {
-                if !chunk.translucent_indices.is_empty() && chunk.visible(projection) {
+                if (!chunk.is_mob || self.show_mobs)
+                    && !chunk.translucent_indices.is_empty()
+                    && chunk.visible(projection)
+                {
                     for &idx in &chunk.translucent_indices {
                         let quad = &source.quads[idx];
                         let center = 0.5 * (quad.p[0] + quad.p[2]);
@@ -313,7 +335,10 @@ impl WorldRenderer {
         pass.set_pipeline(&self.blocks);
         pass.set_vertex_buffer(0, world.vertices.slice(..));
         for chunk in &world.chunks {
-            if !chunk.opaque.is_empty() && chunk.visible(self.clip_from_world) {
+            if (!chunk.is_mob || self.show_mobs)
+                && !chunk.opaque.is_empty()
+                && chunk.visible(self.clip_from_world)
+            {
                 pass.draw(0..6, chunk.opaque.clone());
             }
         }
