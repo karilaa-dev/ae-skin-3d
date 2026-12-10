@@ -9,10 +9,18 @@ runs:
     - uses: actions/setup-python@v7
       with:
         python-version: '3.13'
-    - name: Enable the compiler cache
-      uses: mozilla-actions/sccache-action@v0.0.11
+    # Cache compiled dependencies in the target directory and Cargo's registry,
+    # one entry per job. The key changes only with Cargo.lock, the manifests
+    # or the toolchain. Only main saves; pull requests and tags restore main's.
+    - name: Restore compiled dependencies
+      uses: Swatinem/rust-cache@v2
       with:
-        version: v0.18.0
+        # rust-cache joins the target onto the workspace path, so Windows'
+        # short D:/a/t target directory is given relative to the checkout.
+        workspaces: ". -> ${{ runner.os == 'Windows' && '../../t' || env.CARGO_TARGET_DIR }}"
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+        # Keep compiled dependencies when a later packaging or signing step fails.
+        cache-on-failure: 'true'
     - name: Verify native toolchain and release tag
       shell: bash
       run: |

@@ -1,8 +1,9 @@
 name: Desktop CI and releases
 
 on:
+  # Other branches build through their pull requests, or on demand.
   push:
-    branches: ['**']
+    branches: [main]
     tags: ['v[0-9]*']
   pull_request:
   workflow_dispatch:
@@ -21,9 +22,6 @@ defaults:
 
 env:
   CARGO_TARGET_DIR: target
-  RUSTC_WRAPPER: sccache
-  # Share compiler outputs between runs through the GitHub Actions cache.
-  SCCACHE_GHA_ENABLED: 'true'
 
 jobs:
   identify:
@@ -66,8 +64,9 @@ jobs:
       contents: read
       id-token: write
     env:
-      # Keep rustc and sccache command lines below the native Windows length limit.
-      CARGO_TARGET_DIR: C:/t
+      # Keep rustc command lines below the native Windows length limit. This is
+      # ../../t from the D:/a/<repo>/<repo> checkout, where rust-cache finds it.
+      CARGO_TARGET_DIR: D:/a/t
       RUST_HOST_TARGET: x86_64-pc-windows-msvc
       ASSET: ae-skin-3d-windows-x86_64${{ needs.identify.outputs.nightly_suffix }}.exe
     steps:
