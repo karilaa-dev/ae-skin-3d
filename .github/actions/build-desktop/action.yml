@@ -13,6 +13,17 @@ runs:
       uses: mozilla-actions/sccache-action@v0.0.11
       with:
         version: v0.18.0
+    # sccache keeps its outputs on disk, and that directory is cached as a
+    # single entry per platform. Pull requests and tags restore main's entry.
+    - name: Use a local compiler cache directory
+      shell: bash
+      run: echo "SCCACHE_DIR=$RUNNER_TEMP/sccache" >> "$GITHUB_ENV"
+    - name: Restore the compiler cache
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ runner.temp }}/sccache
+        key: sccache-${{ runner.os }}-${{ github.run_id }}
+        restore-keys: sccache-${{ runner.os }}-
     - name: Verify native toolchain and release tag
       shell: bash
       run: |
@@ -37,6 +48,19 @@ runs:
     - name: Test workspace
       shell: bash
       run: cargo test --workspace --locked --profile ci-test
+    # Every later step reuses these builds, so main can save the cache now.
+    - name: Flush the compiler cache
+      if: github.ref == 'refs/heads/main'
+      shell: bash
+      run: |
+        sccache --show-stats
+        sccache --stop-server
+    - name: Save the compiler cache
+      if: github.ref == 'refs/heads/main'
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ runner.temp }}/sccache
+        key: sccache-${{ runner.os }}-${{ github.run_id }}
     - name: Prepare desktop download
       shell: bash
       run: |

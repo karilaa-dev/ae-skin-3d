@@ -1,8 +1,9 @@
 name: Desktop CI and releases
 
 on:
+  # Other branches build through their pull requests, or on demand.
   push:
-    branches: ['**']
+    branches: [main]
     tags: ['v[0-9]*']
   pull_request:
   workflow_dispatch:
@@ -22,12 +23,9 @@ defaults:
 env:
   CARGO_TARGET_DIR: target
   RUSTC_WRAPPER: sccache
-  # Share compiler outputs between runs through the GitHub Actions cache.
-  SCCACHE_GHA_ENABLED: 'true'
-  # Only main writes compiler outputs. Branch, pull request and tag caches are
-  # scoped to their ref, so main never reads them, and they push main's
-  # entries out of the repository's 10 GB cache. Other refs still read main's.
-  SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
+  # Keep each platform's cached compiler outputs well inside the repository's
+  # 10 GB Actions cache. sccache evicts its least recently used outputs.
+  SCCACHE_CACHE_SIZE: 2G
 
 jobs:
   identify:
@@ -166,6 +164,25 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/build-desktop
         env: *build_identity
+
+  prune-compiler-cache:
+    name: Keep only the newest compiler cache per platform
+    if: always() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [build-windows, build-macos, build-linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for os in Linux Windows macOS; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/caches?ref=refs/heads/main&key=sccache-$os-&sort=created_at&direction=desc&per_page=100" \
+              --jq '.actions_caches[1:][].id' |
+            while read -r id; do
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id"
+            done
+          done
 
   publish:
     name: Publish GitHub release
