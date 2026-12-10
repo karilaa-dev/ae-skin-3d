@@ -2,7 +2,9 @@
 //! two independently dyed four-line text planes drawn against those models.
 mod text;
 
-use super::{Cell, CornerLight, WorldMesh, WorldQuad, materials::sign_uv, objects::ObjectFaces};
+use super::{
+    Cell, ChunkKind, CornerLight, WorldMesh, WorldQuad, materials::sign_uv, objects::ObjectFaces,
+};
 use crate::litematic::{BlockState, Litematic};
 use anyhow::Result;
 use glam::{Quat, Vec2, Vec3};
@@ -185,7 +187,7 @@ fn darken(color: u32) -> u32 {
 }
 
 pub(super) fn append(mesh: &mut WorldMesh, schematic: &Litematic) -> Result<()> {
-    let mut faces = ObjectFaces::new(mesh, false);
+    let mut faces = ObjectFaces::new(mesh, ChunkKind::Blocks);
     for (cell, data) in schematic.block_entities() {
         let Some(state) = schematic.block(cell) else {
             continue;

@@ -44,6 +44,7 @@ pub(super) enum Action {
     Tool(Option<Tool>),
     Grid,
     Grass,
+    ShowMobs,
     Ghost,
     Guide,
     Checker,
@@ -223,13 +224,14 @@ impl EditorWindow {
                 Download => self.panels.show_download = true,
                 Capes => self.panels.show_capes = true,
                 Update => crate::updates::check(true, w, cx),
-                AutoUpdate | Grid | Grass | Guide | Ghost | Checker | Lighting | Layers
-                | Surroundings => {
+                AutoUpdate | Grid | Grass | ShowMobs | Guide | Ghost | Checker | Lighting
+                | Layers | Surroundings => {
                     let s = &mut self.app.settings;
                     match action {
                         AutoUpdate => s.auto_update ^= true,
                         Grid => s.grid ^= true,
                         Grass => s.grass ^= true,
+                        ShowMobs => s.scene_show_mobs ^= true,
                         Guide => s.texture_overlay ^= true,
                         Ghost => s.ghost ^= true,
                         Checker => s.checkerboard ^= true,
@@ -564,6 +566,7 @@ impl EditorWindow {
             Action::Redo | Action::Menu(Menu::Redo) => !self.app.editor.can_redo(),
             Action::PartPanel => self.view_supports_first_person().is_none(),
             Action::Grass => self.app.settings.scene.has_time(),
+            Action::ShowMobs => self.app.settings.scene != mcskin_storage::SceneKind::Litematica,
             Action::Surroundings => {
                 !self.app.settings.minecraft_lighting || self.app.settings.scene.has_time()
             }
@@ -1797,7 +1800,9 @@ impl EditorWindow {
                         | BrushPreset(_)
                         | SavedBrush(_) => Some(Role::MenuItemRadio),
                         Layers | Lighting | Combine | Grid | Checker | Guide | Ghost | Grass
-                        | AutoUpdate | PartPanel | Overlay(_) => Some(Role::MenuItemCheckBox),
+                        | ShowMobs | AutoUpdate | PartPanel | Overlay(_) => {
+                            Some(Role::MenuItemCheckBox)
+                        }
                         _ => None,
                     }
                 };

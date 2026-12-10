@@ -36,6 +36,7 @@ pub struct Options {
     pub background: [f32; 4],
     pub resolution_percent: u16,
     pub grass: bool,
+    pub show_mobs: bool,
     pub ghost: bool,
     pub transparency: Transparency,
     pub pixel_scale: f32,
@@ -59,6 +60,7 @@ impl Default for Options {
             background: [135. / 255., 206. / 255., 235. / 255., 1.],
             resolution_percent: 100,
             grass: true,
+            show_mobs: true,
             ghost: false,
             transparency: Transparency::Helmet,
             pixel_scale: 1.15,
@@ -255,6 +257,7 @@ impl PlacedWorld<'_> {
         from: Vec3,
         segment: Vec3,
         both_sides: bool,
+        show_mobs: bool,
     ) -> impl Iterator<Item = f32> + '_ {
         self.mesh
             .ray_hits(
@@ -265,6 +268,7 @@ impl PlacedWorld<'_> {
                 } else {
                     RayPurpose::Painting
                 },
+                show_mobs,
             )
             .map(|(t, _)| t)
     }
@@ -612,7 +616,10 @@ impl<'a> Scene<'a> {
                     (target, eye - side + top),
                     (target, eye - side - top),
                 ] {
-                    if let Some(t) = world.intersections(from, to - from, true).reduce(f32::min) {
+                    if let Some(t) = world
+                        .intersections(from, to - from, true, self.options.show_mobs)
+                        .reduce(f32::min)
+                    {
                         clearance = clearance.min((reach * t - margin).max(0.));
                         if clearance <= best {
                             break;
@@ -660,7 +667,7 @@ impl<'a> Scene<'a> {
                             - Vec3::splat(0.1);
                     let segment = behind * distance;
                     if let Some(t) = world
-                        .intersections(eye + offset, segment, true)
+                        .intersections(eye + offset, segment, true, self.options.show_mobs)
                         .reduce(f32::min)
                     {
                         distance = distance.min((segment * t + offset).length());
@@ -1135,6 +1142,7 @@ impl<'a> Scene<'a> {
                     transform.transform_point3(start),
                     transform.transform_vector3(dir * nearest),
                     false,
+                    self.options.show_mobs,
                 )
                 .next()
                 .is_some()

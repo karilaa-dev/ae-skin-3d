@@ -1,7 +1,11 @@
 //! Player collision against the registered 26.4 block-state shapes.
 //! Coordinates use Minecraft blocks and +Y up. Physics uses double precision.
 use super::{Cell, WorldMesh};
-use crate::{litematic::BlockState, walk::WalkPose};
+use crate::{
+    grid::BlockGrid,
+    litematic::BlockState,
+    walk::WalkPose,
+};
 use flate2::read::GzDecoder;
 use glam::DVec3;
 use std::{
@@ -93,7 +97,7 @@ impl Bounds {
 
 pub(super) enum CollisionSpace {
     Blocks {
-        cells: HashMap<Cell, usize>,
+        cells: BlockGrid,
         palette: Vec<BlockPhysics>,
     },
     Solid(Bounds),
@@ -107,8 +111,8 @@ impl CollisionSpace {
         })
     }
 
-    pub fn blocks(mut cells: HashMap<Cell, usize>, palette: Vec<BlockPhysics>) -> Self {
-        cells.retain(|_, id| !TABLES.0[palette[*id].shape].is_empty());
+    pub fn blocks(mut cells: BlockGrid, palette: Vec<BlockPhysics>) -> Self {
+        cells.retain_ids(|id| !TABLES.0[palette[id].shape].is_empty());
         Self::Blocks { cells, palette }
     }
 
@@ -146,22 +150,61 @@ impl CollisionSpace {
             }
         };
         // Normal 20 Hz movement is a handful of spatial lookups. An unusually
-        // long segment never iterates billions of empty coordinates.
+        // long segment scans only overlapping 16×16×16 chunks instead of all cells.
         if volume <= 4096 {
             for y in low[1]..=high[1] {
                 for x in low[0]..=high[0] {
                     for z in low[2]..=high[2] {
                         let p = [x, y, z];
-                        if let Some(&id) = cells.get(&p) {
+                        if let Some(id) = cells.get(p) {
                             block(p, id)
                         }
                     }
                 }
             }
         } else {
-            for (&p, &id) in cells {
-                if (0..3).all(|a| (low[a]..=high[a]).contains(&p[a])) {
-                    block(p, id)
+            let chunk_lo = low.map(|v| v.div_euclid(16));
+            let chunk_hi = high.map(|v| v.div_euclid(16));
+            for (coord, chunk) in cells.chunks() {
+                if !(0..3).all(|a| (chunk_lo[a]..=chunk_hi[a]).contains(&coord[a])) {
+                    continue;
+                }
+                let base = coord.map(|c| c * 16);
+                let lx0 = (low[0] - base[0]).clamp(0, 15) as usize;
+                let lx1 = (high[0] - base[0]).clamp(0, 15) as usize;
+                let ly0 = (low[1] - base[1]).clamp(0, 15) as usize;
+                let ly1 = (high[1] - base[1]).clamp(0, 15) as usize;
+                let lz0 = (low[2] - base[2]).clamp(0, 15) as usize;
+                let lz1 = (high[2] - base[2]).clamp(0, 15) as usize;
+                if let Some(raw) = chunk.uniform_raw() {
+                    if raw != 0 {
+                        let id = (raw - 1) as usize;
+                        for ly in ly0..=ly1 {
+                            for lz in lz0..=lz1 {
+                                for lx in lx0..=lx1 {
+                                    block(
+                                        [base[0] + lx as i32, base[1] + ly as i32, base[2] + lz as i32],
+                                        id,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                for ly in ly0..=ly1 {
+                    for lz in lz0..=lz1 {
+                        let row = (ly << 8) | (lz << 4);
+                        for lx in lx0..=lx1 {
+                            let raw = chunk.get_raw(row | lx);
+                            if raw != 0 {
+                                block(
+                                    [base[0] + lx as i32, base[1] + ly as i32, base[2] + lz as i32],
+                                    (raw - 1) as usize,
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -300,7 +343,7 @@ impl WorldMesh {
             .floor()
             .as_ivec3()
             .to_array();
-        cells.get(&block).map_or(0.6, |&id| palette[id].friction)
+        cells.get(block).map_or(0.6, |id| palette[id].friction)
     }
 
     pub fn move_player(

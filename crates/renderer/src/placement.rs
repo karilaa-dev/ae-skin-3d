@@ -175,7 +175,7 @@ impl Scene<'_> {
         let (t, normal) = if let Some(world) = &self.world {
             world
                 .mesh
-                .ray_hits(from, segment, RayPurpose::Placement)
+                .ray_hits(from, segment, RayPurpose::Placement, false)
                 .min_by(|a, b| a.0.total_cmp(&b.0))?
         } else {
             // The classic editor has a virtual standing plane even when its

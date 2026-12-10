@@ -109,6 +109,30 @@ impl EditorWindow {
                     .child(lock),
             );
         }
+        if matches!(id, SceneId::Custom(_)) {
+            let label = self.app.tr("Show mobs");
+            let target = id.clone();
+            let mobs = Switch::new("scene-settings-mobs")
+                .small()
+                .checked(self.app.settings.scene_options(id).show_mobs)
+                .accessibility_label(label.clone())
+                .on_change(cx.listener(move |this, show, _, cx| {
+                    let mut options = this.app.settings.scene_options(&target);
+                    options.show_mobs = *show;
+                    this.app.settings.set_scene_options(&target, options);
+                    this.save_preferences_debounced(this.app.settings.active_scene() == target, cx);
+                }));
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .min_h(ui_size(chrome::CONTROL))
+                    .child(div().flex_1().min_w_0().child(label))
+                    .child(mobs),
+            );
+        }
         if id.supports_rotation() {
             let inputs = self
                 .panels

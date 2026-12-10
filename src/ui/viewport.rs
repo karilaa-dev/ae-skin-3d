@@ -346,6 +346,7 @@ impl EditorWindow {
         let s = &self.app.settings;
         Options {
             grass: s.grass,
+            show_mobs: s.scene_show_mobs,
             ghost: s.ghost,
             lighting: s.minecraft_lighting,
             smooth_lighting: s.smooth_lighting,

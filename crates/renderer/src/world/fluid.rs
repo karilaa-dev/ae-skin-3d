@@ -1,9 +1,9 @@
 //! Source and flowing fluid surfaces use neighboring fluid heights and separate
 //! still, flowing and overlay sprites, as in Java's FluidRenderer.
 use super::{BlockState, Cell, CornerLight, DIRECTIONS, LIBRARY, LightField, Material, WorldQuad};
+use crate::grid::BlockGrid;
 use anyhow::Result;
 use glam::{Vec2, Vec3};
-use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -48,16 +48,16 @@ impl Fluid {
     pub(super) fn draw(
         self,
         cell: Cell,
-        cells: &HashMap<Cell, usize>,
+        cells: &BlockGrid,
         materials: &[Material],
         light: &LightField,
         mut push: impl FnMut(WorldQuad) -> Result<()>,
     ) -> Result<()> {
-        let at = |p: Cell| cells.get(&p).map(|&i| &materials[i]);
+        let at = |p: Cell| cells.get(p).map(|i| &materials[i]);
         let fluid = |p| at(p).and_then(|m| m.fluid).filter(|f| self.kind == f.kind);
         let offset = |p: Cell, d: Cell| std::array::from_fn(|i| p[i] + d[i]);
         let neighbors = DIRECTIONS.map(|d| offset(cell, d));
-        let m = &materials[cells[&cell]];
+        let m = &materials[cells.get(cell).expect("fluid cell present")];
         let visible = std::array::from_fn::<_, 6, _>(|d| {
             let neighbor = neighbors[d];
             fluid(neighbor).is_none()

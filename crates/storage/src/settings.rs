@@ -183,6 +183,7 @@ pub struct Settings {
     /// Minecraft ticks since sunrise, in a 24,000-tick day.
     pub scene_time: u16,
     pub scene_light_locked: bool,
+    pub scene_show_mobs: bool,
     /// Feet position in the active scene's block coordinates.
     pub scene_position: [f32; 3],
     scene_position_set: bool,
@@ -267,6 +268,7 @@ impl Default for Settings {
             scene_rotation_version: 1,
             scene_time: 6000,
             scene_light_locked: true,
+            scene_show_mobs: true,
             scene_position: [0.; 3],
             scene_position_set: false,
             scene_rotation: [0.; 3],

@@ -1,6 +1,7 @@
 //! Apply the saved pattern stack to the colored cloth faces of the baked banner.
 use super::{
-    CornerLight, LIBRARY, Material, WorldMesh, WorldQuad, entities::dye_tint, objects::ObjectFaces,
+    ChunkKind, CornerLight, LIBRARY, Material, WorldMesh, WorldQuad, entities::dye_tint,
+    objects::ObjectFaces,
 };
 use crate::litematic::Litematic;
 use anyhow::Result;
@@ -27,7 +28,7 @@ fn pattern(layer: &Compound) -> Option<&[u16; 4]> {
 }
 
 pub(super) fn append(mesh: &mut WorldMesh, schematic: &Litematic) -> Result<()> {
-    let mut output = ObjectFaces::new(mesh, false);
+    let mut output = ObjectFaces::new(mesh, ChunkKind::Blocks);
     let atlas = &super::materials::ATLAS.image;
     let atlas_size = Vec2::new(atlas.width() as f32, atlas.height() as f32);
     for (cell, data) in schematic.block_entities() {

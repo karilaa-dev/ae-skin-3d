@@ -41,6 +41,7 @@ pub struct SceneOptions {
     /// Rotation about the skin's X, Y and Z axes, in degrees.
     pub rotation: [f32; 3],
     pub light_locked: bool,
+    pub show_mobs: bool,
 }
 
 impl Default for SceneOptions {
@@ -51,6 +52,7 @@ impl Default for SceneOptions {
             position_set: false,
             rotation: [0.; 3],
             light_locked: true,
+            show_mobs: true,
         }
     }
 }
@@ -232,6 +234,7 @@ impl Settings {
             position_set: self.scene_position_set,
             rotation: self.scene_rotation,
             light_locked: self.scene_light_locked,
+            show_mobs: self.scene_show_mobs,
         }
     }
 
@@ -241,6 +244,7 @@ impl Settings {
         self.scene_position_set = options.position_set;
         self.scene_rotation = options.rotation;
         self.scene_light_locked = options.light_locked;
+        self.scene_show_mobs = options.show_mobs;
     }
 
     pub(super) fn builtin_scenes(options: SceneOptions) -> Vec<SceneEntry> {

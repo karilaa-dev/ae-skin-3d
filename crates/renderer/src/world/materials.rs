@@ -32,13 +32,23 @@ pub(super) struct Model {
     pub opaque_cube: bool,
     pub full_cube: bool,
     pub ambient_occlusion: bool,
+    pub occluder: [[u16; 16]; 6],
     pub faces: Vec<ModelFace>,
+}
+
+/// Axis-aligned 16×16 sub-block coverage on one cell boundary plane (`[row_start..row_end)` × `col_mask`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FaceRect {
+    pub row_start: u8,
+    pub row_end: u8,
+    pub col_mask: u16,
 }
 
 pub(super) struct ModelFace {
     pub p: [Vec3; 4],
     pub uv: [Vec2; 4],
     pub cull: Option<usize>,
+    pub footprint: Option<FaceRect>,
     pub tinted: bool,
     pub translucent: bool,
     pub normal: Vec3,
@@ -132,6 +142,7 @@ pub(super) static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
         let full_cube = data[2] & 4 != 0;
         data = &data[3..];
         let mut faces = Vec::with_capacity(face_count);
+        let mut occluder = [[0u16; 16]; 6];
         for _ in 0..face_count {
             // Each signed coordinate is stored in 1/4096ths of a block or tile.
             let coordinate =
@@ -144,10 +155,10 @@ pub(super) static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
                 )
             });
             let sprite = u16::from_le_bytes([data[40], data[41]]) as usize;
-            let uv = std::array::from_fn(|i| {
-                let local = Vec2::new(coordinate(12 + 2 * i), coordinate(13 + 2 * i));
-                sprites[sprite].uv(local)
+            let local_uv = std::array::from_fn(|i| {
+                Vec2::new(coordinate(12 + 2 * i), coordinate(13 + 2 * i))
             });
+            let uv = local_uv.map(|local| sprites[sprite].uv(local));
             let normal = (p[1] - p[0]).cross(p[3] - p[0]).normalize_or_zero();
             // Java's nearest cardinal direction supplies the sampling plane.
             let direction = super::DIRECTIONS
@@ -168,6 +179,10 @@ pub(super) static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
                 } else {
                     plane > 0.9999
                 });
+            let translucent = data[42] & 8 != 0;
+            let footprint = boundary
+                .then(|| face_footprint(&p, direction))
+                .flatten();
             let shade_direction = ((data[43] >> 1) & 7)
                 .checked_sub(1)
                 .map(usize::from)
@@ -176,8 +191,9 @@ pub(super) static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
                 p,
                 uv,
                 cull: (data[42] & 7 < 6).then_some((data[42] & 7) as usize),
+                footprint,
                 tinted: data[43] & 1 != 0,
-                translucent: data[42] & 8 != 0,
+                translucent,
                 normal,
                 direction,
                 planar,
@@ -185,12 +201,16 @@ pub(super) static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
                 shade: [0.5, 1., 0.8, 0.8, 0.6, 0.6][shade_direction],
                 emission: data[43] >> 4,
             });
+            if boundary && !translucent && sprite_rect_opaque(sprites[sprite], local_uv) {
+                add_occluder_rect(&mut occluder[direction], &p, direction);
+            }
             data = &data[44..];
         }
         models.push(Model {
             opaque_cube,
             full_cube,
             ambient_occlusion,
+            occluder,
             faces,
         });
     }
@@ -242,12 +262,30 @@ pub(super) struct Material {
     pub fullbright: bool,
     pub dampening: u8,
     pub barriers: u8,
+    pub occluder: [[u16; 16]; 6],
+    pub occluder_any: u8,
+    pub occluder_full: u8,
     pub tint: [f32; 3],
     pub emission: u8,
     pub merge: Option<Box<str>>,
 }
 
 impl Material {
+    #[inline]
+    pub fn occludes(&self, side: usize, rect: FaceRect) -> bool {
+        let bit = 1u8 << side;
+        if self.occluder_full & bit != 0 {
+            return true;
+        }
+        if self.occluder_any & bit == 0 {
+            return false;
+        }
+        let mask = rect.col_mask;
+        self.occluder[side][usize::from(rect.row_start)..usize::from(rect.row_end)]
+            .iter()
+            .all(|&row| row & mask == mask)
+    }
+
     pub fn new(state: &BlockState) -> Self {
         let name = state.name.strip_prefix("minecraft:").unwrap_or(&state.name);
         let mut resolved = Cow::Borrowed(state);
@@ -352,6 +390,36 @@ impl Material {
             // Java leaves an unregistered tint white (e.g. the pink cherry canopy).
             _ => [255; 3],
         };
+        let mut occluder = [[0u16; 16]; 6];
+        for variants in &choices {
+            let Some(&(first, _)) = variants.first() else {
+                continue;
+            };
+            let mut shared = LIBRARY.models[first].occluder;
+            for &(id, _) in &variants[1..] {
+                let other = &LIBRARY.models[id].occluder;
+                for d in 0..6 {
+                    for row in 0..16 {
+                        shared[d][row] &= other[d][row];
+                    }
+                }
+            }
+            for d in 0..6 {
+                for row in 0..16 {
+                    occluder[d][row] |= shared[d][row];
+                }
+            }
+        }
+        let mut occluder_any = 0u8;
+        let mut occluder_full = 0u8;
+        for (d, rows) in occluder.iter().enumerate() {
+            if rows.iter().any(|&r| r != 0) {
+                occluder_any |= 1 << d;
+            }
+            if rows.iter().all(|&r| r == u16::MAX) {
+                occluder_full |= 1 << d;
+            }
+        }
         let merge =
             name.contains("glass") || matches!(name, "water" | "lava" | "ice" | "brittle_ice");
         Self {
@@ -372,10 +440,111 @@ impl Material {
                         .is_some_and(|phase| phase == "active")),
             dampening,
             barriers,
+            occluder,
+            occluder_any,
+            occluder_full,
             tint: tint.map(|n| n as f32 / 255.),
             emission: emission(name, state),
             merge: merge.then(|| name.into()),
         }
+    }
+}
+
+fn sprite_rect_opaque(sprite: Sprite, local_uv: [Vec2; 4]) -> bool {
+    let lo = local_uv
+        .into_iter()
+        .reduce(Vec2::min)
+        .unwrap()
+        .clamp(Vec2::ZERO, Vec2::ONE);
+    let hi = local_uv
+        .into_iter()
+        .reduce(Vec2::max)
+        .unwrap()
+        .clamp(Vec2::ZERO, Vec2::ONE);
+    let img = &ATLAS.image;
+    let x0 = (sprite.origin.x + lo.x * sprite.size.x)
+        .floor()
+        .clamp(0., img.width() as f32) as u32;
+    let y0 = (sprite.origin.y + lo.y * sprite.size.y)
+        .floor()
+        .clamp(0., img.height() as f32) as u32;
+    let x1 = (sprite.origin.x + hi.x * sprite.size.x)
+        .ceil()
+        .clamp(0., img.width() as f32) as u32;
+    let y1 = (sprite.origin.y + hi.y * sprite.size.y)
+        .ceil()
+        .clamp(0., img.height() as f32) as u32;
+    if x1 <= x0 || y1 <= y0 {
+        return false;
+    }
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if img.get_pixel(x, y)[3] < 255 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Outward-rounded 16×16 footprint on a boundary plane; returns `None` if vertices extend
+/// outside `[0, 1]` on the tangent axes.
+fn face_footprint(p: &[Vec3; 4], direction: usize) -> Option<FaceRect> {
+    let axis = [1, 1, 2, 2, 0, 0][direction];
+    let a = (axis + 1) % 3;
+    let b = (axis + 2) % 3;
+    let lo = p.iter().copied().reduce(Vec3::min)?;
+    let hi = p.iter().copied().reduce(Vec3::max)?;
+    if lo[a] < -0.0001 || hi[a] > 1.0001 || lo[b] < -0.0001 || hi[b] > 1.0001 {
+        return None;
+    }
+    let a0 = (lo[a].clamp(0., 1.) * 16. + 1e-4).floor().clamp(0., 16.) as u32;
+    let a1 = (hi[a].clamp(0., 1.) * 16. - 1e-4).ceil().clamp(0., 16.) as u32;
+    let b0 = (lo[b].clamp(0., 1.) * 16. + 1e-4).floor().clamp(0., 16.) as u8;
+    let b1 = (hi[b].clamp(0., 1.) * 16. - 1e-4).ceil().clamp(0., 16.) as u8;
+    if a1 <= a0 || b1 <= b0 {
+        return None;
+    }
+    Some(FaceRect {
+        row_start: b0,
+        row_end: b1,
+        col_mask: (((1u32 << (a1 - a0)) - 1) << a0) as u16,
+    })
+}
+
+/// Inward-rounded 16×16 occluder rectangle for an axis-aligned opaque boundary face.
+fn add_occluder_rect(rows: &mut [u16; 16], p: &[Vec3; 4], direction: usize) {
+    let axis = [1, 1, 2, 2, 0, 0][direction];
+    let a = (axis + 1) % 3;
+    let b = (axis + 2) % 3;
+    let edge = p[1] - p[0];
+    if edge[a].abs() > 1e-4 && edge[b].abs() > 1e-4 {
+        return;
+    }
+    let lo = p
+        .iter()
+        .copied()
+        .reduce(Vec3::min)
+        .unwrap()
+        .clamp(Vec3::ZERO, Vec3::ONE)
+        * 16.;
+    let hi = p
+        .iter()
+        .copied()
+        .reduce(Vec3::max)
+        .unwrap()
+        .clamp(Vec3::ZERO, Vec3::ONE)
+        * 16.;
+    let x0 = (lo[a] - 1e-4).ceil().clamp(0., 16.) as u32;
+    let x1 = (hi[a] + 1e-4).floor().clamp(0., 16.) as u32;
+    let y0 = (lo[b] - 1e-4).ceil().clamp(0., 16.) as usize;
+    let y1 = (hi[b] + 1e-4).floor().clamp(0., 16.) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let bits = (((1u32 << (x1 - x0)) - 1) << x0) as u16;
+    for row in &mut rows[y0..y1] {
+        *row |= bits;
     }
 }
 

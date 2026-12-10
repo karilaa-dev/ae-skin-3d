@@ -119,6 +119,7 @@ impl Action {
             Checker => "checker",
             Guide | Overlay(_) | Menu(super::Menu::Overlays) => "image",
             Grass => "grass",
+            ShowMobs => "model",
             Ghost => "ghost",
             Lighting => "lighting",
             Layers => "skin-layers",
@@ -286,6 +287,7 @@ impl EditorWindow {
             Guide => s.texture_overlay,
             Ghost => s.ghost,
             Grass => s.grass,
+            ShowMobs => s.scene_show_mobs,
             Lighting => s.minecraft_lighting,
             Layers => s.skin_layers_3d,
             Combine => self.app.combined,
@@ -411,6 +413,7 @@ impl EditorWindow {
                 ],
                 vec![
                     ("Grass", Grass),
+                    ("Show mobs", ShowMobs),
                     ("Ghost hidden parts", Ghost),
                     ("Minecraft lighting", Lighting),
                     ("Raised outer layer", Layers),
