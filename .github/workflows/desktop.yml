@@ -22,10 +22,6 @@ defaults:
 
 env:
   CARGO_TARGET_DIR: target
-  RUSTC_WRAPPER: sccache
-  # Keep each platform's cached compiler outputs well inside the repository's
-  # 10 GB Actions cache. sccache evicts its least recently used outputs.
-  SCCACHE_CACHE_SIZE: 2G
 
 jobs:
   identify:
@@ -68,8 +64,9 @@ jobs:
       contents: read
       id-token: write
     env:
-      # Keep rustc and sccache command lines below the native Windows length limit.
-      CARGO_TARGET_DIR: C:/t
+      # Keep rustc command lines below the native Windows length limit. This is
+      # ../../t from the D:/a/<repo>/<repo> checkout, where rust-cache finds it.
+      CARGO_TARGET_DIR: D:/a/t
       RUST_HOST_TARGET: x86_64-pc-windows-msvc
       ASSET: ae-skin-3d-windows-x86_64${{ needs.identify.outputs.nightly_suffix }}.exe
     steps:
@@ -164,25 +161,6 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/build-desktop
         env: *build_identity
-
-  prune-compiler-cache:
-    name: Keep only the newest compiler cache per platform
-    if: always() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-    needs: [build-windows, build-macos, build-linux]
-    runs-on: ubuntu-24.04
-    permissions:
-      actions: write
-    steps:
-      - env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          for os in Linux Windows macOS; do
-            gh api "repos/$GITHUB_REPOSITORY/actions/caches?ref=refs/heads/main&key=sccache-$os-&sort=created_at&direction=desc&per_page=100" \
-              --jq '.actions_caches[1:][].id' |
-            while read -r id; do
-              gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id"
-            done
-          done
 
   publish:
     name: Publish GitHub release
