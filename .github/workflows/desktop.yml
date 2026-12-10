@@ -24,6 +24,10 @@ env:
   RUSTC_WRAPPER: sccache
   # Share compiler outputs between runs through the GitHub Actions cache.
   SCCACHE_GHA_ENABLED: 'true'
+  # Only main writes compiler outputs. Branch, pull request and tag caches are
+  # scoped to their ref, so main never reads them, and they push main's
+  # entries out of the repository's 10 GB cache. Other refs still read main's.
+  SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
 
 jobs:
   identify:

@@ -5,6 +5,7 @@ import plistlib
 import shutil
 import subprocess
 import tempfile
+import time
 import tomllib
 from pathlib import Path
 
@@ -81,6 +82,24 @@ def notarize(archive, staple_target, keychain):
     subprocess.run(["xcrun", "stapler", "validate", staple_target], check=True)
 
 
+def create_image(stage, image, attempts=5):
+    # hdiutil create fails intermittently on GitHub's macOS runners, for
+    # example with "No such file or directory" on an intact staging folder.
+    command = [
+        "/usr/bin/hdiutil", "create", "-srcfolder", stage, "-volname", APP_NAME,
+        "-fs", "HFS+", "-format", "UDZO", image,
+    ]
+    for attempt in range(1, attempts + 1):
+        result = subprocess.run(command)
+        if result.returncode == 0:
+            return
+        image.unlink(missing_ok=True)
+        if attempt == attempts:
+            raise subprocess.CalledProcessError(result.returncode, command)
+        print(f"hdiutil create failed (attempt {attempt} of {attempts}); retrying", flush=True)
+        time.sleep(5 * attempt)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, help="native macOS executable")
@@ -106,10 +125,7 @@ def main():
             notarize(archive, app, args.signing_keychain)
         (stage / "Applications").symlink_to("/Applications", target_is_directory=True)
         image = Path(scratch) / "AE Skin 3D.dmg"
-        subprocess.run([
-            "/usr/bin/hdiutil", "create", "-srcfolder", stage, "-volname", APP_NAME,
-            "-fs", "HFS+", "-format", "UDZO", image,
-        ], check=True)
+        create_image(stage, image)
         if args.signing_keychain:
             sign(image, args.signing_keychain, args.signing_identity)
             notarize(image, image, args.signing_keychain)
