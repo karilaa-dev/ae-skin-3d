@@ -228,6 +228,7 @@ fn scenes_keep_independent_settings_and_import_order_across_restarts() -> Result
     assert_eq!(s.scene_position, [1., 8., 3.]);
     s.scene_time = 14_200;
     s.scene_light_locked = false;
+    s.scene_show_mobs = false;
     s.scene_position = [-1.5, 22., -3.];
     s.register_custom_scene(a.clone(), [99.; 3]);
     let first_options = s.scene_options(&first);
@@ -251,8 +252,10 @@ fn scenes_keep_independent_settings_and_import_order_across_restarts() -> Result
     let mut s = Settings::load(&file)?;
     assert_eq!(s.custom_scene_paths().collect::<Vec<_>>(), [&a, &b]);
     assert_eq!(s.active_scene(), first);
+    assert!(!s.scene_show_mobs);
     assert_eq!(s.scene_options(&first), first_options);
     assert_eq!(s.scene_options(&second), second_options);
+    assert!(s.scene_options(&second).show_mobs);
     s.activate_scene(&SceneId::Plains);
     assert_eq!(s.scene_time, 900);
     s.activate_scene(&SceneId::Superflat);

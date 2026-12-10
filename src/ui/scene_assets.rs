@@ -55,27 +55,42 @@ impl SceneSetup {
 
 struct SchematicReader {
     file: File,
-    digest: Sha256,
+    digest: std::sync::Arc<std::sync::Mutex<Sha256>>,
 }
 
 impl Read for SchematicReader {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let count = self.file.read(buffer)?;
-        self.digest.update(&buffer[..count]);
+        self.digest.lock().unwrap().update(&buffer[..count]);
         Ok(count)
     }
 }
 
 fn read_schematic(path: &Path) -> Result<(WorldMesh, [u8; 32])> {
-    let mut source = SchematicReader {
-        file: File::open(path)?,
-        digest: Sha256::new(),
-    };
-    let schematic = Litematic::from_reader(&mut source).map_err(anyhow::Error::msg)?;
-    Ok((
-        WorldMesh::from_litematic(&schematic)?,
-        source.digest.finalize().into(),
-    ))
+    let mut pass_digests: Vec<std::sync::Arc<std::sync::Mutex<Sha256>>> = Vec::new();
+    let schematic = Litematic::from_reopenable(|| {
+        let file = File::open(path)?;
+        let digest = std::sync::Arc::new(std::sync::Mutex::new(Sha256::new()));
+        pass_digests.push(digest.clone());
+        Ok(SchematicReader { file, digest })
+    })
+    .map_err(anyhow::Error::msg)?;
+    let hash: [u8; 32] = pass_digests
+        .first()
+        .context("Could not read the .litematic file")?
+        .lock()
+        .unwrap()
+        .clone()
+        .finalize()
+        .into();
+    for digest in pass_digests.iter().skip(1) {
+        let pass_hash: [u8; 32] = digest.lock().unwrap().clone().finalize().into();
+        anyhow::ensure!(
+            pass_hash == hash,
+            "Schematic file changed while loading"
+        );
+    }
+    Ok((WorldMesh::from_owned_litematic(schematic)?, hash))
 }
 
 impl EditorWindow {
@@ -245,6 +260,9 @@ impl EditorWindow {
             self.placement_inspector = None;
             self.placement_tool = None;
         }
+        self.scene_assets
+            .meshes
+            .retain(|key, _| !matches!(key, SceneId::Custom(_)) || key == id);
         self.app.settings.activate_scene(id);
         if self.placement_active() || switching || id.supports_rotation() {
             self.frame_scene_player();

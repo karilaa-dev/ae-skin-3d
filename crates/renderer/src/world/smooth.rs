@@ -26,14 +26,14 @@ use super::{
     light::LightField,
     materials::{Material, ModelFace},
 };
-use std::collections::HashMap;
+use crate::grid::BlockGrid;
 
 type Sample = (u8, u8, u8); // sky and block in levels, shade in RGBA8 units
 pub(super) type FaceCache = [Option<[CornerLight; 4]>; 12];
 
 pub(super) struct BlockLighter<'a> {
     pub field: &'a LightField,
-    pub cells: &'a HashMap<Cell, usize>,
+    pub cells: &'a BlockGrid,
     pub materials: &'a [Material],
 }
 
@@ -66,7 +66,7 @@ fn blend(center: Sample, adjacent: [Sample; 3]) -> CornerLight {
 
 impl BlockLighter<'_> {
     fn material(&self, p: Cell) -> Option<&Material> {
-        self.cells.get(&p).map(|&i| &self.materials[i])
+        self.cells.get(p).map(|i| &self.materials[i])
     }
 
     fn sample(&self, p: Cell) -> Sample {
@@ -176,7 +176,7 @@ mod tests {
     use super::*;
     use crate::{Camera, Model, Options, Renderer, Scene, WorldMesh, litematic::BlockState};
     use glam::Vec3;
-    use std::sync::Arc;
+    use std::{collections::HashMap, sync::Arc};
 
     fn material(name: &str) -> Material {
         Material::new(&BlockState {

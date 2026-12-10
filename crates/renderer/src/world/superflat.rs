@@ -1,6 +1,7 @@
 //! The default Minecraft superflat preset, with its surface at the editor's Y=0.
 use super::{
-    BlockState, CornerLight, LIBRARY, Material, SceneLight, WorldChunk, WorldMesh, WorldQuad,
+    BlockState, ChunkKind, CornerLight, LIBRARY, Material, SceneLight, WorldChunk, WorldMesh,
+    WorldQuad,
 };
 use glam::Vec3;
 
@@ -52,7 +53,7 @@ impl WorldMesh {
         }
         Self {
             chunks: vec![WorldChunk {
-                is_entity: false,
+                kind: ChunkKind::Blocks,
                 min: Vec3::new(-RADIUS, BOTTOM, -RADIUS),
                 max: Vec3::new(RADIUS, 0., RADIUS),
                 quads,

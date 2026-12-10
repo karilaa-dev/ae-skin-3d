@@ -646,3 +646,70 @@ fn walking_bobs_the_foreground_while_the_sky_tracks_only_the_look_direction() {
     assert_ne!(sky(&idle), sky(&turned));
     assert_ne!(idle, stride);
 }
+
+#[test]
+#[ignore = "requires a graphics adapter"]
+fn mob_toggle_hides_mobs_while_keeping_non_mob_entities_and_blocks() {
+    use flate2::{Compression, write::GzEncoder};
+    use mcskin_renderer::{WalkController, WorldMesh, litematic::Litematic};
+    use std::sync::Arc;
+    use valence_nbt::{List, compound};
+
+    let ghast = compound! {
+        "id" => "minecraft:happy_ghast",
+        "Pos" => List::Double(vec![1.5, 1., 1.5]),
+        "Rotation" => List::Float(vec![0., 0.]),
+        "equipment" => compound! {
+            "body" => compound! { "id" => "minecraft:purple_harness" }
+        },
+    };
+    let cart = compound! {
+        "id" => "minecraft:hopper_minecart",
+        "Pos" => List::Double(vec![14.5, 1., 1.5]),
+        "Rotation" => List::Float(vec![0., 0.]),
+    };
+    let root = compound! {
+        "Version" => 7,
+        "Regions" => compound! {
+            "main" => compound! {
+                "Position" => compound! {"x" => 0, "y" => 0, "z" => 0},
+                "Size" => compound! {"x" => 16, "y" => 8, "z" => 8},
+                "BlockStatePalette" => List::Compound(vec![compound! {"Name" => "minecraft:air"}]),
+                "BlockStates" => vec![0i64; 32],
+                "Entities" => List::Compound(vec![ghast, cart]),
+            }
+        }
+    };
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    valence_nbt::to_binary(&root, &mut encoder, "").unwrap();
+    let schematic = Litematic::from_bytes(&encoder.finish().unwrap()).unwrap();
+    let world = Arc::new(WorldMesh::from_litematic(&schematic).unwrap());
+
+    let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+    let model = Model::builtin("Players/Steve").unwrap();
+    let skin = model.default_texture().unwrap();
+    let mut render = |eye: [f64; 3], yaw: f32, show_mobs: bool| {
+        let view = WalkController::new(eye, yaw, 0.).view();
+        let camera = Camera::default().with_walk_view(view);
+        let options = Options {
+            first_person: Some(Hand::Right),
+            show_mobs,
+            ..Options::default()
+        };
+        let scene = Scene::new(&model, &skin, &camera, &options)
+            .with_world(&world, [eye[0] as f32, eye[1] as f32, eye[2] as f32], 6000, true);
+        renderer.render(&scene, [160, 120]).unwrap()
+    };
+
+    // Looking straight at the happy ghast from z = 9 toward -Z (yaw = PI).
+    let with_mobs = render([1.5, 2.0, 9.0], std::f32::consts::PI, true);
+    let without_mobs = render([1.5, 2.0, 9.0], std::f32::consts::PI, false);
+    assert_ne!(with_mobs, without_mobs);
+
+    // Looking toward +X at the hopper minecart (with the happy ghast behind the camera) keeps it visible.
+    let cart_with = render([10.5, 0.2, 1.5], -std::f32::consts::FRAC_PI_2, true);
+    let cart_without = render([10.5, 0.2, 1.5], -std::f32::consts::FRAC_PI_2, false);
+    assert_eq!(cart_with, cart_without);
+    let empty_sky = render([10.5, 0.2, 1.5], std::f32::consts::FRAC_PI_2, false);
+    assert_ne!(cart_without, empty_sky);
+}
