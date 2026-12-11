@@ -35,6 +35,7 @@ enum Gesture {
         moving: Option<usize>,
     },
     Paint,
+    Sample,
     Placement(PlacementDrag),
     Pan,
     Orbit,
@@ -138,6 +139,25 @@ impl Surface {
             let _ = w.drop_image(old);
         }
     }
+    /// Sample the displayed scene without copying the frame. While a resize
+    /// renders, the previous frame is stretched to the new viewport.
+    fn sample(&self, at: [f32; 2]) -> Option<[u8; 4]> {
+        let frame = self.image.as_ref()?;
+        let dims = frame.size(0);
+        let [width, height] = [dims.width.0, dims.height.0].map(|n| n as usize);
+        let index = |axis: usize, extent: usize| {
+            let pixel = f64::from(at[axis]) * extent as f64 / f64::from(self.size[axis]);
+            (0.0..extent as f64)
+                .contains(&pixel)
+                .then_some(pixel as usize)
+        };
+        let x = index(0, width)?;
+        let y = index(1, height)?;
+        let offset = (y * width + x) * 4;
+        let [b, g, r, a] = *frame.as_bytes(0)?.get(offset..)?.first_chunk::<4>()?;
+        Some([r, g, b, a])
+    }
+
     fn screenshot(&self) -> Result<RgbaImage> {
         let frame = self
             .image
@@ -1390,6 +1410,7 @@ impl EditorWindow {
                 };
                 note
             }
+            MouseButton::Left if self.dropper_active() => Gesture::Sample,
             MouseButton::Left if !self.camera_tool => Gesture::Paint,
             _ if pane == Pane::Model && self.view_mode() == ViewMode::FirstPerson => Gesture::Look,
             MouseButton::Left | MouseButton::Right if pane == Pane::Sheet => Gesture::Pan,
@@ -1421,7 +1442,9 @@ impl EditorWindow {
                 w,
             );
         }
-        if matches!(gesture, Gesture::Paint)
+        if matches!(gesture, Gesture::Sample) {
+            self.sample_pane(pane, at, e.modifiers.shift, cx);
+        } else if matches!(gesture, Gesture::Paint)
             && let Some(id) = self.app.active
         {
             if self
@@ -1525,6 +1548,7 @@ impl EditorWindow {
                     cx.notify();
                 }
             }
+            Gesture::Sample if moved => self.sample_pane(pane, at, e.modifiers.shift, cx),
             Gesture::Paint => {
                 self.stroke(pane, drag.last, at, e.modifiers);
                 both = true;
@@ -1843,6 +1867,51 @@ impl EditorWindow {
         cx.notify();
     }
 
+    fn dropper_active(&self) -> bool {
+        !self.camera_tool && !self.notes_mode() && self.options.tool == mcskin_editor::Tool::Dropper
+    }
+
+    /// Prefer unlit texture pixels on the character. Blocks, skies and other
+    /// scenery have no editable UV, so use the color rendered under the cursor.
+    fn sampled_color(&self, pane: Pane, surface: &Surface, at: [f32; 2]) -> Option<[u8; 4]> {
+        let size = surface.size;
+        let texel = |id, [x, y]: [u32; 2]| {
+            Some(
+                self.app
+                    .editor
+                    .document(id)?
+                    .image()
+                    .get_pixel_checked(x, y)?
+                    .0,
+            )
+        };
+        let color = match pane {
+            Pane::Sheet => self.sheets(size).into_iter().find_map(|sheet| {
+                let xy = sheet.pixel(at)?;
+                if Some(sheet.id) == self.app.active && self.reference_at(sheet, at) {
+                    return None;
+                }
+                texel(sheet.id, xy)
+            }),
+            Pane::Model => {
+                let editing_cape = self.app.combined && self.app.active == self.app.cape_slot;
+                self.with_scene(|scene| scene.pick_target(size, at, editing_cape))
+                    .flatten()
+                    .and_then(|hit| texel(self.app.active?, hit.pixel))
+                    .filter(|color| color[3] != 0)
+            }
+        };
+        color.or_else(|| surface.sample(at))
+    }
+
+    fn sample_pane(&mut self, pane: Pane, at: [f32; 2], secondary: bool, cx: &mut Context<Self>) {
+        let surface = &self.viewport.surfaces[pane.index()];
+        if let Some(color) = self.sampled_color(pane, surface, at) {
+            self.picked(color, secondary);
+            cx.notify();
+        }
+    }
+
     fn stroke(&mut self, pane: Pane, from: [f32; 2], to: [f32; 2], modifiers: Modifiers) {
         let shift = modifiers.shift;
         self.options.shift = shift;
@@ -1862,9 +1931,7 @@ impl EditorWindow {
             self.options.face = self
                 .sheet_face(sheet, [x, y], modifiers.control)
                 .map(|[l, t, r, b]| [l, t, r - l, b - t]);
-            if let Some(color) = self.app.editor.paint_line((fx, fy), (x, y), &self.options) {
-                self.picked(color, shift);
-            }
+            self.app.editor.paint_line((fx, fy), (x, y), &self.options);
         } else {
             let editing = self.app.combined && self.app.active == self.app.cape_slot;
             let Some(hits) = self.with_scene(|s| s.pick_path(size, from, to, editing)) else {
@@ -1873,18 +1940,14 @@ impl EditorWindow {
             for hit in hits.into_iter().flatten() {
                 let [l, t, r, b] = hit.bounds;
                 self.options.face = modifiers.control.then_some([l, t, r - l, b - t]);
-                if let Some(color) =
-                    self.app
-                        .editor
-                        .paint(hit.pixel[0], hit.pixel[1], &self.options)
-                {
-                    self.picked(color, shift);
-                }
+                self.app
+                    .editor
+                    .paint(hit.pixel[0], hit.pixel[1], &self.options);
             }
         }
     }
 
-    fn picked(&mut self, color: [u8; 4], secondary: bool) {
+    pub(super) fn picked(&mut self, color: [u8; 4], secondary: bool) {
         if secondary {
             self.options.secondary = color;
         } else {
@@ -1952,6 +2015,47 @@ impl EditorWindow {
             self.app.status = "Screenshot copied".into();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod eyedropper_tests {
+    use super::{Arc, Frame, RenderImage, RgbaImage, Surface};
+    use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn scene_sample_uses_the_rendered_pixel_with_the_panels_offset_and_scale() {
+        let mut frame = RgbaImage::new(4, 4);
+        frame.put_pixel(3, 2, image::Rgba([17, 59, 203, 255]));
+        let surface = Surface {
+            image: Some(Arc::new(RenderImage::new(vec![Frame::new(frame)]))),
+            bounds: Bounds::new(point(px(250.), px(75.)), size(px(2.), px(2.))),
+            size: [4, 4],
+            ..Default::default()
+        };
+        let at = surface.local(point(px(251.75), px(76.25)));
+        assert_eq!(surface.sample(at), Some([203, 59, 17, 255]));
+
+        // The previous frame is still visible while a wider one renders.
+        let resized = Surface {
+            size: [8, 4],
+            ..surface
+        };
+        assert_eq!(resized.sample([7., 2.]), Some([203, 59, 17, 255]));
+    }
+
+    #[test]
+    fn missing_frames_and_out_of_bounds_positions_do_not_change_the_ink() {
+        let mut surface = Surface {
+            size: [2, 3],
+            ..Default::default()
+        };
+        assert_eq!(surface.sample([1., 1.]), None);
+        let frame = RgbaImage::new(2, 3);
+        surface.image = Some(Arc::new(RenderImage::new(vec![Frame::new(frame)])));
+        for at in [[-0.1, 1.], [2., 0.], [1., 3.], [f32::NAN, 0.]] {
+            assert_eq!(surface.sample(at), None);
+        }
     }
 }
 

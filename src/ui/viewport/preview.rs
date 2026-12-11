@@ -130,9 +130,11 @@ impl Preview {
     // latest document, brush preview and size even during a continuous stroke.
     fn refresh(&mut self, owner: &Entity<EditorWindow>, w: &mut Window, cx: &mut Context<Self>) {
         let editor = owner.read(cx);
-        let size = w.viewport_size();
+        self.surface.bounds = Bounds::new(Point::default(), w.viewport_size());
+        let size = self.surface.bounds.size;
         let size = [size.width, size.height]
             .map(|n| (f32::from(n) * w.scale_factor()).round().clamp(1., 8192.) as u32);
+        self.surface.size = size;
         let vp = &editor.viewport;
         let key = FrameKey {
             document: editor.main_id(),
@@ -174,6 +176,16 @@ impl Preview {
         .detach();
     }
 
+    fn sample(&self, pos: Point<Pixels>, secondary: bool, cx: &mut Context<Self>) {
+        let at = self.surface.local(pos);
+        let _ = self.editor.update(cx, |editor, cx| {
+            if let Some(color) = editor.sampled_color(Pane::Model, &self.surface, at) {
+                editor.picked(color, secondary);
+                cx.notify();
+            }
+        });
+    }
+
     fn camera(&self, cx: &mut Context<Self>, change: impl FnOnce(&mut Camera)) {
         let _ = self.editor.update(cx, |editor, cx| {
             change(&mut editor.viewport.camera);
@@ -195,6 +207,7 @@ impl Render for Preview {
             self.title = title;
         }
         let bg = rgba(u32::from_be_bytes(editor.app.settings.background_color));
+        let dropper = editor.dropper_active();
         let loading = editor.app.tr("Loading 3D preview…");
         self.refresh(&owner, w, cx);
         let mut panel = div()
@@ -204,7 +217,11 @@ impl Render for Preview {
             .items_center()
             .justify_center()
             .bg(bg)
-            .cursor(CursorStyle::OpenHand)
+            .cursor(if dropper {
+                CursorStyle::Crosshair
+            } else {
+                CursorStyle::OpenHand
+            })
             .track_focus(&self.focus)
             .on_key_down(|e, w, cx| {
                 let key = &e.keystroke;
@@ -222,7 +239,7 @@ impl Render for Preview {
                 };
                 this.camera(cx, |camera| camera.zoom(steps));
             }))
-            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, w, cx| {
+            .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, w, cx| {
                 let Some((button, previous)) = this.drag else {
                     return;
                 };
@@ -232,6 +249,10 @@ impl Render for Preview {
                 }
                 let delta = e.position - previous;
                 this.drag = Some((button, e.position));
+                if button == MouseButton::Left && dropper {
+                    this.sample(e.position, e.modifiers.shift, cx);
+                    return;
+                }
                 let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
                 this.camera(cx, |camera| {
                     if button == MouseButton::Middle || e.modifiers.shift {
@@ -248,7 +269,10 @@ impl Render for Preview {
                 .on_mouse_down(
                     button,
                     cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                        if button == MouseButton::Left && e.click_count == 2 {
+                        if button == MouseButton::Left && dropper {
+                            this.drag = Some((button, e.position));
+                            this.sample(e.position, e.modifiers.shift, cx);
+                        } else if button == MouseButton::Left && e.click_count == 2 {
                             let _ = this.editor.update(cx, |editor, cx| {
                                 editor.frame_scene_player();
                                 editor.viewport.invalidate_pane(Pane::Model);

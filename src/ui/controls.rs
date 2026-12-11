@@ -109,9 +109,7 @@ fn tool_hint(tool: Option<Tool>, mode: ViewMode) -> Option<&'static str> {
         None if mode == ViewMode::Texture => Some("Drag to pan, scroll to zoom"),
         None if mode == ViewMode::FirstPerson => Some("Drag to look around"),
         None => Some("Drag to orbit, middle-drag to pan, scroll to zoom"),
-        Some(Tool::Dropper) => {
-            Some("Click to pick the primary color, right-click for the secondary")
-        }
+        Some(Tool::Dropper) => Some("Click for primary, Shift-click for secondary"),
         _ => None,
     }
 }
@@ -1164,6 +1162,13 @@ impl EditorWindow {
             chrome::divider(cx).into_any_element(),
         ];
         if let Some(hint) = tool_hint(tool, self.view_mode()) {
+            #[cfg(any(target_os = "macos", windows))]
+            if tool == Some(Tool::Dropper) {
+                items.push(self.screen_pick_button(cx));
+                if compact {
+                    return items;
+                }
+            }
             items.push(
                 div()
                     .min_w_0()
@@ -1265,6 +1270,10 @@ impl EditorWindow {
                 label.split(" (").next().unwrap_or(label).len()
             });
         let mut width = LABEL_ICON + 6. + name as f32 * 7.5 + 8. + 1.;
+        #[cfg(any(target_os = "macos", windows))]
+        if tool == Some(Tool::Dropper) {
+            return width + 8. + 134. + if compact { 0. } else { 8. + 258. };
+        }
         if tool_hint(tool, self.view_mode()).is_some() {
             return width + 8. + 120.;
         }
