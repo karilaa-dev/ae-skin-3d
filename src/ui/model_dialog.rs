@@ -173,8 +173,13 @@ impl EditorWindow {
             return Ok(());
         };
         let (model, filename) = (model.to_owned(), self.title());
+        let effect = if self.app.project().is_some() {
+            "Both resize every layer in this project."
+        } else {
+            "Both save the PNG."
+        };
         let detail = format!(
-            "{filename} uses another texture shape. Scale resamples to {width} × {height}. Canvas crops or pads at the top left. Both save the PNG. You can undo the resize."
+            "{filename} uses another texture shape. Scale resamples to {width} × {height}. Canvas crops or pads at the top left. {effect} You can undo the resize."
         );
         let reply = w.prompt(
             PromptLevel::Warning,
@@ -414,11 +419,18 @@ impl EditorWindow {
                             )),
                     )
                     .child(chrome::hint(
-                        self.app
-                            .tr("Resizing saves the texture. You can undo the resize."),
+                        self.app.tr(if self.app.project().is_some() {
+                            "Resizing affects every layer. You can undo the resize."
+                        } else {
+                            "Resizing saves the texture. You can undo the resize."
+                        }),
                         cx,
                     ));
-                ("Resize texture", "Resize and save")
+                if self.app.project().is_some() {
+                    ("Resize texture", "Resize layers")
+                } else {
+                    ("Resize texture", "Resize and save")
+                }
             }
         };
         if !dialog.error.is_empty() {

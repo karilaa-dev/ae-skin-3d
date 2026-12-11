@@ -150,6 +150,42 @@ The skin explorer and color picker sit on the left, while the main canvas lets y
   - Open **Official capes** to browse 51 built-in read-only reference capes.
 - **Unified history**: Undo and redo track strokes, texture resizes, and model changes in order across documents. Undoing a resize restores the original pixels; save to write the restored texture to disk.
 
+### Layered skin projects
+
+Right-click a PNG in the explorer, gallery, or an editor tab and choose **Create project from skin**. The editor copies the current texture, including unsaved work, into a new project folder beside the original. Skins opened outside your libraries get a project in the first library. The original PNG stays in place.
+
+- In **Layers**, click **+** to add a transparent texture. Select its row to paint on it in 2D or 3D. Drag rows to reorder them, double-click to rename, and use the eye to toggle visibility. The top row draws last. Erasing on that layer reveals the layers below.
+- Drop one or more PNGs onto a project in the explorer, gallery, tab bar, or **Layers** panel. Each PNG must match the project dimensions. Use the folder icon to switch back to the explorer.
+- In **Presets**, choose **Save as preset…** to name the current combination of visible layers. Click a preset to apply it. The save icon updates that preset. For example, keep a base layer visible in both outfits and toggle between two shoe layers. Editing a shared layer changes both outfits.
+- In **Notes**, draw using the primary color, click with the text tool to place a label, or drop a reference image onto the sheet. Select an item to move or resize it. Right-drag to pan and scroll to zoom. The eye hides notes and references together. Switch to a painting tool to continue editing the skin alongside your references.
+- **Save** writes the project and generates a complete skin PNG for each saved preset in `presets/`. Each image uses its preset's visibility choices and the current layer order.
+- **Save As…** or the download button exports the current visible layers to a single PNG. The dialog starts in `export/` and lets you choose another location. Exporting leaves the project open and keeps unsaved edits. Notes and references stay out of both kinds of PNG.
+
+#### Inside a project folder
+
+The top level contains `skin-project.json` and one standalone PNG per layer. The editor creates `presets/` and `export/` with the project, and `references/` when you save the first reference.
+
+```text
+Hero Project/
+├── skin-project.json
+├── layer-001-b9c2b15adc8068a6.png
+├── layer-002-f1ade27b686ded0b.png
+├── export/
+│   └── Hero Project.png
+├── presets/
+│   ├── With scarf.png
+│   └── Without scarf.png
+└── references/
+    └── Reference-004-48afeda634a82380.png
+```
+
+The JSON stores the model ID, layer order, visibility, presets and notes. Its `files` table maps layer and reference IDs to relative paths. Leave these files in place and copy individual PNGs out for use elsewhere. Reference filenames include the source image name and a unique ID.
+
+- **presets/** contains generated copies. The editor can recreate missing PNGs from the layers on the next save. It uses the hashes in `preset_files` to update or remove its own copies when a preset changes, is renamed or is deleted. If a filename is taken or a PNG was edited externally, the editor preserves that file and uses a numbered name.
+- **export/** holds your manual exports. The editor ignores its contents when opening, saving or indexing the project. You can freely rename, replace or remove these files. A folder called `export` outside a project works like any other library folder.
+
+To move a project, copy the entire folder into another library or open its `skin-project.json` with **File → Open**. Install any custom models on the other machine too. The editor reads older projects with references at the top level and upgrades them to version 2 on the next **Save**.
+
 ### Skin explorer and tabs
 
 - Open **View → Skin gallery** and use its **View** menu to choose a card size or show 2D skin maps. Larger folder cards preview more heads. Use the model filter to narrow the gallery and the name sort to reverse alphabetical order. Select a skin and drag the preview divider to give it more room. In **Full body**, play the walk cycle or pause to return to the standing pose. The lighting icon toggles Minecraft lighting in both 3D views. In **Skin map**, scroll to zoom at the pointer, drag to pan, and enable **Grid and guides** to see individual pixels with the configured texture overlay or labeled model faces. **Reset** fits the complete map again.

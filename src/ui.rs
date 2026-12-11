@@ -15,6 +15,8 @@ mod navigation;
 pub(crate) use navigation::custom_scene_title;
 mod parts;
 mod placement;
+mod projects;
+pub(crate) use projects::ProjectPrompt;
 mod scene_assets;
 mod scenes;
 mod sheet;
@@ -107,6 +109,7 @@ pub(crate) struct EditorWindow {
     watch: crate::watch::LibraryWatch,
     observed_model_notice: Option<i64>,
     viewport: Viewport,
+    project_ui: projects::ProjectUi,
     walkthrough: Option<walkthrough::Walkthrough>,
     paused_walks: HashMap<(mcskin_storage::SceneId, mcskin_editor::DocId), walkthrough::PausedWalk>,
     walk_pointer_cache: walk_pointer::WalkPointerCache,
@@ -200,6 +203,7 @@ impl EditorWindow {
             watch,
             observed_model_notice: None,
             viewport: Viewport::new(cx),
+            project_ui: Default::default(),
             walkthrough: None,
             paused_walks: HashMap::new(),
             walk_pointer_cache: Default::default(),
@@ -382,7 +386,11 @@ impl EditorWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let explorer = self.explorer(window, cx);
+        let explorer = if self.app.project().is_some() {
+            self.project_sidebar(window, cx)
+        } else {
+            self.explorer(window, cx)
+        };
         let colors = self.colors(window, cx);
         let rem = window.rem_size();
         let (color_min_raw, color_full) = self.color_panel_bounds(sidebar_px, window);
@@ -393,7 +401,11 @@ impl EditorWindow {
             let chrome_h = if cfg!(target_os = "macos") { 26. } else { 58. };
             (window.viewport_size().height - ui_size(chrome_h).to_pixels(rem)).max(px(0.))
         };
-        let explorer_min = ui_size(100.).to_pixels(rem).min(sidebar_h * 0.35);
+        let explorer_min = if self.app.project().is_some() {
+            ui_size(302.).to_pixels(rem).min(sidebar_h * 0.45)
+        } else {
+            ui_size(100.).to_pixels(rem).min(sidebar_h * 0.35)
+        };
         let color_max = color_full.min((sidebar_h - explorer_min).max(px(0.)));
         let color_min = color_min_raw.min(color_max);
         let color_px = self
@@ -480,7 +492,11 @@ impl EditorWindow {
         let sidebar_max = ui_size(520.)
             .to_pixels(rem)
             .min((view.width - ui_size(400.).to_pixels(rem)).max(view.width * 0.43));
-        let sidebar_min = ui_size(201.).to_pixels(rem).min(view.width * 0.30);
+        let sidebar_min = if self.app.project().is_some() {
+            ui_size(256.).to_pixels(rem).min(view.width * 0.39)
+        } else {
+            ui_size(201.).to_pixels(rem).min(view.width * 0.30)
+        };
         let sidebar_px = self
             .sidebar_width
             .to_pixels(rem)
@@ -563,6 +579,14 @@ impl EditorWindow {
 
 impl Render for EditorWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_project_ui();
+        if self.app.project().is_some()
+            && self.project_ui.page != projects::Page::Library
+            && self.panels.explorer_focused(window)
+        {
+            self.focus.focus(window, cx);
+        }
+        self.update_layer_thumbnails(window);
         if self.view_mode() == ViewMode::FirstPerson
             && self.view_supports_first_person() != Some(true)
         {

@@ -6,3 +6,4 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { version = "1", features = ["derive", "rc"] }

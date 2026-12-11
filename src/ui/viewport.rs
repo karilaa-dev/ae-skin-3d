@@ -1,3 +1,4 @@
+mod notes;
 mod placement;
 use mcskin_renderer::PlacementHandle;
 use placement::{Handles, PlacementDrag};
@@ -27,6 +28,11 @@ impl Pane {
 
 #[derive(Clone)]
 enum Gesture {
+    Note {
+        id: DocId,
+        revision: u64,
+        moving: Option<usize>,
+    },
     Paint,
     Placement(PlacementDrag),
     Pan,
@@ -240,6 +246,9 @@ impl Viewport {
         .collect::<Vec<_>>()
         .join("    ")
     }
+    pub(super) fn reset_sheet(&mut self) {
+        self.sheet_view = Default::default();
+    }
     pub fn reset(&mut self, combined: bool) {
         self.clear_swing();
         self.camera.reset_scene(combined);
@@ -411,7 +420,13 @@ impl EditorWindow {
         let width = docs.iter().map(|(_, _, b)| b[0]).max().unwrap_or(1) as f32;
         let height = docs.iter().map(|(_, _, b)| b[1]).sum::<u32>() as f32
             + docs.len().saturating_sub(1) as f32 * 2.;
+        let margin = if self.app.project().is_some() {
+            0.70
+        } else {
+            1.
+        };
         let scale = (w as f32 * 0.86 / width).min(h as f32 * 0.84 / height.max(1.))
+            * margin
             * self.viewport.sheet_view.zoom;
         let x = w as f32 / 2. + self.viewport.sheet_view.pan[0];
         let mut y = (h as f32 - height * scale) / 2. + self.viewport.sheet_view.pan[1];
@@ -502,7 +517,27 @@ impl EditorWindow {
             s.checkerboard
                 .then(|| s.checkerboard_colors.map(sheet::to_bgra)),
         );
-        for sheet in self.sheets(size) {
+        let sheets = self.sheets(size);
+        if self.app.project().is_some() {
+            // Keep the checkerboard inside the atlas. A quiet surround makes
+            // the edges of a transparent layer and the notes easy to read.
+            let outside = sheet::to_bgra([56, 60, 69, 255]);
+            let width = size[0] as usize;
+            for (y, row) in pixels.as_chunks_mut::<4>().0.chunks_mut(width).enumerate() {
+                let region = sheets.iter().find(|s| {
+                    let [_, top, _, height] = s.rect;
+                    (top..top + height).contains(&(y as f32))
+                });
+                if let Some(sheet) = region {
+                    let [x, _, w, _] = sheet.rect;
+                    row[..(x as usize).min(width)].fill(outside);
+                    row[((x + w) as usize).min(width)..].fill(outside);
+                } else {
+                    row.fill(outside);
+                }
+            }
+        }
+        for sheet in sheets {
             let image = self.display_texture(sheet.id, hover).unwrap();
             sheet::composite_bgra(
                 &mut pixels,
@@ -517,6 +552,12 @@ impl EditorWindow {
                     sheet.dims,
                     sheet.rect,
                 );
+            }
+            if self.app.active == Some(sheet.id) && self.app.project().is_some() {
+                let bounds =
+                    sheet::project(sheet.rect, sheet.dims, [0, 0, sheet.dims[0], sheet.dims[1]]);
+                sheet::line_rect(&mut pixels, bounds, sheet::to_bgra([120, 135, 157, 200]), 1);
+                self.draw_references(&mut pixels, sheet);
             }
             if self.app.combined {
                 let [x, y, r, b] =
@@ -1070,7 +1111,7 @@ impl EditorWindow {
                 } else {
                     CursorStyle::Crosshair
                 }
-            } else if self.camera_tool {
+            } else if self.camera_tool && !self.notes_mode() {
                 CursorStyle::OpenHand
             } else {
                 CursorStyle::Crosshair
@@ -1097,6 +1138,19 @@ impl EditorWindow {
                 )
                 .size_full(),
             );
+        if self.app.project().is_some() {
+            let folder = self.app.skin().unwrap().path.clone();
+            let references = self.notes_mode();
+            let bg = cx.theme().primary;
+            panel = panel
+                .drag_over::<ExternalPaths>(move |s, _, _, _| s.border_2().border_color(bg))
+                .on_drop(cx.listener(move |this, files: &ExternalPaths, _, cx| {
+                    this.drop_project_images(&folder, files.paths(), references, cx)
+                }));
+        }
+        if pane == Pane::Sheet && self.app.project().is_some() {
+            panel = panel.child(self.note_canvas(cx));
+        }
         if pane == Pane::Model
             && self.viewport.drag.as_ref().is_some_and(|drag| {
                 matches!(
@@ -1284,6 +1338,13 @@ impl EditorWindow {
         let gesture = match e.button {
             MouseButton::Left if let Some(target) = cube => Gesture::Cube(target),
             _ if self.placement_active() => self.placement_gesture(pane, e, at),
+            MouseButton::Left if pane == Pane::Sheet && self.notes_mode() => {
+                cx.stop_propagation();
+                let Some(note) = self.start_note(at, w, cx) else {
+                    return;
+                };
+                note
+            }
             MouseButton::Left if !self.camera_tool => Gesture::Paint,
             _ if pane == Pane::Model && self.view_mode() == ViewMode::FirstPerson => Gesture::Look,
             MouseButton::Left | MouseButton::Right if pane == Pane::Sheet => Gesture::Pan,
@@ -1318,6 +1379,14 @@ impl EditorWindow {
         if matches!(gesture, Gesture::Paint)
             && let Some(id) = self.app.active
         {
+            if self
+                .app
+                .editor
+                .document(id)
+                .is_some_and(|d| d.hidden_layer())
+            {
+                self.app.status = self.app.tr("Show the selected layer to paint");
+            }
             self.app.editor.begin(id);
             self.stroke(pane, at, at, e.modifiers);
             self.changed(cx);
@@ -1383,6 +1452,7 @@ impl EditorWindow {
         if e.pressed_button.is_none() {
             self.app.editor.end();
             self.viewport.drag = None;
+            self.project_ui.draft = None;
             cx.notify();
             return;
         }
@@ -1398,6 +1468,17 @@ impl EditorWindow {
         match &drag.gesture {
             Gesture::Placement(placement) if moved => {
                 self.place_at(placement, drag.start, at, e.modifiers.shift, cx);
+            }
+            Gesture::Note { .. } if moved => {
+                self.drag_note(&drag, at);
+                // Only reference pictures are rasterized into the sheet.
+                if self.project_ui.draft.as_ref().is_some_and(|n| {
+                    matches!(n.content, mcskin_editor::project::Content::Reference { .. })
+                }) {
+                    one = true;
+                } else {
+                    cx.notify();
+                }
             }
             Gesture::Paint => {
                 self.stroke(pane, drag.last, at, e.modifiers);
@@ -1520,7 +1601,10 @@ impl EditorWindow {
             return;
         };
         self.app.editor.end();
-        if let Gesture::Cube(target) = drag.gesture
+        if matches!(drag.gesture, Gesture::Note { .. }) {
+            let at = self.viewport.surfaces[Pane::Sheet.index()].local(e.position);
+            self.finish_note(&drag, at, cx);
+        } else if let Gesture::Cube(target) = drag.gesture
             && self.viewport.surfaces[0].cube_target(e.position, &self.viewport.camera)
                 == Some(target)
         {
@@ -1583,6 +1667,7 @@ impl EditorWindow {
     fn hover_hit(&self, pane: Pane, p: Point<Pixels>, m: Modifiers) -> Option<HoverHit> {
         let id = self.app.active?;
         if self.camera_tool
+            || self.notes_mode()
             || self.app.editor.document(id)?.is_read_only()
             || self.options.tool == mcskin_editor::Tool::Dropper
         {

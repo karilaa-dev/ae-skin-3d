@@ -109,6 +109,7 @@ impl Session {
                     pinned: false,
                     database_id: None,
                     disk_digest: [0; 32],
+                    disk_assets: Default::default(),
                 },
             );
             id

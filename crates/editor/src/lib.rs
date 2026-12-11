@@ -3,6 +3,9 @@
 pub mod color;
 mod paint;
 mod palette;
+pub mod project;
+use project::Project;
+use std::sync::{Arc, OnceLock};
 
 pub use image::RgbaImage;
 use image::{
@@ -38,6 +41,8 @@ pub fn encode_png(image: &RgbaImage) -> image::ImageResult<Vec<u8>> {
 
 pub struct Document {
     pixels: RgbaImage,
+    project: Option<Box<Project>>,
+    composite: OnceLock<RgbaImage>,
     read_only: bool,
     revision: u64,
     saved_revision: u64,
@@ -46,7 +51,28 @@ pub struct Document {
 
 impl Document {
     pub fn image(&self) -> &RgbaImage {
-        &self.pixels
+        match self.project() {
+            Some(p) => self.composite.get_or_init(|| p.composite(None)),
+            None => &self.pixels,
+        }
+    }
+    pub fn project(&self) -> Option<&Project> {
+        self.project.as_deref()
+    }
+    fn target(&self) -> &RgbaImage {
+        self.project()
+            .map_or(&self.pixels, |p| &p.layers[p.active].pixels)
+    }
+    fn target_mut(&mut self) -> &mut RgbaImage {
+        if let Some(p) = &mut self.project {
+            self.composite.take();
+            Arc::make_mut(&mut p.layers[p.active].pixels)
+        } else {
+            &mut self.pixels
+        }
+    }
+    pub fn hidden_layer(&self) -> bool {
+        self.project().is_some_and(|p| !p.layers[p.active].visible)
     }
     pub fn revision(&self) -> u64 {
         self.revision
@@ -71,12 +97,17 @@ pub enum ResizeMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HistoryAction<'a> {
+    Project,
     Paint { tool: Tool, pixels: usize },
     Resize { from: (u32, u32), to: (u32, u32) },
     Model { from: &'a str, to: &'a str },
 }
 
 enum Edit {
+    Project {
+        other: Box<Project>,
+        model: Option<(String, String)>,
+    },
     Paint {
         tool: Tool,
         points: Vec<((u32, u32), Color, Color)>,
@@ -96,6 +127,7 @@ enum Edit {
 }
 
 struct Change {
+    layer: Option<usize>,
     id: DocId,
     before_revision: u64,
     after_revision: u64,
@@ -120,6 +152,8 @@ impl Editor {
             self.next_id,
             Document {
                 pixels: image,
+                project: None,
+                composite: OnceLock::new(),
                 read_only,
                 revision: 0,
                 saved_revision: 0,
@@ -146,16 +180,16 @@ impl Editor {
     pub fn paint(&mut self, x: u32, y: u32, options: &PaintOptions) -> Option<Color> {
         let stroke = self.stroke.as_mut()?;
         let document = self.docs.get_mut(&stroke.id)?;
-        if x >= document.pixels.width() || y >= document.pixels.height() {
+        if x >= document.target().width() || y >= document.target().height() {
             return None;
         }
         if options.tool == Tool::Dropper {
-            return Some(document.pixels.get_pixel(x, y).0);
+            return Some(document.image().get_pixel(x, y).0);
         }
-        if document.read_only {
+        if document.read_only || document.hidden_layer() {
             return None;
         }
-        stroke.apply(&mut document.pixels, x, y, options, &mut self.stamp);
+        stroke.apply(document.target_mut(), x, y, options, &mut self.stamp);
         if !stroke.is_empty() {
             document.revision = stroke.after_revision;
             document.edited_since_open = true;
@@ -174,14 +208,15 @@ impl Editor {
     ) -> Option<RgbaImage> {
         let doc = self.document(id)?;
         if doc.read_only
+            || doc.hidden_layer()
             || self.stroke.is_some()
             || options.tool == Tool::Dropper
-            || x >= doc.pixels.width()
-            || y >= doc.pixels.height()
+            || x >= doc.target().width()
+            || y >= doc.target().height()
         {
             return None;
         }
-        let mut image = doc.pixels.clone();
+        let mut image = doc.target().clone();
         match options.tool {
             Tool::Fill => {
                 if let Some([left, top, w, h]) = options.face {
@@ -221,7 +256,10 @@ impl Editor {
                 }
             }
         }
-        Some(image)
+        Some(match doc.project() {
+            Some(p) => p.composite(Some(&image)),
+            None => image,
+        })
     }
 
     /// Interpolate sheet input. 3D input should sample the projected mesh
@@ -233,7 +271,7 @@ impl Editor {
         options: &PaintOptions,
     ) -> Option<Color> {
         let doc = self.docs.get(&self.stroke.as_ref()?.id)?;
-        let (w, h) = doc.pixels.dimensions();
+        let (w, h) = doc.target().dimensions();
         if [from, to].iter().any(|&(x, y)| x >= w || y >= h) {
             return None;
         }
@@ -276,7 +314,7 @@ impl Editor {
                 .points
                 .into_iter()
                 .filter_map(|((x, y), previous)| {
-                    let after = doc.pixels.get_pixel(x, y).0;
+                    let after = doc.target().get_pixel(x, y).0;
                     (after != previous.color).then_some(((x, y), previous.color, after))
                 })
                 .collect();
@@ -291,6 +329,7 @@ impl Editor {
         };
         self.redo.clear();
         self.undo.push(Change {
+            layer: doc.project().map(|p| p.active),
             id: stroke.id,
             before_revision: stroke.before_revision,
             after_revision: stroke.after_revision,
@@ -317,16 +356,26 @@ impl Editor {
         let mut change = source.pop()?;
         let id = change.id;
         let doc = self.docs.get_mut(&id).expect("history document is open");
+        if let Some(index) = change.layer {
+            doc.project
+                .as_mut()
+                .expect("stroke belongs to a project")
+                .active = index;
+        }
         match &mut change.edit {
+            Edit::Project { other, .. } => {
+                std::mem::swap(doc.project.as_mut().unwrap(), other);
+                doc.composite.take();
+            }
             Edit::Paint { points, .. } => {
+                let pixels = doc.target_mut();
                 for &((x, y), before, after) in points.iter() {
-                    doc.pixels
-                        .put_pixel(x, y, Rgba(if redo { after } else { before }));
+                    pixels.put_pixel(x, y, Rgba(if redo { after } else { before }));
                 }
             }
             Edit::FillSpans(fill) => {
-                let stride = doc.pixels.width() as usize;
-                let pixels = doc.pixels.as_mut().as_chunks_mut::<4>().0;
+                let stride = doc.target().width() as usize;
+                let pixels = doc.target_mut().as_mut().as_chunks_mut::<4>().0;
                 let color = if redo { fill.after } else { fill.before };
                 for &(y, lx, rx) in &fill.spans {
                     let row = y as usize * stride;
@@ -342,7 +391,11 @@ impl Editor {
             change.before_revision
         };
         let model = match &change.edit {
-            Edit::Resize {
+            Edit::Project {
+                model: Some((from, to)),
+                ..
+            }
+            | Edit::Resize {
                 model: Some((from, to)),
                 ..
             }
@@ -358,6 +411,7 @@ impl Editor {
         let stack = if redo { &self.redo } else { &self.undo };
         stack.iter().rev().map(|change| {
             let action = match &change.edit {
+                Edit::Project { .. } => HistoryAction::Project,
                 Edit::Paint { tool, points } => HistoryAction::Paint {
                     tool: *tool,
                     pixels: points.len(),
@@ -409,6 +463,9 @@ impl Editor {
         height: u32,
         mode: ResizeMode,
     ) -> io::Result<()> {
+        if self.document(id).is_some_and(|doc| doc.project.is_some()) {
+            return self.resize_project(id, width, height, mode, None);
+        }
         if let Some(image) = self.prepare_resize(id, width, height, mode)? {
             self.commit_resize(id, image)?;
         }
@@ -424,7 +481,7 @@ impl Editor {
         mode: ResizeMode,
     ) -> io::Result<Option<RgbaImage>> {
         let doc = self.docs.get(&id).ok_or(io::ErrorKind::NotFound)?;
-        if doc.read_only {
+        if doc.read_only || doc.project.is_some() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 128 * 1024 * 1024 {
@@ -433,19 +490,10 @@ impl Editor {
                 "Invalid texture dimensions",
             ));
         }
-        if doc.pixels.dimensions() == (width, height) {
+        if doc.target().dimensions() == (width, height) {
             return Ok(None);
         }
-        let image = match mode {
-            ResizeMode::Scale => {
-                imageops::resize(&doc.pixels, width, height, imageops::FilterType::Nearest)
-            }
-            ResizeMode::Canvas => {
-                let mut new = RgbaImage::new(width, height);
-                imageops::replace(&mut new, &doc.pixels, 0, 0);
-                new
-            }
-        };
+        let image = resized(&doc.pixels, width, height, mode);
         Ok(Some(image))
     }
 
@@ -461,15 +509,16 @@ impl Editor {
     ) -> io::Result<()> {
         self.end();
         let doc = self.docs.get_mut(&id).ok_or(io::ErrorKind::NotFound)?;
-        if doc.read_only {
+        if doc.read_only || doc.project.is_some() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let from = doc.pixels.dimensions();
+        let from = doc.target().dimensions();
         let to = image.dimensions();
         let other = std::mem::replace(&mut doc.pixels, image);
         self.next_revision += 1;
         self.redo.clear();
         self.undo.push(Change {
+            layer: None,
             id,
             before_revision: doc.revision,
             after_revision: self.next_revision,
@@ -497,6 +546,7 @@ impl Editor {
             doc.edited_since_open = true;
             self.redo.clear();
             self.undo.push(Change {
+                layer: None,
                 id,
                 before_revision: doc.revision,
                 after_revision: doc.revision,
@@ -507,5 +557,16 @@ impl Editor {
             });
         }
         Ok(())
+    }
+}
+
+fn resized(pixels: &RgbaImage, width: u32, height: u32, mode: ResizeMode) -> RgbaImage {
+    match mode {
+        ResizeMode::Scale => imageops::resize(pixels, width, height, imageops::FilterType::Nearest),
+        ResizeMode::Canvas => {
+            let mut new = RgbaImage::new(width, height);
+            imageops::replace(&mut new, pixels, 0, 0);
+            new
+        }
     }
 }

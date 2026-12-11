@@ -134,6 +134,33 @@ impl EditorWindow {
                     })
                     .aria_label(description)
                     .tooltip(chrome::tip(doc.path.display().to_string().into()))
+                    .when(
+                        self.app
+                            .editor
+                            .document(id)
+                            .is_some_and(|d| d.project().is_some()),
+                        |tab| {
+                            let dest = doc.path.clone();
+                            let target = dest.clone();
+                            let bg = theme.drop_target;
+                            tab.child(self.glyph("project", theme.primary, 14.))
+                                .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(bg))
+                                .drag_over::<crate::panels::DraggedPath>(move |s, _, _, _| s.bg(bg))
+                                .on_drop(cx.listener(move |this, files: &ExternalPaths, _, cx| {
+                                    this.drop_project_images(&dest, files.paths(), false, cx)
+                                }))
+                                .on_drop(cx.listener(
+                                    move |this, file: &crate::panels::DraggedPath, _, cx| {
+                                        this.drop_project_images(
+                                            &target,
+                                            std::slice::from_ref(&file.path),
+                                            false,
+                                            cx,
+                                        )
+                                    },
+                                ))
+                        },
+                    )
                     .when(doc.pinned, |tab| {
                         tab.child(
                             svg()
@@ -197,6 +224,28 @@ impl EditorWindow {
             let Some(doc) = session.documents.get(&id) else {
                 return menu;
             };
+            if session
+                .editor
+                .document(id)
+                .is_some_and(|d| d.project().is_none())
+            {
+                let owner = owner.clone();
+                let path = doc.path.clone();
+                menu = menu
+                    .item(
+                        PopupMenuItem::new(session.tr("Create project from skin")).on_click(
+                            move |_, w, cx| {
+                                let _ = owner.update(cx, |this, cx| {
+                                    let result = this.app.create_project(&path);
+                                    this.report(result);
+                                    this.focus.focus(w, cx);
+                                    this.changed(cx);
+                                });
+                            },
+                        ),
+                    )
+                    .separator();
+            }
             for (label, action) in [
                 ("Close", CloseTabs::This),
                 ("Close Others", CloseTabs::Others),

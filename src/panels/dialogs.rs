@@ -10,6 +10,7 @@ impl EditorWindow {
         let value = match &dialog {
             FileDialog::Rename(p) | FileDialog::Move { source: p, .. } => Some(entry_name(p)),
             FileDialog::Folder(_) => Some(String::new()),
+            FileDialog::Project(request) => Some(request.value.clone()),
             _ => None,
         };
         if let FileDialog::Move { parent, .. } | FileDialog::MoveBatch { parent, .. } = &dialog {
@@ -31,7 +32,7 @@ impl EditorWindow {
 
     pub(super) fn close_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.flush_preferences(cx);
-        let from_explorer = self.panels.dialog.is_some();
+        let from_explorer = self.panels.dialog.is_some() && self.app.project().is_none();
         self.panels.show_settings = false;
         self.panels.show_capes = false;
         self.panels.show_download = false;
@@ -56,6 +57,7 @@ impl EditorWindow {
         let name = self.panels.name.read(cx).value().trim().to_owned();
         let named = |dir: bool, name: String| if dir { name } else { format!("{name}.png") };
         let r = match dialog {
+            FileDialog::Project(request) => self.submit_project_prompt(request, name),
             FileDialog::Folder(parent) => self.app.create_folder(&parent, &name).map(|_| {
                 self.panels.expanded.insert(parent.clone());
                 self.panels.selected = Some(parent.join(name));
@@ -111,7 +113,7 @@ impl EditorWindow {
         match r {
             Ok(()) => {
                 self.panels.dialog = None;
-                if self.gallery_open {
+                if self.gallery_open || self.app.project().is_some() {
                     self.focus.focus(window, cx);
                 } else {
                     self.panels.focus.focus(window, cx);
@@ -198,7 +200,7 @@ impl EditorWindow {
                 Some(FileDialog::Move { .. } | FileDialog::MoveBatch { .. }) => {
                     self.panels.move_focus.focus(window, cx)
                 }
-                Some(FileDialog::Folder(_) | FileDialog::Rename(_)) => {
+                Some(FileDialog::Project(_) | FileDialog::Folder(_) | FileDialog::Rename(_)) => {
                     self.panels.name.update(cx, |s, cx| s.focus(window, cx))
                 }
                 None if self.panels.show_download => {
@@ -348,6 +350,13 @@ impl EditorWindow {
             )
         };
         match dialog {
+            FileDialog::Project(request) => (
+                self.app.tr(request.title),
+                410.,
+                body.child(chrome::field(Input::new(&self.panels.name)).aria_label(request.title))
+                    .into_any_element(),
+                footer(chrome::Look::Primary, "Apply"),
+            ),
             FileDialog::Folder(dir) => (
                 "New folder".into(),
                 410.,

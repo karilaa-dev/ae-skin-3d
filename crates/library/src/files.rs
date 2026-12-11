@@ -16,9 +16,48 @@ pub struct Entry {
     pub path: PathBuf,
     /// The folder name or skin stem as displayed by the original explorer.
     pub name: String,
+    /// Expandable folders only. Project directories behave like skin documents.
     pub is_dir: bool,
+    pub is_project: bool,
     pub depth: usize,
     pub modified: Option<SystemTime>,
+}
+
+pub const PROJECT_FILE: &str = "skin-project.json";
+
+pub fn is_project(path: &Path) -> bool {
+    fs::symlink_metadata(path.join(PROJECT_FILE)).is_ok_and(|m| m.is_file() && !linked(&m))
+}
+
+/// Publish a complete, staged project beside its source, never replacing a sibling.
+pub fn publish_project(
+    root: &Path,
+    parent: &Path,
+    name: &str,
+    stage: tempfile::TempDir,
+) -> io::Result<PathBuf> {
+    let parent = checked_folder(root, parent)?;
+    if !is_project(stage.path()) || stage.path().parent() != Some(&parent) {
+        return Err(invalid("Invalid project folder"));
+    }
+    for n in 1u32.. {
+        let folder = if n == 1 {
+            name.to_owned()
+        } else {
+            format!("{name} {n}")
+        };
+        validate_name(&folder, "")?;
+        let path = parent.join(folder);
+        match rename_exclusive(stage.path(), &path) {
+            Ok(()) => {
+                let _ = stage.keep();
+                return Ok(path);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(invalid("Too many projects"))
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -76,7 +115,7 @@ pub fn visible_library_entry(root: &Path, path: &Path) -> bool {
         if components.peek().is_none() {
             return meta.is_dir() || (meta.is_file() && is_png(&current));
         }
-        if !meta.is_dir() {
+        if !meta.is_dir() || is_project(&current) {
             return false;
         }
     }
@@ -105,6 +144,7 @@ fn children(directory: &Path, depth: usize) -> io::Result<Vec<Entry>> {
             continue;
         }
         let is_dir = meta.is_dir();
+        let project = is_dir && is_project(&path);
         if !is_dir && !(meta.is_file() && is_png(&path)) {
             continue;
         }
@@ -116,11 +156,18 @@ fn children(directory: &Path, depth: usize) -> io::Result<Vec<Entry>> {
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-        let modified = (!is_dir).then(|| meta.modified().ok()).flatten();
+        let modified = if project {
+            fs::metadata(path.join(PROJECT_FILE))
+                .and_then(|m| m.modified())
+                .ok()
+        } else {
+            (!is_dir).then(|| meta.modified().ok()).flatten()
+        };
         entries.push(Entry {
             path,
             name,
-            is_dir,
+            is_dir: is_dir && !project,
+            is_project: project,
             depth,
             modified,
         });
@@ -131,6 +178,9 @@ fn children(directory: &Path, depth: usize) -> io::Result<Vec<Entry>> {
 }
 
 fn walk(root: &Path, mut visit: impl FnMut(Entry) -> bool) -> io::Result<bool> {
+    if is_project(root) {
+        return Ok(false);
+    }
     let mut stack: Vec<_> = children(root, 0)?.into_iter().rev().collect();
     while let Some(entry) = stack.pop() {
         if entry.is_dir {
@@ -177,7 +227,7 @@ fn checked_entry(root: &Path, path: &Path) -> io::Result<PathBuf> {
 
 fn checked_folder(root: &Path, path: &Path) -> io::Result<PathBuf> {
     let path = checked_entry(root, path)?;
-    if !path.is_dir() {
+    if !path.is_dir() || is_project(&path) {
         return Err(invalid("Choose a library folder"));
     }
     Ok(path)
@@ -195,7 +245,8 @@ fn checked_source(root: &Path, path: &Path) -> io::Result<PathBuf> {
     Ok(source)
 }
 
-fn validate_name(name: &str, extension: &str) -> io::Result<()> {
+/// Check a single filename stem and extension for cross-platform use.
+pub fn validate_name(name: &str, extension: &str) -> io::Result<()> {
     let reserved = name.split('.').next().unwrap_or("").to_uppercase();
     let device = ["COM", "LPT"].iter().any(|p| {
         reserved.strip_prefix(p).is_some_and(|n| {

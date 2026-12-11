@@ -38,6 +38,7 @@ enum Page {
 
 #[derive(Clone)]
 pub(crate) enum FileDialog {
+    Project(crate::ui::ProjectPrompt),
     Rename(PathBuf),
     Folder(PathBuf),
     Delete(PathBuf),
@@ -201,8 +202,9 @@ impl PanelState {
 }
 
 #[derive(Clone)]
-struct DraggedPath {
-    path: PathBuf,
+pub(crate) struct DraggedPath {
+    pub(crate) path: PathBuf,
+    project: bool,
     is_dir: bool,
     modified: Option<std::time::SystemTime>,
     icons: IconSet,
@@ -211,6 +213,9 @@ struct DraggedPath {
 
 impl DraggedPath {
     fn icon(&self, expanded: bool, window: &mut Window, cx: &mut App) -> AnyElement {
+        if self.project {
+            return icon("project", self.icons, cx.theme().primary, 16.);
+        }
         if self.is_dir {
             return icon(
                 if expanded { "folder-open" } else { "folder" },
@@ -283,6 +288,7 @@ impl EditorWindow {
             let mut errors = Vec::new();
             for root in &roots {
                 entries.push(Entry {
+                    is_project: false,
                     path: root.clone(),
                     name: root
                         .file_name()
@@ -371,7 +377,9 @@ impl EditorWindow {
     pub(crate) fn is_entry_dir(&self, path: &Path) -> bool {
         self.panels.dirs.contains(path)
             || self.app.library.iter().any(|r| r == path)
-            || (!self.panels.modified.contains_key(path) && path.is_dir())
+            || (!self.panels.modified.contains_key(path)
+                && path.is_dir()
+                && !mcskin_library::is_project(path))
     }
 
     fn library_parent(&self) -> Option<PathBuf> {
@@ -694,6 +702,7 @@ impl EditorWindow {
         let is_dir = entry.is_dir;
         let label = entry.name.clone();
         let item = DraggedPath {
+            project: entry.is_project,
             path: p.clone(),
             is_dir,
             modified: self.panels.modified.get(p).copied(),
@@ -743,7 +752,7 @@ impl EditorWindow {
             row = row.child(div().w(ui_size(12.)).flex_shrink_0());
         }
         row = row.child(item.icon(expanded, window, cx));
-        let target = if is_dir {
+        let target = if is_dir || entry.is_project {
             p.clone()
         } else {
             p.parent().unwrap_or(p).to_owned()
@@ -764,7 +773,7 @@ impl EditorWindow {
                 .external_drag_payload(|item: &DraggedPath, _, _| {
                     Some(ExternalDragPayload::Files(FileDragPaths::new([(
                         item.path.clone(),
-                        item.is_dir,
+                        item.is_dir || item.project,
                     )])))
                 });
         }
@@ -839,7 +848,7 @@ impl EditorWindow {
         match command {
             "rename" => self.begin_dialog(FileDialog::Rename(path), window, cx),
             "delete" => self.begin_dialog(FileDialog::Delete(path), window, cx),
-            "duplicate" if !path.is_dir() => {
+            "duplicate" if !self.is_entry_dir(&path) => {
                 let r = self.app.duplicate(&path);
                 self.report(r);
                 self.changed(cx);
@@ -943,6 +952,10 @@ impl EditorWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<(PathBuf, PathBuf)> {
+        if mcskin_library::is_project(parent) {
+            self.drop_project_images(parent, sources, false, cx);
+            return Vec::new();
+        }
         let copy = w.modifiers().control || (cfg!(target_os = "macos") && w.modifiers().alt);
         let mut moved = Vec::new();
         for source in sources {
@@ -1004,6 +1017,10 @@ impl EditorWindow {
         parent: &Path,
         cx: &mut Context<Self>,
     ) {
+        if mcskin_library::is_project(parent) {
+            self.drop_project_images(parent, paths, false, cx);
+            return;
+        }
         let mut imported = 0;
         let mut errors = vec![];
         for file in paths {
@@ -1127,6 +1144,7 @@ mod tests {
     fn e(path: &str, depth: usize, dir: bool) -> Entry {
         let path = PathBuf::from(path);
         Entry {
+            is_project: false,
             name: path.file_name().unwrap().to_string_lossy().into_owned(),
             path,
             depth,

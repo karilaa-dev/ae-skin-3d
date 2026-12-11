@@ -736,6 +736,9 @@ impl EditorWindow {
             .unwrap_or_else(|_| "Players/Steve".to_owned());
         let load_path = path.clone();
         let task = cx.background_executor().spawn(async move {
+            if load_path.is_dir() {
+                return crate::session::projects::thumbnail(&load_path);
+            }
             let bytes = std::fs::read(&load_path)?;
             let image = mcskin_editor::decode_png(&bytes)?;
             anyhow::Ok(image)
@@ -1337,9 +1340,13 @@ impl EditorWindow {
 
         let check_path = path.clone();
         let click_path = path.clone();
-        let subtitle = model_id
-            .map(model_display_label)
-            .unwrap_or_else(|| self.app.tr("Skin"));
+        let subtitle = if entry.is_project {
+            self.app.tr("Skin project")
+        } else {
+            model_id
+                .map(model_display_label)
+                .unwrap_or_else(|| self.app.tr("Skin"))
+        };
 
         let checkbox = div()
             .id(("gallery-skin-check", index))
@@ -1408,7 +1415,7 @@ impl EditorWindow {
             .on_drag(drag_item, |item, _, _, cx| cx.new(|_| item.clone()))
             .external_drag_payload(|item: &GalleryDrag, _, _| {
                 Some(ExternalDragPayload::Files(FileDragPaths::new(
-                    item.paths.iter().cloned().map(|p| (p, false)),
+                    item.paths.iter().map(|p| (p.clone(), p.is_dir())),
                 )))
             })
             .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
@@ -1424,6 +1431,19 @@ impl EditorWindow {
                     cx.notify();
                 }
             }))
+            .when(entry.is_project, |card| {
+                let target = path.clone();
+                let external = path.clone();
+                let bg = t.drop_target;
+                card.drag_over::<GalleryDrag>(move |s, _, _, _| s.bg(bg))
+                    .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(bg))
+                    .on_drop(cx.listener(move |this, drag: &GalleryDrag, _, cx| {
+                        this.drop_project_images(&target, &drag.paths, false, cx)
+                    }))
+                    .on_drop(cx.listener(move |this, files: &ExternalPaths, _, cx| {
+                        this.drop_project_images(&external, files.paths(), false, cx)
+                    }))
+            })
             .context_menu(self.entry_menu(path, false, cx))
             .child(
                 div()
@@ -1444,6 +1464,15 @@ impl EditorWindow {
                             .object_fit(ObjectFit::Contain)
                             .into_any_element(),
                         None => self.glyph("image", t.muted_foreground, 24.),
+                    })
+                    .when(entry.is_project, |stage| {
+                        stage.child(
+                            div()
+                                .absolute()
+                                .top_2()
+                                .right_2()
+                                .child(self.glyph("project", t.primary, 15.)),
+                        )
                     })
                     .child(checkbox),
             )
@@ -2499,6 +2528,7 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         Entry {
+            is_project: false,
             path: p,
             name,
             is_dir,

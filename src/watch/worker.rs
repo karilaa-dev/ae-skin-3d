@@ -14,6 +14,7 @@ pub(crate) struct Changes {
     pub roots: Vec<PathBuf>,
     pub reset: bool,
     pub removed: Vec<PathBuf>,
+    pub projects: Vec<(PathBuf, String)>,
     pub records: Vec<(PathBuf, i64, String)>,
     pub error: Option<String>,
     pub(super) changed: bool,
@@ -53,7 +54,8 @@ impl Index {
             }
             return;
         }
-        if path.is_file() {
+        let file = path.is_file();
+        if file || mcskin_library::is_project(path) {
             // A directory called e.g. pack.png can be replaced by a file in one event burst.
             let descendants: Vec<_> = self
                 .entries
@@ -66,7 +68,7 @@ impl Index {
                 self.entries.remove(&removed);
                 out.removed.push(removed);
             }
-            self.index_file(path.to_owned(), out);
+            self.index_file(path.to_owned(), !file, out);
             return;
         }
         let children = match mcskin_library::scan(path) {
@@ -83,7 +85,7 @@ impl Index {
             }
             fresh.insert(child.path.clone());
             if !child.is_dir {
-                self.index_file(child.path, out);
+                self.index_file(child.path, child.is_project, out);
             }
         }
         self.entries.retain(|entry| {
@@ -98,10 +100,16 @@ impl Index {
         out.changed = true;
     }
 
-    fn index_file(&mut self, path: PathBuf, out: &mut Changes) {
-        match self.db.identify_cached(&path) {
-            Ok((id, model)) => out.records.push((path.clone(), id, model)),
-            Err(error) => out.error = Some(format!("{}: {error:#}", path.display())),
+    fn index_file(&mut self, path: PathBuf, project: bool, out: &mut Changes) {
+        if project {
+            if let Ok(model) = crate::session::projects::model(&path) {
+                out.projects.push((path.clone(), model));
+            }
+        } else {
+            match self.db.identify_cached(&path) {
+                Ok((id, model)) => out.records.push((path.clone(), id, model)),
+                Err(error) => out.error = Some(format!("{}: {error:#}", path.display())),
+            }
         }
         self.entries.insert(path);
         out.changed = true;
@@ -265,6 +273,21 @@ pub(super) fn run(
                 }
             }
         }
+        // A new manifest turns a folder into a single document, and replacing
+        // it changes the gallery thumbnail and the portable model selection.
+        paths = paths
+            .into_iter()
+            .map(|path| {
+                if path
+                    .file_name()
+                    .is_some_and(|n| n == mcskin_library::PROJECT_FILE)
+                    && let Some(parent) = path.parent()
+                {
+                    return parent.to_owned();
+                }
+                path
+            })
+            .collect();
         let mut processed: Option<PathBuf> = None;
         for path in paths {
             if !roots.iter().any(|r| path.starts_with(r))

@@ -13,7 +13,7 @@ impl Session {
         let files = if source.is_dir() {
             library::scan(source)?
                 .into_iter()
-                .filter(|entry| !entry.is_dir)
+                .filter(|entry| !entry.is_dir && !entry.is_project)
                 .map(|entry| entry.path)
                 .collect()
         } else {
