@@ -109,6 +109,13 @@ impl Action {
             Menu(super::Menu::Model) => active_model.map_or("model", model_picker::model_icon),
             Mode(ViewMode::Texture) => "view-2d",
             Mode(ViewMode::Hybrid) => "hybrid",
+            Split(PreviewSide::Top) => "arrow-up",
+            Split(PreviewSide::Bottom) => "arrow-down",
+            Split(PreviewSide::Left) => "arrow-left",
+            Split(PreviewSide::Right) => "arrow-right",
+            DefaultLayout => "reset",
+            Menu(super::Menu::PreviewLayout) => "hybrid",
+            TogglePreview => "external",
             Mode(ViewMode::FirstPerson) => "first-person",
             InterfaceZoom(shortcuts::Zoom::In) => "zoom-in",
             InterfaceZoom(shortcuts::Zoom::Out) => "zoom-out",
@@ -271,6 +278,7 @@ impl EditorWindow {
             SelectScene(id) => *id == s.active_scene(),
             OpenGallery => self.gallery_open,
             Mode(mode) => self.view_mode() == *mode,
+            Split(side) => self.view_mode() == ViewMode::Hybrid && s.preview_side == *side,
             Place(tool) => self.placement_tool == Some(*tool),
             TimePreset(time) => s.scene_time == *time,
             Tool(tool) => {
@@ -404,6 +412,10 @@ impl EditorWindow {
                     ("Hybrid", Mode(ViewMode::Hybrid)),
                     ("First person", Mode(ViewMode::FirstPerson)),
                     ("Reset camera", Reset),
+                ],
+                vec![
+                    ("3D preview layout…", Menu(super::Menu::PreviewLayout)),
+                    (self.preview_window_label(), TogglePreview),
                 ],
                 vec![
                     ("Grid", Grid),

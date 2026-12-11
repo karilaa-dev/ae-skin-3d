@@ -68,7 +68,8 @@ impl EditorWindow {
         } else {
             0.
         };
-        let view_pill = |labels: bool| 8. + if labels { 306. } else { 126. } + hand;
+        // Include the active Hybrid arrow when deciding whether labels fit.
+        let view_pill = |labels: bool| 8. + if labels { 324. } else { 142. } + hand;
         let side = model_pill.max(corner);
         let centered = canvas - 2. * (side + 6.) >= view_pill(false);
         let labels = canvas - 2. * (side + 6.) >= view_pill(true);

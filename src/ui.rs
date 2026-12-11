@@ -5,6 +5,7 @@ mod controls;
 mod cube;
 mod floating;
 mod gallery;
+mod hybrid;
 mod lifecycle;
 pub(crate) use lifecycle::request_quit;
 #[cfg(target_os = "macos")]
@@ -36,7 +37,7 @@ use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_pane
 use gpui_kit::component::{ActiveTheme, Theme as KitTheme, ThemeMode, WindowExt as _};
 use gpui_kit::{prelude::*, *};
 use mcskin_editor::{Brush, PaintOptions};
-use mcskin_storage::{EditorLayout, Theme, ViewMode};
+use mcskin_storage::{EditorLayout, PreviewSide, Theme, ViewMode};
 pub(crate) use placement::{PlacementTool, TransformInputs, TransformProperty};
 use std::{
     collections::{BTreeSet, HashMap},
@@ -94,6 +95,7 @@ enum Menu {
     Undo,
     Redo,
     ViewModes,
+    PreviewLayout,
     Display,
 }
 
@@ -109,6 +111,8 @@ pub(crate) struct EditorWindow {
     watch: crate::watch::LibraryWatch,
     observed_model_notice: Option<i64>,
     viewport: Viewport,
+    detached: Option<AnyWindowHandle>,
+    split_drag: Option<hybrid::SplitDrag>,
     project_ui: projects::ProjectUi,
     walkthrough: Option<walkthrough::Walkthrough>,
     paused_walks: HashMap<(mcskin_storage::SceneId, mcskin_editor::DocId), walkthrough::PausedWalk>,
@@ -190,6 +194,12 @@ impl EditorWindow {
         let gallery = gallery::GalleryState::new(app.settings.grid, window, cx);
         let sidebar_rows = cx.new(|_| ResizableState::default());
         cx.observe(&sidebar_rows, |_, _, cx| cx.notify()).detach();
+        cx.observe_window_activation(window, |this, w, cx| {
+            if !w.is_window_active() && this.split_drag.is_some() {
+                this.cancel_split(cx);
+            }
+        })
+        .detach();
         crate::updates::check(false, window, cx);
         let mut editor = Self {
             app,
@@ -203,6 +213,8 @@ impl EditorWindow {
             watch,
             observed_model_notice: None,
             viewport: Viewport::new(cx),
+            detached: None,
+            split_drag: None,
             project_ui: Default::default(),
             walkthrough: None,
             paused_walks: HashMap::new(),
@@ -511,12 +523,11 @@ impl EditorWindow {
             .flex_1()
             .min_h_0()
             .overflow_hidden();
-        if mode != ViewMode::Texture {
-            workspace = workspace.child(self.pane(viewport::Pane::Model, cx));
-        }
-        if mode == ViewMode::Texture || mode == ViewMode::Hybrid {
-            workspace = workspace.child(self.pane(viewport::Pane::Sheet, cx));
-        }
+        workspace = workspace.child(match mode {
+            ViewMode::Texture => self.pane(viewport::Pane::Sheet, cx),
+            ViewMode::Hybrid => self.hybrid_view(cx),
+            _ => self.pane(viewport::Pane::Model, cx),
+        });
         if floating {
             workspace = workspace.children(self.floating_controls(room, window, modal_open, cx));
         }
