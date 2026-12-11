@@ -12,7 +12,10 @@ const APP_ICON: &[u8] = include_bytes!("../packaging/ae-skin-3d.png");
 gpui_kit::assets::icon_assets!(
     AppIcons,
     [
+        ArrowDown,
         ArrowDownAZ,
+        Layers,
+        EyeOff,
         ArrowRightLeft,
         ArrowUpZA,
         Box,
@@ -233,6 +236,9 @@ pub(crate) fn icon_path(key: &str, set: IconSet) -> &'static str {
         "pause" => "icons/pause.svg",
         "gallery" => "icons/layout-grid.svg",
         "sidebar" => "icons/panel-left.svg",
+        "project" => "icons/layers.svg",
+        "eye-off" => "icons/eye-off.svg",
+        "arrow-down" => "icons/arrow-down.svg",
         "arrow-up" => "icons/arrow-up.svg",
         "user" => "icons/user.svg",
         "reset" | "reset-angle" => "icons/rotate-ccw.svg",

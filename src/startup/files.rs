@@ -14,9 +14,14 @@ fn local_skins(urls: Vec<String>) -> Vec<PathBuf> {
         .filter_map(|text| {
             let url = Url::parse(&text).ok()?;
             let path = url.to_file_path().ok()?;
-            path.extension()
+            (path
+                .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
-                .then_some(path)
+                || path
+                    .file_name()
+                    .is_some_and(|n| n == mcskin_library::PROJECT_FILE)
+                || mcskin_library::is_project(&path))
+            .then_some(path)
         })
         .collect()
 }

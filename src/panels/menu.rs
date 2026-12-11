@@ -18,6 +18,9 @@ impl EditorWindow {
                 let root = this.app.library.contains(&path);
                 let icons = this.app.settings.icons;
                 let mut actions: Vec<(&'static str, &'static str)> = Vec::with_capacity(8);
+                if !directory && !mcskin_library::is_project(&path) {
+                    actions.push(("project", "Create project from skin"));
+                }
                 if !root {
                     actions.extend([("rename", "Rename…"), ("move", "Move to…")]);
                     if !directory {
@@ -57,6 +60,17 @@ impl EditorWindow {
                         let _ = owner.update(cx, |this, cx| {
                             this.panels.selected = Some(path.clone());
                             match key {
+                                "project" => {
+                                    let result = this.app.create_project(&path);
+                                    if result.is_ok() {
+                                        this.panels.selected =
+                                            this.app.skin().map(|s| s.path.clone());
+                                        this.gallery_open = false;
+                                        this.focus.focus(w, cx);
+                                    }
+                                    this.report(result);
+                                    this.changed(cx);
+                                }
                                 "rename" => {
                                     this.begin_dialog(FileDialog::Rename(path.clone()), w, cx)
                                 }

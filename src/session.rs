@@ -5,6 +5,7 @@ mod legacy_install;
 mod library_watch;
 mod models;
 mod new_skin;
+pub(crate) mod projects;
 mod setup;
 mod tabs;
 pub(crate) use tabs::CloseTabs;
@@ -33,6 +34,7 @@ pub struct SkinFile {
     database_id: Option<i64>,
     // Detect another editor's save before replacing its work.
     disk_digest: [u8; 32],
+    disk_assets: projects::SavedAssets,
     disk_dimensions: (u32, u32),
     disk_model: String,
 }
@@ -159,6 +161,15 @@ impl Session {
     fn find_or_open(&mut self, path: &Path) -> Result<(DocId, bool)> {
         let path =
             dunce::canonicalize(path).with_context(|| format!("Opening {}", path.display()))?;
+        if library::is_project(&path) {
+            return self.open_project(path);
+        }
+        if path.file_name().is_some_and(|n| n == library::PROJECT_FILE)
+            && let Some(folder) = path.parent()
+            && library::is_project(folder)
+        {
+            return self.open_project(folder.to_owned());
+        }
         let (database_id, model) = self.db.identify(&path)?;
         if let Some((&id, file)) = self
             .documents
@@ -183,6 +194,7 @@ impl Session {
                 pinned: false,
                 database_id: Some(database_id),
                 disk_digest: Sha256::digest(&bytes).into(),
+                disk_assets: Default::default(),
             },
         );
         if let Some(detected) = self.db.take_detection_notice(database_id)? {
@@ -261,6 +273,12 @@ impl Session {
     pub fn set_model(&mut self, name: &str) -> Result<()> {
         self.model(name)?;
         let id = self.active.context("Select a skin first")?;
+        if self.project().is_some() {
+            self.editor
+                .record_model_change(id, &self.documents[&id].model, name)?;
+            self.restore_model(id, name.to_owned());
+            return self.activate(id);
+        }
         self.locate_open_file(id)?;
         let file = self.documents.get_mut(&id).context("Document closed")?;
         // An undone resize can leave a different texture on disk. In that case publish
@@ -372,6 +390,13 @@ impl Session {
 
     fn save_id(&mut self, id: DocId) -> Result<()> {
         self.editor.end();
+        if self
+            .editor
+            .document(id)
+            .is_some_and(|d| d.project().is_some())
+        {
+            return self.save_project(id);
+        }
         self.locate_open_file(id)?;
         let file = self.documents.get_mut(&id).unwrap();
         let doc = self.editor.document(id).context("Document closed")?;
@@ -428,8 +453,17 @@ impl Session {
         let image = self.image().context("Missing texture")?;
         let dimensions = image.dimensions();
         let bytes = encode_png(image)?;
+        let export = self.project().is_some();
+        let internal = export && projects::internal_export(&file.path, path)?;
         write_png(path, &bytes)?;
-        self.db.remember(path, &model)?;
+        if !internal {
+            self.db.remember(path, &model)?;
+            self.library_version += 1;
+        }
+        if export {
+            self.status = format!("Exported {}", path.display());
+            return Ok(());
+        }
         let (db_id, _) = self.db.identify(path)?;
         let file = self.documents.get_mut(&id).unwrap();
         file.path = dunce::canonicalize(path)?;
@@ -439,7 +473,6 @@ impl Session {
         file.disk_model = model;
         self.editor.mark_saved(id);
         self.keep_tab(id);
-        self.library_version += 1;
         self.activate(id)
     }
 
@@ -513,6 +546,10 @@ impl Session {
     }
 
     pub fn duplicate(&mut self, path: &Path) -> Result<()> {
+        if library::is_project(path) {
+            let copy = self.copy_to(path, path.parent().context("Missing parent")?)?;
+            return self.load_path(&copy);
+        }
         let model = self.db.resolve(path)?;
         let copy = library::duplicate_skin(self.root_for(path)?, path)?;
         self.open_created(&copy, &model)
@@ -603,6 +640,12 @@ impl Session {
         );
         self.indexed.clear();
         for path in paths {
+            if library::is_project(&path) {
+                if let Ok(model) = self.resolve_skin_model(&path) {
+                    self.indexed.insert(path, model);
+                }
+                continue;
+            }
             match self.db.identify_cached(&path) {
                 Ok((identity, mut model)) => {
                     // Retain unsaved pixels and undo history across filesystem renames.
@@ -648,6 +691,9 @@ impl Session {
             .find(|f| !f.read_only && f.path == path)
         {
             return Ok(doc.model.clone());
+        }
+        if library::is_project(path) {
+            return projects::model(path);
         }
         let (_, model) = self.db.identify_cached(path)?;
         self.indexed.insert(path.to_owned(), model.clone());

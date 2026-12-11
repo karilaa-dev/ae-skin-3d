@@ -251,6 +251,8 @@ impl EditorWindow {
                     self.open_menu(m);
                 }
                 Mode(mode) => {
+                    self.leave_notes();
+                    self.project_ui.keep_sheet = false;
                     if mode == ViewMode::FirstPerson
                         && self.view_supports_first_person() != Some(true)
                     {
@@ -468,6 +470,7 @@ impl EditorWindow {
     }
 
     fn select_tool(&mut self, tool: Option<Tool>) {
+        self.leave_notes();
         self.camera_tool = tool.is_none();
         let Some(tool) = tool else {
             return;
@@ -504,17 +507,31 @@ impl EditorWindow {
         };
     }
 
-    fn save_as(&self, cx: &mut Context<Self>) {
+    pub(super) fn save_as(&self, cx: &mut Context<Self>) {
         let Some(doc) = self.app.skin() else { return };
-        let dir = doc
-            .path
-            .parent()
-            .unwrap_or_else(|| self.app.primary_library());
-        let path = cx.prompt_for_new_path(dir, doc.path.file_name().and_then(|n| n.to_str()));
+        let dir = self.app.save_as_directory();
+        let Some(id) = self.app.active else {
+            return;
+        };
+        let name = doc.path.file_name().and_then(|n| n.to_str());
+        let export = self
+            .app
+            .project()
+            .is_some()
+            .then(|| format!("{}.png", name.unwrap_or("Skin")));
+        let path = cx.prompt_for_new_path(&dir, export.as_deref().or(name));
         cx.spawn(async move |this, cx| {
             let r: Result<Option<PathBuf>> = async { path.await? }.await;
             let _ = this.update(cx, |this, cx| {
-                let res = r.and_then(|p| p.map_or(Ok(()), |p| this.app.save_as(&p)));
+                let res = r.and_then(|p| {
+                    p.map_or(Ok(()), |p| {
+                        anyhow::ensure!(
+                            this.app.active == Some(id),
+                            "The selected skin has changed"
+                        );
+                        this.app.save_as(&p)
+                    })
+                });
                 this.report(res);
                 this.changed(cx);
             });
@@ -771,7 +788,13 @@ impl EditorWindow {
             .items_center()
             .gap(px(2.))
             .children(TOOLS.iter().map(|&(key, label, tool)| {
-                self.bar_control(key, label, Some(tool == active), Action::Tool(tool), cx)
+                self.bar_control(
+                    key,
+                    label,
+                    Some(!self.notes_mode() && tool == active),
+                    Action::Tool(tool),
+                    cx,
+                )
             }))
     }
 
@@ -1005,6 +1028,30 @@ impl EditorWindow {
         w: &Window,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
+        if self.notes_mode() {
+            let (key, label) = match self.project_ui.tool {
+                projects::NoteTool::Pen => ("pencil", "Draw a note"),
+                projects::NoteTool::Text => ("rename", "Text note"),
+                projects::NoteTool::Move => ("move-axis", "Move note or reference"),
+            };
+            return vec![
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(self.glyph(key, cx.theme().foreground, LABEL_ICON))
+                    .child(self.app.tr(label))
+                    .into_any_element(),
+                chrome::divider(cx).into_any_element(),
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(self.app.tr("Right-drag to pan, scroll to zoom"))
+                    .into_any_element(),
+            ];
+        }
         if self.walkthrough_active() {
             return vec![
                 div()
@@ -1138,6 +1185,9 @@ impl EditorWindow {
     /// Estimated width of `tool_settings` with the gaps between its items, in
     /// unzoomed pixels.
     pub(super) fn tool_settings_width(&self, compact: bool) -> f32 {
+        if self.notes_mode() {
+            return 342.;
+        }
         if self.walkthrough_active() {
             return 280.;
         }
@@ -1668,6 +1718,7 @@ impl EditorWindow {
                             } => {
                                 format!("Resize {ow} × {oh} → {nw} × {nh}")
                             }
+                            HistoryAction::Project => self.app.tr("Edit project"),
                             HistoryAction::Model { from, to } => format!("Model {from} → {to}"),
                         };
                         (

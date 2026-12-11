@@ -51,6 +51,20 @@ impl Session {
     ) -> Result<()> {
         ensure!(self.active == Some(id), "The selected skin has changed");
         self.editor.end();
+        if self.project().is_some() {
+            if self
+                .image()
+                .is_some_and(|image| image.dimensions() == (w, h))
+            {
+                return model.map_or(Ok(()), |name| self.set_model(name));
+            }
+            let change = model.map(|name| (self.documents[&id].model.clone(), name.into()));
+            self.editor.resize_project(id, w, h, mode, change)?;
+            if let Some(name) = model {
+                self.restore_model(id, name.to_owned());
+            }
+            return self.activate(id);
+        }
         let Some(image) = self.editor.prepare_resize(id, w, h, mode)? else {
             if let Some(model) = model {
                 self.set_model(model)?;

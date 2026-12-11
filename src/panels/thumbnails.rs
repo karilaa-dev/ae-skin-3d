@@ -11,6 +11,9 @@ pub(crate) enum Thumbnail {
 }
 
 fn load_skin(path: PathBuf) -> Option<RgbaImage> {
+    if path.is_dir() {
+        return crate::session::projects::thumbnail(&path).ok();
+    }
     Some(
         image::ImageReader::open(path)
             .ok()?
