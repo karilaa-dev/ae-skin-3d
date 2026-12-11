@@ -159,6 +159,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Test nightly release notes offline
+        run: python3 tests/nightly_release.py
       - uses: ./.github/actions/build-desktop
         env: *build_identity
 

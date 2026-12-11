@@ -39,8 +39,15 @@ pub struct Release {
 
 impl Release {
     pub fn notes(&self) -> Option<&str> {
-        (self.channel != Channel::Nightly && !self.body.trim().is_empty())
-            .then_some(self.body.as_str())
+        let notes = if self.channel == Channel::Nightly {
+            // Only show the changelog. Older nightlies contain just build and download links.
+            let (_, rest) = self.body.split_once("<!-- ae-skin-nightly-changelog -->")?;
+            let (changes, _) = rest.split_once("<!-- /ae-skin-nightly-changelog -->")?;
+            changes.trim()
+        } else {
+            &self.body
+        };
+        (!notes.trim().is_empty()).then_some(notes)
     }
 
     pub fn is_newer_than(&self, current: CurrentBuild<'_>) -> bool {
@@ -587,6 +594,23 @@ mod tests {
             run: Some(84),
             ..LOCAL
         }));
+    }
+
+    #[test]
+    fn nightly_dialog_only_shows_the_published_changelog() {
+        let changes = "### Changes since the previous nightly\n\n- [`abc1234`](https://github.com/example/app/commit/abc1234) Add a preview";
+        let mut gh = release("nightly", true, 22);
+        gh.name = Some("Nightly 83.2 · 2026-01-22".into());
+        gh.body = Some(format!(
+            "<!-- ae-skin-nightly-changelog -->\r\n{changes}\r\n<!-- /ae-skin-nightly-changelog -->\r\n\r\nBuilt from a commit.\r\n### Downloads"
+        ));
+        let mut nightly = gh.release(Channel::Nightly).unwrap();
+        assert_eq!(nightly.notes(), Some(changes));
+        nightly.body = "<!-- ae-skin-nightly-changelog -->\n### Downloads".into();
+        assert_eq!(nightly.notes(), None);
+        nightly.body =
+            "<!-- ae-skin-nightly-changelog -->\n<!-- /ae-skin-nightly-changelog -->".into();
+        assert_eq!(nightly.notes(), None);
     }
 
     #[test]
