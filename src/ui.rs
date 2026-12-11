@@ -20,6 +20,8 @@ mod projects;
 pub(crate) use projects::ProjectPrompt;
 mod scene_assets;
 mod scenes;
+#[cfg(any(target_os = "macos", windows))]
+mod screen_picker;
 mod sheet;
 mod shortcuts;
 mod sliders;
@@ -113,6 +115,9 @@ pub(crate) struct EditorWindow {
     viewport: Viewport,
     detached: Option<AnyWindowHandle>,
     split_drag: Option<hybrid::SplitDrag>,
+    /// While dragging the screen picker, remember which ink Shift selected.
+    #[cfg(windows)]
+    screen_drag: Option<bool>,
     project_ui: projects::ProjectUi,
     walkthrough: Option<walkthrough::Walkthrough>,
     paused_walks: HashMap<(mcskin_storage::SceneId, mcskin_editor::DocId), walkthrough::PausedWalk>,
@@ -195,6 +200,10 @@ impl EditorWindow {
         let sidebar_rows = cx.new(|_| ResizableState::default());
         cx.observe(&sidebar_rows, |_, _, cx| cx.notify()).detach();
         cx.observe_window_activation(window, |this, w, cx| {
+            #[cfg(windows)]
+            if !w.is_window_active() && this.screen_drag.take().is_some() {
+                cx.notify();
+            }
             if !w.is_window_active() && this.split_drag.is_some() {
                 this.cancel_split(cx);
             }
@@ -215,6 +224,8 @@ impl EditorWindow {
             viewport: Viewport::new(cx),
             detached: None,
             split_drag: None,
+            #[cfg(windows)]
+            screen_drag: None,
             project_ui: Default::default(),
             walkthrough: None,
             paused_walks: HashMap::new(),
@@ -806,6 +817,19 @@ impl Render for EditorWindow {
         }
         if self.walkthrough_active() {
             root = root.child(self.walkthrough_overlay(cx));
+        }
+        #[cfg(windows)]
+        if self.screen_drag.is_some() {
+            root = root.child(
+                canvas(
+                    |_, _, _| (),
+                    |_, _, w, _| {
+                        w.set_window_cursor_style(CursorStyle::Crosshair);
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
         }
         root
     }

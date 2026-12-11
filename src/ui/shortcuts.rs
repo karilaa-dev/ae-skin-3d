@@ -301,6 +301,15 @@ impl EditorWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(windows)]
+        if self.screen_drag.is_some() {
+            if event.keystroke.key == "escape" {
+                self.screen_drag = None;
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
         let modifiers = event.keystroke.modifiers;
         if self.shortcuts.recording.is_some()
             || !(modifiers.platform || modifiers.control || modifiers.alt)

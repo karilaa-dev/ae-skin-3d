@@ -77,5 +77,5 @@ wayland-protocols = { version = "0.32", features = ["client", "unstable", "stagi
 block2 = "0.6"
 core-graphics = "0.24"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["block2", "objc2-core-foundation", "NSApplication", "NSCell", "NSEvent", "NSGraphics", "NSImage", "NSMenu", "NSMenuItem", "NSProgressIndicator", "NSResponder", "NSRunningApplication", "NSView", "NSWindow"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["block2", "objc2-core-foundation", "NSApplication", "NSCell", "NSColor", "NSColorSampler", "NSColorSpace", "NSEvent", "NSGraphics", "NSImage", "NSMenu", "NSMenuItem", "NSProgressIndicator", "NSResponder", "NSRunningApplication", "NSView", "NSWindow"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSData", "NSDate", "NSGeometry", "NSRunLoop", "NSString"] }

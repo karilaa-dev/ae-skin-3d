@@ -127,6 +127,8 @@ The skin explorer and color picker sit on the left, while the main canvas lets y
 
 ### Colors and saved palettes
 
+- **Eyedropper** (**D**) picks the original texture color on a skin and the visible color on project references and surrounding scenery, including imported schematics. Click or drag in the editor or the separate 3D preview. Hold **Shift** for the secondary color.
+- **Pick a screen color** from the Eyedropper settings. On macOS, click **Pick from screen**, then click a pixel with the system sampler. On Windows, hold **Drag to pick** and release over a pixel on any display. Hold **Shift** when starting for the secondary color. Press **Esc** to cancel. Neither option requests screen recording permission.
 - **Primary & Secondary colors**: Click either the **Primary** or **Secondary** tile to edit it directly in the picker. Click the swap button between them (or press **S**) to swap the two colors. Drag the divider above the Color panel to resize it.
 - **Color inputs**: Switch between **RGB** and **HSV** sliders, enter 6-digit RGB or 8-digit RGBA hex codes, and choose a **Square** or **Wheel** picker in **Settings → Canvas**.
 - **Saved colors**: Click **Saved colors** to open a floating palette beside the picker.

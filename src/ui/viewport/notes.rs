@@ -176,6 +176,25 @@ impl EditorWindow {
             .chain(self.project_ui.draft.as_ref())
     }
 
+    /// A reference may partially cover the texture itself. Only its visible
+    /// pixels should take priority over the underlying unmodified texel.
+    pub(super) fn reference_at(&self, sheet: Sheet, at: [f32; 2]) -> bool {
+        self.visible_notes().any(|note| {
+            let Content::Reference { image, .. } = &note.content else {
+                return false;
+            };
+            let reference = Sheet {
+                rect: sheet.reference_rect(note, image),
+                dims: [image.width(), image.height()],
+                ..sheet
+            };
+            reference
+                .pixel(at.map(|v| v.floor() + 0.5))
+                .and_then(|[x, y]| image.get_pixel_checked(x, y))
+                .is_some_and(|pixel| pixel[3] != 0)
+        })
+    }
+
     pub(super) fn draw_references(&self, pixels: &mut RgbaImage, sheet: Sheet) {
         for note in self.visible_notes() {
             if let Content::Reference { image, .. } = &note.content {
