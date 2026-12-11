@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+script_dir=$(cd "$(dirname "$0")" && pwd)
 cd "$1"
 export GH_REPO="$GITHUB_REPOSITORY"
 
@@ -24,8 +25,11 @@ fi
 # A slower or retried run must not move the nightly back to an older commit.
 repo="repos/$GITHUB_REPOSITORY"
 tag_sha=$(gh api "$repo/git/matching-refs/tags/nightly" --jq '.[] | select(.ref == "refs/tags/nightly") | .object.sha')
+comparison="$RUNNER_TEMP/nightly-comparison.json"
 if [[ -n "$tag_sha" && "$tag_sha" != "$GITHUB_SHA" ]]; then
-    relation=$(gh api "$repo/compare/$tag_sha...$GITHUB_SHA" --jq .status)
+    # Keep the same comparison for the changelog, before the rolling tag moves.
+    gh api "$repo/compare/$tag_sha...$GITHUB_SHA" > "$comparison"
+    relation=$(jq -er .status "$comparison")
     if [[ "$relation" == behind ]]; then
         echo "A newer commit is already published."
         exit 0
@@ -53,7 +57,14 @@ title="Nightly ${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT} · ${AE_SKIN_NIGHTLY_D
 assets=()
 notes="$RUNNER_TEMP/nightly-notes.md"
 base_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
-printf 'Built from [`%s`](%s/commit/%s).\n\n' "${GITHUB_SHA:0:12}" "$base_url" "$GITHUB_SHA" > "$notes"
+if [[ -z "$tag_sha" ]]; then
+    # The first nightly has no comparison base. The commits API is newest first.
+    gh api "$repo/commits?sha=$GITHUB_SHA&per_page=8" --jq '{commits: reverse}' > "$comparison"
+elif [[ "$tag_sha" == "$GITHUB_SHA" ]]; then
+    printf '{"commits": []}\n' > "$comparison"
+fi
+python3 "$script_dir/nightly_changelog.py" "$base_url" "$tag_sha" "$GITHUB_SHA" < "$comparison" > "$notes"
+printf '\nBuilt from [`%s`](%s/commit/%s).\n\n### Downloads\n\n' "${GITHUB_SHA:0:12}" "$base_url" "$GITHUB_SHA" >> "$notes"
 for file in "${downloads[@]}"; do
     filename=${file/"$suffix"/"$build$suffix"}
     mv -- "$file" "$filename"

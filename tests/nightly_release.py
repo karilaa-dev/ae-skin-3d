@@ -1,0 +1,92 @@
+"""Exercise the rolling release script offline with a local stand-in for gh."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+HEAD = "b" * 40
+BASE = "a" * 40
+GH = r"""#!/usr/bin/env bash
+set -eu
+echo "$*" >> "$RUNNER_TEMP/calls"
+case "$*" in
+    "api "*/git/matching-refs/tags/nightly*) echo "$BASE" ;;
+    "api "*/compare/*) cat "$RUNNER_TEMP/comparison" ;;
+    "api "*/commits\?*) jq "${!#}" "$RUNNER_TEMP/recent" ;;
+    "api --paginate "*) if [[ -n "$BASE" ]]; then echo 'Nightly 20.1 · 2026-01-01'; fi ;;
+    "api --method PATCH "*|"release "*) ;;
+    *) exit 1 ;;
+esac
+"""
+
+
+class NightlyRelease(unittest.TestCase):
+    def publish(self, base, messages, status="ahead"):
+        with tempfile.TemporaryDirectory() as path:
+            tmp = Path(path)
+            gh = tmp / "gh"
+            gh.write_text(GH)
+            gh.chmod(0o755)
+            commits = [
+                {"sha": HEAD if i == len(messages) else f"{i:07d}" + "0" * 33,
+                 "commit": {"message": message}}
+                for i, message in enumerate(messages, 1)
+            ]
+            (tmp / "comparison").write_text(json.dumps({
+                "status": status, "commits": commits, "total_commits": len(commits),
+            }))
+            (tmp / "recent").write_text(json.dumps(commits[::-1]))
+            for target in ("windows-x86_64.exe", "macos-aarch64.dmg", "linux-x86_64.AppImage"):
+                stem, ext = target.split(".")
+                (tmp / f"ae-skin-3d-{stem}-2026-01-02.{ext}").touch()
+            env = dict(os.environ, PATH=path + os.pathsep + os.environ["PATH"], BASE=base,
+                       GITHUB_REF="refs/heads/main", GITHUB_SHA=HEAD, GITHUB_REPOSITORY="test/app",
+                       GITHUB_SERVER_URL="https://example.org", GITHUB_RUN_NUMBER="21",
+                       GITHUB_RUN_ATTEMPT="1", AE_SKIN_NIGHTLY_DATE="2026-01-02", RUNNER_TEMP=path)
+            subprocess.run(["bash", ROOT / "packaging/publish-release.sh", tmp], check=True, env=env)
+            calls = (tmp / "calls").read_text()
+            if status == "behind":
+                self.assertNotIn("release edit", calls)
+                self.assertNotIn("PATCH", calls)
+                return
+            self.assertIn("release edit nightly", calls)
+            self.assertEqual("release create nightly" in calls, not base)
+            self.assertEqual("PATCH" in calls, bool(base and base != HEAD))
+            notes = (tmp / "nightly-notes.md").read_text()
+            self.assertEqual(notes.count("/releases/download/nightly/"), 4)
+            self.assertIn("<!-- ae-skin-nightly-changelog -->", notes)
+            self.assertIn("<!-- /ae-skin-nightly-changelog -->", notes)
+            return notes
+
+    def test_latest_commits_first_with_full_comparison(self):
+        notes = self.publish(BASE, [f"Change {i}" for i in range(9)] + ["Fix [UI](url)\n\nDetails"])
+        self.assertIn(f"/commit/{HEAD}) Fix \\[UI\\](url)", notes)
+        self.assertLess(notes.index("Fix"), notes.index("Change 8"))
+        self.assertNotIn("Details", notes)
+        self.assertNotIn("Change 1", notes)
+        self.assertIn("Change 2", notes)
+        self.assertIn(f"View all 10 commits](https://example.org/test/app/compare/{BASE}...{HEAD})", notes)
+
+    def test_first_nightly_and_rebuild(self):
+        notes = self.publish("", ["First", "Second"])
+        self.assertLess(notes.index("Second"), notes.index("First"))
+        self.assertIn("Recent commits", notes)
+        self.assertIn("same commit", self.publish(HEAD, []))
+
+    def test_small_push_uses_the_actual_commit_links(self):
+        notes = self.publish(BASE, ["Update the preview", "Fix a crash"])
+        self.assertIn(f"[`bbbbbbb`](https://example.org/test/app/commit/{HEAD}) Fix a crash", notes)
+        self.assertLess(notes.index("Fix a crash"), notes.index("Update the preview"))
+        self.assertNotIn("View all", notes)
+
+    def test_older_build_cannot_replace_nightly(self):
+        self.publish(BASE, [], status="behind")
+
+
+if __name__ == "__main__":
+    unittest.main()
