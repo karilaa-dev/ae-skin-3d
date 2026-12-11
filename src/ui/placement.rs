@@ -55,7 +55,9 @@ impl EditorWindow {
     pub(super) fn view_mode(&self) -> ViewMode {
         if self.placement_active() || self.scenes_open {
             ViewMode::Perspective
-        } else if self.project_ui.keep_sheet && self.app.project().is_some() {
+        } else if self.detached.is_some()
+            || (self.project_ui.keep_sheet && self.app.project().is_some())
+        {
             ViewMode::Texture
         } else {
             self.app.settings.view_mode

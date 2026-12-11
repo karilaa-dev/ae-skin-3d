@@ -99,6 +99,7 @@ fn default_commands() -> Vec<Shortcut> {
         ("3D view", "alt-1", Run(A::Mode(ViewMode::Perspective))),
         ("2D view", "alt-2", Run(A::Mode(ViewMode::Texture))),
         ("Hybrid view", "mod-h", Run(A::Mode(ViewMode::Hybrid))),
+        ("Toggle 3D preview window", "", Run(A::TogglePreview)),
         ("First-person view", "", Run(A::Mode(ViewMode::FirstPerson))),
         ("Skin gallery", "", Run(A::OpenGallery)),
         ("Cycle view", "mod-v", CycleView),

@@ -109,6 +109,9 @@ To back up your library or move it to another machine, quit the editor and copy 
 
 The skin explorer and color picker sit on the left, while the main canvas lets you switch freely between **3D**, **2D texture**, **Hybrid**, and **First-person** views. Pixels, brushes, and undo history stay in sync across all views.
 
+- **Arrange the panes** with the arrow on the active **Hybrid** button or **View → 3D preview layout…**. Choose the top, bottom, left or right edge for 3D. Drag the divider to resize the panes or double-click it for an even split. The editor remembers the layout and proportions.
+- **Reset the layout** with **Default** at the top of the menu. This puts 3D above the texture and gives each pane half the space.
+- **View → Open 3D preview window** gives the full editor canvas to the texture sheet. The preview follows the active skin, including unsaved strokes and layer changes. Drag the model to orbit, Shift-drag to pan, scroll to zoom or double-click to reset the camera. Close the preview or press **Esc** in it to restore the previous view. You can also assign a shortcut to **Toggle 3D preview window**.
 - **Navigate the canvas**: With a painting tool active, left-drag to paint, right-drag to orbit (3D) or pan (2D), **Shift + right-drag** to pan in 3D, and scroll to zoom. Switch to the **Camera** tool (**C**) to orbit/pan with left-drag, or click any face on the orientation cube to snap the camera.
 - **Two editor layouts** (**Settings → Appearance → Editor layout**):
   - **Toolbars** *(default)* places a toolbar and tool-options bar above the canvas, with **Reset camera** and **Copy screenshot** in the corner of the 3D view. In narrow windows, display toggles fold into a **⋯** menu, view modes fold into a dropdown, and lighting folds into a popover while keeping paint tools visible.

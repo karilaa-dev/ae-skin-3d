@@ -38,6 +38,9 @@ pub(super) enum Action {
     Licenses,
     HelpLink(&'static str),
     Mode(ViewMode),
+    Split(PreviewSide),
+    DefaultLayout,
+    TogglePreview,
     FinishPlacement,
     Place(PlacementTool),
     TimePreset(u16),
@@ -152,7 +155,14 @@ impl EditorWindow {
             // Native menus can dispatch directly, without a canvas input event.
             if matches!(
                 action,
-                Mode(_) | OpenScenes | OpenGallery | SelectScene(_) | Settings
+                Mode(_)
+                    | Split(_)
+                    | DefaultLayout
+                    | TogglePreview
+                    | OpenScenes
+                    | OpenGallery
+                    | SelectScene(_)
+                    | Settings
             ) {
                 self.exit_walkthrough(cx);
             } else {
@@ -250,14 +260,35 @@ impl EditorWindow {
                     }
                     self.open_menu(m);
                 }
-                Mode(mode) => {
-                    self.leave_notes();
-                    self.project_ui.keep_sheet = false;
+                TogglePreview => {
+                    if self.detached.is_some() {
+                        self.dock_preview(cx);
+                    } else {
+                        self.open_preview(w, cx);
+                    }
+                }
+                Mode(_) | Split(_) | DefaultLayout => {
+                    let mode = match action {
+                        Mode(mode) => mode,
+                        DefaultLayout => {
+                            self.app.settings.preview_side = PreviewSide::default();
+                            self.app.settings.preview_fraction = 0.5;
+                            ViewMode::Hybrid
+                        }
+                        Split(side) => {
+                            self.app.settings.preview_side = side;
+                            ViewMode::Hybrid
+                        }
+                        _ => unreachable!(),
+                    };
                     if mode == ViewMode::FirstPerson
                         && self.view_supports_first_person() != Some(true)
                     {
                         return Ok(());
                     }
+                    self.dock_preview(cx);
+                    self.leave_notes();
+                    self.project_ui.keep_sheet = false;
                     if !self.placement_active() || mode != ViewMode::Perspective {
                         if self.placement_active() {
                             self.set_placement_tool(None, cx);
@@ -689,6 +720,7 @@ impl EditorWindow {
             |(i, (label, key, action))| {
                 let on = Some(i) == selected;
                 let text = SharedString::from(self.app.tr(label));
+                let layout = on && *action == Action::Mode(ViewMode::Hybrid);
                 let color = if on || !track {
                     theme.foreground
                 } else {
@@ -706,6 +738,8 @@ impl EditorWindow {
                     .map(|segment| {
                         if labels || key.is_none() {
                             segment.child(text)
+                        } else if layout {
+                            segment.w(ui_size(46.)).px_0().gap(ui_size(3.))
                         } else {
                             segment
                                 .w(ui_size(if track { 30. } else { ICON_BUTTON }))
@@ -713,7 +747,13 @@ impl EditorWindow {
                                 .tooltip(chrome::tip(text))
                         }
                     })
-                    .on_click(self.on_action(action.clone(), cx))
+                    .map(|segment| {
+                        if layout {
+                            self.preview_layout_trigger(segment, cx)
+                        } else {
+                            segment.on_click(self.on_action(action.clone(), cx))
+                        }
+                    })
             },
         ))
     }
@@ -798,6 +838,19 @@ impl EditorWindow {
             }))
     }
 
+    /// In a folded toolbar the mode icon still opens the list of modes,
+    /// so only the arrow opens the layout menu.
+    fn preview_layout_trigger(&self, button: HitRegion, cx: &Context<Self>) -> HitRegion {
+        let open = self.menu == Some(Menu::PreviewLayout);
+        let label = SharedString::from(self.app.tr("3D preview layout"));
+        button
+            .aria_expanded(open)
+            .accessibility_label(format!("{} · {label}", self.app.tr("Hybrid")))
+            .when(!open, |s| s.tooltip(chrome::tip(label)))
+            .child(self.glyph("chevron-down", cx.theme().foreground, 12.))
+            .on_click(self.on_action(Action::Menu(Menu::PreviewLayout), cx))
+    }
+
     /// The view modes as one segmented control, with or without their names.
     /// Inside a pill the track is dropped.
     pub(super) fn view_mode_group(&self, labels: bool, track: bool, cx: &Context<Self>) -> Div {
@@ -840,18 +893,21 @@ impl EditorWindow {
         }
         // Widths in unzoomed pixels: padding, save, divider, history, divider, tools.
         const TOOLS_END: f32 = 10. + 62. + 17. + 94. + 17. + 286.;
-        const MODES: f32 = 4. * 30. + 3. * 2. + 4.;
+        // Reserve the arrow's width so selecting Hybrid never folds its own button.
+        const MODES: f32 = 4. * 30. + 3. * 2. + 4. + 16.;
+        const COMPACT_MODES: f32 = 26. + 20. + 4.;
         const END: f32 = 8. + 17. + 10.;
         // Display toggles fold into a menu first, then the view modes into a dropdown.
         let toggle_count = self.display_toggles().count() as f32;
         let toggle_width = toggle_count * ICON_BUTTON + (toggle_count - 1.) * 2.;
         let fold_toggles = room < TOOLS_END + MODES + END + toggle_width;
-        let fold_modes = fold_toggles && room < TOOLS_END + MODES + END + ICON_BUTTON;
         // At the narrowest windows the bar wraps rather than scroll the menus away.
-        let wrap = fold_modes && room < TOOLS_END + 45. + END + ICON_BUTTON;
-        let mode = self.view_mode();
+        let wrap = room < TOOLS_END + COMPACT_MODES + END + ICON_BUTTON;
+        let modes_room = room - if wrap { 10. } else { TOOLS_END };
+        let fold_modes = modes_room < MODES + END + ICON_BUTTON;
         let theme = cx.theme();
         let modes = if fold_modes {
+            let mode = self.view_mode();
             let (key, label, _) = VIEW_MODES
                 .iter()
                 .find(|(_, _, m)| *m == mode)
@@ -863,16 +919,25 @@ impl EditorWindow {
                 self.app.tr("View mode"),
                 self.app.tr(label)
             ));
-            chrome::button("view-mode-menu", Look::Outline, open, false, cx)
-                .pl(ui_size(7.))
-                .pr(ui_size(5.))
-                .gap(ui_size(4.))
-                .aria_expanded(open)
-                .accessibility_label(name.clone())
-                .tooltip(chrome::tip(name))
-                .child(self.glyph(key, theme.foreground, LABEL_ICON))
-                .child(self.glyph("chevron-down", theme.muted_foreground, 12.))
-                .on_click(self.on_action(Action::Menu(Menu::ViewModes), cx))
+            chrome::segmented(true, cx)
+                .gap_0()
+                .child(
+                    chrome::segment("view-mode-menu", open, false, true, cx)
+                        .w(ui_size(26.))
+                        .px_0()
+                        .aria_expanded(open)
+                        .accessibility_label(name.clone())
+                        .tooltip(chrome::tip(name))
+                        .child(self.glyph(key, theme.foreground, LABEL_ICON))
+                        .on_click(self.on_action(Action::Menu(Menu::ViewModes), cx)),
+                )
+                .when(mode == ViewMode::Hybrid, |group| {
+                    let open = self.menu == Some(Menu::PreviewLayout);
+                    let arrow = chrome::segment("preview-layout", open, false, true, cx)
+                        .w(ui_size(20.))
+                        .px_0();
+                    group.child(self.preview_layout_trigger(arrow, cx))
+                })
                 .into_any_element()
         } else {
             self.view_mode_group(false, true, cx).into_any_element()
@@ -1732,6 +1797,16 @@ impl EditorWindow {
                 .iter()
                 .map(|&(_, label, mode)| (self.app.tr(label), Mode(mode)))
                 .collect(),
+            super::Menu::PreviewLayout => [
+                ("Default", DefaultLayout),
+                ("3D on top", Split(PreviewSide::Top)),
+                ("3D on bottom", Split(PreviewSide::Bottom)),
+                ("3D on left", Split(PreviewSide::Left)),
+                ("3D on right", Split(PreviewSide::Right)),
+                (self.preview_window_label(), TogglePreview),
+            ]
+            .map(|(label, action)| (self.app.tr(label), action))
+            .into(),
             super::Menu::Display => self
                 .display_toggles()
                 .map(|(_, label, action)| (self.app.tr(label), action))
@@ -1848,6 +1923,7 @@ impl EditorWindow {
                         | Place(_)
                         | TimePreset(_)
                         | Mode(_)
+                        | Split(_)
                         | BrushPreset(_)
                         | SavedBrush(_) => Some(Role::MenuItemRadio),
                         Layers | Lighting | Combine | Grid | Checker | Guide | Ghost | Grass
@@ -1959,6 +2035,13 @@ impl EditorWindow {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.split_drag.is_some() {
+            if event.keystroke.key == "escape" {
+                self.cancel_split(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if let Some(menu) = self.menu {
             let items = self.menu_items(menu);
             let len = items.len();

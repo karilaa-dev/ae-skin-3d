@@ -8,6 +8,28 @@ use sha2::{Digest, Sha256};
 use std::{ffi::OsStr, fs, path::Path, time::UNIX_EPOCH};
 use tempfile::tempdir;
 
+#[test]
+fn hybrid_layout_defaults_to_an_even_vertical_split_and_round_trips() -> Result<()> {
+    use mcskin_storage::{PreviewSide, ViewMode};
+    let dir = tempdir()?;
+    let file = dir.path().join("settings.json");
+    fs::write(&file, r#"{"view_mode":"hybrid"}"#)?;
+    let mut settings = Settings::load(&file)?;
+    assert_eq!(settings.preview_side, PreviewSide::Top);
+    assert_eq!(settings.preview_fraction, 0.5);
+    settings.preview_side = PreviewSide::Right;
+    settings.preview_fraction = 0.32;
+    settings.save(&file)?;
+    let restored = Settings::load(&file)?;
+    assert_eq!(restored.view_mode, ViewMode::Hybrid);
+    assert_eq!(restored.preview_side, PreviewSide::Right);
+    assert_eq!(restored.preview_fraction, 0.32);
+    settings.preview_fraction = 1.5;
+    settings.save(&file)?;
+    assert_eq!(Settings::load(&file)?.preview_fraction, 0.85);
+    Ok(())
+}
+
 fn skin(path: &Path, w: u32, h: u32) -> Result<()> {
     RgbaImage::new(w, h).save(path)?;
     Ok(())

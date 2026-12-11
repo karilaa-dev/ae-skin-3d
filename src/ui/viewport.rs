@@ -1,5 +1,6 @@
 mod notes;
 mod placement;
+mod preview;
 use mcskin_renderer::PlacementHandle;
 use placement::{Handles, PlacementDrag};
 
@@ -92,6 +93,7 @@ impl ArmSwing {
 struct Surface {
     preview: Option<(u64, Arc<RenderImage>)>,
     bounds: Bounds<Pixels>,
+    cube_offset: Point<Pixels>,
     size: [u32; 2],
     generation: u64,
     image: Option<Arc<RenderImage>>,
@@ -102,10 +104,17 @@ impl Surface {
         self.size[0] as f32 / f32::from(self.bounds.size.width).max(1.)
     }
     fn cube_extent(&self) -> u32 {
-        (120. * self.size[0] as f32 / f32::from(self.bounds.size.width).max(1.)).round() as u32
+        (120. * self.render_scale())
+            .round()
+            .min(self.size[0] as f32 * 0.45) as u32
     }
     fn cube_target(&self, p: Point<Pixels>, camera: &Camera) -> Option<[f32; 3]> {
-        cube::target(self.size, self.local(p), camera, self.cube_extent())
+        cube::target(
+            self.size,
+            self.local(p - self.cube_offset),
+            camera,
+            self.cube_extent(),
+        )
     }
     fn local(&self, p: Point<Pixels>) -> [f32; 2] {
         let p = p - self.bounds.origin;
@@ -151,7 +160,7 @@ impl Surface {
 type CubeKey = ([u32; 2], Option<[u32; 3]>, u32, cube::Palette);
 type PaneImages = (
     Option<Arc<RenderImage>>,
-    Option<(Arc<RenderImage>, Pixels)>,
+    Option<(Arc<RenderImage>, Bounds<Pixels>)>,
     Option<Handles>,
 );
 
@@ -584,16 +593,13 @@ impl EditorWindow {
         pixels
     }
 
-    fn model_frame(
-        &mut self,
-        size: [u32; 2],
+    /// Snapshot the live document on the UI thread. Both windows use the
+    /// same rendering path, including the brush preview, layers and cape.
+    fn model_job(
+        &self,
         hover: bool,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
-        if self.viewport.renderer.is_none() {
-            return Ok(());
-        }
+        detached: bool,
+    ) -> Result<impl FnOnce(&mut Renderer, [u32; 2]) -> Result<RgbaImage> + Send + use<>> {
         let model = self.visible_model()?;
         let image = self
             .display_texture(self.main_id().context("Select a skin")?, hover)
@@ -607,21 +613,20 @@ impl EditorWindow {
                 .unwrap_or(i);
             (m, tex.clone())
         });
-        let camera = self.render_camera();
-        let opts = self.render_options();
+        let camera = if detached {
+            self.viewport.camera
+        } else {
+            self.render_camera()
+        };
+        let mut opts = self.render_options();
+        if detached {
+            opts.first_person = None;
+        }
         let setup = self.scene_setup();
         let spread = self.spread;
-        let gen_id = if hover {
-            self.viewport.hover_generation
-        } else {
-            self.viewport.generations[0]
-        };
-        let mut renderer = self.viewport.renderer.take().unwrap();
-        let benchmark = self.app.settings.render_benchmark;
-        let catalog = self.scenes_open;
+        let catalog = self.scenes_open && !detached;
         let combined = self.app.combined;
-        let worker = cx.background_executor().spawn(async move {
-            let start = benchmark.then(std::time::Instant::now);
+        Ok(move |renderer: &mut Renderer, size| {
             let preview_camera;
             let mut scene = setup.apply(Scene::new(&model, &image, &camera, &opts));
             if let Some((m, i)) = cape.as_ref() {
@@ -633,7 +638,31 @@ impl EditorWindow {
                 preview_camera = scene.placement_camera(combined);
                 scene = scene.with_camera(&preview_camera);
             }
-            let image = renderer.render_bgra(&scene, size);
+            renderer.render_bgra(&scene, size)
+        })
+    }
+
+    fn model_frame(
+        &mut self,
+        size: [u32; 2],
+        hover: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if self.viewport.renderer.is_none() {
+            return Ok(());
+        }
+        let job = self.model_job(hover, false)?;
+        let gen_id = if hover {
+            self.viewport.hover_generation
+        } else {
+            self.viewport.generations[0]
+        };
+        let mut renderer = self.viewport.renderer.take().unwrap();
+        let benchmark = self.app.settings.render_benchmark;
+        let worker = cx.background_executor().spawn(async move {
+            let start = benchmark.then(std::time::Instant::now);
+            let image = job(&mut renderer, size);
             (renderer, image, start.map(|s| s.elapsed()))
         });
         cx.spawn_in(w, async move |this, cx| {
@@ -675,7 +704,7 @@ impl EditorWindow {
         surface_size: [u32; 2],
         w: &mut Window,
         cx: &Context<Self>,
-    ) -> Option<(Arc<RenderImage>, Pixels)> {
+    ) -> Option<(Arc<RenderImage>, Bounds<Pixels>)> {
         let cube_px = self
             .show_view_cube()
             .then(|| {
@@ -709,10 +738,27 @@ impl EditorWindow {
             }
         }
         let logical = px(cube_px as f32 / w.scale_factor().max(0.01));
+        let bounds = self.viewport.surfaces[0].bounds;
+        let corner = point(bounds.right() - logical, bounds.top());
+        // The floating mode bar is centered over the split, while display
+        // controls run down the right edge. Keep the cube clear of both.
+        let offset = if self.app.settings.layout == EditorLayout::Floating
+            && self.view_mode() == ViewMode::Hybrid
+        {
+            match self.app.settings.preview_side {
+                PreviewSide::Left => point(px(0.), ui_size(52.).to_pixels(w.rem_size())),
+                PreviewSide::Bottom => point(logical - bounds.size.width, px(0.)),
+                _ => Point::default(),
+            }
+        } else {
+            Point::default()
+        };
+        self.viewport.surfaces[0].cube_offset = offset;
+        let rect = Bounds::new(corner + offset, size(logical, logical));
         self.viewport
             .cube_overlay
             .as_ref()
-            .map(|(_, img)| (img.clone(), logical))
+            .map(|(_, img)| (img.clone(), rect))
     }
 
     fn frame(
@@ -1130,8 +1176,7 @@ impl EditorWindow {
                         if let Some(handles) = handles {
                             handles.paint(b, w);
                         }
-                        if let Some((cube_img, s)) = cube {
-                            let rect = Bounds::new(point(b.right() - s, b.top()), size(s, s));
+                        if let Some((cube_img, rect)) = cube {
                             let _ = w.paint_image(b, rect, Corners::default(), cube_img, 0, false);
                         }
                     },
@@ -1865,14 +1910,11 @@ impl EditorWindow {
         };
         let img = match self.view_mode() {
             ViewMode::Texture => frames[1].screenshot()?,
-            ViewMode::Hybrid => {
-                let a = model_screenshot()?;
-                let b = frames[1].screenshot()?;
-                let mut merged = RgbaImage::new(a.width().max(b.width()), a.height() + b.height());
-                image::imageops::replace(&mut merged, &a, 0, 0);
-                image::imageops::replace(&mut merged, &b, 0, a.height() as i64);
-                merged
-            }
+            ViewMode::Hybrid => hybrid::combine(
+                self.app.settings.preview_side,
+                &model_screenshot()?,
+                &frames[1].screenshot()?,
+            ),
             _ => model_screenshot()?,
         };
         ensure!(img.width() > 0, "Empty viewport");

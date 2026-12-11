@@ -260,6 +260,7 @@ pub(crate) fn icon_path(key: &str, set: IconSet) -> &'static str {
         "lock-open" => "icons/lock-open.svg",
         "eye" => "icons/eye.svg",
         "arrow-left" => "icons/arrow-left.svg",
+        "arrow-right" => "icons/arrow-right.svg",
         "hat" => "icons/hard-hat.svg",
         "jacket" => "icons/shirt.svg",
         "right-sleeve" | "left-sleeve" => "icons/hand.svg",

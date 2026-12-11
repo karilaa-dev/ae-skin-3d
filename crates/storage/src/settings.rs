@@ -103,6 +103,27 @@ pub enum ViewMode {
     FirstPerson,
 }
 
+/// Position of the model relative to the texture sheet in hybrid view.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewSide {
+    #[default]
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl PreviewSide {
+    pub fn horizontal(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+
+    pub fn model_first(self) -> bool {
+        matches!(self, Self::Top | Self::Left)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SceneKind {
@@ -148,6 +169,8 @@ pub struct Settings {
     pub icons: IconSet,
     pub layout: EditorLayout,
     pub view_mode: ViewMode,
+    pub preview_side: PreviewSide,
+    pub preview_fraction: f32,
     #[serde(with = "native_paths::list")]
     pub skin_directories: Vec<PathBuf>,
     #[serde(with = "native_paths::optional")]
@@ -239,6 +262,8 @@ impl Default for Settings {
             icons: IconSet::Lucid,
             layout: EditorLayout::Toolbars,
             view_mode: ViewMode::Perspective,
+            preview_side: PreviewSide::Top,
+            preview_fraction: 0.5,
             skin_directories: Vec::new(),
             last_skin: None,
             transparency: Transparency::Helmet,
@@ -338,6 +363,7 @@ impl Settings {
         let mut settings: Self = serde_json::from_reader(BufReader::new(file))
             .with_context(|| format!("Invalid settings in {}", path.display()))?;
         settings.interface_zoom = settings.interface_zoom.clamp(75, 200);
+        settings.preview_fraction = settings.preview_fraction.clamp(0.15, 0.85);
         settings.set_skin_layers_mod(settings.skin_layers_mod);
         settings.layer_parts &= 63;
         settings.pixel_scale = settings.pixel_scale.clamp(1.001, 1.4);
