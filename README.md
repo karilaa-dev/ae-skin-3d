@@ -157,7 +157,9 @@ The skin explorer and color picker sit on the left, while the main canvas lets y
 
 ### Layered skin projects
 
-Right-click a PNG in the explorer, gallery, or an editor tab and choose **Create project from skin**. The editor copies the current texture, including unsaved work, into a new project folder beside the original. Skins opened outside your libraries get a project in the first library. The original PNG stays in place.
+To start a project from scratch, right-click empty space in the gallery and choose **New project**. Choose a model and a template, then name the project. The editor creates a folder with one base layer in the current directory.
+
+To start from an existing skin, right-click a PNG in the explorer, gallery, or an editor tab and choose **Create project from skin**. The editor copies the current texture, including unsaved work, into a new project folder beside the original. Skins opened outside your libraries get a project in the first library. The original PNG stays in place.
 
 - In **Layers**, click **+** to add a transparent texture. Select its row to paint on it in 2D or 3D. Drag rows to reorder them, double-click to rename, and use the eye to toggle visibility. The top row draws last. Erasing on that layer reveals the layers below.
 - **Duplicate layer** creates an independently editable copy above the selection. **Merge down** combines the selection with the layer immediately below it. Both must be visible. If a preset needs the originals separately, in reverse order, or with a visible layer between them, the editor keeps both originals hidden under a merged copy. Otherwise it replaces the pair with one layer. The confirmation explains which will happen.
@@ -198,6 +200,9 @@ The editor opens version 1 and 2 projects and upgrades them to **version 3** on 
 
 ### Skin explorer and tabs
 
+- In **View → Skin gallery**, right-click empty space to create a folder, skin or project, import skins or download a player's skin. Right-clicking a card opens actions for that item.
+- Click the model name under a skin or project title (**Classic** or **Slim** for player models), or use the **Model** menu below the preview, to change its model. This saves the model choice without resizing the image or writing unsaved brush strokes. If a tab has an unsaved resize, its model is saved with the resized texture.
+- For projects with presets, open the layers menu at the top left of the preview. Choose a preset to try it in any view or **Current skin** to return to the project's current layer combination. Previewing a preset leaves the editor and saved layer order unchanged.
 - Open **View → Skin gallery** and use its **View** menu to choose a card size or show 2D skin maps. Larger folder cards preview more heads. Use the model filter to narrow the gallery and the name sort to reverse alphabetical order. Select a skin and drag the preview divider to give it more room. In **Full body**, play the walk cycle or pause to return to the standing pose. The lighting icon toggles Minecraft lighting in both 3D views. In **Skin map**, scroll to zoom at the pointer, drag to pan, and enable **Grid and guides** to see individual pixels with the configured texture overlay or labeled model faces. **Reset** fits the complete map again.
 - **Preview & pinned tabs**: Single-clicking a skin previews it in a reusable tab; double-click, edit, or pin it to keep it open. Right-click any tab for pinning and close actions. You can disable single-click previews in **Settings → Library**.
 - **Organizing files**:

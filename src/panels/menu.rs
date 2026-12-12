@@ -29,11 +29,11 @@ impl EditorWindow {
                     actions.push(("delete", "Delete…"));
                 }
                 if directory {
-                    actions.extend([
-                        ("new", "New skin…"),
-                        ("folder-plus", "New folder…"),
-                        ("import", "Import here…"),
-                    ]);
+                    actions.push(("new", "New skin…"));
+                    if this.gallery_open {
+                        actions.push(("project", "New project…"));
+                    }
+                    actions.extend([("folder-plus", "New folder…"), ("import", "Import here…")]);
                 }
                 actions.push(("open", "Show in file manager"));
                 let items: Vec<_> = actions
@@ -60,6 +60,11 @@ impl EditorWindow {
                         let _ = owner.update(cx, |this, cx| {
                             this.panels.selected = Some(path.clone());
                             match key {
+                                "project" if directory => {
+                                    let r = this.new_document_dialog(path.clone(), true, w, cx);
+                                    this.report(r);
+                                    this.changed(cx);
+                                }
                                 "project" => {
                                     let result = this.app.create_project(&path);
                                     if result.is_ok() {
