@@ -2,7 +2,10 @@
 //! coordinates (one unit = the width of the texture) and never enter a skin.
 use super::*;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Layer {
@@ -16,7 +19,55 @@ pub struct Layer {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Preset {
     pub name: String,
+    /// Visible IDs in compositing order. Older projects saved only this list.
     pub visible: Vec<u64>,
+    #[serde(default)]
+    pub order: Vec<u64>,
+}
+
+impl Preset {
+    fn order(&self) -> &[u64] {
+        if self.order.is_empty() {
+            &self.visible
+        } else {
+            &self.order
+        }
+    }
+
+    /// Fill only slots belonging to this preset. Later additions and layers
+    /// hidden in old projects keep their positions.
+    fn resolved_order(&self, layers: &[Layer]) -> Vec<u64> {
+        let order = self.order();
+        if order.len() == layers.len() {
+            return order.to_vec();
+        }
+        let known: HashSet<_> = order.iter().copied().collect();
+        let mut saved = order.iter().copied();
+        layers
+            .iter()
+            .map(|l| {
+                if known.contains(&l.id) {
+                    saved.next().unwrap()
+                } else {
+                    l.id
+                }
+            })
+            .collect()
+    }
+
+    pub fn matches(&self, project: &Project) -> bool {
+        project
+            .layers
+            .iter()
+            .filter(|l| l.visible)
+            .map(|l| l.id)
+            .eq(self.visible.iter().copied())
+            && project
+                .layers
+                .iter()
+                .map(|l| l.id)
+                .eq(self.resolved_order(&project.layers))
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -28,11 +79,23 @@ pub struct Overlay {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+pub struct Stroke {
+    pub points: Arc<Vec<[f32; 2]>>,
+    pub color: Color,
+    pub width: f32,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Content {
+    /// A pending stroke or a single path from a version 1 or 2 project.
     Ink {
         points: Arc<Vec<[f32; 2]>>,
         color: Color,
+    },
+    Drawing {
+        name: String,
+        strokes: Arc<Vec<Stroke>>,
     },
     Text {
         text: String,
@@ -44,6 +107,45 @@ pub enum Content {
         #[serde(skip)]
         image: Arc<RgbaImage>,
     },
+}
+
+impl Overlay {
+    pub fn drawing(name: String) -> Self {
+        Self {
+            visible: true,
+            position: [0., 0.],
+            scale: 1.,
+            content: Content::Drawing {
+                name,
+                strokes: Arc::default(),
+            },
+        }
+    }
+
+    /// Store paths in layer coordinates so a stroke added after moving or
+    /// scaling the drawing still lands under the pointer.
+    pub fn append_ink(&mut self, ink: Self) {
+        let Content::Drawing { strokes, .. } = &mut self.content else {
+            return;
+        };
+        let Content::Ink { mut points, color } = ink.content else {
+            return;
+        };
+        if strokes.is_empty() {
+            self.position = ink.position;
+        }
+        for point in Arc::make_mut(&mut points) {
+            for (axis, value) in point.iter_mut().enumerate() {
+                *value =
+                    (ink.position[axis] - self.position[axis] + *value * ink.scale) / self.scale;
+            }
+        }
+        Arc::make_mut(strokes).push(Stroke {
+            points,
+            color,
+            width: ink.scale / self.scale,
+        });
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -92,12 +194,21 @@ impl Project {
                 return Err(invalid());
             }
         }
-        if self
-            .presets
-            .iter()
-            .any(|p| p.visible.iter().any(|id| !ids.contains(id)))
-        {
-            return Err(invalid());
+        for preset in &self.presets {
+            let visible: HashSet<_> = preset.visible.iter().copied().collect();
+            let mut seen = HashSet::new();
+            if preset
+                .order()
+                .iter()
+                .any(|id| !ids.contains(id) || !seen.insert(id))
+                || !preset
+                    .order()
+                    .iter()
+                    .filter(|id| visible.contains(id))
+                    .eq(&preset.visible)
+            {
+                return Err(invalid());
+            }
         }
         let valid_point = |p: &[f32; 2]| p.iter().all(|v| v.abs() < 1e5);
         for item in &self.overlays {
@@ -116,10 +227,39 @@ impl Project {
                 Content::Ink { points, .. } if !points.iter().all(valid_point) => {
                     return Err(invalid());
                 }
+                Content::Drawing { strokes, .. }
+                    if strokes.iter().any(|s| {
+                        !(0.01..=100.).contains(&s.width) || !s.points.iter().all(valid_point)
+                    }) =>
+                {
+                    return Err(invalid());
+                }
                 _ => {}
             }
         }
         Ok(())
+    }
+
+    /// Versions 1 and 2 saved only the visible IDs (in drawing order) and
+    /// one overlay per stroke. Keep hidden ink separate during conversion.
+    pub fn upgrade_legacy(&mut self) {
+        for preset in &mut self.presets {
+            preset.order = preset.resolved_order(&self.layers);
+        }
+        let mut groups: [Option<usize>; 2] = [None, None];
+        for item in std::mem::take(&mut self.overlays) {
+            if matches!(item.content, Content::Ink { .. }) {
+                let index = groups[item.visible as usize].get_or_insert_with(|| {
+                    let mut drawing = Overlay::drawing(String::new());
+                    drawing.visible = item.visible;
+                    self.overlays.push(drawing);
+                    self.overlays.len() - 1
+                });
+                self.overlays[*index].append_ink(item);
+            } else {
+                self.overlays.push(item);
+            }
+        }
     }
 
     pub fn next_id(&self) -> u64 {
@@ -152,6 +292,51 @@ impl Project {
         self.active = to;
     }
 
+    pub fn duplicate_layer(&mut self, index: usize, name: String) {
+        let layer = Layer {
+            id: self.next_id(),
+            name,
+            ..self.layers[index].clone()
+        };
+        self.active = index + 1;
+        self.layers.insert(self.active, layer);
+    }
+
+    /// Only replace both sources if every saved outfit uses them as a pair
+    /// in this order (or uses neither).
+    pub fn merge_needs_sources(&self, index: usize) -> bool {
+        let pair = [self.layers[index - 1].id, self.layers[index].id];
+        self.presets.iter().any(|p| {
+            p.visible.iter().any(|id| pair.contains(id))
+                && !p.visible.windows(2).any(|ids| ids == pair)
+        })
+    }
+
+    pub fn merge_down(&mut self, index: usize) {
+        if index == 0
+            || index >= self.layers.len()
+            || !self.layers[index - 1].visible
+            || !self.layers[index].visible
+        {
+            return;
+        }
+        let lower = &self.layers[index - 1];
+        let upper = &self.layers[index];
+        let pixels =
+            self.composite_layers([lower.pixels.as_ref(), upper.pixels.as_ref()].into_iter());
+        if self.merge_needs_sources(index) {
+            let name = format!("{} + {}", lower.name, upper.name);
+            self.layers[index - 1].visible = false;
+            self.layers[index].visible = false;
+            self.active = index;
+            self.add_layer(name, pixels);
+        } else {
+            self.layers[index - 1].pixels = Arc::new(pixels);
+            self.active = index - 1;
+            self.remove_layer(index);
+        }
+    }
+
     pub fn remove_layer(&mut self, index: usize) {
         if self.layers.len() <= 1 {
             return;
@@ -159,6 +344,7 @@ impl Project {
         let id = self.layers.remove(index).id;
         for preset in &mut self.presets {
             preset.visible.retain(|&v| v != id);
+            preset.order.retain(|&v| v != id);
         }
         if self.active > index || self.active == self.layers.len() {
             self.active -= 1;
@@ -188,35 +374,51 @@ impl Project {
             .collect()
     }
 
-    pub fn apply_preset(&mut self, index: usize) {
-        for layer in &mut self.layers {
-            layer.visible = self.presets[index].visible.contains(&layer.id);
+    pub fn preset(&self, name: String) -> Preset {
+        Preset {
+            name,
+            visible: self.visible_ids(),
+            order: self.layers.iter().map(|l| l.id).collect(),
         }
+    }
+
+    pub fn apply_preset(&mut self, index: usize) {
+        let preset = &self.presets[index];
+        let active = self.layers[self.active].id;
+        let visible: HashSet<_> = preset.visible.iter().copied().collect();
+        let order = preset.resolved_order(&self.layers);
+        let mut layers: HashMap<_, _> = self.layers.drain(..).map(|l| (l.id, l)).collect();
+        self.layers.extend(order.into_iter().map(|id| {
+            let mut layer = layers.remove(&id).unwrap();
+            layer.visible = visible.contains(&id);
+            layer
+        }));
+        self.active = self.layers.iter().position(|l| l.id == active).unwrap();
         self.select_visible();
     }
 
     pub fn composite(&self, preview: Option<&RgbaImage>) -> RgbaImage {
-        self.composite_layers(preview, |layer| layer.visible)
+        self.composite_layers(
+            self.layers
+                .iter()
+                .enumerate()
+                .filter(|(_, layer)| layer.visible)
+                .map(|(i, l)| preview.filter(|_| i == self.active).unwrap_or(&l.pixels)),
+        )
     }
 
-    /// Render a saved visibility set in the current stacking order without
-    /// selecting the preset or changing the active painting layer.
+    /// Render the saved stack without changing the editing selection.
     pub fn composite_preset(&self, preset: &Preset) -> RgbaImage {
-        self.composite_layers(None, |layer| preset.visible.contains(&layer.id))
-    }
-
-    fn composite_layers(
-        &self,
-        preview: Option<&RgbaImage>,
-        visible: impl Fn(&Layer) -> bool,
-    ) -> RgbaImage {
-        let (w, h) = self.layers[0].pixels.dimensions();
-        let mut textures = self
+        let images: HashMap<_, _> = self
             .layers
             .iter()
-            .enumerate()
-            .filter(|(_, l)| visible(l))
-            .map(|(i, l)| preview.filter(|_| i == self.active).unwrap_or(&l.pixels));
+            .map(|l| (l.id, l.pixels.as_ref()))
+            .collect();
+        self.composite_layers(preset.visible.iter().map(|id| images[id]))
+    }
+
+    fn composite_layers<'a>(&self, mut textures: impl Iterator<Item = &'a RgbaImage>) -> RgbaImage {
+        let (w, h) = self.layers[0].pixels.dimensions();
         let Some(first) = textures.next() else {
             return RgbaImage::new(w, h);
         };

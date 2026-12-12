@@ -15,6 +15,7 @@ gpui_kit::assets::icon_assets!(
         ArrowDown,
         ArrowDownAZ,
         Layers,
+        LayersArrowDown,
         EyeOff,
         ArrowRightLeft,
         ArrowUpZA,
@@ -41,6 +42,7 @@ gpui_kit::assets::icon_assets!(
         Languages,
         LayoutGrid,
         LibraryBig,
+        LineSquiggle,
         Lock,
         LockOpen,
         Move,
@@ -186,6 +188,7 @@ pub(crate) fn icon_path(key: &str, set: IconSet) -> &'static str {
         "screenshot" => "icons/camera.svg",
         "camera" => "icons/orbit.svg",
         "pencil" => "icons/pencil.svg",
+        "note-ink" => "icons/line-squiggle.svg",
         "eraser" => "icons/eraser.svg",
         "dropper" => "icons/pipette.svg",
         "fill" => "icons/paint-bucket.svg",
@@ -237,6 +240,7 @@ pub(crate) fn icon_path(key: &str, set: IconSet) -> &'static str {
         "gallery" => "icons/layout-grid.svg",
         "sidebar" => "icons/panel-left.svg",
         "project" => "icons/layers.svg",
+        "merge-down" => "icons/layers-arrow-down.svg",
         "eye-off" => "icons/eye-off.svg",
         "arrow-down" => "icons/arrow-down.svg",
         "arrow-up" => "icons/arrow-up.svg",
@@ -384,6 +388,17 @@ mod tests {
             assert_eq!(icon_path(key, IconSet::Classic), expected, "{key}");
             assert!(Assets.load(expected).unwrap().is_some(), "{expected}");
             assert_ne!(icon_path(key, IconSet::Lucid), expected, "{key}");
+        }
+    }
+
+    #[test]
+    fn project_tools_have_distinct_embedded_icons() {
+        for set in [IconSet::Classic, IconSet::Lucid] {
+            assert_ne!(icon_path("note-ink", set), icon_path("pencil", set));
+            for key in ["note-ink", "merge-down"] {
+                let path = icon_path(key, set);
+                assert!(Assets.load(path).unwrap().is_some(), "{path}");
+            }
         }
     }
 

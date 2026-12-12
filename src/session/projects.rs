@@ -8,7 +8,7 @@ use std::sync::{Arc, Weak};
 
 mod presets;
 
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3;
 const REFERENCES: &str = "references";
 const EXPORT: &str = "export";
 
@@ -155,7 +155,7 @@ fn read(folder: &Path, mode: ReadMode) -> Result<(Manifest, [u8; 32], SavedAsset
     let bytes = read_asset(folder, PROJECT_FILE)?;
     let mut manifest: Manifest = serde_json::from_slice(&bytes)?;
     ensure!(
-        matches!(manifest.version, 1 | FORMAT_VERSION),
+        (1..=FORMAT_VERSION).contains(&manifest.version),
         "Unsupported project version {}",
         manifest.version
     );
@@ -213,6 +213,10 @@ fn read(folder: &Path, mode: ReadMode) -> Result<(Manifest, [u8; 32], SavedAsset
         manifest.project.validate()?;
     }
     if mode == ReadMode::Open {
+        if manifest.version < 3 {
+            manifest.project.upgrade_legacy();
+            manifest.project.validate()?;
+        }
         assets.preset_files.clone_from(&manifest.preset_files);
     }
     Ok((manifest, digest.finalize().into(), assets))
@@ -500,7 +504,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mcskin_editor::{PaintOptions, project::Preset};
+    use mcskin_editor::PaintOptions;
 
     fn session(dir: &Path) -> Result<Session> {
         Session::at(AppPaths {
@@ -527,10 +531,7 @@ mod tests {
         fs::write(&png, encode_png(&jacket)?)?;
         app.add_project_images(&folder, std::slice::from_ref(&png), false)?;
         app.editor.edit_project(id, |p| {
-            p.presets.push(Preset {
-                name: "Jacket".into(),
-                visible: p.visible_ids(),
-            });
+            p.presets.push(p.preset("Jacket".into()));
             p.overlays.push(Overlay {
                 position: [-0.8, 0.4],
                 scale: 1.,
@@ -566,7 +567,7 @@ mod tests {
                 .any(|e| e.path == moved && e.is_project && !e.is_dir)
         );
         let (data, _, _) = read(&moved, ReadMode::Open)?;
-        assert_eq!(data.version, 2);
+        assert_eq!(data.version, FORMAT_VERSION);
         let preset = moved.join("presets/Jacket.png");
         assert_eq!(decode_png(&fs::read(&preset)?)?, expected);
         assert_eq!(app.image(), Some(&decode_png(&original)?));
@@ -626,12 +627,10 @@ mod tests {
         app.editor.edit_project(id, |p| {
             p.layers[0].pixels = Arc::new(base.clone());
             p.add_layer("Coat".into(), blue.clone());
-            for (name, visible) in [("Base", vec![1]), ("С пальто", vec![2, 1])] {
-                p.presets.push(Preset {
-                    name: name.into(),
-                    visible,
-                });
-            }
+            p.toggle(1);
+            p.presets.push(p.preset("Base".into()));
+            p.toggle(1);
+            p.presets.push(p.preset("С пальто".into()));
             p.toggle(0);
         })?;
         app.save_all()?;
@@ -663,10 +662,76 @@ mod tests {
         })?;
         app.save()?;
         assert!(!plain.exists() && !coat.exists());
+        let expected = solid([0, 127, 128, 255]);
         assert_eq!(
             decode_png(&fs::read(folder.join("presets/New.png"))?)?,
-            green
+            expected
         );
+        app.close_document(id)?;
+        app.load_path(&folder)?;
+        app.editor
+            .edit_project(app.active.unwrap(), |p| p.apply_preset(0))?;
+        assert_eq!(app.image(), Some(&expected));
+        assert_eq!(app.project().unwrap().visible_ids(), [1, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn old_projects_recover_preset_order_and_group_ink_on_save() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = session(dir.path())?;
+        let source = app.skin().unwrap().path.clone();
+        app.create_project(&source)?;
+        let folder = app.skin().unwrap().path.clone();
+        let id = app.active.unwrap();
+        let (w, h) = app.image().unwrap().dimensions();
+        app.editor.edit_project(id, |p| {
+            p.add_layer("Hidden".into(), RgbaImage::new(w, h));
+            p.toggle(1);
+            p.add_layer("Coat".into(), RgbaImage::new(w, h));
+            p.presets.push(p.preset("Outfit".into()));
+            p.move_layer(2, 0);
+        })?;
+        app.save()?;
+        app.close_document(id)?;
+
+        let file = folder.join(PROJECT_FILE);
+        let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
+        old["version"] = 2.into();
+        old["presets"][0].as_object_mut().unwrap().remove("order");
+        let ink = |visible: bool, x: f32, scale: f32| {
+            serde_json::json!({
+                "position": [x, 0], "visible": visible, "scale": scale,
+                "content": { "ink": { "points": [[0, 0], [0.5, 1]], "color": [1, 2, 3, 255] } }
+            })
+        };
+        old["overlays"] =
+            serde_json::json!([ink(true, -1., 1.), ink(false, 1., 1.), ink(true, 0., 2.)]);
+        let bytes = serde_json::to_vec(&old)?;
+        fs::write(&file, &bytes)?;
+        app.load_path(&folder)?;
+        assert_eq!(fs::read(&file)?, bytes);
+        let p = app.project().unwrap();
+        assert_eq!(p.presets[0].order, [1, 3, 2]);
+        assert_eq!(p.overlays.len(), 2);
+        assert!(!p.overlays[1].visible);
+        let Content::Drawing { strokes, .. } = &p.overlays[0].content else {
+            panic!()
+        };
+        assert_eq!(strokes.len(), 2);
+        assert_eq!(strokes[1].width, 2.);
+        assert_eq!(strokes[1].points.as_slice(), [[1., 0.], [2., 2.]]);
+        app.save()?;
+        app.close_document(app.active.unwrap())?;
+        app.load_path(&folder)?;
+        let p = app.project().unwrap();
+        assert_eq!(p.overlays.len(), 2);
+        assert_eq!(p.presets[0].order, [1, 3, 2]);
+        let Content::Drawing { strokes, .. } = &p.overlays[0].content else {
+            panic!()
+        };
+        assert_eq!(strokes.len(), 2);
+        assert_eq!(strokes[1].color, [1, 2, 3, 255]);
         Ok(())
     }
 
@@ -683,10 +748,7 @@ mod tests {
         let id = app.active.unwrap();
         app.editor.edit_project(id, |p| {
             for name in ["Winter", "winter", "A/B", "A:B", "CON", "../escape"] {
-                p.presets.push(Preset {
-                    name: name.into(),
-                    visible: vec![1],
-                });
+                p.presets.push(p.preset(name.into()));
             }
         })?;
         app.save()?;
@@ -806,7 +868,7 @@ mod tests {
         app.save()?;
         assert!(!original.exists());
         let (data, _, _) = read(&folder, ReadMode::Open)?;
-        assert_eq!(data.version, 2);
+        assert_eq!(data.version, FORMAT_VERSION);
         assert_eq!(data.files[&1], layer);
         assert!(data.files[&2].starts_with("references/Палитра-002-"));
         assert_eq!(fs::read(folder.join(&data.files[&2]))?, png);
@@ -863,10 +925,7 @@ mod tests {
         symlink(outside.path(), &presets)?;
         let manifest = fs::read(folder.join(PROJECT_FILE))?;
         app.editor.edit_project(app.active.unwrap(), |p| {
-            p.presets.push(Preset {
-                name: "Example".into(),
-                visible: vec![1],
-            });
+            p.presets.push(p.preset("Example".into()));
         })?;
         assert!(app.save().is_err());
         assert_eq!(fs::read(folder.join(PROJECT_FILE))?, manifest);

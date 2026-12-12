@@ -160,10 +160,13 @@ The skin explorer and color picker sit on the left, while the main canvas lets y
 Right-click a PNG in the explorer, gallery, or an editor tab and choose **Create project from skin**. The editor copies the current texture, including unsaved work, into a new project folder beside the original. Skins opened outside your libraries get a project in the first library. The original PNG stays in place.
 
 - In **Layers**, click **+** to add a transparent texture. Select its row to paint on it in 2D or 3D. Drag rows to reorder them, double-click to rename, and use the eye to toggle visibility. The top row draws last. Erasing on that layer reveals the layers below.
+- **Duplicate layer** creates an independently editable copy above the selection. **Merge down** combines the selection with the layer immediately below it. Both must be visible. If a preset needs the originals separately, in reverse order, or with a visible layer between them, the editor keeps both originals hidden under a merged copy. Otherwise it replaces the pair with one layer. The confirmation explains which will happen.
 - Drop one or more PNGs onto a project in the explorer, gallery, tab bar, or **Layers** panel. Each PNG must match the project dimensions. Use the folder icon to switch back to the explorer.
-- In **Presets**, choose **Save as preset…** to name the current combination of visible layers. Click a preset to apply it. The save icon updates that preset. For example, keep a base layer visible in both outfits and toggle between two shoe layers. Editing a shared layer changes both outfits.
-- In **Notes**, draw using the primary color, click with the text tool to place a label, or drop a reference image onto the sheet. Select an item to move or resize it. Right-drag to pan and scroll to zoom. The eye hides notes and references together. Switch to a painting tool to continue editing the skin alongside your references.
-- **Save** writes the project and generates a complete skin PNG for each saved preset in `presets/`. Each image uses its preset's visibility choices and the current layer order.
+- In **Presets**, choose **Save as preset…** to remember the layer order and visibility for an outfit. Click a preset to restore both. Layers added later stay in their current positions and become hidden. To include them, make them visible and use the save icon beside the preset. Presets share pixels, so editing the base changes every outfit that uses it.
+- In **Notes**, draw with the primary color. Strokes go into one drawing layer until you select another or click **+** beside **Annotations**. Undo removes the last stroke, and the note eraser removes a stroke you click. Double-click a drawing layer to rename it or a text note to edit it.
+- Click with the text tool to place a label, or drop an image onto the sheet to add a reference. Use **Move** to drag an entire drawing, label or reference. Select its row and use **−** or **+** beside the percentage to resize it. Right-drag to pan and scroll to zoom. The eye beside the tabs hides all notes and references. Switch to a skin painting tool to draw alongside your references.
+- The editor asks before deleting a layer, preset, drawing, text note or reference, and before replacing a preset. The layer deletion dialog lists affected presets. Undo and redo also cover these edits and merges.
+- **Save** writes the project and generates a complete skin PNG for each saved preset in `presets/` using that preset's own order and visibility.
 - **Save As…** or the download button exports the current visible layers to a single PNG. The dialog starts in `export/` and lets you choose another location. Exporting leaves the project open and keeps unsaved edits. Notes and references stay out of both kinds of PNG.
 
 #### Inside a project folder
@@ -189,7 +192,9 @@ The JSON stores the model ID, layer order, visibility, presets and notes. Its `f
 - **presets/** contains generated copies. The editor can recreate missing PNGs from the layers on the next save. It uses the hashes in `preset_files` to update or remove its own copies when a preset changes, is renamed or is deleted. If a filename is taken or a PNG was edited externally, the editor preserves that file and uses a numbered name.
 - **export/** holds your manual exports. The editor ignores its contents when opening, saving or indexing the project. You can freely rename, replace or remove these files. A folder called `export` outside a project works like any other library folder.
 
-To move a project, copy the entire folder into another library or open its `skin-project.json` with **File → Open**. Install any custom models on the other machine too. The editor reads older projects with references at the top level and upgrades them to version 2 on the next **Save**.
+To move a project, copy the entire folder into another library or open its `skin-project.json` with **File → Open**. Install any custom models on the other machine too.
+
+The editor opens version 1 and 2 projects and upgrades them to **version 3** on the next **Save**. It recovers the saved order of visible layers and uses the positions of hidden layers at opening time. Older strokes are grouped into separate visible and hidden drawings. Keep a copy of the original folder if you also use an older editor.
 
 ### Skin explorer and tabs
 

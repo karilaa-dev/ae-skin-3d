@@ -4,6 +4,45 @@ use super::*;
 use crate::ui::projects::NoteTool;
 use mcskin_editor::project::{Content, Overlay};
 
+#[derive(Clone, Copy)]
+pub(super) enum Action {
+    Draw(Option<usize>),
+    Move(usize),
+}
+
+fn hits_path(points: &[[f32; 2]], at: [f32; 2], radius: f32) -> bool {
+    let Some(mut a) = points.first().copied() else {
+        return false;
+    };
+    if (at[0] - a[0]).hypot(at[1] - a[1]) <= radius {
+        return true;
+    }
+    // Mouse events can be far apart, especially on quick straight lines.
+    for &b in &points[1..] {
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let (x, y) = (at[0] - a[0], at[1] - a[1]);
+        let len2 = dx * dx + dy * dy;
+        if len2 > 0. {
+            let t = ((x * dx + y * dy) / len2).clamp(0., 1.);
+            if (x - dx * t).hypot(y - dy * t) <= radius {
+                return true;
+            }
+        }
+        a = b;
+    }
+    false
+}
+
+fn stroke_at(note: &Overlay, position: [f32; 2], tolerance: f32) -> Option<usize> {
+    let Content::Drawing { strokes, .. } = &note.content else {
+        return None;
+    };
+    let at = std::array::from_fn(|i| (position[i] - note.position[i]) / note.scale);
+    strokes
+        .iter()
+        .rposition(|s| hits_path(&s.points, at, tolerance / note.scale + s.width * 0.003))
+}
+
 impl Sheet {
     fn note_position(self, at: [f32; 2]) -> [f32; 2] {
         let [x, y, w, _] = self.rect;
@@ -44,25 +83,47 @@ impl EditorWindow {
             cx.notify();
             return None;
         }
-        let mut moving = None;
-        let draft = match self.project_ui.tool {
-            NoteTool::Pen => Overlay {
-                position,
-                scale: 1.,
-                visible: true,
-                content: Content::Ink {
-                    points: Arc::new(vec![[0., 0.]]),
-                    color: self.options.color,
-                },
-            },
+        let tolerance =
+            5. * self.viewport.surfaces[Pane::Sheet.index()].render_scale() / sheet.rect[2];
+        let (action, draft) = match self.project_ui.tool {
+            NoteTool::Pen | NoteTool::Erase => {
+                let target = self.drawing_target(p);
+                if target.is_some_and(|i| !p.overlays[i].visible) {
+                    self.app.status = self.app.tr("Show the selected drawing layer to edit it");
+                    cx.notify();
+                    return None;
+                }
+                if self.project_ui.tool == NoteTool::Erase {
+                    let i = target?;
+                    let stroke = stroke_at(&p.overlays[i], position, tolerance)?;
+                    self.project_edit(cx, |p| {
+                        if let Content::Drawing { strokes, .. } = &mut p.overlays[i].content {
+                            Arc::make_mut(strokes).remove(stroke);
+                        }
+                    });
+                    return None;
+                }
+                (
+                    Action::Draw(target),
+                    Overlay {
+                        position,
+                        scale: 1.,
+                        visible: true,
+                        content: Content::Ink {
+                            points: Arc::new(vec![[0., 0.]]),
+                            color: self.options.color,
+                        },
+                    },
+                )
+            }
             NoteTool::Text => {
                 self.new_text_note(position, w, cx);
                 return None;
             }
             NoteTool::Move => {
-                // References can be grabbed directly. The list also lets the
-                // user recover a selected item that's outside the current view.
-                let hit = p.overlays.iter().rposition(|note| {
+                // Ink and labels are painted on top of references, even when
+                // the reference was added later.
+                let hit = |note: &Overlay| {
                     if !note.visible {
                         return false;
                     }
@@ -77,16 +138,20 @@ impl EditorWindow {
                             (-0.02..=text.chars().count() as f32 * 0.025).contains(&delta[0])
                                 && (-0.02..=0.06).contains(&delta[1])
                         }
-                        Content::Ink { points, .. } => points
-                            .iter()
-                            .any(|pt| (pt[0] - delta[0]).hypot(pt[1] - delta[1]) < 0.02),
+                        _ => stroke_at(note, position, tolerance).is_some(),
                     }
-                });
-                let index = hit.or(self.project_ui.selected)?;
-                let item = p.overlays.get(index).filter(|item| item.visible)?;
-                moving = Some(index);
-                self.project_ui.selected = moving;
-                item.clone()
+                };
+                let index = p
+                    .overlays
+                    .iter()
+                    .rposition(|o| !matches!(o.content, Content::Reference { .. }) && hit(o))
+                    .or_else(|| {
+                        p.overlays
+                            .iter()
+                            .rposition(|o| matches!(o.content, Content::Reference { .. }) && hit(o))
+                    })?;
+                self.project_ui.selected = Some(index);
+                (Action::Move(index), p.overlays[index].clone())
             }
         };
         self.project_ui.draft = Some(draft);
@@ -95,12 +160,12 @@ impl EditorWindow {
         Some(Gesture::Note {
             id: sheet.id,
             revision: self.app.editor.document(sheet.id)?.revision(),
-            moving,
+            action,
         })
     }
 
     pub(super) fn drag_note(&mut self, drag: &Drag, at: [f32; 2]) {
-        let Gesture::Note { id, moving, .. } = drag.gesture else {
+        let Gesture::Note { id, action, .. } = drag.gesture else {
             return;
         };
         let Some(sheet) = self.note_sheet().filter(|s| s.id == id) else {
@@ -109,7 +174,7 @@ impl EditorWindow {
         let Some(draft) = &mut self.project_ui.draft else {
             return;
         };
-        if moving.is_some() {
+        if matches!(action, Action::Move(_)) {
             for axis in 0..2 {
                 draft.position[axis] += (at[axis] - drag.last[axis]) / sheet.rect[2];
             }
@@ -126,7 +191,7 @@ impl EditorWindow {
         let Gesture::Note {
             id,
             revision,
-            moving,
+            action,
         } = drag.gesture
         else {
             return;
@@ -142,19 +207,25 @@ impl EditorWindow {
                 .editor
                 .document(id)
                 .is_some_and(|d| d.revision() == revision)
-            || (moving.is_some() && at == drag.start)
+            || (matches!(action, Action::Move(_)) && at == drag.start)
         {
             self.changed(cx);
             return;
         }
-        self.project_ui.selected = moving.or_else(|| self.app.project().map(|p| p.overlays.len()));
-        self.project_edit(cx, |p| {
-            if let Some(i) = moving {
-                p.overlays[i] = draft;
-            } else {
-                p.overlays.push(draft);
+        match action {
+            Action::Move(i) => self.project_edit(cx, |p| p.overlays[i] = draft),
+            Action::Draw(Some(i)) => {
+                self.project_ui.selected = Some(i);
+                self.project_edit(cx, |p| p.overlays[i].append_ink(draft));
             }
-        });
+            Action::Draw(None) => {
+                let p = self.app.project().unwrap();
+                let mut drawing = Overlay::drawing(self.drawing_name(p));
+                drawing.append_ink(draft);
+                self.project_ui.selected = Some(p.overlays.len());
+                self.project_edit(cx, |p| p.overlays.push(drawing));
+            }
+        }
     }
 
     fn visible_notes(&self) -> impl Iterator<Item = &Overlay> {
@@ -163,7 +234,10 @@ impl EditorWindow {
             .drag
             .as_ref()
             .and_then(|drag| match drag.gesture {
-                Gesture::Note { moving, .. } => moving,
+                Gesture::Note {
+                    action: Action::Move(i),
+                    ..
+                } => Some(i),
                 _ => None,
             });
         self.app
@@ -232,18 +306,29 @@ impl EditorWindow {
                             px((y + note.position[1] * width) / scale),
                         );
                     let unit = width * note.scale / scale;
+                    let mut draw = |points: &[[f32; 2]], color, thickness: f32| {
+                        let Some(([u, v], rest)) = points.split_first() else {
+                            return;
+                        };
+                        let start = origin + point(px(u * unit), px(v * unit));
+                        let mut path =
+                            PathBuilder::stroke(px((unit * thickness * 0.006).clamp(1.5, 32.)));
+                        path.move_to(start);
+                        for [u, v] in rest {
+                            path.line_to(origin + point(px(u * unit), px(v * unit)));
+                        }
+                        if rest.is_empty() {
+                            path.line_to(start + point(px(1.), px(1.)));
+                        }
+                        if let Ok(path) = path.build() {
+                            w.paint_path(path, rgba(u32::from_be_bytes(color)));
+                        }
+                    };
                     match note.content {
-                        Content::Ink { points, color } => {
-                            let mut path = PathBuilder::stroke(px((unit * 0.006).clamp(1.5, 32.)));
-                            path.move_to(origin);
-                            for [u, v] in points.iter().skip(1) {
-                                path.line_to(origin + point(px(u * unit), px(v * unit)));
-                            }
-                            if points.len() < 2 {
-                                path.line_to(origin + point(px(1.), px(1.)));
-                            }
-                            if let Ok(path) = path.build() {
-                                w.paint_path(path, rgba(u32::from_be_bytes(color)));
+                        Content::Ink { points, color } => draw(&points, color, 1.),
+                        Content::Drawing { strokes, .. } => {
+                            for stroke in strokes.iter() {
+                                draw(&stroke.points, stroke.color, stroke.width);
                             }
                         }
                         Content::Text { text, color } => {
@@ -280,5 +365,31 @@ impl EditorWindow {
         .absolute()
         .inset_0()
         .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Arc, Content, Overlay, hits_path, stroke_at};
+
+    #[test]
+    fn ink_hit_test_follows_segments_dots_and_transformed_layers() {
+        assert!(hits_path(&[[0., 0.]], [0.01, 0.], 0.02));
+        assert!(!hits_path(&[[0., 0.], [0., 0.]], [0., 0.1], 0.02));
+        let mut layer = Overlay::drawing("Arrows".into());
+        layer.append_ink(Overlay {
+            visible: true,
+            position: [0., 0.],
+            scale: 1.,
+            content: Content::Ink {
+                points: Arc::new(vec![[0., 0.], [1., 1.]]),
+                color: [255; 4],
+            },
+        });
+        layer.scale = 2.;
+        layer.position = [-1., 1.];
+        assert_eq!(stroke_at(&layer, [0., 2.], 0.01), Some(0));
+        assert_eq!(stroke_at(&layer, [0., 2.1], 0.01), None);
+        assert_eq!(stroke_at(&layer, [1.2, 3.2], 0.01), None);
     }
 }

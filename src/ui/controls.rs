@@ -1092,11 +1092,7 @@ impl EditorWindow {
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
         if self.notes_mode() {
-            let (key, label) = match self.project_ui.tool {
-                projects::NoteTool::Pen => ("pencil", "Draw a note"),
-                projects::NoteTool::Text => ("rename", "Text note"),
-                projects::NoteTool::Move => ("move-axis", "Move note or reference"),
-            };
+            let (key, label) = self.project_ui.tool.label();
             return vec![
                 div()
                     .flex()

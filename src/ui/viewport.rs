@@ -32,7 +32,7 @@ enum Gesture {
     Note {
         id: DocId,
         revision: u64,
-        moving: Option<usize>,
+        action: notes::Action,
     },
     Paint,
     Sample,
