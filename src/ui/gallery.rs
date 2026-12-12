@@ -1,13 +1,15 @@
+mod menus;
 use super::*;
 use crate::panels::{FileDialog, Thumbnail};
 use gpui_kit::component::{
     Disableable as _, Sizable as _,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
-    menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
+    menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
     switch::Switch,
 };
 use image::{Frame, RgbaImage};
+use mcskin_editor::project::Project;
 use mcskin_library::Entry;
 use mcskin_renderer::Camera;
 use mcskin_storage::{GalleryCardSize, IconSet};
@@ -46,7 +48,57 @@ pub(super) struct LoadedPreview {
     pub(super) modified: Option<SystemTime>,
     pub(super) image: Arc<RgbaImage>,
     pub(super) model_id: String,
+    project: Option<Project>,
+    preset: Option<usize>,
     open_revision: Option<(mcskin_editor::DocId, u64)>,
+}
+
+impl LoadedPreview {
+    fn preset_name(&self) -> Option<&str> {
+        Some(&self.project.as_ref()?.presets.get(self.preset?)?.name)
+    }
+
+    fn show_preset(&mut self, name: Option<&str>) {
+        let Some(project) = &self.project else { return };
+        let preset = name.and_then(|name| project.presets.iter().position(|p| p.name == name));
+        if self.preset == preset {
+            return;
+        }
+        self.image = Arc::new(match preset {
+            Some(i) => project.composite_preset(&project.presets[i]),
+            None => project.composite(None),
+        });
+        self.preset = preset;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum GalleryAction {
+    Skin,
+    Project,
+    Folder,
+    Import,
+    Download,
+}
+
+impl GalleryAction {
+    const ALL: [Self; 5] = [
+        Self::Skin,
+        Self::Project,
+        Self::Folder,
+        Self::Import,
+        Self::Download,
+    ];
+
+    fn item(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Skin => ("gallery-new-skin", "new", "New skin"),
+            Self::Project => ("gallery-new-project", "project", "New project"),
+            Self::Folder => ("gallery-new-folder", "folder-plus", "New folder"),
+            Self::Import => ("gallery-import", "import", "Import skins"),
+            Self::Download => ("gallery-download", "download", "Download player skin"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,7 +133,7 @@ pub(crate) struct GalleryState {
     preview_width: Option<Rems>,
     pub(super) outer_layers: bool,
     pub(super) loaded: Option<LoadedPreview>,
-    loading_key: Option<(PathBuf, Option<SystemTime>)>,
+    loading_key: Option<Arc<(PathBuf, Option<SystemTime>)>>,
     pub(super) load_error: Option<String>,
     pub(super) preview_image: Option<Arc<RenderImage>>,
     pub(super) preview_size: [u32; 2],
@@ -133,6 +185,35 @@ impl GalleryState {
 
     pub(crate) fn invalidate_preview(&mut self) {
         self.preview_generation = self.preview_generation.wrapping_add(1);
+    }
+
+    pub(super) fn show_created(
+        &mut self,
+        path: &Path,
+        w: &mut Window,
+        cx: &mut Context<EditorWindow>,
+    ) {
+        self.current_folder = path.parent().map(Path::to_owned);
+        self.model_filter = None;
+        self.checked.clear();
+        self.search
+            .update(cx, |input, cx| input.set_value("", w, cx));
+        self.select_skin(Some(path.to_owned()));
+    }
+
+    fn install_preview(&mut self, mut preview: LoadedPreview) {
+        // Keep the displayed outfit across a save or model change, even
+        // when a preset was inserted or deleted before it.
+        if let Some(old) = &self.loaded
+            && old.path == preview.path
+            && let Some(name) = old.preset_name()
+        {
+            preview.show_preset(Some(name));
+        }
+        self.loaded = Some(preview);
+        self.load_error = None;
+        self.loading_key = None;
+        self.invalidate_preview();
     }
 
     pub(crate) fn select_skin(&mut self, path: Option<PathBuf>) {
@@ -497,24 +578,8 @@ fn gallery_visible_items<'a>(
     (folders, skins)
 }
 
-fn model_display_label(model_id: &str) -> String {
-    match model_id {
-        "Players/Alex" | "Players/Alex (Minimal)" => "Alex · Slim".into(),
-        "Players/Steve" | "Players/Steve (Minimal)" => "Steve · Classic".into(),
-        "Players/Cape" => "Cape".into(),
-        other => other.rsplit('/').next().unwrap_or(other).to_owned(),
-    }
-}
-
 fn model_short_label(model_id: &str) -> String {
-    match model_id {
-        "Players/Alex" => "Alex (Slim)".into(),
-        "Players/Alex (Minimal)" => "Alex (Slim, Minimal)".into(),
-        "Players/Steve" => "Steve (Classic)".into(),
-        "Players/Steve (Minimal)" => "Steve (Classic, Minimal)".into(),
-        "Players/Cape" => "Cape".into(),
-        other => other.rsplit('/').next().unwrap_or(other).to_owned(),
-    }
+    model_id.rsplit('/').next().unwrap_or(model_id).to_owned()
 }
 
 fn model_filter_choices(ids: BTreeSet<&String>) -> Vec<(String, String)> {
@@ -541,6 +606,14 @@ fn model_is_slim(model_id: Option<&str>) -> Option<bool> {
         "Players/Alex" | "Players/Alex (Minimal)" => Some(true),
         "Players/Steve" | "Players/Steve (Minimal)" => Some(false),
         _ => None,
+    }
+}
+
+fn card_model_label(model_id: &str) -> String {
+    match model_is_slim(Some(model_id)) {
+        Some(true) => "Slim".into(),
+        Some(false) => "Classic".into(),
+        None => model_short_label(model_id),
     }
 }
 
@@ -623,6 +696,9 @@ impl EditorWindow {
 
     pub(super) fn close_gallery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.gallery_open = false;
+        // Release the gallery's copy of the stack while painting.
+        self.gallery.loaded = None;
+        self.gallery.loading_key = None;
         self.gallery.animation_start = None;
         self.gallery.preview_drag = None;
         self.menu = None;
@@ -706,16 +782,21 @@ impl EditorWindow {
                     && loaded.model_id == model_id
             });
             if !unchanged {
-                self.gallery.loaded = Some(LoadedPreview {
+                self.gallery.install_preview(LoadedPreview {
                     path,
                     modified,
                     image: Arc::new(doc.image().clone()),
                     model_id: model_id.to_owned(),
+                    project: doc
+                        .project()
+                        .filter(|p| !p.presets.is_empty())
+                        .map(|p| Project {
+                            overlays: Vec::new(),
+                            ..p.clone()
+                        }),
+                    preset: None,
                     open_revision: revision,
                 });
-                self.gallery.load_error = None;
-                self.gallery.loading_key = None;
-                self.gallery.invalidate_preview();
             }
             return;
         }
@@ -726,43 +807,55 @@ impl EditorWindow {
             return;
         }
         let key = (path.clone(), modified);
-        if self.gallery.loading_key.as_ref() == Some(&key) {
+        if self.gallery.loading_key.as_deref() == Some(&key) {
             return;
         }
+        // A model change can restart a load without changing the PNG's timestamp.
+        let key = Arc::new(key);
         self.gallery.loading_key = Some(key.clone());
-        let model_id = self
-            .app
-            .resolve_skin_model(&path)
-            .unwrap_or_else(|_| "Players/Steve".to_owned());
+        let model_id = (!path.is_dir()).then(|| {
+            self.app
+                .resolve_skin_model(&path)
+                .unwrap_or_else(|_| "Players/Steve".to_owned())
+        });
         let load_path = path.clone();
         let task = cx.background_executor().spawn(async move {
-            if load_path.is_dir() {
-                return crate::session::projects::thumbnail(&load_path);
+            if let Some(model_id) = model_id {
+                let bytes = std::fs::read(&load_path)?;
+                return anyhow::Ok((mcskin_editor::decode_png(&bytes)?, model_id, None));
             }
-            let bytes = std::fs::read(&load_path)?;
-            let image = mcskin_editor::decode_png(&bytes)?;
-            anyhow::Ok(image)
+            let (project, model) = crate::session::projects::preview(&load_path)?;
+            let image = project.composite(None);
+            Ok((
+                image,
+                model,
+                (!project.presets.is_empty()).then_some(project),
+            ))
         });
         cx.spawn(async move |this, cx| {
             let decoded = task.await;
             let _ = this.update(cx, |this, cx| {
-                if this.gallery.loading_key.as_ref() != Some(&key)
+                if !this
+                    .gallery
+                    .loading_key
+                    .as_ref()
+                    .is_some_and(|pending| Arc::ptr_eq(pending, &key))
                     || this.gallery.selected_skin.as_ref() != Some(&path)
                 {
                     return;
                 }
                 this.gallery.loading_key = None;
                 match decoded {
-                    Ok(image) => {
-                        this.gallery.loaded = Some(LoadedPreview {
+                    Ok((image, model_id, project)) => {
+                        this.gallery.install_preview(LoadedPreview {
                             path,
                             modified,
                             image: Arc::new(image),
                             model_id,
+                            project,
+                            preset: None,
                             open_revision: None,
                         });
-                        this.gallery.load_error = None;
-                        this.gallery.invalidate_preview();
                     }
                     Err(err) => {
                         this.gallery.loaded = None;
@@ -775,6 +868,73 @@ impl EditorWindow {
         .detach();
     }
 
+    fn gallery_action(
+        &mut self,
+        action: GalleryAction,
+        dir: &Path,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            GalleryAction::Skin | GalleryAction::Project => {
+                let result = self.new_document_dialog(
+                    dir.to_owned(),
+                    matches!(action, GalleryAction::Project),
+                    w,
+                    cx,
+                );
+                self.report(result);
+            }
+            GalleryAction::Folder => self.begin_dialog(FileDialog::Folder(dir.to_owned()), w, cx),
+            GalleryAction::Import => self.pick_library_paths(Some(dir.to_owned()), cx),
+            GalleryAction::Download => {
+                self.panels.show_download = true;
+                self.panels.dialog_error.clear();
+                self.panels.focus_modal(w, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn gallery_background_menu(
+        &self,
+        dir: PathBuf,
+        cx: &Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + use<> {
+        let owner = cx.weak_entity();
+        let icons = self.app.settings.icons;
+        let items = GalleryAction::ALL.map(|action| {
+            let (_, key, label) = action.item();
+            (action, key, self.app.tr(label))
+        });
+        move |mut menu, _, _| {
+            for (action, key, label) in items.clone() {
+                if matches!(action, GalleryAction::Import) {
+                    menu = menu.separator();
+                }
+                let owner = owner.clone();
+                let dir = dir.clone();
+                let title = label.clone();
+                menu = menu.item(
+                    PopupMenuItem::element(move |_, cx| {
+                        div()
+                            .flex()
+                            .gap_2()
+                            .items_center()
+                            .child(crate::assets::icon(key, icons, cx.theme().foreground, 15.))
+                            .child(label.clone())
+                    })
+                    .accessibility_label(title)
+                    .on_click(move |_, w, cx| {
+                        let _ =
+                            owner.update(cx, |this, cx| this.gallery_action(action, &dir, w, cx));
+                    }),
+                );
+            }
+            menu
+        }
+    }
+
     fn gallery_header(&self, current_folder: Option<&PathBuf>, cx: &Context<Self>) -> AnyElement {
         let t = cx.theme();
         let target_dir = current_folder
@@ -782,61 +942,17 @@ impl EditorWindow {
             .or_else(|| self.app.library.first().cloned());
 
         let mut actions = div().flex().items_center().gap(px(2.));
-        if let Some(dir) = target_dir.clone() {
-            let dir_new = dir.clone();
-            let dir_folder = dir.clone();
-            let dir_import = dir;
-            actions = actions
-                .child(
-                    self.panel_icon_button("gallery-new-skin", "new", "New skin", false, false, cx)
+        if let Some(dir) = target_dir {
+            for action in GalleryAction::ALL {
+                let dir = dir.clone();
+                let (id, icon, label) = action.item();
+                actions = actions.child(
+                    self.panel_icon_button(id, icon, label, false, false, cx)
                         .on_click(cx.listener(move |this, _, w, cx| {
-                            let r = this.new_skin_dialog(Some(dir_new.clone()), w, cx);
-                            this.report(r);
-                            this.changed(cx);
+                            this.gallery_action(action, &dir, w, cx);
                         })),
-                )
-                .child(
-                    self.panel_icon_button(
-                        "gallery-new-folder",
-                        "folder-plus",
-                        "New folder",
-                        false,
-                        false,
-                        cx,
-                    )
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.begin_dialog(FileDialog::Folder(dir_folder.clone()), w, cx);
-                    })),
-                )
-                .child(
-                    self.panel_icon_button(
-                        "gallery-import",
-                        "import",
-                        "Import skins",
-                        false,
-                        false,
-                        cx,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.pick_library_paths(Some(dir_import.clone()), cx);
-                    })),
-                )
-                .child(
-                    self.panel_icon_button(
-                        "gallery-download",
-                        "download",
-                        "Download player skin",
-                        false,
-                        false,
-                        cx,
-                    )
-                    .on_click(cx.listener(|this, _, w, cx| {
-                        this.panels.show_download = true;
-                        this.panels.dialog_error.clear();
-                        this.panels.focus_modal(w, cx);
-                        cx.notify();
-                    })),
                 );
+            }
         }
 
         div()
@@ -1108,6 +1224,63 @@ impl EditorWindow {
             .into_any_element()
     }
 
+    fn gallery_card_caption(
+        &self,
+        index: usize,
+        entry: &Entry,
+        subtitle: impl IntoElement,
+        cx: &Context<Self>,
+    ) -> Div {
+        let muted = cx.theme().muted_foreground;
+        div()
+            .px(ui_size(6.))
+            .py(ui_size(4.))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .min_h(ui_size(18.))
+                    .gap(ui_size(3.))
+                    .when(entry.is_dir, |row| {
+                        row.child(self.glyph("folder", muted, 12.))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(ui_size(12.))
+                            .child(entry.name.clone()),
+                    )
+                    .when(entry.is_dir, |row| {
+                        row.child(
+                            Button::new(("gallery-folder-menu", index))
+                                .ghost()
+                                .xsmall()
+                                .size(ui_size(18.))
+                                .p_0()
+                                .accessibility_label(self.app.tr("Folder actions"))
+                                .child(self.glyph("more", muted, 13.))
+                                .dropdown_menu(self.entry_menu(entry.path.clone(), true, cx)),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(ui_size(19.))
+                    .text_size(ui_size(11.))
+                    .text_color(muted)
+                    .child(subtitle),
+            )
+    }
+
     fn gallery_folder_card(
         &self,
         index: usize,
@@ -1135,7 +1308,6 @@ impl EditorWindow {
             t.background.blend(t.foreground.opacity(0.035))
         };
         let cell_bg = t.background.blend(t.foreground.opacity(0.06));
-        let path = entry.path.clone();
         let nav_path = entry.path.clone();
         let drop_path = entry.path.clone();
         let file_drop_path = entry.path.clone();
@@ -1203,7 +1375,7 @@ impl EditorWindow {
             skins
         };
         let drag_item = GalleryDrag {
-            paths: vec![path.clone()],
+            paths: vec![entry.path.clone()],
             label: entry.name.clone(),
             is_dir: true,
             modified: None,
@@ -1237,7 +1409,7 @@ impl EditorWindow {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.navigate_gallery_folder(nav_path.clone(), cx);
             }))
-            .context_menu(self.entry_menu(path.clone(), true, cx))
+            .context_menu(self.entry_menu(entry.path.clone(), true, cx))
             .child(
                 div()
                     .flex_1()
@@ -1252,47 +1424,7 @@ impl EditorWindow {
                     .justify_center()
                     .child(preview),
             )
-            .child(
-                div()
-                    .px(ui_size(6.))
-                    .py(ui_size(4.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(ui_size(3.))
-                            .child(self.glyph("folder", t.muted_foreground, 12.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_size(ui_size(12.))
-                                    .child(entry.name.clone()),
-                            )
-                            .child(
-                                Button::new(("gallery-folder-menu", index))
-                                    .ghost()
-                                    .xsmall()
-                                    .size(ui_size(18.))
-                                    .p_0()
-                                    .accessibility_label(self.app.tr("Folder actions"))
-                                    .child(self.glyph("more", t.muted_foreground, 13.))
-                                    .dropdown_menu(self.entry_menu(path, true, cx)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(ui_size(11.))
-                            .text_color(t.muted_foreground)
-                            .child(subtitle),
-                    ),
-            )
+            .child(self.gallery_card_caption(index, entry, div().truncate().child(subtitle), cx))
             .into_any_element()
     }
 
@@ -1340,13 +1472,8 @@ impl EditorWindow {
 
         let check_path = path.clone();
         let click_path = path.clone();
-        let subtitle = if entry.is_project {
-            self.app.tr("Skin project")
-        } else {
-            model_id
-                .map(model_display_label)
-                .unwrap_or_else(|| self.app.tr("Skin"))
-        };
+        let model =
+            self.gallery_model_picker(("gallery-card-model", index), &path, model_id, true, cx);
 
         let checkbox = div()
             .id(("gallery-skin-check", index))
@@ -1476,28 +1603,7 @@ impl EditorWindow {
                     })
                     .child(checkbox),
             )
-            .child(
-                div()
-                    .px(ui_size(8.))
-                    .py(ui_size(6.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.))
-                    .child(
-                        div()
-                            .truncate()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_size(ui_size(12.))
-                            .child(entry.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(ui_size(11.))
-                            .text_color(t.muted_foreground)
-                            .child(subtitle),
-                    ),
-            )
+            .child(self.gallery_card_caption(index, entry, model, cx))
             .into_any_element()
     }
 
@@ -1530,16 +1636,8 @@ impl EditorWindow {
             .gallery
             .loaded
             .as_ref()
-            .map(|l| l.model_id.as_str())
-            .or_else(|| {
-                selected
-                    .as_ref()
-                    .and_then(|p| self.app.documents.values().find(|d| d.path == *p))
-                    .map(|d| d.model.as_str())
-            });
-        let model_text = model_id
-            .map(model_short_label)
-            .unwrap_or_else(|| "—".into());
+            .map(|l| l.model_id.clone())
+            .or_else(|| selected.as_ref().and_then(|p| self.app.cached_model(p)));
         let folder_text = selected
             .as_ref()
             .and_then(|p| p.parent())
@@ -1547,7 +1645,7 @@ impl EditorWindow {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "—".into());
 
-        let has_head = model_id.is_none_or(|id| {
+        let has_head = model_id.as_deref().is_none_or(|id| {
             self.with_model(id, |m| {
                 m.parts
                     .iter()
@@ -1634,6 +1732,7 @@ impl EditorWindow {
             .border_1()
             .border_color(t.border)
             .child(self.gallery_preview_stage(stage_bg, cx))
+            .children(self.gallery_preset_picker(cx))
             .child(
                 div().absolute().top_2().right_2().child(
                     chrome::button(
@@ -1823,7 +1922,28 @@ impl EditorWindow {
             .border_t_1()
             .border_color(t.border)
             .child(metric("image", "Texture", dims_text))
-            .child(metric("user", "Model", model_text))
+            .child(match selected.as_deref() {
+                Some(path) => div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(ui_size(11.))
+                            .text_color(t.muted_foreground)
+                            .child(self.app.tr("Model")),
+                    )
+                    .child(self.gallery_model_picker(
+                        "gallery-preview-model",
+                        path,
+                        model_id.as_deref(),
+                        false,
+                        cx,
+                    )),
+                None => metric("user", "Model", "—".into()),
+            })
             .child(metric("folder", "Folder", folder_text));
 
         let move_path = selected.clone();
@@ -2311,6 +2431,13 @@ impl EditorWindow {
                 }));
         }
 
+        let grid_scroll = match current_folder.as_ref() {
+            Some(dir) => grid_scroll
+                .context_menu(self.gallery_background_menu(dir.clone(), cx))
+                .into_any_element(),
+            None => grid_scroll.into_any_element(),
+        };
+
         let checked_count = self.gallery.checked.len();
         let batch_bar = (checked_count > 0).then(|| {
             let label = if checked_count == 1 {
@@ -2538,6 +2665,39 @@ mod tests {
     }
 
     #[test]
+    fn gallery_outfits_preview_the_saved_stack_without_applying_it() {
+        use super::{Arc, LoadedPreview, Project, RgbaImage};
+        let base = RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255]));
+        let coat = RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 215, 255]));
+        let mut project = Project::new("Base".into(), base.clone());
+        project.add_layer("Coat".into(), coat.clone());
+        project.presets.push(project.preset("Winter".into()));
+        project.move_layer(1, 0);
+        let mut preview = LoadedPreview {
+            path: "Project".into(),
+            modified: None,
+            image: Arc::new(project.composite(None)),
+            model_id: "Players/Steve".into(),
+            project: Some(project),
+            preset: None,
+            open_revision: None,
+        };
+        assert_eq!(*preview.image, base);
+        preview.show_preset(Some("Winter"));
+        assert_eq!(preview.preset_name(), Some("Winter"));
+        assert_eq!(*preview.image, coat);
+        let project = preview.project.as_ref().unwrap();
+        assert_eq!(project.active, 0);
+        assert_eq!(project.visible_ids(), [2, 1]);
+        preview.show_preset(None);
+        assert_eq!(*preview.image, base);
+        assert_eq!(preview.preset_name(), None);
+        preview.show_preset(Some("Winter"));
+        preview.show_preset(Some("Removed"));
+        assert_eq!(*preview.image, base);
+    }
+
+    #[test]
     fn nested_folder_stats_roll_up_descendant_skins_and_direct_subfolders() {
         let entries = vec![
             entry("Skins", 0, true),
@@ -2632,6 +2792,20 @@ mod tests {
     }
 
     #[test]
+    fn card_labels_show_only_the_arm_style_for_player_models() {
+        for (model, label) in [
+            ("Players/Steve", "Classic"),
+            ("Players/Steve (Minimal)", "Classic"),
+            ("Players/Alex", "Slim"),
+            ("Players/Alex (Minimal)", "Slim"),
+            ("Players/Cape", "Cape"),
+            ("Custom/Alex", "Alex"),
+        ] {
+            assert_eq!(super::card_model_label(model), label);
+        }
+    }
+
+    #[test]
     fn model_filter_labels_identify_legacy_skins_and_names_shared_by_models() {
         let ids = [
             "Players/Alex",
@@ -2647,12 +2821,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             labels,
-            [
-                "Alex (Slim)",
-                "Alex (Slim, Minimal)",
-                "Wolf · Custom",
-                "Wolf · Mobs"
-            ]
+            ["Alex", "Alex (Minimal)", "Wolf · Custom", "Wolf · Mobs"]
         );
     }
 

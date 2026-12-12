@@ -273,12 +273,16 @@ impl Session {
     pub fn set_model(&mut self, name: &str) -> Result<()> {
         self.model(name)?;
         let id = self.active.context("Select a skin first")?;
-        if self.project().is_some() {
-            self.editor
-                .record_model_change(id, &self.documents[&id].model, name)?;
-            self.restore_model(id, name.to_owned());
-            return self.activate(id);
+        if self.project().is_none() {
+            self.save_png_model(id, name)?;
         }
+        self.editor
+            .record_model_change(id, &self.documents[&id].model, name)?;
+        self.restore_model(id, name.to_owned());
+        self.activate(id)
+    }
+
+    fn save_png_model(&mut self, id: DocId, name: &str) -> Result<()> {
         self.locate_open_file(id)?;
         let file = self.documents.get_mut(&id).context("Document closed")?;
         // An undone resize can leave a different texture on disk. In that case publish
@@ -300,9 +304,48 @@ impl Session {
             )?;
             file.disk_model = name.to_owned();
         }
-        self.editor.record_model_change(id, &file.model, name)?;
-        self.restore_model(id, name.to_owned());
-        self.activate(id)
+        Ok(())
+    }
+
+    /// Change the selected gallery item without activating it or opening a
+    /// new tab. A resized document must save its model with its new dimensions.
+    pub(crate) fn set_gallery_model(&mut self, path: &Path, from: &str, name: &str) -> Result<()> {
+        self.model(name)?;
+        if from == name {
+            return Ok(());
+        }
+        let saved_model = if let Some((id, doc, current)) = self.open_skin_document(path) {
+            ensure!(current == from, "The model selection has changed");
+            if doc.project().is_some() {
+                if doc.image().dimensions() == self.documents[&id].disk_dimensions {
+                    let file = self.documents.get_mut(&id).unwrap();
+                    projects::change_model(
+                        path,
+                        &file.disk_model,
+                        name,
+                        Some(&mut file.disk_digest),
+                    )?;
+                    file.disk_model = name.to_owned();
+                }
+            } else {
+                self.save_png_model(id, name)?;
+            }
+            self.editor.record_model_change(id, from, name)?;
+            self.restore_model(id, name.to_owned());
+            // Open tabs override the index. If the user discards a pending
+            // resize, the card should fall back to the saved model.
+            self.documents[&id].disk_model.clone()
+        } else if library::is_project(path) {
+            projects::change_model(path, from, name, None)?;
+            name.to_owned()
+        } else {
+            let (id, _) = self.db.identify_cached(path)?;
+            let digest = Sha256::digest(fs::read(path)?).into();
+            self.db.save_model(id, path, &digest, from, name)?;
+            name.to_owned()
+        };
+        self.indexed.insert(path.to_owned(), saved_model);
+        Ok(())
     }
 
     fn restore_model(&mut self, id: DocId, name: String) {

@@ -153,14 +153,36 @@ fn read_asset(folder: &Path, name: &str) -> Result<Vec<u8>> {
 
 fn read(folder: &Path, mode: ReadMode) -> Result<(Manifest, [u8; 32], SavedAssets)> {
     let bytes = read_asset(folder, PROJECT_FILE)?;
-    let mut manifest: Manifest = serde_json::from_slice(&bytes)?;
+    let mut manifest = parse_manifest(&bytes)?;
+    let (assets, hashes) = read_sources(folder, &mut manifest, mode)?;
+    Ok((manifest, project_digest(&bytes, &hashes), assets))
+}
+
+fn parse_manifest(bytes: &[u8]) -> Result<Manifest> {
+    let manifest: Manifest = serde_json::from_slice(bytes)?;
     ensure!(
         (1..=FORMAT_VERSION).contains(&manifest.version),
         "Unsupported project version {}",
         manifest.version
     );
+    Ok(manifest)
+}
+
+fn project_digest(bytes: &[u8], hashes: &[[u8; 32]]) -> [u8; 32] {
     let mut digest = Sha256::new();
-    digest.update(Sha256::digest(&bytes));
+    digest.update(Sha256::digest(bytes));
+    for hash in hashes {
+        digest.update(hash);
+    }
+    digest.finalize().into()
+}
+
+fn read_sources(
+    folder: &Path,
+    manifest: &mut Manifest,
+    mode: ReadMode,
+) -> Result<(SavedAssets, Vec<[u8; 32]>)> {
+    let mut hashes = Vec::new();
     let mut assets = SavedAssets::default();
     let mut ids = BTreeSet::new();
     let mut load = |kind: Asset<'_>, id: u64, image: &mut Arc<RgbaImage>| -> Result<()> {
@@ -178,7 +200,7 @@ fn read(folder: &Path, mode: ReadMode) -> Result<(Manifest, [u8; 32], SavedAsset
         }
         let bytes = read_asset(folder, name).with_context(|| format!("Opening {name}"))?;
         let hash: [u8; 32] = Sha256::digest(&bytes).into();
-        digest.update(hash);
+        hashes.push(hash);
         if mode != ReadMode::Verify {
             *image = Arc::new(decode_png(&bytes).with_context(|| format!("Decoding {name}"))?);
         }
@@ -219,12 +241,51 @@ fn read(folder: &Path, mode: ReadMode) -> Result<(Manifest, [u8; 32], SavedAsset
         }
         assets.preset_files.clone_from(&manifest.preset_files);
     }
-    Ok((manifest, digest.finalize().into(), assets))
+    Ok((assets, hashes))
+}
+
+/// Gallery previews need the original stack, but never reference images or
+/// the generated files in presets/ (which can be missing or hand-edited).
+pub(crate) fn preview(folder: &Path) -> Result<(Project, String)> {
+    let (data, _, _) = read(folder, ReadMode::Thumbnail)?;
+    Ok((data.project, data.model))
 }
 
 pub(crate) fn thumbnail(folder: &Path) -> Result<RgbaImage> {
-    let (data, _, _) = read(folder, ReadMode::Thumbnail)?;
-    Ok(data.project.composite(None))
+    Ok(preview(folder)?.0.composite(None))
+}
+
+/// Update only the saved model. In particular, never save a tab's unsaved
+/// layers or upgrade a legacy project just because it was viewed in the gallery.
+pub(super) fn change_model(
+    folder: &Path,
+    from: &str,
+    to: &str,
+    disk_digest: Option<&mut [u8; 32]>,
+) -> Result<()> {
+    let original = read_asset(folder, PROJECT_FILE)?;
+    let mut manifest = parse_manifest(&original)?;
+    let conflict = "Project changed on disk. Reopen it before saving";
+    ensure!(manifest.model == from, conflict);
+    // Retain fields from the original format, including unknown metadata.
+    let mut json: serde_json::Value = serde_json::from_slice(&original)?;
+    json["model"] = to.into();
+    let bytes = serde_json::to_vec_pretty(&json)?;
+    let path = folder.join(PROJECT_FILE);
+    let staged = stage_png(&path, &bytes)?;
+    // Keep conflict detection intact for an open editor tab. A closed
+    // project needs no layer or reference reads to change its model.
+    let mut hashes = Vec::new();
+    if let Some(expected) = disk_digest.as_deref() {
+        (_, hashes) = read_sources(folder, &mut manifest, ReadMode::Verify)?;
+        ensure!(*expected == project_digest(&original, &hashes), conflict);
+    }
+    ensure!(read_asset(folder, PROJECT_FILE)? == original, conflict);
+    staged.persist(path)?;
+    if let Some(digest) = disk_digest {
+        *digest = project_digest(&bytes, &hashes);
+    }
+    Ok(())
 }
 
 fn publish(
@@ -332,12 +393,7 @@ fn publish(
     assets.preset_files = data.preset_files;
     // Export is user-owned. Its contents and availability never affect saving.
     let _ = fs::create_dir(folder.join(EXPORT));
-    let mut digest = Sha256::new();
-    digest.update(Sha256::digest(&bytes));
-    for hash in hashes {
-        digest.update(hash);
-    }
-    Ok((digest.finalize().into(), assets))
+    Ok((project_digest(&bytes, &hashes), assets))
 }
 
 impl Session {
@@ -427,12 +483,34 @@ impl Session {
                 self.root_for(folder).is_ok() && !folder.ancestors().any(library::is_project)
             })
             .unwrap_or_else(|| self.primary_library());
+        let parent = parent.to_owned();
+        self.create_project_in(&parent, &format!("{name} Project"), &model, project)
+    }
+
+    pub(crate) fn new_project_in(
+        &mut self,
+        parent: &Path,
+        model: &str,
+        name: &str,
+        use_base: bool,
+    ) -> Result<()> {
+        let image = self.model(model)?.base_image(use_base)?;
+        self.create_project_in(parent, name, model, Project::new("Base".into(), image))
+    }
+
+    fn create_project_in(
+        &mut self,
+        parent: &Path,
+        name: &str,
+        model: &str,
+        project: Project,
+    ) -> Result<()> {
         let root = self.root_for(parent)?;
         let stage = tempfile::Builder::new()
             .prefix(".skin-project-")
             .tempdir_in(parent)?;
-        publish(stage.path(), &model, &project, None)?;
-        let folder = library::publish_project(root, parent, &format!("{name} Project"), stage)?;
+        publish(stage.path(), model, &project, None)?;
+        let folder = library::publish_project(root, parent, name, stage)?;
         self.library_version += 1;
         self.load_path(&folder)
     }
@@ -512,6 +590,127 @@ mod tests {
             database: dir.join("metadata.sqlite"),
             skins: dir.join("skins"),
         })
+    }
+
+    #[test]
+    fn gallery_creates_projects_directly_and_changes_models_without_opening_tabs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = session(dir.path())?;
+        let initial = app.active.unwrap();
+        let root = app.primary_library().to_owned();
+        app.create_folder(&root, "Wardrobe")?;
+        let parent = root.join("Wardrobe");
+        app.new_project_in(&parent, "Players/Steve", "Winter", true)?;
+        let folder = parent.join("Winter");
+        assert_eq!(app.skin().unwrap().path, folder);
+        assert_eq!(fs::read_dir(&parent)?.count(), 1);
+        assert!(folder.join("export").is_dir() && folder.join("presets").is_dir());
+        let (stack, model_id) = preview(&folder)?;
+        assert_eq!(model_id, "Players/Steve");
+        assert_eq!(stack.layers.len(), 1);
+        assert_eq!(
+            stack.composite(None),
+            app.model(&model_id)?.base_image(true)?
+        );
+        app.close_document(app.active.unwrap())?;
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(folder.join(PROJECT_FILE))?)?;
+        json["custom_metadata"] = "retain".into();
+        fs::write(folder.join(PROJECT_FILE), serde_json::to_vec(&json)?)?;
+        app.set_gallery_model(&folder, &model_id, "Players/Alex")?;
+        assert_eq!(app.active, Some(initial));
+        assert_eq!(app.documents.len(), 1);
+        assert_eq!(app.cached_model(&folder).as_deref(), Some("Players/Alex"));
+        json["model"] = "Players/Alex".into();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(folder.join(PROJECT_FILE))?)?,
+            json
+        );
+        app.load_path(&folder)?;
+        assert_eq!(app.skin().unwrap().model, "Players/Alex");
+        assert_eq!(app.image(), Some(&stack.composite(None)));
+        Ok(())
+    }
+
+    #[test]
+    fn gallery_model_edits_keep_unsaved_layers_and_detect_external_changes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = session(dir.path())?;
+        let initial = app.active.unwrap();
+        let root = app.primary_library().to_owned();
+        app.new_project_in(&root, "Players/Steve", "Outfit", true)?;
+        let id = app.active.unwrap();
+        let folder = app.skin().unwrap().path.clone();
+        app.editor.edit_project(id, |p| {
+            p.add_layer("Unsaved".into(), RgbaImage::new(64, 64));
+        })?;
+        app.activate(initial)?;
+        app.set_gallery_model(&folder, "Players/Steve", "Players/Alex")?;
+        assert_eq!(app.active, Some(initial));
+        assert_eq!(app.documents[&id].model, "Players/Alex");
+        assert!(app.dirty(id));
+        let (saved, model) = preview(&folder)?;
+        assert_eq!(saved.layers.len(), 1);
+        assert_eq!(model, "Players/Alex");
+        app.undo()?;
+        assert_eq!(app.documents[&id].model, "Players/Steve");
+        app.redo()?;
+        app.save_document(id)?;
+        assert_eq!(preview(&folder)?.0.layers.len(), 2);
+        assert!(!app.dirty(id));
+        let manifest = folder.join(PROJECT_FILE);
+        let mut changed = fs::read(&manifest)?;
+        changed.push(b' ');
+        fs::write(&manifest, &changed)?;
+        assert!(
+            app.set_gallery_model(&folder, &model, "Players/Steve")
+                .is_err()
+        );
+        assert_eq!(app.documents[&id].model, model);
+        assert_eq!(fs::read(manifest)?, changed);
+        Ok(())
+    }
+
+    #[test]
+    fn gallery_does_not_publish_a_model_for_an_unsaved_project_resize() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = session(dir.path())?;
+        let root = app.primary_library().to_owned();
+        app.new_project_in(&root, "Players/Steve", "Outfit", true)?;
+        let id = app.active.unwrap();
+        let folder = app.skin().unwrap().path.clone();
+        app.resize(128, 128, ResizeMode::Scale)?;
+        app.set_gallery_model(&folder, "Players/Steve", "Players/Alex")?;
+        assert_eq!(app.cached_model(&folder).as_deref(), Some("Players/Alex"));
+        assert_eq!(model(&folder)?, "Players/Steve");
+        app.close_document(id)?;
+        assert_eq!(app.cached_model(&folder).as_deref(), Some("Players/Steve"));
+        Ok(())
+    }
+
+    #[test]
+    fn gallery_changes_png_models_without_rewriting_pixels_or_switching_tabs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = session(dir.path())?;
+        let initial = app.active;
+        let root = app.primary_library().to_owned();
+        app.create_model_skin(&root, "Players/Steve", "Outfit", true)?;
+        let id = app.active.unwrap();
+        let path = app.skin().unwrap().path.clone();
+        let bytes = fs::read(&path)?;
+        app.activate(initial.unwrap())?;
+        app.set_gallery_model(&path, "Players/Steve", "Players/Alex")?;
+        assert_eq!(app.active, initial);
+        assert_eq!(app.documents[&id].model, "Players/Alex");
+        assert!(!app.dirty(id));
+        app.close_document(id)?;
+        assert_eq!(app.db.resolve(&path)?, "Players/Alex");
+        app.set_gallery_model(&path, "Players/Alex", "Players/Steve")?;
+        assert_eq!(app.active, initial);
+        assert_eq!(app.documents.len(), 1);
+        assert_eq!(app.db.resolve(&path)?, "Players/Steve");
+        assert_eq!(fs::read(&path)?, bytes);
+        Ok(())
     }
 
     #[test]

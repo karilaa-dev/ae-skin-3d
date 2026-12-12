@@ -5,6 +5,7 @@ use mcskin_editor::{DocId, ResizeMode};
 
 enum Form {
     New {
+        project: bool,
         folder: PathBuf,
         model: String,
         model_folder: String,
@@ -28,8 +29,9 @@ pub(super) struct ModelDialog {
     _subscriptions: Vec<Subscription>,
 }
 
-fn skin_name(id: &str) -> String {
-    format!("New Skin {}", id.rsplit('/').next().unwrap_or(id))
+fn default_name(id: &str, project: bool) -> String {
+    let kind = if project { "Project" } else { "Skin" };
+    format!("New {kind} {}", id.rsplit('/').next().unwrap_or(id))
 }
 
 impl EditorWindow {
@@ -43,6 +45,16 @@ impl EditorWindow {
             Some(p) => p,
             None => self.app.current_folder()?,
         };
+        self.new_document_dialog(folder, false, w, cx)
+    }
+
+    pub(crate) fn new_document_dialog(
+        &mut self,
+        folder: PathBuf,
+        project: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         let mut model = self
             .app
             .skin()
@@ -52,7 +64,7 @@ impl EditorWindow {
             model = "Players/Steve".into();
         }
         let dimensions = self.app.model(&model)?.texture_size;
-        let name = cx.new(|cx| InputState::new(w, cx).default_value(skin_name(&model)));
+        let name = cx.new(|cx| InputState::new(w, cx).default_value(default_name(&model, project)));
         let filter = cx.new(|cx| InputState::new(w, cx).placeholder("Find a model…"));
         let watch = cx.subscribe(&filter, |_, _, e: &InputEvent, cx| {
             if matches!(e, InputEvent::Change) {
@@ -67,6 +79,7 @@ impl EditorWindow {
         name.read(cx).focus_handle(cx).focus(w, cx);
         self.model_dialog = Some(ModelDialog {
             form: Form::New {
+                project,
                 folder,
                 model,
                 model_folder: String::new(),
@@ -129,6 +142,7 @@ impl EditorWindow {
             return;
         };
         let Form::New {
+            project,
             model,
             dimensions,
             model_folder,
@@ -144,8 +158,10 @@ impl EditorWindow {
         };
         match self.app.model(&id) {
             Ok(new) => {
-                if name.read(cx).value().as_ref() == skin_name(model) {
-                    name.update(cx, |input, cx| input.set_value(skin_name(&id), w, cx));
+                if name.read(cx).value().as_ref() == default_name(model, *project) {
+                    name.update(cx, |input, cx| {
+                        input.set_value(default_name(&id, *project), w, cx)
+                    });
                 }
                 *model = id;
                 *dimensions = new.texture_size;
@@ -213,6 +229,7 @@ impl EditorWindow {
         };
         let result: Result<()> = match &dialog.form {
             Form::New {
+                project,
                 folder,
                 model,
                 name,
@@ -220,11 +237,21 @@ impl EditorWindow {
                 ..
             } => {
                 let value = name.read(cx).value();
-                self.app
-                    .create_model_skin(folder, model, value.trim(), *use_base)
-                    .map(|_| {
-                        self.app.settings.use_texture_bases = *use_base;
-                    })
+                let result = if *project {
+                    self.app
+                        .new_project_in(folder, model, value.trim(), *use_base)
+                } else {
+                    self.app
+                        .create_model_skin(folder, model, value.trim(), *use_base)
+                };
+                result.map(|_| {
+                    self.app.settings.use_texture_bases = *use_base;
+                    if self.gallery_open
+                        && let Some(file) = self.app.skin()
+                    {
+                        self.gallery.show_created(&file.path, w, cx);
+                    }
+                })
             }
             Form::Resize {
                 id,
@@ -271,6 +298,7 @@ impl EditorWindow {
         let mut body = div().flex().flex_col().gap_2().w_full().min_h_0();
         let (title, action) = match &dialog.form {
             Form::New {
+                project,
                 model,
                 model_folder,
                 folder,
@@ -317,6 +345,11 @@ impl EditorWindow {
                             })),
                     );
                 }
+                let name_label = self.app.tr(if *project {
+                    "Project name"
+                } else {
+                    "Skin name"
+                });
                 body = body
                     .child(
                         div()
@@ -324,8 +357,8 @@ impl EditorWindow {
                             .text_color(cx.theme().muted_foreground)
                             .child(folder.display().to_string()),
                     )
-                    .child("Skin name")
-                    .child(chrome::field(Input::new(name)).aria_label("Skin name"))
+                    .child(name_label.clone())
+                    .child(chrome::field(Input::new(name)).aria_label(name_label))
                     .child(format!(
                         "Model · {model} · {} × {}",
                         dimensions[0], dimensions[1]
@@ -352,7 +385,11 @@ impl EditorWindow {
                                 cx,
                             )),
                     );
-                ("New skin", "Create skin")
+                if *project {
+                    ("New project", "Create project")
+                } else {
+                    ("New skin", "Create skin")
+                }
             }
             Form::Resize {
                 original,
