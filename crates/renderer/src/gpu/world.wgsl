@@ -140,8 +140,7 @@ fn smooth_light(packed: u32) -> vec3<f32> {
     let hi = mix(world.lightmap[next_s+b].rgb,world.lightmap[next_s+next_b].rgb,fract(block));
     return mix(lo,hi,fract(sky)) * (f32((packed >> 16u) & 255u) / 255.0);
 }
-@vertex fn block_vs(face: Face, @builtin(vertex_index) idx: u32) -> BlockVertex {
-    let corner = array<u32,6>(0,1,2,2,3,0)[idx];
+@vertex fn block_vs(face: Face, @builtin(vertex_index) corner: u32) -> BlockVertex {
     let p = array<vec3<f32>,4>(face.p0,face.p1,face.p2,face.p3)[corner];
     let uv = array<vec2<f32>,4>(face.uv01.xy,face.uv01.zw,face.uv23.xy,face.uv23.zw)[corner];
     var light = world.lightmap[face.light & 255u].rgb;

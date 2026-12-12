@@ -321,6 +321,14 @@ impl GalleryState {
         }
     }
 
+    pub(super) fn release_preview(&mut self, w: &mut Window) {
+        self.clear_preview_image(w);
+        self.loaded = None;
+        self.loading_key = None;
+        self.animation_start = None;
+        self.preview_drag = None;
+    }
+
     /// Keep current folder, selected skin, checked set and tree expansion valid after library edits.
     pub(crate) fn reconcile(&mut self, entries: &[Entry], roots: &[PathBuf]) {
         let existing_dirs: HashSet<&Path> = entries
@@ -401,7 +409,7 @@ impl Render for GalleryDrag {
         let thumb = (!self.is_dir)
             .then(|| {
                 let source = Thumbnail::Skin(self.paths[0].clone(), self.modified);
-                window.use_asset::<Thumbnail>(&source, cx).flatten()
+                source.image(window, cx)
             })
             .flatten();
         let theme = cx.theme();
@@ -646,6 +654,40 @@ fn can_drop_onto(sources: &[PathBuf], destination: &Path) -> bool {
             .any(|src| src != destination && !destination.starts_with(src))
 }
 
+// The wrapping grid lays out every card. Wait for its clipped bounds before
+// decoding the source or asking GPUI for an atlas tile.
+fn card_thumbnail(
+    source: Thumbnail,
+    placeholder: Option<(IconSet, Hsla)>,
+) -> impl IntoElement + Styled {
+    canvas(
+        move |bounds, window, cx| {
+            if !bounds.intersects(&window.content_mask().bounds) {
+                return (None, None);
+            }
+            if let Some(thumb) = source.image(window, cx) {
+                return (Some(thumb), None);
+            }
+            let fallback = placeholder.map(|(icons, color)| {
+                let mut icon = crate::assets::icon("image", icons, color, 24.);
+                let size =
+                    icon.layout_as_root(bounds.size.map(AvailableSpace::Definite), window, cx);
+                icon.prepaint_at(bounds.center() - size.center(), window, cx);
+                icon
+            });
+            (None, fallback)
+        },
+        |bounds, (thumb, fallback), window, cx| {
+            if let Some(thumb) = thumb {
+                let fitted = ObjectFit::Contain.get_bounds(bounds, thumb.size(0));
+                let _ = window.paint_image(bounds, fitted, Corners::default(), thumb, 0, false);
+            } else if let Some(mut icon) = fallback {
+                icon.paint(window, cx);
+            }
+        },
+    )
+}
+
 impl EditorWindow {
     pub(crate) fn open_gallery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
@@ -696,11 +738,6 @@ impl EditorWindow {
 
     pub(super) fn close_gallery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.gallery_open = false;
-        // Release the gallery's copy of the stack while painting.
-        self.gallery.loaded = None;
-        self.gallery.loading_key = None;
-        self.gallery.animation_start = None;
-        self.gallery.preview_drag = None;
         self.menu = None;
         self.focus.focus(window, cx);
         self.changed(cx);
@@ -812,6 +849,7 @@ impl EditorWindow {
         }
         // A model change can restart a load without changing the PNG's timestamp.
         let key = Arc::new(key);
+        self.gallery.load_error = None;
         self.gallery.loading_key = Some(key.clone());
         let model_id = (!path.is_dir()).then(|| {
             self.app
@@ -844,7 +882,6 @@ impl EditorWindow {
                 {
                     return;
                 }
-                this.gallery.loading_key = None;
                 match decoded {
                     Ok((image, model_id, project)) => {
                         this.gallery.install_preview(LoadedPreview {
@@ -858,6 +895,8 @@ impl EditorWindow {
                         });
                     }
                     Err(err) => {
+                        // Keep this request key so repainting an error does
+                        // not immediately restart the same failed decode.
                         this.gallery.loaded = None;
                         this.gallery.load_error = Some(format!("{err:#}"));
                     }
@@ -1286,18 +1325,9 @@ impl EditorWindow {
         index: usize,
         entry: &Entry,
         stats: Option<&FolderStats>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let previews = stats.map(|s| s.preview_skins.as_slice()).unwrap_or(&[]);
-        let thumbs = previews
-            .iter()
-            .map(|(skin_path, modified)| {
-                window
-                    .use_asset::<Thumbnail>(&Thumbnail::Skin(skin_path.clone(), *modified), cx)
-                    .flatten()
-            })
-            .collect::<Vec<_>>();
         let t = cx.theme();
         let hover = chrome::hover_fill(t);
         let drop_bg = t.drop_target;
@@ -1315,18 +1345,19 @@ impl EditorWindow {
         let skin_count = stats.map_or(0, |s| s.total_skins);
 
         let card_size = self.app.settings.gallery_card_size;
-        let preview = if thumbs.is_empty() {
+        let preview = if previews.is_empty() {
             self.glyph("folder", t.muted_foreground, 24.)
         } else {
-            let columns = (thumbs.len() as f32).sqrt().ceil() as u16;
+            let columns = (previews.len() as f32).sqrt().ceil() as u16;
             let columns = columns.min(folder_columns(card_size));
             div()
                 .grid()
                 .grid_cols(columns)
-                .grid_rows((thumbs.len() as u16).div_ceil(columns))
+                .grid_rows((previews.len() as u16).div_ceil(columns))
                 .gap(ui_size(3.))
                 .size_full()
-                .children(thumbs.into_iter().map(|thumb| {
+                .children(previews.iter().map(|(path, modified)| {
+                    let source = Thumbnail::Skin(path.clone(), *modified);
                     div()
                         .relative()
                         .min_w_0()
@@ -1334,27 +1365,7 @@ impl EditorWindow {
                         .overflow_hidden()
                         .rounded(ui_size(3.))
                         .bg(cell_bg)
-                        .when_some(thumb, |el, thumb| {
-                            el.child(
-                                canvas(
-                                    |_, _, _| (),
-                                    move |bounds, _, w, _| {
-                                        let fitted =
-                                            ObjectFit::Contain.get_bounds(bounds, thumb.size(0));
-                                        let _ = w.paint_image(
-                                            bounds,
-                                            fitted,
-                                            Corners::default(),
-                                            thumb,
-                                            0,
-                                            false,
-                                        );
-                                    },
-                                )
-                                .absolute()
-                                .inset_0(),
-                            )
-                        })
+                        .child(card_thumbnail(source, None).absolute().inset_0())
                 }))
                 .into_any_element()
         };
@@ -1433,7 +1444,6 @@ impl EditorWindow {
         index: usize,
         entry: &Entry,
         model_id: Option<&str>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let path = entry.path.clone();
@@ -1442,7 +1452,6 @@ impl EditorWindow {
         } else {
             Thumbnail::SkinBody(path.clone(), entry.modified, model_is_slim(model_id))
         };
-        let thumb = window.use_asset::<Thumbnail>(&source, cx).flatten();
         let t = cx.theme();
         let hover = chrome::hover_fill(t);
         let selected_bg = chrome::pressed_fill(t);
@@ -1585,13 +1594,10 @@ impl EditorWindow {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(match thumb {
-                        Some(thumb) => img(thumb)
-                            .size_full()
-                            .object_fit(ObjectFit::Contain)
-                            .into_any_element(),
-                        None => self.glyph("image", t.muted_foreground, 24.),
-                    })
+                    .child(
+                        card_thumbnail(source, Some((self.app.settings.icons, t.muted_foreground)))
+                            .size_full(),
+                    )
                     .when(entry.is_project, |stage| {
                         stage.child(
                             div()
@@ -2372,17 +2378,11 @@ impl EditorWindow {
             .w_full();
 
         for (i, folder) in folders.iter().enumerate() {
-            grid = grid.child(self.gallery_folder_card(
-                i,
-                folder,
-                stats.get(&folder.path),
-                window,
-                cx,
-            ));
+            grid = grid.child(self.gallery_folder_card(i, folder, stats.get(&folder.path), cx));
         }
         for (i, skin) in skins.iter().enumerate() {
             let model_id = model_map.get(skin.path.as_path()).map(String::as_str);
-            grid = grid.child(self.gallery_skin_card(i, skin, model_id, window, cx));
+            grid = grid.child(self.gallery_skin_card(i, skin, model_id, cx));
         }
 
         let empty_msg = if !self.panels.error.is_empty() {

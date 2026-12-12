@@ -101,6 +101,20 @@ struct Surface {
 }
 
 impl Surface {
+    fn clear_preview(&mut self, w: &mut Window) {
+        if let Some((_, old)) = self.preview.take() {
+            let _ = w.drop_image(old);
+        }
+    }
+
+    fn clear(&mut self, w: &mut Window) {
+        self.clear_preview(w);
+        if let Some(old) = self.image.take() {
+            let _ = w.drop_image(old);
+            self.generation = 0;
+        }
+    }
+
     fn render_scale(&self) -> f32 {
         self.size[0] as f32 / f32::from(self.bounds.size.width).max(1.)
     }
@@ -207,6 +221,7 @@ pub(super) struct Viewport {
     pub camera: Camera,
     sheet_view: sheet::SheetView,
     renderer: Option<Renderer>,
+    scene_generation: u64,
     generations: [u64; 2],
     surfaces: [Surface; 2],
     models: RefCell<(u64, BTreeMap<String, Model>)>,
@@ -218,6 +233,13 @@ pub(super) struct Viewport {
 }
 
 impl Viewport {
+    pub(super) fn scene_changed(&mut self) {
+        self.scene_generation = self.scene_generation.wrapping_add(1);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.clear_world();
+        }
+    }
+
     pub(super) fn clear_swing(&mut self) {
         self.swing = None;
     }
@@ -311,6 +333,41 @@ impl Viewport {
 }
 
 impl EditorWindow {
+    /// A hidden pane won't replace its last full-resolution frame. Remove
+    /// its image from GPUI's atlas and release any idle GPU render targets.
+    pub(super) fn release_hidden_frames(&mut self, w: &mut Window) {
+        let mode = self.view_mode();
+        let model =
+            !self.gallery_open && mode != ViewMode::Texture && self.view_model_id().is_some();
+        let sheet = !self.gallery_open && matches!(mode, ViewMode::Texture | ViewMode::Hybrid);
+        for (surface, visible) in self.viewport.surfaces.iter_mut().zip([model, sheet]) {
+            if !visible {
+                surface.clear(w);
+            } else if self.viewport.hover_image.is_none() {
+                surface.clear_preview(w);
+            }
+        }
+        if !model {
+            if let Some((_, image)) = self.viewport.cube_overlay.take() {
+                let _ = w.drop_image(image);
+            }
+            if let Some(renderer) = &mut self.viewport.renderer {
+                if self.gallery_open
+                    && self.gallery.loaded.is_some()
+                    && self.gallery.preview_mode != PreviewMode::SkinMap
+                {
+                    renderer.clear_world();
+                } else {
+                    renderer.release_viewport();
+                }
+            }
+        }
+        if !self.gallery_open {
+            // Also handles switching directly from the gallery to Scenes.
+            self.gallery.release_preview(w);
+        }
+    }
+
     pub(crate) fn frame_scene_player(&mut self) {
         if self.placement_active() {
             self.anchor_placement_camera();
@@ -680,14 +737,23 @@ impl EditorWindow {
         };
         let mut renderer = self.viewport.renderer.take().unwrap();
         let benchmark = self.app.settings.render_benchmark;
+        let scene_generation = self.viewport.scene_generation;
         let worker = cx.background_executor().spawn(async move {
             let start = benchmark.then(std::time::Instant::now);
             let image = job(&mut renderer, size);
             (renderer, image, start.map(|s| s.elapsed()))
         });
         cx.spawn_in(w, async move |this, cx| {
-            let (renderer, image, elapsed) = worker.await;
+            let (mut renderer, image, elapsed) = worker.await;
             let _ = this.update_in(cx, |this, w, cx| {
+                // A render can finish after a scene switch, even in a pane
+                // that is no longer visible. Never reinstall the old world.
+                if scene_generation != this.viewport.scene_generation {
+                    renderer.clear_world();
+                    this.viewport.renderer = Some(renderer);
+                    cx.notify();
+                    return;
+                }
                 this.viewport.renderer = Some(renderer);
                 if let Some(elapsed) = elapsed {
                     this.viewport.last_render[0] = elapsed;

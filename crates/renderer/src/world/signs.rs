@@ -5,7 +5,7 @@ mod text;
 use super::{
     Cell, ChunkKind, CornerLight, WorldMesh, WorldQuad, materials::sign_uv, objects::ObjectFaces,
 };
-use crate::litematic::{BlockState, Litematic};
+use crate::litematic::{BlockState, Litematic, LoadCancellation};
 use anyhow::Result;
 use glam::{Quat, Vec2, Vec3};
 use text::{Glyph, Side, glyph};
@@ -186,12 +186,15 @@ fn darken(color: u32) -> u32 {
     u32::from_be_bytes([0, r, g, b])
 }
 
-pub(super) fn append(mesh: &mut WorldMesh, schematic: &Litematic) -> Result<()> {
+pub(super) fn append(
+    mesh: &mut WorldMesh,
+    schematic: &Litematic,
+    cancel: &LoadCancellation,
+) -> Result<()> {
     let mut faces = ObjectFaces::new(mesh, ChunkKind::Blocks);
-    for (cell, data) in schematic.block_entities() {
-        let Some(state) = schematic.block(cell) else {
-            continue;
-        };
+    for (cell, id, data) in schematic.block_entities_with_ids() {
+        cancel.check()?;
+        let state = &schematic.states()[id];
         for back in [false, true] {
             if let Some(side) = Side::read(data, back)
                 && let Some(board) = Board::from_block(cell, state, back)
@@ -250,7 +253,7 @@ mod tests {
         assert_eq!(scene.block_entities().count(), 3);
         let mut mesh = WorldMesh::from_litematic(&scene).unwrap();
         mesh.chunks.clear();
-        append(&mut mesh, &scene).unwrap();
+        append(&mut mesh, &scene, &LoadCancellation::default()).unwrap();
         let quads: Vec<_> = mesh.chunks.iter().flat_map(|c| &c.quads).collect();
         assert!(
             quads

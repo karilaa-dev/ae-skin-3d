@@ -1,4 +1,4 @@
-use super::{Cell, DIRECTIONS};
+use super::{Cell, DIRECTIONS, LoadCancellation};
 use crate::grid::{cell_local_index, chunk_coord};
 use anyhow::{Result, ensure};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -26,6 +26,13 @@ impl OpaqueChunk {
         match self {
             Self::Full => true,
             Self::Bits { words, .. } => (words[idx >> 6] >> (idx & 63)) & 1 != 0,
+        }
+    }
+
+    fn full_layer(&self, y: usize) -> bool {
+        match self {
+            Self::Full => true,
+            Self::Bits { words, .. } => words[y * 4..y * 4 + 4] == [u64::MAX; 4],
         }
     }
 
@@ -70,7 +77,7 @@ impl NibbleChunk {
     #[inline]
     fn set(&mut self, idx: usize, level: u8) -> u8 {
         let byte = &mut self.data[idx >> 1];
-        let old = if idx & 1 == 0 {
+        if idx & 1 == 0 {
             let prev = *byte & 0x0f;
             *byte = (*byte & 0xf0) | (level & 0x0f);
             prev
@@ -78,10 +85,11 @@ impl NibbleChunk {
             let prev = *byte >> 4;
             *byte = (*byte & 0x0f) | ((level & 0x0f) << 4);
             prev
-        };
-        old
+        }
     }
 }
+
+pub(super) type SkyCache = HashMap<Cell, Box<[u8; 4096]>>;
 
 #[derive(Default)]
 pub(super) struct LightField {
@@ -91,10 +99,16 @@ pub(super) struct LightField {
     top: HashMap<[i32; 2], Box<[i32; 256]>>,
     block: HashMap<Cell, NibbleChunk>,
     block_lit_cells: usize,
-    sky_chunks: Mutex<HashMap<Cell, Box<[u8; 4096]>>>,
+    sky_chunks: Mutex<SkyCache>,
 }
 
 impl LightField {
+    /// The loader visits the entire world. During editing we only sample
+    /// around the player, so discard distant chunks computed for meshing.
+    pub fn clear_sky_cache(&mut self) {
+        self.sky_chunks = Mutex::default();
+    }
+
     pub fn add_opaque(&mut self, pos: Cell) {
         let coord = chunk_coord(pos);
         self.opaque
@@ -184,13 +198,19 @@ impl LightField {
         }
     }
 
-    pub fn propagate(&mut self, sources: Vec<(Cell, u8)>, max_cells: usize) -> Result<()> {
+    pub fn propagate(
+        &mut self,
+        sources: Vec<(Cell, u8)>,
+        max_cells: usize,
+        cancel: &LoadCancellation,
+    ) -> Result<()> {
         ensure!(
             sources.len() <= max_cells,
             "Schematic exceeds the block lighting memory budget"
         );
         let mut queue = VecDeque::with_capacity(sources.len());
         for (cell, level) in sources {
+            cancel.check()?;
             if level > self.block_light_at(cell) {
                 self.set_block_light(cell, level);
                 queue.push_back((cell, level));
@@ -198,6 +218,7 @@ impl LightField {
         }
         let has_barriers = !self.barriers.is_empty();
         while let Some((cell, level)) = queue.pop_front() {
+            cancel.check()?;
             if level <= 1 || self.block_light_at(cell) > level {
                 continue;
             }
@@ -209,12 +230,13 @@ impl LightField {
             let next_level = level - 1;
             for (d, delta) in DIRECTIONS.into_iter().enumerate() {
                 let next = [cell[0] + delta[0], cell[1] + delta[1], cell[2] + delta[2]];
+                // Most neighbors have already received this much light. Skip
+                // their shape and barrier lookups before testing a new path.
                 if barrier & (1 << d) != 0
+                    || self.block_light_at(next) >= next_level
+                    || self.is_opaque(next)
                     || (has_barriers && self.barrier_at(next) & (1 << (d ^ 1)) != 0)
                 {
-                    continue;
-                }
-                if self.is_opaque(next) || self.block_light_at(next) >= next_level {
                     continue;
                 }
                 self.set_block_light(next, next_level);
@@ -229,6 +251,10 @@ impl LightField {
     }
 
     pub fn sample(&self, cell: Cell) -> (u8, u8) {
+        self.sample_with_cache(cell, None)
+    }
+
+    pub fn sample_with_cache(&self, cell: Cell, local: Option<&mut SkyCache>) -> (u8, u8) {
         let [x, y, z] = cell;
         let sky = if y > self.top_at(x, z) {
             15
@@ -236,10 +262,19 @@ impl LightField {
             0
         } else {
             let chunk = chunk_coord(cell);
-            let mut cache = self.sky_chunks.lock().unwrap_or_else(|e| e.into_inner());
-            // Only shaded chunks need storage. Limit the cache when exploring far
-            // underneath a floating build, where otherwise air could grow it forever.
-            if cache.len() >= 4096 && !cache.contains_key(&chunk) {
+            // Each meshing worker visits a different range of chunks. Only
+            // player and object queries need the shared cache.
+            let mut shared;
+            let cache = match local {
+                Some(cache) => cache,
+                None => {
+                    shared = self.sky_chunks.lock().unwrap_or_else(|e| e.into_inner());
+                    &mut *shared
+                }
+            };
+            // Bound each cache to 2 MiB of sky data, including when the
+            // player explores the air beneath a floating build.
+            if cache.len() >= 512 && !cache.contains_key(&chunk) {
                 cache.clear()
             }
             let light = cache
@@ -257,8 +292,6 @@ impl LightField {
         const SIDE: usize = 48;
         const LAYER: usize = SIDE * SIDE;
         const BLOCKED: u8 = 255;
-        let mut field = vec![BLOCKED; SIDE * LAYER];
-        let mut masks = vec![0u8; SIDE * LAYER];
         let [ox, oy, oz] = chunk.map(|c| c * 16 - 16);
 
         // Fetch the 3×3 column top chunks and 3×3×3 opaque chunks once.
@@ -269,6 +302,15 @@ impl LightField {
                     .map(|b| b.as_ref())
             })
         });
+        // Deep below a roof there is no source anywhere in the halo.
+        let ceiling = oy + SIDE as i32 - 2;
+        if top_grid
+            .iter()
+            .flatten()
+            .all(|col| col.is_some_and(|ys| ys.iter().all(|&y| y >= ceiling)))
+        {
+            return Box::new([0; 4096]);
+        }
         let opaque_grid: [[[Option<&OpaqueChunk>; 3]; 3]; 3] = std::array::from_fn(|dy| {
             std::array::from_fn(|dz| {
                 std::array::from_fn(|dx| {
@@ -281,7 +323,32 @@ impl LightField {
             })
         });
 
-        let mut shadow = Vec::new();
+        // For an unbroken, level ceiling, all indirect samples are dark.
+        // Direct sky above it bypasses this cache in sample().
+        if let Some(y) = top_grid[1][1].map(|col| col[0])
+            && (oy..=ceiling).contains(&y)
+            && top_grid
+                .iter()
+                .flatten()
+                .all(|col| col.is_some_and(|ys| ys.iter().all(|&top| top == y)))
+        {
+            let layer = (y - oy) as usize;
+            if opaque_grid[layer >> 4]
+                .iter()
+                .flatten()
+                .all(|c| c.is_some_and(|c| c.full_layer(layer & 15)))
+            {
+                return Box::new([0; 4096]);
+            }
+        }
+
+        let mut field = vec![BLOCKED; SIDE * LAYER];
+        let mut masks = if self.barriers.is_empty() {
+            Vec::new()
+        } else {
+            vec![0u8; SIDE * LAYER]
+        };
+        let mut tops = [(SIDE - 2) as u8; LAYER];
         for z in 1..SIDE - 1 {
             let cz = z >> 4;
             let lz = z & 15;
@@ -291,6 +358,7 @@ impl LightField {
                 let lx = x & 15;
                 let wx = ox + x as i32;
                 let top = top_grid[cz][cx].map_or(i32::MIN, |col| col[lz * 16 + lx]);
+                tops[z * SIDE + x] = top.clamp(oy, ceiling).abs_diff(oy) as u8;
                 if let Some(column) = self.barriers.get(&[wx, wz]) {
                     for (&wy, &mask) in column.range((oy + 1)..(oy + SIDE as i32 - 1)) {
                         masks[(wy - oy) as usize * LAYER + z * SIDE + x] = mask;
@@ -308,7 +376,6 @@ impl LightField {
                             .is_some_and(|c| c.get((ly << 8) | (lz << 4) | lx));
                         if !opaque {
                             field[i] = 0;
-                            shadow.push(i);
                         }
                     }
                 }
@@ -316,17 +383,33 @@ impl LightField {
         }
         let neighbors = |i: usize| [i - LAYER, i + LAYER, i - SIDE, i + SIDE, i - 1, i + 1];
         let open = |i: usize, j: usize, d: usize| {
-            masks[i] & (1 << d) == 0 && masks[j] & (1 << (d ^ 1)) == 0
+            masks.is_empty() || (masks[i] & (1 << d) == 0 && masks[j] & (1 << (d ^ 1)) == 0)
         };
         let mut queue = VecDeque::new();
-        for i in shadow {
-            if neighbors(i)
-                .into_iter()
-                .enumerate()
-                .any(|(d, j)| field[j] == 15 && open(i, j, d))
-            {
-                field[i] = 14;
-                queue.push_back(i);
+        // Only cells at the top of the shadow or above a neighboring
+        // column's top can touch direct sky. Avoid storing every dark cell.
+        for z in 1..SIDE - 1 {
+            for x in 1..SIDE - 1 {
+                let col = z * SIDE + x;
+                let top = tops[col];
+                let start = top
+                    .saturating_sub(1)
+                    .min(tops[col - 1])
+                    .min(tops[col + 1])
+                    .min(tops[col - SIDE])
+                    .min(tops[col + SIDE]);
+                for y in start + 1..=top {
+                    let i = y as usize * LAYER + col;
+                    if field[i] == 0
+                        && neighbors(i)
+                            .into_iter()
+                            .enumerate()
+                            .any(|(d, j)| field[j] == 15 && open(i, j, d))
+                    {
+                        field[i] = 14;
+                        queue.push_back(i);
+                    }
+                }
             }
         }
         while let Some(i) = queue.pop_front() {
@@ -349,5 +432,48 @@ impl LightField {
             }
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn continuous_roof_shades_its_chunk_and_lower_chunks_after_eviction() {
+        let mut field = LightField::default();
+        for x in -16..32 {
+            for z in -16..32 {
+                field.add_opaque([x, 8, z]);
+            }
+        }
+        for _ in 0..2 {
+            for y in [-48, -1, 0, 7, 8] {
+                assert_eq!(field.sample([0, y, 0]), (0, 0));
+            }
+            assert_eq!(field.sample([0, 9, 0]), (15, 0));
+            field.clear_sky_cache();
+        }
+    }
+
+    #[test]
+    fn skylight_under_a_wide_roof_spreads_from_the_open_column_across_chunks() {
+        let mut field = LightField::default();
+        for x in -32..32 {
+            for z in -32..32 {
+                if [x, z] != [-1, 0] {
+                    field.add_opaque([x, 20, z]);
+                }
+            }
+        }
+        for distance in 0..=16 {
+            assert_eq!(
+                field.sample([distance - 1, -1, 0]).0,
+                15u8.saturating_sub(distance as u8)
+            );
+        }
+        assert_eq!(field.sample([0, 20, 0]).0, 0);
+        assert_eq!(field.sample([0, 21, 0]).0, 15);
+        assert_eq!(field.sample([8, -1, -16]).0, 0);
     }
 }

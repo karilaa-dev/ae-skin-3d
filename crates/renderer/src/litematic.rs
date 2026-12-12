@@ -5,6 +5,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufReader, Read};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use flate2::read::GzDecoder;
@@ -20,6 +24,26 @@ const MAX_SOLID_BLOCKS: usize = 64 * 1024 * 1024;
 const MAX_INLINE_WORDS: usize = 4 * 1024 * 1024; // 32 MiB before deferring to pass 2
 const MAX_NBT_DEPTH: usize = 512;
 
+/// Shared by the decoder and mesh builder for a single background load.
+/// Cancelling one clone stops every phase, including a deferred second pass.
+#[derive(Clone, Default)]
+pub struct LoadCancellation(Arc<AtomicBool>);
+
+impl LoadCancellation {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        ensure!(!self.is_cancelled(), "Scene load cancelled");
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BlockState {
     pub name: String,
@@ -32,6 +56,10 @@ pub struct SchematicEntity {
     pub data: Compound,
 }
 
+// Keep each tile's palette index when resolving its position. The owned
+// mesher moves the grid into collision storage before drawing tile details.
+type BlockEntities = HashMap<[i32; 3], (usize, Compound)>;
+
 #[derive(Debug)]
 pub struct Litematic {
     /// Inclusive block coordinates, relative to the schematic origin.
@@ -39,7 +67,7 @@ pub struct Litematic {
     pub max: [i32; 3],
     states: Vec<BlockState>,
     grid: BlockGrid,
-    block_entities: HashMap<[i32; 3], Compound>,
+    block_entities: BlockEntities,
     entities: Vec<SchematicEntity>,
 }
 
@@ -50,15 +78,28 @@ impl Litematic {
 
     pub fn from_reader(reader: impl Read) -> Result<Self, String> {
         let mut reader = Some(reader);
-        Self::decode_passes(&mut || Ok(reader.take().expect("single pass")), false)
-            .map_err(|error| format!("{error:#}"))
+        Self::decode_passes(
+            &mut || Ok(reader.take().expect("single pass")),
+            false,
+            &LoadCancellation::default(),
+        )
+        .map_err(|error| format!("{error:#}"))
     }
 
     /// Decode a `.litematic` from a reopenable source (such as a file on disk).
     /// When a large region places `BlockStates` ahead of `Position`/`Size`/`BlockStatePalette`,
     /// the second pass streams those packed words directly without buffering them in RAM.
-    pub fn from_reopenable<R: Read>(mut open: impl FnMut() -> io::Result<R>) -> Result<Self, String> {
-        Self::decode_passes(&mut open, true).map_err(|error| format!("{error:#}"))
+    pub fn from_reopenable<R: Read>(open: impl FnMut() -> io::Result<R>) -> Result<Self, String> {
+        Self::from_reopenable_with_cancel(open, &LoadCancellation::default())
+    }
+
+    /// Decode a reopenable source, stopping when the caller cancels the load.
+    /// Share the same token with the mesh builder to cancel both stages.
+    pub fn from_reopenable_with_cancel<R: Read>(
+        mut open: impl FnMut() -> io::Result<R>,
+        cancel: &LoadCancellation,
+    ) -> Result<Self, String> {
+        Self::decode_passes(&mut open, true, cancel).map_err(|error| format!("{error:#}"))
     }
 
     pub fn blocks(&self) -> impl ExactSizeIterator<Item = ([i32; 3], &BlockState)> {
@@ -84,7 +125,22 @@ impl Litematic {
     }
 
     pub fn block_entities(&self) -> impl Iterator<Item = ([i32; 3], &Compound)> {
-        self.block_entities.iter().map(|(&pos, data)| (pos, data))
+        self.block_entities_with_ids()
+            .map(|(pos, _, data)| (pos, data))
+    }
+
+    pub(crate) fn block_entities_with_ids(
+        &self,
+    ) -> impl Iterator<Item = ([i32; 3], usize, &Compound)> {
+        self.block_entities
+            .iter()
+            .map(|(&pos, (id, data))| (pos, *id, data))
+    }
+
+    fn insert_block_entity(&mut self, position: [i32; 3], data: Compound) {
+        if let Some(id) = self.grid.get(position) {
+            self.block_entities.insert(position, (id, data));
+        }
     }
 
     pub fn entities(&self) -> &[SchematicEntity] {
@@ -94,7 +150,9 @@ impl Litematic {
     fn decode_passes<R: Read>(
         open: &mut impl FnMut() -> io::Result<R>,
         can_reopen: bool,
+        cancel: &LoadCancellation,
     ) -> Result<Self> {
+        cancel.check()?;
         let mut scene = Self {
             min: [i32::MAX; 3],
             max: [i32::MIN; 3],
@@ -110,7 +168,7 @@ impl Litematic {
 
         {
             let source = open().context("Could not open the .litematic file")?;
-            let mut nbt = NbtStream::new(source);
+            let mut nbt = NbtStream::new(source, cancel);
             let root_tag = nbt
                 .read_u8()
                 .context("Could not decompress the .litematic file")?;
@@ -171,8 +229,9 @@ impl Litematic {
                 .into_iter()
                 .map(|r| (r.index, r))
                 .collect();
+            cancel.check()?;
             let source = open().context("Could not reopen the .litematic file")?;
-            let mut nbt = NbtStream::new(source);
+            let mut nbt = NbtStream::new(source, cancel);
             ensure!(nbt.read_u8()? == TAG_COMPOUND, "Invalid schematic NBT");
             let _ = nbt.read_string()?;
             let mut pass2_region_index = 0usize;
@@ -196,9 +255,8 @@ impl Litematic {
                                 .stream_deferred_region(&mut nbt, &meta, &mut writer)
                                 .with_context(|| format!("Region {rname:?}"))?;
                             for (position, data) in meta.tiles {
-                                if scene.grid.contains(position) {
-                                    scene.block_entities.insert(position, data);
-                                }
+                                cancel.check()?;
+                                scene.insert_block_entity(position, data);
                             }
                         } else {
                             nbt.skip_payload(rtag, 0)?;
@@ -370,7 +428,11 @@ impl Litematic {
                 "Wrong packed block state array length"
             );
             self.update_bounds(geom.min, geom.max);
-            let mut slice_words = SliceWordReader::new(&words);
+            let mut slice_words = SliceWordReader {
+                words: &words,
+                pos: 0,
+                cancel: &nbt.cancel,
+            };
             unpack_region_words(
                 &mut slice_words,
                 &geom,
@@ -404,6 +466,7 @@ impl Litematic {
         // Litematica saves block entities in block-array space (minimum corner),
         // but entities relative to Position (the originally selected corner).
         for mut data in tile_entries {
+            nbt.cancel.check()?;
             let Some(local) = integer_position(&data) else {
                 continue;
             };
@@ -416,12 +479,13 @@ impl Litematic {
             }
             if region_deferred {
                 deferred.last_mut().unwrap().tiles.push((position, data));
-            } else if self.grid.contains(position) {
-                self.block_entities.insert(position, data);
+            } else {
+                self.insert_block_entity(position, data);
             }
         }
 
         for mut data in entity_entries {
+            nbt.cancel.check()?;
             let local = if let Some(Value::Compound(inner)) = data.remove("EntityData") {
                 let coords = ["dx", "dy", "dz"].map(|key| match data.get(key) {
                     Some(Value::Double(value)) => Some(*value),
@@ -569,17 +633,15 @@ trait WordSource {
 struct SliceWordReader<'a> {
     words: &'a [u64],
     pos: usize,
-}
-
-impl<'a> SliceWordReader<'a> {
-    fn new(words: &'a [u64]) -> Self {
-        Self { words, pos: 0 }
-    }
+    cancel: &'a LoadCancellation,
 }
 
 impl WordSource for SliceWordReader<'_> {
     #[inline]
     fn next_word(&mut self) -> Result<u64> {
+        if self.pos.is_multiple_of(1024) {
+            self.cancel.check()?;
+        }
         let w = *self
             .words
             .get(self.pos)
@@ -631,16 +693,15 @@ fn unpack_region_words(
     geom: &RegionGeometry,
     palette: &[Option<u32>],
     grid: &mut BlockGrid,
-    block_entities: &mut HashMap<[i32; 3], Compound>,
+    block_entities: &mut BlockEntities,
     writer: &mut LayerWriter,
 ) -> Result<()> {
     let bits = geom.bits;
-    let mask = if bits == 64 {
-        u64::MAX
-    } else {
-        (1u64 << bits) - 1
-    };
-    let mut cur_word = 0u64;
+    // Region palettes have a positive i32 length. Decode up to a chunk row
+    // at once, keeping any bits left over for the next row or layer.
+    let mask = (1u64 << bits) - 1;
+    let per_word = 64 / bits;
+    let mut pending = 0u128;
     let mut avail = 0usize;
     let [dx, dy, dz] = geom.dims;
     let [min_x, min_y, min_z] = geom.min;
@@ -656,33 +717,46 @@ fn unpack_region_words(
             let cz = wz.div_euclid(16);
             let lz = wz.rem_euclid(16) as usize;
             let yz_local = local_index(0, ly, lz);
-            for x in 0..dx {
-                let index = if avail >= bits {
-                    let v = cur_word & mask;
-                    cur_word = if bits == 64 { 0 } else { cur_word >> bits };
-                    avail -= bits;
-                    v
-                } else {
-                    let low = cur_word;
-                    let low_bits = avail;
-                    let next = words.next_word()?;
-                    let need = bits - low_bits;
-                    let v = (low | (next << low_bits)) & mask;
-                    cur_word = if need == 64 { 0 } else { next >> need };
-                    avail = 64 - need;
-                    v
-                };
-                let state = palette
-                    .get(index as usize)
-                    .context("Block uses a missing palette entry")?;
-                if let Some(raw_id) = *state {
-                    let wx = min_x + x as i32;
-                    let cx = wx.div_euclid(16);
-                    let lx = wx.rem_euclid(16) as usize;
-                    if writer.write(grid, cx, cz, yz_local | lx, raw_id, MAX_SOLID_BLOCKS)?
-                        && has_tiles
-                    {
-                        block_entities.remove(&[wx, wy, wz]);
+            let mut x = 0;
+            while x < dx {
+                let wx = min_x + x as i32;
+                let lx = wx.rem_euclid(16) as usize;
+                let len = (dx - x).min(16 - lx).min(per_word);
+                let take = len * bits;
+                if avail < take {
+                    pending |= u128::from(words.next_word()?) << avail;
+                    avail += 64;
+                }
+                let mut packed = pending as u64 & (u64::MAX >> (64 - take));
+                pending >>= take;
+                avail -= take;
+                x += len;
+                if packed == 0 && palette[0].is_none() {
+                    continue;
+                }
+                let mut row = [0; 16];
+                let row = &mut row[..len];
+                for raw in row.iter_mut() {
+                    *raw = palette
+                        .get((packed & mask) as usize)
+                        .context("Block uses a missing palette entry")?
+                        .unwrap_or(0);
+                    packed >>= bits;
+                }
+                if row.iter().all(|&v| v == 0) {
+                    continue;
+                }
+                let mut replaced = writer.write_row(
+                    grid,
+                    [wx.div_euclid(16), cz],
+                    yz_local | lx,
+                    row,
+                    MAX_SOLID_BLOCKS,
+                )?;
+                if has_tiles {
+                    while replaced != 0 {
+                        block_entities.remove(&[wx + replaced.trailing_zeros() as i32, wy, wz]);
+                        replaced &= replaced - 1;
                     }
                 }
             }
@@ -711,13 +785,15 @@ const TAG_LONG_ARRAY: u8 = 12;
 struct NbtStream<R: Read> {
     reader: BufReader<GzDecoder<R>>,
     bytes_read: u64,
+    cancel: LoadCancellation,
 }
 
 impl<R: Read> NbtStream<R> {
-    fn new(reader: R) -> Self {
+    fn new(reader: R, cancel: &LoadCancellation) -> Self {
         Self {
             reader: BufReader::with_capacity(64 * 1024, GzDecoder::new(reader)),
             bytes_read: 0,
+            cancel: cancel.clone(),
         }
     }
 
@@ -735,6 +811,7 @@ impl<R: Read> NbtStream<R> {
     }
 
     fn count(&mut self, n: u64) -> Result<()> {
+        self.cancel.check()?;
         self.bytes_read = self.bytes_read.saturating_add(n);
         ensure!(
             self.bytes_read <= MAX_NBT_BYTES,
@@ -768,6 +845,7 @@ impl<R: Read> NbtStream<R> {
         self.count(remaining)?;
         let mut sink = [0u8; 8192];
         while remaining > 0 {
+            self.cancel.check()?;
             let chunk = (remaining as usize).min(sink.len());
             self.reader
                 .read_exact(&mut sink[..chunk])
@@ -1358,11 +1436,15 @@ mod tests {
             }]),
         );
         let scene = Litematic::from_bytes(&schematic(compound! { "r" => r })).unwrap();
-        let mesh = crate::WorldMesh::from_litematic(&scene).unwrap();
-        assert_eq!(mesh.chunks.len(), 1);
-        assert_eq!(mesh.chunks[0].quads.len(), 6);
-        assert_eq!(mesh.chunks[0].min.to_array(), [-2.5, 4., 8.]);
-        assert_eq!(mesh.chunks[0].max.to_array(), [-1.5, 5., 9.]);
+        for mesh in [
+            crate::WorldMesh::from_litematic(&scene).unwrap(),
+            crate::WorldMesh::from_owned_litematic(scene).unwrap(),
+        ] {
+            assert_eq!(mesh.chunks.len(), 1);
+            assert_eq!(mesh.chunks[0].quads.len(), 6);
+            assert_eq!(mesh.chunks[0].min.to_array(), [-2.5, 4., 8.]);
+            assert_eq!(mesh.chunks[0].max.to_array(), [-1.5, 5., 9.]);
+        }
     }
 
     #[test]
@@ -1401,6 +1483,98 @@ mod tests {
         assert_eq!(scene.blocks().len(), 1);
         assert!(scene.block([0, 0, 0]).is_none());
         assert_eq!(scene.block([1, 0, 0]).unwrap().name, "minecraft:stone");
+    }
+
+    #[test]
+    fn packed_rows_cross_words_and_negative_chunk_edges_at_every_palette_width() {
+        let cancel = LoadCancellation::default();
+        let dims = [37, 3, 5];
+        let min = [-19, -1, -17];
+        for bits in 2..=16 {
+            let mut palette: Vec<_> = (1..=1 << bits).map(Some).collect();
+            // In some files air isn't at index zero. A run of zeroes is solid here.
+            palette[1] = None;
+            let mut remaining = MAX_REGION_CELLS;
+            let geom = RegionGeometry::new(min, dims, palette.len(), &mut remaining).unwrap();
+            let indices = (0..37 * 3 * 5).map(|i| match i {
+                0..=31 => 0,
+                32..=47 => 1,
+                _ => (i * 173) % palette.len(),
+            });
+            let mut packed = vec![0u64; geom.expected_words];
+            for (i, index) in indices.clone().enumerate() {
+                let bit = i * bits;
+                packed[bit / 64] |= (index as u64) << (bit % 64);
+                if bit % 64 + bits > 64 {
+                    packed[bit / 64 + 1] |= (index as u64) >> (64 - bit % 64);
+                }
+            }
+            let mut words = SliceWordReader {
+                words: &packed,
+                pos: 0,
+                cancel: &cancel,
+            };
+            let mut grid = BlockGrid::new();
+            unpack_region_words(
+                &mut words,
+                &geom,
+                &palette,
+                &mut grid,
+                &mut HashMap::new(),
+                &mut LayerWriter::new(),
+            )
+            .unwrap();
+            assert_eq!(words.pos, packed.len());
+            for (i, index) in indices.enumerate() {
+                let i = i as i32;
+                let pos = [min[0] + i % 37, min[1] + i / 185, min[2] + (i / 37) % 5];
+                assert_eq!(
+                    grid.get_raw(pos),
+                    palette[index].unwrap_or(0),
+                    "{bits} bits at {pos:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn row_overlays_count_only_new_blocks_and_clear_only_replaced_tiles() {
+        let mut grid = BlockGrid::new();
+        let mut writer = LayerWriter::new();
+        writer.set_layer(0, &mut grid, 4).unwrap();
+        writer
+            .write_row(&mut grid, [0, 0], 0, &[1, 1, 0, 1], 4)
+            .unwrap();
+        writer.flush(&mut grid, 4).unwrap();
+        writer.set_layer(0, &mut grid, 4).unwrap();
+        let replaced = writer
+            .write_row(&mut grid, [0, 0], 0, &[2, 0, 1, 2], 4)
+            .unwrap();
+        assert_eq!(replaced, 0b1001);
+        writer.flush(&mut grid, 4).unwrap();
+        assert_eq!(grid.len(), 4);
+        assert_eq!(grid.get_raw([1, 0, 0]), 1);
+        writer.set_layer(0, &mut grid, 4).unwrap();
+        assert!(writer.write_row(&mut grid, [0, 0], 4, &[1], 4).is_err());
+    }
+
+    #[test]
+    fn cancellation_stops_decoding_and_meshing() {
+        let bytes = schematic(compound! { "r" => region([0; 3], [1; 3], vec![1]) });
+        let cancel = LoadCancellation::default();
+        let result = Litematic::from_reopenable_with_cancel(
+            || {
+                cancel.cancel();
+                Ok(bytes.as_slice())
+            },
+            &cancel,
+        );
+        assert!(result.unwrap_err().contains("cancelled"));
+        let scene = Litematic::from_bytes(&bytes).unwrap();
+        let error = crate::WorldMesh::from_owned_litematic_with_cancel(scene, &cancel)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("cancelled"));
     }
 
     #[test]
@@ -1577,7 +1751,13 @@ mod tests {
         for cz in 0..40 {
             for cx in 0..40 {
                 writer
-                    .write(&mut grid, cx, cz, local_index(0, 0, 0), 1, MAX_SOLID_BLOCKS)
+                    .write_row(
+                        &mut grid,
+                        [cx, cz],
+                        local_index(0, 0, 0),
+                        &[1],
+                        MAX_SOLID_BLOCKS,
+                    )
                     .unwrap();
             }
         }
@@ -1585,7 +1765,13 @@ mod tests {
         for cz in 0..40 {
             for cx in 0..40 {
                 writer
-                    .write(&mut grid, cx, cz, local_index(0, 1, 0), 2, MAX_SOLID_BLOCKS)
+                    .write_row(
+                        &mut grid,
+                        [cx, cz],
+                        local_index(0, 1, 0),
+                        &[2],
+                        MAX_SOLID_BLOCKS,
+                    )
                     .unwrap();
             }
         }

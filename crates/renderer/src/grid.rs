@@ -60,20 +60,35 @@ impl BlockChunk {
     /// along with the exact count of non-air cells.
     pub fn pack(cells: &[u32; 4096]) -> (Option<Self>, usize) {
         let first = cells[0];
-        let mut uniform = true;
-        let mut non_air = 0usize;
-        for &v in cells {
-            non_air += usize::from(v != 0);
-            if v != first {
-                uniform = false;
+        let Some(&second) = cells.iter().find(|&&v| v != first) else {
+            return if first == 0 {
+                (None, 0)
+            } else {
+                (Some(Self::Uniform(first)), 4096)
+            };
+        };
+
+        // Wide regions can flush each chunk once per Y row. Pack common
+        // two-state slabs directly, without building 4096 palette indices.
+        if cells.iter().all(|&v| v == first || v == second) {
+            let mut data = Box::new([0u64; 64]);
+            for (word, row) in data.iter_mut().zip(cells.as_chunks::<64>().0) {
+                if row.iter().all(|&v| v == row[0]) {
+                    *word = if row[0] == first { 0 } else { u64::MAX };
+                } else {
+                    for (i, &v) in row.iter().enumerate() {
+                        *word |= u64::from(v == second) << i;
+                    }
+                }
             }
+            let chunk = Self::Bits1 {
+                palette: [first, second],
+                data,
+            };
+            let count = chunk.non_air_count();
+            return (Some(chunk), count);
         }
-        if non_air == 0 {
-            return (None, 0);
-        }
-        if uniform {
-            return (Some(Self::Uniform(first)), 4096);
-        }
+        let non_air = cells.iter().filter(|&&v| v != 0).count();
 
         // Collect unique raw IDs in first-seen order. Use a tiny linear scan up to 16 entries,
         // and switch to a HashMap only for dense multi-material chunks.
@@ -120,18 +135,7 @@ impl BlockChunk {
         }
 
         let chunk = match palette.len() {
-            0..=1 => Self::Uniform(first),
-            2 => {
-                let mut data = Box::new([0u64; 64]);
-                for (i, &s) in indices.iter().enumerate() {
-                    data[i >> 6] |= u64::from(s) << (i & 63);
-                }
-                Self::Bits1 {
-                    palette: [palette[0], palette[1]],
-                    data,
-                }
-            }
-            3..=4 => {
+            0..=4 => {
                 let mut data = Box::new([0u64; 128]);
                 for (i, &s) in indices.iter().enumerate() {
                     data[i >> 5] |= u64::from(s) << ((i & 31) * 2);
@@ -162,10 +166,13 @@ impl BlockChunk {
         match self {
             Self::Uniform(v) => out.fill(*v),
             Self::Bits1 { palette, data } => {
-                for (w_idx, &word) in data.iter().enumerate() {
-                    let base = w_idx << 6;
-                    for bit in 0..64 {
-                        out[base + bit] = palette[((word >> bit) & 1) as usize];
+                for (dst, &word) in out.as_chunks_mut::<64>().0.iter_mut().zip(data.iter()) {
+                    if word == 0 || word == u64::MAX {
+                        dst.fill(palette[(word & 1) as usize]);
+                    } else {
+                        for (bit, v) in dst.iter_mut().enumerate() {
+                            *v = palette[((word >> bit) & 1) as usize];
+                        }
                     }
                 }
             }
@@ -368,11 +375,6 @@ impl BlockGrid {
     }
 
     #[inline]
-    pub fn contains(&self, pos: Cell) -> bool {
-        self.get_raw(pos) != 0
-    }
-
-    #[inline]
     pub fn chunk(&self, coord: Cell) -> Option<&BlockChunk> {
         self.chunks.get(&coord)
     }
@@ -494,7 +496,7 @@ pub(crate) struct LayerWriter {
     cy: Option<i32>,
     active: HashMap<[i32; 2], Box<[u32; 4096]>>,
     pool: Vec<Box<[u32; 4096]>>,
-    pending_delta: isize,
+    pending_delta: usize,
 }
 
 impl LayerWriter {
@@ -523,18 +525,19 @@ impl LayerWriter {
         Ok(())
     }
 
-    #[inline]
-    pub fn write(
+    /// Overlay one run within a chunk row. Air leaves earlier regions intact.
+    /// The returned bitset marks replaced cells whose old block entity must go.
+    pub fn write_row(
         &mut self,
         grid: &mut BlockGrid,
-        cx: i32,
-        cz: i32,
+        [cx, cz]: [i32; 2],
         local: usize,
-        raw_id: u32,
+        row: &[u32],
         max_blocks: usize,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<u16> {
+        debug_assert!((local & 15) + row.len() <= 16);
         let cy = self.cy.expect("layer selected before writing");
-        if !self.active.contains_key(&[cx, cz]) && self.active.len() >= Self::MAX_ACTIVE_SLABS {
+        if self.active.len() >= Self::MAX_ACTIVE_SLABS && !self.active.contains_key(&[cx, cz]) {
             self.flush_active(grid, max_blocks)?;
         }
         let buf = self.active.entry([cx, cz]).or_insert_with(|| {
@@ -546,19 +549,26 @@ impl LayerWriter {
             }
             slab
         });
-        let prev = buf[local];
-        let replaced = prev != 0;
-        if prev == 0 && raw_id != 0 {
-            self.pending_delta += 1;
-            anyhow::ensure!(
-                (grid.len() as isize + self.pending_delta) as usize <= max_blocks,
-                "Schematic exceeds the {} million solid-block limit",
-                max_blocks / 1_000_000
-            );
-        } else if prev != 0 && raw_id == 0 {
-            self.pending_delta -= 1;
+        let mut replaced = 0;
+        for (i, (dst, &raw)) in buf[local..local + row.len()]
+            .iter_mut()
+            .zip(row)
+            .enumerate()
+        {
+            if raw != 0 {
+                if *dst == 0 {
+                    self.pending_delta += 1;
+                } else {
+                    replaced |= 1 << i;
+                }
+                *dst = raw;
+            }
         }
-        buf[local] = raw_id;
+        anyhow::ensure!(
+            grid.len() + self.pending_delta <= max_blocks,
+            "Schematic exceeds the {} million solid-block limit",
+            max_blocks / 1_000_000
+        );
         Ok(replaced)
     }
 
@@ -585,5 +595,38 @@ impl LayerWriter {
         self.flush_active(grid, max_blocks)?;
         self.cy = None;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packing_and_reopening_slabs_preserves_ids_and_block_counts() {
+        let check = |cells: [u32; 4096]| {
+            let (chunk, count) = BlockChunk::pack(&cells);
+            assert_eq!(count, cells.iter().filter(|&&id| id != 0).count());
+            let Some(chunk) = chunk else {
+                assert_eq!(count, 0);
+                return;
+            };
+            assert_eq!(chunk.non_air_count(), count);
+            let mut unpacked = [u32::MAX; 4096];
+            chunk.unpack(&mut unpacked);
+            assert_eq!(unpacked, cells);
+            for (i, &id) in cells.iter().enumerate() {
+                assert_eq!(chunk.get_raw(i), id);
+            }
+        };
+        check([0; 4096]);
+        check([123; 4096]);
+        // A mix of all-zero, all-one and partial words, with air in either slot.
+        for [a, b] in [[0, 27], [27, 0], [27, 35]] {
+            check(std::array::from_fn(|i| if i % 193 < 95 { a } else { b }));
+        }
+        for states in [3, 4, 5, 16, 17, 256, 257] {
+            check(std::array::from_fn(|i| (i % states) as u32));
+        }
     }
 }

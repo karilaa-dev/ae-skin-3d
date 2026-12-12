@@ -52,12 +52,7 @@ impl WorldMesh {
             }
         }
         Self {
-            chunks: vec![WorldChunk {
-                kind: ChunkKind::Blocks,
-                min: Vec3::new(-RADIUS, BOTTOM, -RADIUS),
-                max: Vec3::new(RADIUS, 0., RADIUS),
-                quads,
-            }],
+            chunks: vec![WorldChunk::new(ChunkKind::Blocks, quads)],
             light: SceneLight::Superflat,
             collision: super::collision::CollisionSpace::superflat(RADIUS.into(), BOTTOM.into()),
             spawn: [0.5, 0., 0.5],

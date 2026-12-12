@@ -1,6 +1,6 @@
 //! Geometry of a moving piston at the progress saved in its block entity.
 use super::{Cell, DIRECTIONS, Litematic, Material};
-use crate::litematic::{BlockState, read_state};
+use crate::litematic::{BlockState, LoadCancellation, read_state};
 use glam::Vec3;
 use std::collections::HashMap;
 use valence_nbt::{Compound, Value};
@@ -11,14 +11,16 @@ pub(super) struct Part {
     pub material: usize,
 }
 
-pub(super) fn collect(schematic: &Litematic, materials: &mut Vec<Material>) -> Vec<Part> {
+pub(super) fn collect(
+    schematic: &Litematic,
+    materials: &mut Vec<Material>,
+    cancel: &LoadCancellation,
+) -> anyhow::Result<Vec<Part>> {
     let mut parts = Vec::new();
     let mut ids = HashMap::new();
-    for (cell, data) in schematic.block_entities() {
-        if schematic
-            .block(cell)
-            .is_some_and(|s| s.name == "minecraft:moving_piston")
-        {
+    for (cell, id, data) in schematic.block_entities_with_ids() {
+        cancel.check()?;
+        if schematic.states()[id].name == "minecraft:moving_piston" {
             visit_parts(cell, data, |state, sample, origin| {
                 let material = *ids.entry(state).or_insert_with_key(|s| {
                     materials.push(Material::new(s));
@@ -32,7 +34,7 @@ pub(super) fn collect(schematic: &Litematic, materials: &mut Vec<Material>) -> V
             });
         }
     }
-    parts
+    Ok(parts)
 }
 
 fn visit_parts(cell: Cell, data: &Compound, mut emit: impl FnMut(BlockState, Cell, Vec3)) {

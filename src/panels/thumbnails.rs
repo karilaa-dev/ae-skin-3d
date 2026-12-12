@@ -1,13 +1,42 @@
-use gpui_kit::{App, Asset, RenderImage};
+use gpui_kit::{App, Asset, Global, RenderImage, Window};
 use image::{Frame, RgbaImage, imageops};
-use std::{path::PathBuf, sync::Arc, time::SystemTime};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::SystemTime};
 
-#[derive(Clone, Hash)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 pub(crate) enum Thumbnail {
     Skin(PathBuf, Option<SystemTime>),
     SkinBody(PathBuf, Option<SystemTime>, Option<bool>),
     SkinMap(PathBuf, Option<SystemTime>),
     Cape(usize),
+}
+
+// A file thumbnail can have several sizes, models and successive timestamps.
+// Retain only those actually used by the editor in the last frame.
+#[derive(Default)]
+struct Requested(HashMap<Thumbnail, bool>);
+impl Global for Requested {}
+
+impl Thumbnail {
+    pub(crate) fn image(self, window: &mut Window, cx: &mut App) -> Option<Arc<RenderImage>> {
+        let image = window.use_asset::<Self>(&self, cx).flatten();
+        cx.default_global::<Requested>().0.insert(self, true);
+        image
+    }
+
+    pub(crate) fn begin_frame(window: &mut Window, cx: &mut App) {
+        let stale: Vec<_> = cx
+            .default_global::<Requested>()
+            .0
+            .extract_if(|_, seen| !std::mem::take(seen))
+            .collect();
+        // GPUI caches the asset and the uploaded atlas tile separately.
+        for (source, _) in stale {
+            if let Some(Some(image)) = cx.fetch_asset::<Self>(&source) {
+                cx.drop_image(image, Some(window));
+            }
+            cx.remove_asset::<Self>(&source);
+        }
+    }
 }
 
 fn load_skin(path: PathBuf) -> Option<RgbaImage> {

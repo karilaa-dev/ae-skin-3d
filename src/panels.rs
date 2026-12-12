@@ -225,7 +225,7 @@ impl DraggedPath {
             );
         }
         let source = Thumbnail::Skin(self.path.clone(), self.modified);
-        match window.use_asset::<Thumbnail>(&source, cx).flatten() {
+        match source.image(window, cx) {
             Some(thumb) => img(thumb)
                 .size(ui_size(self.head_size))
                 .flex_shrink_0()
@@ -341,22 +341,6 @@ impl EditorWindow {
                     .expanded
                     .extend(roots.difference(&this.panels.known_roots).cloned());
                 this.panels.known_roots = roots;
-                for (path, stamp) in &this.panels.modified {
-                    if modified.get(path) != Some(stamp) {
-                        cx.remove_asset::<Thumbnail>(&Thumbnail::Skin(path.clone(), Some(*stamp)));
-                        cx.remove_asset::<Thumbnail>(&Thumbnail::SkinMap(
-                            path.clone(),
-                            Some(*stamp),
-                        ));
-                        for slim in [None, Some(true), Some(false)] {
-                            cx.remove_asset::<Thumbnail>(&Thumbnail::SkinBody(
-                                path.clone(),
-                                Some(*stamp),
-                                slim,
-                            ));
-                        }
-                    }
-                }
                 this.panels.modified = modified;
                 this.panels.entries = entries;
                 this.panels.filtered_query = None;

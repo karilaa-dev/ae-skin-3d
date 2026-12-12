@@ -1,11 +1,10 @@
 //! Objects have their own chunk bounds, and share the block mesh's face budget.
 use super::{Cell, ChunkKind, WorldChunk, WorldMesh, WorldQuad};
 use anyhow::{Result, ensure};
-use glam::Vec3;
 use std::collections::BTreeMap;
 
 pub(super) struct ObjectFaces {
-    chunks: BTreeMap<(ChunkKind, Cell), WorldChunk>,
+    chunks: BTreeMap<(ChunkKind, Cell), Vec<WorldQuad>>,
     remaining: usize,
     kind: ChunkKind,
 }
@@ -31,21 +30,10 @@ impl ObjectFaces {
             super::MAX_FACES
         );
         self.remaining -= 1;
-        let kind = self.kind;
-        let chunk = self
-            .chunks
-            .entry((kind, cell.map(|v| v.div_euclid(16))))
-            .or_insert_with(|| WorldChunk {
-                min: Vec3::splat(f32::INFINITY),
-                max: Vec3::splat(f32::NEG_INFINITY),
-                kind,
-                quads: Vec::new(),
-            });
-        for p in face.p {
-            chunk.min = chunk.min.min(p);
-            chunk.max = chunk.max.max(p);
-        }
-        chunk.quads.push(face);
+        self.chunks
+            .entry((self.kind, cell.map(|v| v.div_euclid(16))))
+            .or_default()
+            .push(face);
         Ok(())
     }
 
@@ -54,6 +42,10 @@ impl ObjectFaces {
     }
 
     pub(super) fn finish(self, mesh: &mut WorldMesh) {
-        mesh.chunks.extend(self.chunks.into_values());
+        mesh.chunks.extend(
+            self.chunks
+                .into_iter()
+                .map(|((kind, _), quads)| WorldChunk::new(kind, quads)),
+        );
     }
 }
