@@ -1,4 +1,4 @@
-use super::{WorldMesh, WorldQuad, world_atlas};
+use super::{WorldChunk, WorldMesh, WorldQuad, world_atlas};
 use glam::{Vec2, Vec3};
 
 pub(crate) fn intersects_box(min: Vec3, max: Vec3, from: Vec3, dir: Vec3, limit: f32) -> bool {
@@ -43,7 +43,17 @@ impl WorldMesh {
                 (purpose != RayPurpose::Placement || !c.is_entity()) && (show_mobs || !c.is_mob())
             })
             .filter(move |c| intersects_box(c.min, c.max, from, segment, 1.))
-            .flat_map(|c| &c.quads)
+            .flat_map(move |c| {
+                c.quads
+                    .chunks(WorldChunk::RAY_GROUP)
+                    .enumerate()
+                    .filter(move |(i, _)| {
+                        c.ray_bounds
+                            .get(*i)
+                            .is_none_or(|&(min, max)| intersects_box(min, max, from, segment, 1.))
+                    })
+                    .flat_map(|(_, quads)| quads)
+            })
             .filter_map(move |q| face_hit(q, from, segment, purpose).map(|t| (t, q.normal)))
     }
 }
@@ -107,6 +117,43 @@ mod tests {
                 .map(|(k, v)| ((*k).into(), (*v).into()))
                 .collect(),
         })
+    }
+
+    #[test]
+    fn face_group_culling_preserves_rays_through_chunk_edges() {
+        let mut cells = HashMap::new();
+        for x in -12i32..12 {
+            for z in 0..16 {
+                let y = (x + z).rem_euclid(3);
+                cells.insert([x, y, z], (y % 2) as usize);
+            }
+        }
+        let mesh = WorldMesh::build(
+            cells,
+            &[material("stone", &[]), material("glass", &[])],
+            [0., 8.],
+            false,
+        )
+        .unwrap();
+        assert!(mesh.chunks.iter().all(|c| c.ray_bounds.len() > 1));
+        for purpose in [
+            RayPurpose::Painting,
+            RayPurpose::Placement,
+            RayPurpose::Framing,
+        ] {
+            for x in -16..=16 {
+                let from = Vec3::new(x as f32 * 0.5, 6., -1.);
+                let segment = Vec3::new(-from.x, -9., 17.);
+                let expected: Vec<_> = mesh
+                    .chunks
+                    .iter()
+                    .flat_map(|c| &c.quads)
+                    .filter_map(|q| face_hit(q, from, segment, purpose).map(|t| (t, q.normal)))
+                    .collect();
+                let actual: Vec<_> = mesh.ray_hits(from, segment, purpose, true).collect();
+                assert_eq!(actual, expected);
+            }
+        }
     }
 
     #[test]

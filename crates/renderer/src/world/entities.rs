@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     Model, Part,
-    litematic::{BlockState, Litematic},
+    litematic::{BlockState, Litematic, LoadCancellation},
     model::Quad,
 };
 use anyhow::Result;
@@ -912,7 +912,11 @@ fn minecart_cargo(id: &str, tag: &Compound) -> Option<(BlockState, i32)> {
     ))
 }
 
-pub(super) fn append(mesh: &mut WorldMesh, schematic: &Litematic) -> Result<()> {
+pub(super) fn append(
+    mesh: &mut WorldMesh,
+    schematic: &Litematic,
+    cancel: &LoadCancellation,
+) -> Result<()> {
     if schematic.entities().is_empty() {
         return Ok(());
     }
@@ -926,6 +930,7 @@ pub(super) fn append(mesh: &mut WorldMesh, schematic: &Litematic) -> Result<()> 
     let mut nearest_mob = (f32::INFINITY, None);
     let mut faces = ObjectFaces::new(mesh, ChunkKind::Entity);
     for entity in schematic.entities() {
+        cancel.check()?;
         let position = Vec3::from_array(entity.position.map(|v| v as f32));
         let before = faces.remaining();
         draw_entity(mesh, &mut faces, position, &entity.data)?;

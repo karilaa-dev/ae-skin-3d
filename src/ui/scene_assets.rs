@@ -1,13 +1,18 @@
 use super::*;
 use anyhow::Context as _;
-use mcskin_renderer::{Scene, WorldMesh, litematic::Litematic};
+use mcskin_renderer::{
+    Scene, WorldMesh,
+    litematic::{Litematic, LoadCancellation},
+};
 use mcskin_storage::SceneId;
 use sha2::{Digest, Sha256};
 use std::{
+    cell::RefCell,
     collections::HashMap,
     fs::File,
     io::{self, Read},
     path::Path,
+    rc::Rc,
     sync::Arc,
 };
 
@@ -16,14 +21,100 @@ pub(super) struct SceneAssets {
     meshes: HashMap<SceneId, Arc<WorldMesh>>,
     spawns: HashMap<SceneId, [f32; 3]>,
     source_digests: HashMap<SceneId, [u8; 32]>,
-    request: u64,
-    pending_loads: HashMap<SceneId, u64>,
-    loading: bool,
+    pending_loads: HashMap<SceneId, PendingLoad>,
+    loading: Option<SceneId>,
+}
+
+struct PendingLoad {
+    import: bool,
+    cancel: LoadCancellation,
+    spawn_requests: Vec<async_channel::Sender<[f32; 3]>>,
+}
+
+impl Drop for PendingLoad {
+    fn drop(&mut self) {
+        // Also covers reimport, catalog deletion and closing the window.
+        self.cancel.cancel();
+    }
 }
 
 impl SceneAssets {
+    fn leave_selection(&mut self) {
+        if let Some(id) = self.loading.take()
+            && self
+                .pending_loads
+                .get(&id)
+                .is_some_and(|load| !load.import && load.spawn_requests.is_empty())
+        {
+            self.pending_loads.remove(&id);
+        }
+    }
+
+    fn begin_load(&mut self, id: &SceneId, import: bool) -> Option<LoadCancellation> {
+        if self.loading.as_ref() != Some(id) {
+            self.leave_selection();
+            self.loading = Some(id.clone());
+        }
+        // Repeated clicks (including returning to an in-flight import) share
+        // the worker. An explicit reimport must read the new file.
+        if !import && self.pending_loads.contains_key(id) {
+            return None;
+        }
+        Some(self.start_load(id, import))
+    }
+
+    fn start_load(&mut self, id: &SceneId, import: bool) -> LoadCancellation {
+        let cancel = LoadCancellation::default();
+        self.pending_loads.insert(
+            id.clone(),
+            PendingLoad {
+                import,
+                cancel: cancel.clone(),
+                spawn_requests: Vec::new(),
+            },
+        );
+        cancel
+    }
+
+    fn request_spawn(
+        &mut self,
+        id: &SceneId,
+    ) -> (Option<LoadCancellation>, async_channel::Receiver<[f32; 3]>) {
+        let start = (!self.pending_loads.contains_key(id)).then(|| self.start_load(id, false));
+        let (tx, rx) = async_channel::bounded(1);
+        self.pending_loads
+            .get_mut(id)
+            .unwrap()
+            .spawn_requests
+            .push(tx);
+        (start, rx)
+    }
+
+    fn finish_load(
+        &mut self,
+        id: &SceneId,
+        cancel: &LoadCancellation,
+        spawn: Option<[f32; 3]>,
+    ) -> Option<bool> {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let load = self.pending_loads.remove(id)?;
+        if let Some(spawn) = spawn {
+            self.spawns.insert(id.clone(), spawn);
+            for request in &load.spawn_requests {
+                let _ = request.try_send(spawn);
+            }
+        }
+        let current = self.loading.as_ref() == Some(id);
+        if current {
+            self.loading = None;
+        }
+        Some(current)
+    }
+
     pub(super) fn loaded_custom_mesh(&self, scene: &SceneId) -> Option<&Arc<WorldMesh>> {
-        if self.loading || !scene.supports_placement() {
+        if self.loading.is_some() || !scene.supports_placement() {
             return None;
         }
         self.meshes.get(scene)
@@ -53,44 +144,87 @@ impl SceneSetup {
     }
 }
 
+impl Drop for SceneSetup {
+    fn drop(&mut self) {
+        // An in-flight render may outlive the editor's reference to this mesh.
+        if let Some(mesh) = self.mesh.take() {
+            release_mesh(mesh);
+        }
+    }
+}
+
 struct SchematicReader {
     file: File,
-    digest: std::sync::Arc<std::sync::Mutex<Sha256>>,
+    digest: Rc<RefCell<Sha256>>,
 }
 
 impl Read for SchematicReader {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let count = self.file.read(buffer)?;
-        self.digest.lock().unwrap().update(&buffer[..count]);
+        self.digest.borrow_mut().update(&buffer[..count]);
         Ok(count)
     }
 }
 
-fn read_schematic(path: &Path) -> Result<(WorldMesh, [u8; 32])> {
-    let mut pass_digests: Vec<std::sync::Arc<std::sync::Mutex<Sha256>>> = Vec::new();
-    let schematic = Litematic::from_reopenable(|| {
-        let file = File::open(path)?;
-        let digest = std::sync::Arc::new(std::sync::Mutex::new(Sha256::new()));
-        pass_digests.push(digest.clone());
-        Ok(SchematicReader { file, digest })
-    })
+fn read_schematic(path: &Path, cancel: &LoadCancellation) -> Result<(WorldMesh, [u8; 32])> {
+    let mut pass_digests = Vec::new();
+    let schematic = Litematic::from_reopenable_with_cancel(
+        || {
+            let file = File::open(path)?;
+            let digest = Rc::new(RefCell::new(Sha256::new()));
+            pass_digests.push(digest.clone());
+            Ok(SchematicReader { file, digest })
+        },
+        cancel,
+    )
     .map_err(anyhow::Error::msg)?;
-    let hash: [u8; 32] = pass_digests
-        .first()
-        .context("Could not read the .litematic file")?
-        .lock()
-        .unwrap()
-        .clone()
-        .finalize()
-        .into();
-    for digest in pass_digests.iter().skip(1) {
-        let pass_hash: [u8; 32] = digest.lock().unwrap().clone().finalize().into();
-        anyhow::ensure!(
-            pass_hash == hash,
-            "Schematic file changed while loading"
-        );
+    let mut hashes = pass_digests
+        .into_iter()
+        .map(|digest| digest.take().finalize());
+    let hash = hashes
+        .next()
+        .context("Could not read the .litematic file")?;
+    anyhow::ensure!(
+        hashes.all(|other| other == hash),
+        "Schematic file changed while loading"
+    );
+    Ok((
+        WorldMesh::from_owned_litematic_with_cancel(schematic, cancel)?,
+        hash.into(),
+    ))
+}
+
+// Dropping a large mesh can free thousands of chunk, collision and lighting
+// allocations. Keep that work out of the UI event handler.
+fn retire_mesh(mesh: Arc<WorldMesh>, cx: &Context<EditorWindow>) {
+    cx.background_executor()
+        .spawn(async move { release_mesh(mesh) })
+        .detach();
+}
+
+fn release_mesh(mesh: Arc<WorldMesh>) {
+    // Only the last holder does the work. A normal frame just releases its Arc.
+    if let Some(mesh) = Arc::into_inner(mesh) {
+        let bytes: usize = mesh
+            .chunks
+            .iter()
+            .map(|chunk| std::mem::size_of_val(chunk.quads.as_slice()))
+            .sum();
+        drop(mesh);
+        if bytes >= 64 * 1024 * 1024 {
+            release_unused_pages();
+        }
     }
-    Ok((WorldMesh::from_owned_litematic(schematic)?, hash))
+}
+
+pub(super) fn release_unused_pages() {
+    // glibc keeps freed, scattered allocations in each worker's arena.
+    // Return whole unused pages after large releases, off the UI thread.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim is thread-safe and takes only a size hint, no pointers.
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 impl EditorWindow {
@@ -179,29 +313,19 @@ impl EditorWindow {
             apply(self, spawn[axis], window, cx);
             return;
         }
-        let SceneId::Custom(path) = scene else {
+        let SceneId::Custom(_) = scene else {
             return;
         };
-        let path = path.clone();
-        let scene = scene.clone();
-        // A catalog entry can be edited before its mesh has been opened this session.
-        let worker = cx.background_executor().spawn(async move {
-            read_schematic(&path)
-                .with_context(|| format!("Loading {}", path.display()))
-                .map(|(mesh, _)| mesh.spawn())
-        });
+        // Resetting multiple axes in the catalog, or then opening the scene,
+        // must not build several copies of the same large mesh.
+        let (start, spawn) = self.scene_assets.request_spawn(scene);
+        if let Some(cancel) = start {
+            self.spawn_scene_worker(scene.clone(), false, cancel, cx);
+        }
         cx.spawn_in(window, async move |weak, cx| {
-            let result = worker.await;
-            let _ = weak.update_in(cx, |this, w, cx| match result {
-                Ok(spawn) => {
-                    this.scene_assets.spawns.insert(scene, spawn);
-                    apply(this, spawn[axis], w, cx);
-                }
-                Err(error) => {
-                    this.report(Err(error));
-                    cx.notify();
-                }
-            });
+            if let Ok(spawn) = spawn.recv().await {
+                let _ = weak.update_in(cx, |this, w, cx| apply(this, spawn[axis], w, cx));
+            }
         })
         .detach();
     }
@@ -242,27 +366,34 @@ impl EditorWindow {
 
     pub(crate) fn select_scene(&mut self, id: SceneId, cx: &mut Context<Self>) {
         self.exit_walkthrough(cx);
-        if id != SceneId::Studio && !self.scene_assets.meshes.contains_key(&id) {
+        if id != SceneId::Studio
+            && (!self.scene_assets.meshes.contains_key(&id)
+                || self.scene_assets.pending_loads.contains_key(&id))
+        {
             self.load_scene(id, false, cx);
         } else {
-            self.scene_assets.request += 1;
-            self.scene_assets.loading = false;
+            self.scene_assets.leave_selection();
             self.activate_loaded_scene(&id, false, cx);
         }
     }
 
-    fn activate_loaded_scene(&mut self, id: &SceneId, imported: bool, cx: &mut Context<Self>) {
-        let switching = self.app.settings.active_scene() != *id;
-        if switching || imported {
+    fn activate_loaded_scene(&mut self, id: &SceneId, mesh_changed: bool, cx: &mut Context<Self>) {
+        let previous = self.app.settings.active_scene();
+        let switching = previous != *id;
+        if switching || mesh_changed {
+            self.viewport.scene_changed();
             self.exit_walkthrough(cx);
             self.viewport.end_placement_gesture();
             self.placement_anchor = None;
             self.placement_inspector = None;
             self.placement_tool = None;
         }
-        self.scene_assets
-            .meshes
-            .retain(|key, _| !matches!(key, SceneId::Custom(_)) || key == id);
+        if switching
+            && matches!(previous, SceneId::Custom(_))
+            && let Some(mesh) = self.scene_assets.meshes.remove(&previous)
+        {
+            retire_mesh(mesh, cx);
+        }
         self.app.settings.activate_scene(id);
         if self.placement_active() || switching || id.supports_rotation() {
             self.frame_scene_player();
@@ -309,18 +440,22 @@ impl EditorWindow {
             return;
         }
         if active {
+            self.viewport.scene_changed();
             self.exit_walkthrough(cx);
             self.viewport.end_placement_gesture();
             self.placement_anchor = None;
             self.placement_inspector = None;
             self.placement_tool = None;
         }
-        if self.scene_assets.pending_loads.remove(id) == Some(self.scene_assets.request) {
-            self.scene_assets.loading = false;
+        self.scene_assets.pending_loads.remove(id);
+        if self.scene_assets.loading.as_ref() == Some(id) {
+            self.scene_assets.loading = None;
             self.app.status.clear();
         }
         self.forget_walk_placement(id);
-        self.scene_assets.meshes.remove(id);
+        if let Some(mesh) = self.scene_assets.meshes.remove(id) {
+            retire_mesh(mesh, cx);
+        }
         self.scene_assets.source_digests.remove(id);
         self.scene_assets.spawns.remove(id);
         self.app.settings = settings;
@@ -331,40 +466,55 @@ impl EditorWindow {
     }
 
     fn load_scene(&mut self, id: SceneId, import: bool, cx: &mut Context<Self>) {
-        self.scene_assets.request += 1;
-        self.scene_assets.loading = true;
-        let request = self.scene_assets.request;
-        self.scene_assets.pending_loads.insert(id.clone(), request);
+        self.app.status = self.app.tr("Loading scene…");
+        cx.notify();
+        if let Some(cancel) = self.scene_assets.begin_load(&id, import) {
+            self.spawn_scene_worker(id, import, cancel, cx);
+        }
+    }
+
+    fn spawn_scene_worker(
+        &mut self,
+        id: SceneId,
+        import: bool,
+        cancel: LoadCancellation,
+        cx: &mut Context<Self>,
+    ) {
         let loading_id = id.clone();
+        let token = cancel.clone();
         let worker = cx.background_executor().spawn(async move {
+            anyhow::ensure!(!token.is_cancelled(), "Scene load cancelled");
             let (mesh, digest) = match &id {
                 SceneId::Studio => unreachable!("the classic scene has no world mesh"),
                 SceneId::Plains => (WorldMesh::plains(), None),
                 SceneId::Superflat => (WorldMesh::superflat(), None),
                 SceneId::Custom(path) => {
-                    let (mesh, digest) = read_schematic(path)
+                    let (mesh, digest) = read_schematic(path, &token)
+                        .inspect_err(|_| release_unused_pages())
                         .with_context(|| format!("Opening scene {}", path.display()))?;
                     (mesh, Some(digest))
                 }
             };
             Ok((id, Arc::new(mesh), digest))
         });
-        self.app.status = self.app.tr("Loading scene…");
-        cx.notify();
         cx.spawn(async move |this, cx| {
             let result = worker.await;
             let _ = this.update(cx, |this, cx| {
                 // A deleted or reimported preset can have an older load still in flight.
-                if this.scene_assets.pending_loads.get(&loading_id) != Some(&request) {
+                let spawn = result.as_ref().ok().map(|(_, mesh, _)| mesh.spawn());
+                let Some(current) = this.scene_assets.finish_load(&loading_id, &cancel, spawn)
+                else {
+                    if let Ok((_, mesh, _)) = result {
+                        retire_mesh(mesh, cx);
+                    }
                     return;
-                }
-                this.scene_assets.pending_loads.remove(&loading_id);
-                let current = request == this.scene_assets.request;
-                if current {
-                    this.scene_assets.loading = false;
-                }
+                };
                 match result {
                     Ok((id, mesh, digest)) => {
+                        if !current && !import {
+                            retire_mesh(mesh, cx);
+                            return;
+                        }
                         if let Some(digest) = digest {
                             let old = this.scene_assets.source_digests.insert(id.clone(), digest);
                             if import || old.is_some_and(|old| old != digest) {
@@ -374,7 +524,6 @@ impl EditorWindow {
                                 this.forget_walk_placement(&id);
                             }
                         }
-                        this.scene_assets.spawns.insert(id.clone(), mesh.spawn());
                         if import && let SceneId::Custom(path) = &id {
                             this.app
                                 .settings
@@ -383,24 +532,22 @@ impl EditorWindow {
                         // A completed import belongs in the list even when the user has
                         // selected another scene in the meantime. Only the latest selects it.
                         if !current {
+                            retire_mesh(mesh, cx);
                             if import {
                                 this.persist_ui(cx);
                             }
                             return;
                         }
-                        if matches!(id, SceneId::Custom(_)) {
-                            // Keep presets on disk, but only keep the current custom mesh in memory.
-                            this.scene_assets
-                                .meshes
-                                .retain(|key, _| !matches!(key, SceneId::Custom(_)));
+                        if let Some(old) = this.scene_assets.meshes.insert(id.clone(), mesh) {
+                            retire_mesh(old, cx);
                         }
-                        this.scene_assets.meshes.insert(id.clone(), mesh);
-                        this.activate_loaded_scene(&id, import, cx);
+                        this.activate_loaded_scene(&id, true, cx);
                     }
-                    Err(error) if current => {
+                    Err(error) if current || !import => {
                         // A missing file at startup leaves its catalog entry available.
                         let active = this.app.settings.active_scene();
-                        if matches!(active, SceneId::Custom(_))
+                        if current
+                            && matches!(active, SceneId::Custom(_))
                             && !this.scene_assets.meshes.contains_key(&active)
                         {
                             this.activate_loaded_scene(&SceneId::Studio, false, cx);
@@ -421,6 +568,83 @@ mod tests {
     use super::{Arc, SceneAssets, SceneId, WorldMesh};
 
     #[test]
+    fn rapid_selections_cancel_old_loads_and_share_pending_work() {
+        let mut assets = SceneAssets::default();
+        let large = SceneId::Custom("large.litematic".into());
+        let small = SceneId::Custom("small.litematic".into());
+        let first = assets.begin_load(&large, false).unwrap();
+        assert!(assets.begin_load(&large, false).is_none());
+        assert!(!first.is_cancelled());
+        let second = assets.begin_load(&small, false).unwrap();
+        assert!(first.is_cancelled());
+        assert_eq!(assets.pending_loads.len(), 1);
+        let third = assets.begin_load(&large, false).unwrap();
+        assert!(second.is_cancelled());
+        // A late completion for the very same path cannot consume its replacement.
+        assert_eq!(assets.finish_load(&large, &first, None), None);
+        assert_eq!(assets.finish_load(&large, &third, None), Some(true));
+        assert!(assets.loading.is_none());
+        assert!(assets.pending_loads.is_empty());
+    }
+
+    #[test]
+    fn cached_selection_keeps_imports_but_cancels_unneeded_meshes() {
+        let mut assets = SceneAssets::default();
+        let scene = SceneId::Custom("house.litematic".into());
+        let import = assets.begin_load(&scene, true).unwrap();
+        let selection = assets.begin_load(&SceneId::Plains, false).unwrap();
+        assets.leave_selection();
+        assert!(selection.is_cancelled());
+        assert!(!import.is_cancelled());
+        assert_eq!(assets.finish_load(&scene, &import, None), Some(false));
+        assert!(assets.pending_loads.is_empty());
+    }
+
+    #[test]
+    fn reimport_delete_and_window_close_retire_the_worker() {
+        let mut assets = SceneAssets::default();
+        let scene = SceneId::Custom("house.litematic".into());
+        let first = assets.begin_load(&scene, true).unwrap();
+        assets.leave_selection();
+        assert!(assets.begin_load(&scene, false).is_none());
+        let second = assets.begin_load(&scene, true).unwrap();
+        assert!(first.is_cancelled());
+        assert_eq!(assets.finish_load(&scene, &first, None), None);
+        assets.pending_loads.remove(&scene);
+        assert!(second.is_cancelled());
+        let last = assets.begin_load(&scene, false).unwrap();
+        drop(assets);
+        assert!(last.is_cancelled());
+    }
+
+    #[test]
+    fn spawn_resets_share_the_selected_mesh_and_observe_deletion() {
+        let mut assets = SceneAssets::default();
+        let scene = SceneId::Custom("castle.litematic".into());
+        let (first, x) = assets.request_spawn(&scene);
+        let (second, y) = assets.request_spawn(&scene);
+        assert!(second.is_none());
+        assert!(assets.loading.is_none());
+        assert!(assets.begin_load(&scene, false).is_none());
+        let spawn = [2., 4., 8.];
+        assert_eq!(
+            assets.finish_load(&scene, &first.unwrap(), Some(spawn)),
+            Some(true)
+        );
+        assert_eq!(x.try_recv().unwrap(), spawn);
+        assert_eq!(y.try_recv().unwrap(), spawn);
+        assert_eq!(assets.spawns[&scene], spawn);
+
+        let other = SceneId::Custom("tower.litematic".into());
+        let load = assets.begin_load(&other, false).unwrap();
+        let (_, reset) = assets.request_spawn(&other);
+        assets.pending_loads.remove(&other);
+        assert_eq!(assets.finish_load(&other, &load, Some(spawn)), None);
+        assert!(reset.is_closed());
+        assert!(!assets.spawns.contains_key(&other));
+    }
+
+    #[test]
     fn placement_requires_a_loaded_imported_scene() {
         let mut assets = SceneAssets::default();
         let imported = SceneId::Custom("house.litematic".into());
@@ -432,7 +656,7 @@ mod tests {
         }
         assets.meshes.insert(imported.clone(), mesh);
         assert!(assets.can_place_skin(&imported));
-        assets.loading = true;
+        assets.loading = Some(imported.clone());
         assert!(!assets.can_place_skin(&imported));
     }
 }

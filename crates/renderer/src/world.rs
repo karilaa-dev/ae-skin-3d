@@ -15,18 +15,40 @@ pub(crate) use raycast::{RayPurpose, intersects_box};
 mod smooth;
 mod superflat;
 use crate::grid::{BlockChunk, BlockGrid, chunk_coord, index_to_local, local_index};
-use crate::litematic::{BlockState, Litematic};
+use crate::litematic::{BlockState, Litematic, LoadCancellation};
 use anyhow::{Result, ensure};
 use glam::{Vec2, Vec3};
 use image::RgbaImage;
 use light::LightField;
 use materials::{LIBRARY, Material};
+use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
 pub use smooth::CornerLight;
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const MAX_FACES: usize = 4_000_000;
 const MAX_BLOCK_LIGHT_CELLS: usize = 64_000_000;
 const MAX_LIGHT_SOURCES: usize = 2_000_000;
+
+// Reuse the same workers across loads. Creating new threads for each selection
+// can leave large free heaps behind, particularly after repeated cancellations.
+// Leave capacity for the editor and fall back to the caller on small machines.
+static MESH_POOL: LazyLock<Option<ThreadPool>> = LazyLock::new(|| {
+    let threads = std::thread::available_parallelism()
+        .ok()?
+        .get()
+        .saturating_sub(1);
+    if threads < 2 {
+        return None;
+    }
+    ThreadPoolBuilder::new()
+        .num_threads(threads.min(4))
+        .thread_name(|i| format!("scene-mesh-{i}"))
+        .build()
+        .ok()
+});
+
 type Cell = [i32; 3];
 const DIRECTIONS: [Cell; 6] = [
     [0, -1, 0],
@@ -76,9 +98,45 @@ pub struct WorldChunk {
     pub min: Vec3,
     pub max: Vec3,
     pub quads: Vec<WorldQuad>,
+    ray_bounds: Box<[(Vec3, Vec3)]>,
 }
 
 impl WorldChunk {
+    const RAY_GROUP: usize = 32;
+
+    fn new(kind: ChunkKind, mut quads: Vec<WorldQuad>) -> Self {
+        // Spare capacity can add hundreds of MiB across a large build.
+        quads.shrink_to_fit();
+        // Consecutive faces usually come from neighboring blocks. Compute
+        // their bounds alongside the chunk bounds for picking and framing.
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        let groups = quads.len().div_ceil(Self::RAY_GROUP);
+        let mut ray_bounds = Vec::with_capacity(if groups > 1 { groups } else { 0 });
+        for group in quads.chunks(Self::RAY_GROUP) {
+            let mut low = Vec3::splat(f32::INFINITY);
+            let mut high = Vec3::splat(f32::NEG_INFINITY);
+            for quad in group {
+                for p in quad.p {
+                    low = low.min(p);
+                    high = high.max(p);
+                }
+            }
+            min = min.min(low);
+            max = max.max(high);
+            if groups > 1 {
+                ray_bounds.push((low, high));
+            }
+        }
+        Self {
+            kind,
+            min,
+            max,
+            quads,
+            ray_bounds: ray_bounds.into_boxed_slice(),
+        }
+    }
+
     pub(crate) fn is_entity(&self) -> bool {
         self.kind != ChunkKind::Blocks
     }
@@ -107,25 +165,41 @@ pub fn world_atlas() -> &'static RgbaImage {
 impl WorldMesh {
     pub fn from_litematic(schematic: &Litematic) -> Result<Self> {
         let cells = schematic.grid().clone();
-        Self::build_from_litematic(schematic, cells)
+        Self::build_from_litematic(schematic, cells, &LoadCancellation::default())
     }
 
     /// Build a world mesh by consuming a `Litematic`, moving its voxel grid without cloning.
-    pub fn from_owned_litematic(mut schematic: Litematic) -> Result<Self> {
-        let cells = schematic.take_grid();
-        Self::build_from_litematic(&schematic, cells)
+    pub fn from_owned_litematic(schematic: Litematic) -> Result<Self> {
+        Self::from_owned_litematic_with_cancel(schematic, &LoadCancellation::default())
     }
 
-    fn build_from_litematic(schematic: &Litematic, mut cells: BlockGrid) -> Result<Self> {
+    /// Like `from_owned_litematic`, checking for cancellation between chunks
+    /// and during lighting and object generation.
+    pub fn from_owned_litematic_with_cancel(
+        mut schematic: Litematic,
+        cancel: &LoadCancellation,
+    ) -> Result<Self> {
+        let cells = schematic.take_grid();
+        Self::build_from_litematic(&schematic, cells, cancel)
+    }
+
+    fn build_from_litematic(
+        schematic: &Litematic,
+        mut cells: BlockGrid,
+        cancel: &LoadCancellation,
+    ) -> Result<Self> {
+        cancel.check()?;
         let states = schematic.states();
-        let mut materials: Vec<Material> = states.iter().map(Material::new).collect();
+        let mut materials = Vec::with_capacity(states.len());
+        for state in states {
+            cancel.check()?;
+            materials.push(Material::new(state));
+        }
 
         // Decorated pots with custom sherds override their cell's material ID.
         let mut pot_ids: HashMap<(usize, [&str; 4]), usize> = HashMap::new();
-        for (pos, data) in schematic.block_entities() {
-            let Some(base_id) = cells.get(pos) else {
-                continue;
-            };
+        for (pos, base_id, data) in schematic.block_entities_with_ids() {
+            cancel.check()?;
             let state = &states[base_id];
             if state.name != "minecraft:decorated_pot" {
                 continue;
@@ -142,21 +216,26 @@ impl WorldMesh {
         let midpoint = |axis: usize| {
             0.5 * (f64::from(schematic.min[axis]) + f64::from(schematic.max[axis]) + 1.)
         };
-        let moving = pistons::collect(schematic, &mut materials);
+        let moving = pistons::collect(schematic, &mut materials, cancel)?;
         let mut mesh = Self::build_blocks(
             cells,
             &materials,
             [midpoint(0), midpoint(2)],
             false,
             &moving,
+            cancel,
         )?;
-        banners::append(&mut mesh, schematic)?;
-        signs::append(&mut mesh, schematic)?;
-        entities::append(&mut mesh, schematic)?;
+        banners::append(&mut mesh, schematic, cancel)?;
+        signs::append(&mut mesh, schematic, cancel)?;
+        entities::append(&mut mesh, schematic, cancel)?;
+        cancel.check()?;
         ensure!(
             !mesh.chunks.is_empty(),
             "The schematic contains no visible blocks or supported entities"
         );
+        if let SceneLight::Blocks(field) = &mut mesh.light {
+            field.clear_sky_cache();
+        }
         Ok(mesh)
     }
 
@@ -186,7 +265,14 @@ impl WorldMesh {
         center: [f64; 2],
         plains: bool,
     ) -> Result<Self> {
-        Self::build_blocks(BlockGrid::from_map(cells), materials, center, plains, &[])
+        Self::build_blocks(
+            BlockGrid::from_map(cells),
+            materials,
+            center,
+            plains,
+            &[],
+            &LoadCancellation::default(),
+        )
     }
 
     fn build_blocks(
@@ -195,11 +281,13 @@ impl WorldMesh {
         center: [f64; 2],
         plains: bool,
         moving: &[pistons::Part],
+        cancel: &LoadCancellation,
     ) -> Result<Self> {
         let mut light = LightField::default();
         let mut sources = Vec::new();
         let mut visually_opaque_chunks: HashSet<Cell> = HashSet::new();
         for (coord, chunk) in cells.chunks() {
+            cancel.check()?;
             if let Some(raw) = chunk.uniform_raw() {
                 if raw == 0 {
                     continue;
@@ -254,56 +342,255 @@ impl WorldMesh {
                 visually_opaque_chunks.insert(coord);
             }
         }
-        light.propagate(sources, MAX_BLOCK_LIGHT_CELLS)?;
+        light.propagate(sources, MAX_BLOCK_LIGHT_CELLS, cancel)?;
 
-        let lighter = smooth::BlockLighter {
-            field: &light,
+        cancel.check()?;
+        let builder = BlockMesher {
             cells: &cells,
             materials,
+            center,
+            plains,
+            light: &light,
+            visually_opaque_chunks: &visually_opaque_chunks,
+            cancel,
+            faces: AtomicUsize::new(0),
         };
+        let coords = cells.sorted_chunk_coords();
+        let pool = if coords.len() >= 64 && cells.len() >= 64 * 1024 {
+            MESH_POOL.as_ref()
+        } else {
+            None
+        };
+        let (mut chunks_out, mut spawn) = builder.build(&coords, pool)?;
+        let mut moving_chunks: HashMap<Cell, Vec<WorldQuad>> = HashMap::new();
+        let mut moving_lighter = None;
 
-        let mut chunks_out: Vec<WorldChunk> = Vec::new();
-        let mut moving_chunks: HashMap<Cell, WorldChunk> = HashMap::new();
-        let mut total_faces = 0usize;
-        let mut best = f64::INFINITY;
-        let mut spawn = [center[0] as f32, 0., center[1] as f32];
-        let mut consider_spawn = |quad: &WorldQuad| {
-            if quad.normal.y > 0.99 && !quad.translucent {
-                let midpoint = (quad.p[0] + quad.p[2]) * 0.5;
-                let distance = (f64::from(midpoint.x) - center[0]).powi(2)
-                    + (f64::from(midpoint.z) - center[1]).powi(2);
-                if distance < best || (distance == best && midpoint.y > spawn[1]) {
-                    best = distance;
-                    spawn = midpoint.to_array();
+        // Moving piston cargo (fractional coordinates, never culled or merged).
+        for part in moving {
+            cancel.check()?;
+            let lighter = moving_lighter
+                .get_or_insert_with(|| smooth::BlockLighter::new(&light, &cells, materials));
+            let cell = part.sample;
+            let origin = part.origin;
+            let m = &materials[part.material];
+            let neighbor_cells =
+                DIRECTIONS.map(|d| [cell[0] + d[0], cell[1] + d[1], cell[2] + d[2]]);
+            let mut random = position_seed(cell);
+            let mut face_cache: smooth::FaceCache = [None; 12];
+            let mut ambient = None;
+            for variants in &m.choices {
+                let weight = variants.iter().map(|pair| pair.1).sum::<u32>().max(1);
+                let mut selection = random % weight;
+                let model_id = variants
+                    .iter()
+                    .find_map(|&(id, weight)| {
+                        if selection < weight {
+                            Some(id)
+                        } else {
+                            selection -= weight;
+                            None
+                        }
+                    })
+                    .expect("nonempty weighted model list");
+                random = random.rotate_left(13) ^ 0x9e3779b9;
+                let model = &LIBRARY.models[model_id];
+                let use_ao = *ambient.get_or_insert(m.emission == 0 && model.ambient_occlusion);
+                for face in &model.faces {
+                    let p = face.p.map(|v| v + origin);
+                    let cubic = face.boundary || (face.planar && m.full_shape);
+                    let surface = face.cull.map_or(
+                        if cubic {
+                            neighbor_cells[face.direction]
+                        } else {
+                            cell
+                        },
+                        |d| neighbor_cells[d],
+                    );
+                    let (sky_light, local_block) = if m.fullbright {
+                        (15, 15)
+                    } else {
+                        lighter.light_at(surface)
+                    };
+                    let block_light = local_block
+                        .max(m.emission)
+                        .saturating_add(face.emission)
+                        .min(15);
+                    let smooth = if use_ao {
+                        lighter
+                            .face(cell, face, cubic, &mut face_cache)
+                            .map(|mut c| {
+                                c.block = c.block.saturating_add(face.emission * 16).min(240);
+                                c
+                            })
+                    } else {
+                        [CornerLight::flat(sky_light, block_light); 4]
+                    };
+                    let quad = WorldQuad {
+                        p,
+                        uv: face.uv,
+                        normal: face.normal,
+                        tint: if face.tinted { m.tint } else { [1.; 3] },
+                        shade: face.shade,
+                        smooth,
+                        sky_light,
+                        block_light,
+                        translucent: face.translucent,
+                        tiled: false,
+                    };
+                    spawn.consider(&quad, center);
+                    builder.count_faces(1)?;
+                    moving_chunks
+                        .entry(chunk_coord(cell))
+                        .or_default()
+                        .push(quad);
                 }
             }
-        };
+        }
+        if !moving_chunks.is_empty() {
+            let mut extra: Vec<_> = moving_chunks.into_iter().collect();
+            extra.sort_unstable_by_key(|(key, _)| *key);
+            chunks_out.extend(
+                extra
+                    .into_iter()
+                    .map(|(_, quads)| WorldChunk::new(ChunkKind::Blocks, quads)),
+            );
+        }
 
-        // Process chunks in deterministic sorted order for cache locality in skylight sampling
-        // and repeatable draw order.
-        let chunk_coords = cells.sorted_chunk_coords();
+        Ok(Self {
+            chunks: chunks_out,
+            collision: collision::CollisionSpace::blocks(
+                cells,
+                materials.iter().map(|m| m.physics).collect(),
+            ),
+            light: SceneLight::Blocks(Box::new(light)),
+            spawn: spawn.position,
+        })
+    }
+}
+
+/// Closest upward-facing opaque surface before greedy face merging.
+struct Spawn {
+    distance: f64,
+    position: [f32; 3],
+}
+
+impl Spawn {
+    fn new(center: [f64; 2]) -> Self {
+        Self {
+            distance: f64::INFINITY,
+            position: [center[0] as f32, 0., center[1] as f32],
+        }
+    }
+
+    fn consider(&mut self, quad: &WorldQuad, center: [f64; 2]) {
+        if quad.normal.y > 0.99 && !quad.translucent {
+            let midpoint = (quad.p[0] + quad.p[2]) * 0.5;
+            let distance = (f64::from(midpoint.x) - center[0]).powi(2)
+                + (f64::from(midpoint.z) - center[1]).powi(2);
+            self.merge(Self {
+                distance,
+                position: midpoint.to_array(),
+            });
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        if other.distance < self.distance
+            || (other.distance == self.distance && other.position[1] > self.position[1])
+        {
+            *self = other;
+        }
+    }
+}
+
+/// Workers share the finished world data, keeping only scratch and output local.
+struct BlockMesher<'a> {
+    cells: &'a BlockGrid,
+    materials: &'a [Material],
+    center: [f64; 2],
+    plains: bool,
+    light: &'a LightField,
+    visually_opaque_chunks: &'a HashSet<Cell>,
+    cancel: &'a LoadCancellation,
+    faces: AtomicUsize,
+}
+
+impl BlockMesher<'_> {
+    fn count_faces(&self, count: usize) -> Result<()> {
+        // Enforce one budget across all workers before retaining the chunk.
+        let previous = self.faces.fetch_add(count, Ordering::Relaxed);
+        ensure!(
+            previous + count <= MAX_FACES,
+            "Schematic exceeds the limit of {MAX_FACES} visible block faces"
+        );
+        Ok(())
+    }
+
+    fn build(
+        &self,
+        coords: &[Cell],
+        pool: Option<&ThreadPool>,
+    ) -> Result<(Vec<WorldChunk>, Spawn)> {
+        let Some(pool) = pool else {
+            return self.build_range(coords);
+        };
+        // Join contiguous ranges in mesh order. Tied spawn points, transparency
+        // and picking must be identical regardless of worker scheduling.
+        let width = coords.len().div_ceil(pool.current_num_threads()).max(1);
+        let ranges = pool.install(|| {
+            coords
+                .par_chunks(width)
+                .map(|range| self.build_range(range))
+                .collect::<Vec<_>>()
+        });
+        let mut chunks = Vec::new();
+        let mut spawn = Spawn::new(self.center);
+        for result in ranges {
+            let (range, candidate) = result?;
+            chunks.extend(range);
+            spawn.merge(candidate);
+        }
+        Ok((chunks, spawn))
+    }
+
+    fn build_range(&self, coords: &[Cell]) -> Result<(Vec<WorldChunk>, Spawn)> {
+        let Self {
+            cells,
+            materials,
+            center,
+            plains,
+            light,
+            visually_opaque_chunks,
+            cancel,
+            ..
+        } = *self;
+        let mut chunks_out = Vec::new();
+        let mut spawn = Spawn::new(center);
+        let mut lighter = smooth::BlockLighter::new(light, cells, materials);
         let mut merger = ChunkGreedyMerger::new();
         let mut scratch = Box::new([0u32; 4096]);
 
-        for coord in chunk_coords {
+        for &coord in coords {
+            cancel.check()?;
             let chunk = cells.chunk(coord).expect("sorted coord present");
-            // O(1) skip for completely interior uniform opaque chunks.
-            if let Some(raw) = chunk.uniform_raw()
-                && raw != 0
+            // A solid chunk can only have faces on its outer shell.
+            let solid = chunk
+                .uniform_raw()
+                .filter(|&raw| raw != 0)
+                .is_some_and(|raw| {
+                    let m = &materials[(raw - 1) as usize];
+                    m.opaque && m.fluid.is_none()
+                });
+            if solid
+                && DIRECTIONS.iter().all(|d| {
+                    visually_opaque_chunks.contains(&[
+                        coord[0] + d[0],
+                        coord[1] + d[1],
+                        coord[2] + d[2],
+                    ])
+                })
             {
-                let m = &materials[(raw - 1) as usize];
-                if m.opaque
-                    && m.fluid.is_none()
-                    && DIRECTIONS.iter().all(|d| {
-                        visually_opaque_chunks.contains(&[
-                            coord[0] + d[0],
-                            coord[1] + d[1],
-                            coord[2] + d[2],
-                        ])
-                    })
-                {
-                    continue;
-                }
+                continue;
             }
 
             let base = coord.map(|c| c * 16);
@@ -323,6 +610,9 @@ impl WorldMesh {
                 let id = (raw - 1) as usize;
                 let m = &materials[id];
                 let [lx, ly, lz] = index_to_local(idx);
+                if solid && [lx, ly, lz].into_iter().all(|v| v > 0 && v < 15) {
+                    continue;
+                }
                 let cell = [base[0] + lx as i32, base[1] + ly as i32, base[2] + lz as i32];
 
                 // Fast local/adjacent chunk lookup for the 6 cardinal neighbors.
@@ -395,8 +685,8 @@ impl WorldMesh {
                 }
 
                 if let Some(fluid) = m.fluid {
-                    fluid.draw(cell, &cells, materials, &light, |quad| {
-                        consider_spawn(&quad);
+                    fluid.draw(cell, cells, materials, light, |quad| {
+                        spawn.consider(&quad, center);
                         raw_quads.push(quad);
                         Ok(())
                     })?;
@@ -453,7 +743,7 @@ impl WorldMesh {
                         let (sky_light, local_block) = if m.fullbright {
                             (15, 15)
                         } else {
-                            light.sample(surface)
+                            lighter.light_at(surface)
                         };
                         let block_light = local_block
                             .max(m.emission)
@@ -481,7 +771,7 @@ impl WorldMesh {
                             translucent: face.translucent,
                             tiled: false,
                         };
-                        consider_spawn(&quad);
+                        spawn.consider(&quad, center);
                         if !merger.try_insert(base, &quad) {
                             raw_quads.push(quad);
                         }
@@ -491,133 +781,12 @@ impl WorldMesh {
 
             merger.finish(base, &mut raw_quads);
             if !raw_quads.is_empty() {
-                total_faces += raw_quads.len();
-                ensure!(
-                    total_faces <= MAX_FACES,
-                    "Schematic exceeds the limit of {MAX_FACES} visible block faces"
-                );
-                let mut min = Vec3::splat(f32::INFINITY);
-                let mut max = Vec3::splat(f32::NEG_INFINITY);
-                for q in &raw_quads {
-                    for point in q.p {
-                        min = min.min(point);
-                        max = max.max(point);
-                    }
-                }
-                chunks_out.push(WorldChunk {
-                    kind: ChunkKind::Blocks,
-                    min,
-                    max,
-                    quads: raw_quads,
-                });
+                self.count_faces(raw_quads.len())?;
+                chunks_out.push(WorldChunk::new(ChunkKind::Blocks, raw_quads));
             }
         }
 
-        // Moving piston cargo (fractional coordinates, never culled or merged).
-        for part in moving {
-            let cell = part.sample;
-            let origin = part.origin;
-            let m = &materials[part.material];
-            let neighbor_cells = DIRECTIONS.map(|d| [cell[0] + d[0], cell[1] + d[1], cell[2] + d[2]]);
-            let mut random = position_seed(cell);
-            let mut face_cache: smooth::FaceCache = [None; 12];
-            let mut ambient = None;
-            for variants in &m.choices {
-                let weight = variants.iter().map(|pair| pair.1).sum::<u32>().max(1);
-                let mut selection = random % weight;
-                let model_id = variants
-                    .iter()
-                    .find_map(|&(id, weight)| {
-                        if selection < weight {
-                            Some(id)
-                        } else {
-                            selection -= weight;
-                            None
-                        }
-                    })
-                    .expect("nonempty weighted model list");
-                random = random.rotate_left(13) ^ 0x9e3779b9;
-                let model = &LIBRARY.models[model_id];
-                let use_ao = *ambient.get_or_insert(m.emission == 0 && model.ambient_occlusion);
-                for face in &model.faces {
-                    let p = face.p.map(|v| v + origin);
-                    let cubic = face.boundary || (face.planar && m.full_shape);
-                    let surface = face.cull.map_or(
-                        if cubic {
-                            neighbor_cells[face.direction]
-                        } else {
-                            cell
-                        },
-                        |d| neighbor_cells[d],
-                    );
-                    let (sky_light, local_block) = if m.fullbright {
-                        (15, 15)
-                    } else {
-                        light.sample(surface)
-                    };
-                    let block_light = local_block
-                        .max(m.emission)
-                        .saturating_add(face.emission)
-                        .min(15);
-                    let smooth = if use_ao {
-                        lighter
-                            .face(cell, face, cubic, &mut face_cache)
-                            .map(|mut c| {
-                                c.block = c.block.saturating_add(face.emission * 16).min(240);
-                                c
-                            })
-                    } else {
-                        [CornerLight::flat(sky_light, block_light); 4]
-                    };
-                    let quad = WorldQuad {
-                        p,
-                        uv: face.uv,
-                        normal: face.normal,
-                        tint: if face.tinted { m.tint } else { [1.; 3] },
-                        shade: face.shade,
-                        smooth,
-                        sky_light,
-                        block_light,
-                        translucent: face.translucent,
-                        tiled: false,
-                    };
-                    consider_spawn(&quad);
-                    total_faces += 1;
-                    ensure!(
-                        total_faces <= MAX_FACES,
-                        "Schematic exceeds the limit of {MAX_FACES} visible block faces"
-                    );
-                    let chunk = moving_chunks
-                        .entry(chunk_coord(cell))
-                        .or_insert_with(|| WorldChunk {
-                            kind: ChunkKind::Blocks,
-                            min: Vec3::splat(f32::INFINITY),
-                            max: Vec3::splat(f32::NEG_INFINITY),
-                            quads: Vec::new(),
-                        });
-                    for point in quad.p {
-                        chunk.min = chunk.min.min(point);
-                        chunk.max = chunk.max.max(point);
-                    }
-                    chunk.quads.push(quad);
-                }
-            }
-        }
-        if !moving_chunks.is_empty() {
-            let mut extra: Vec<_> = moving_chunks.into_iter().collect();
-            extra.sort_unstable_by_key(|(key, _)| *key);
-            chunks_out.extend(extra.into_iter().map(|(_, chunk)| chunk));
-        }
-
-        Ok(Self {
-            chunks: chunks_out,
-            collision: collision::CollisionSpace::blocks(
-                cells,
-                materials.iter().map(|m| m.physics).collect(),
-            ),
-            light: SceneLight::Blocks(Box::new(light)),
-            spawn,
-        })
+        Ok((chunks_out, spawn))
     }
 }
 
@@ -942,6 +1111,52 @@ mod tests {
     }
 
     #[test]
+    fn parallel_mesh_ranges_preserve_order_spawn_lighting_and_one_face_limit() {
+        let mut blocks = HashMap::new();
+        let mut light = LightField::default();
+        for x in -64..64 {
+            let floor = [x, i32::from(x >= 0), 0];
+            blocks.insert(floor, 0);
+            light.add_opaque(floor);
+            blocks.insert([x, 3, 1], 1);
+        }
+        let grid = BlockGrid::from_map(blocks);
+        let coords = grid.sorted_chunk_coords();
+        let builder = BlockMesher {
+            cells: &grid,
+            materials: &[material("stone", &[]), material("glass", &[])],
+            center: [0., 0.5],
+            plains: false,
+            light: &light,
+            visually_opaque_chunks: &HashSet::new(),
+            cancel: &LoadCancellation::default(),
+            faces: AtomicUsize::new(0),
+        };
+        let pool = ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let (serial, expected) = builder.build(&coords, None).unwrap();
+        let count = builder.faces.swap(0, Ordering::Relaxed);
+        let (parallel, actual) = builder.build(&coords, Some(&pool)).unwrap();
+        assert_eq!(actual.position, expected.position);
+        assert_eq!(actual.position, [0.5, 2., 0.5]);
+        assert_eq!(serial.len(), parallel.len());
+        assert_eq!(builder.faces.load(Ordering::Relaxed), count);
+        for (a, b) in serial.iter().zip(&parallel) {
+            assert_eq!(a.quads.len(), b.quads.len());
+            for (left, right) in a.quads.iter().zip(&b.quads) {
+                assert_eq!(left.p, right.p);
+                assert_eq!(left.uv, right.uv);
+                assert_eq!(left.smooth, right.smooth);
+            }
+        }
+        // Each range fits separately, but together they exceed the budget by one face.
+        builder
+            .faces
+            .store(MAX_FACES - count + 1, Ordering::Relaxed);
+        let error = builder.build(&coords, Some(&pool)).err().unwrap();
+        assert!(error.to_string().contains("visible block faces"));
+    }
+
+    #[test]
     fn omitted_properties_use_registered_defaults_without_adding_multipart_geometry() {
         let partial = material("oak_stairs", &[("facing", "south")]);
         let complete = material(
@@ -1214,7 +1429,11 @@ mod tests {
     #[test]
     fn light_propagation_stops_at_the_budget() {
         let mut field = LightField::default();
-        assert!(field.propagate(vec![([0; 3], 15)], 16).is_err());
+        assert!(
+            field
+                .propagate(vec![([0; 3], 15)], 16, &Default::default())
+                .is_err()
+        );
     }
 
     #[test]
@@ -1229,7 +1448,8 @@ mod tests {
             grid.put_chunk(d, &full_tinted);
         }
         let mats = [material("stone", &[]), material("tinted_glass", &[])];
-        let mesh = WorldMesh::build_blocks(grid, &mats, [8., 8.], false, &[]).unwrap();
+        let mesh = WorldMesh::build_blocks(grid, &mats, [8., 8.], false, &[], &Default::default())
+            .unwrap();
         let opaque_quads: usize = mesh
             .chunks
             .iter()

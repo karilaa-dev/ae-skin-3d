@@ -2,16 +2,13 @@ use super::{COLOR, DEPTH};
 use crate::{
     Scene,
     daylight::{FOG_END_BLOCKS, OverworldLight},
-    world::{WorldMesh, WorldQuad},
+    world::{WorldChunk, WorldMesh, WorldQuad},
 };
 use anyhow::{Result, ensure};
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
-use std::{
-    ops::Range,
-    sync::{Arc, Weak},
-};
-use wgpu::*;
+use glam::{Mat4, Vec3, Vec4};
+use std::sync::{Arc, Weak};
+use wgpu::{util::DeviceExt, *};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -55,37 +52,150 @@ impl From<&WorldQuad> for FaceInstance {
     }
 }
 
-struct GpuChunk {
-    min: Vec3,
-    max: Vec3,
-    is_mob: bool,
-    opaque: Range<u32>,
-    translucent_indices: Vec<usize>,
-}
+// All chunks share the same six planes for a given camera.
+struct Frustum([Vec4; 6]);
 
-impl GpuChunk {
-    fn visible(&self, clip_from_world: Mat4) -> bool {
-        // The positive support point of the box must be inside every plane.
+impl Frustum {
+    fn new(clip_from_world: Mat4) -> Self {
         let [x, y, z, w] = clip_from_world
             .transpose()
             .to_cols_array_2d()
-            .map(glam::Vec4::from_array);
-        [w + x, w - x, w + y, w - y, z, w - z].iter().all(|plane| {
-            let p = Vec3::select(plane.truncate().cmpge(Vec3::ZERO), self.max, self.min);
+            .map(Vec4::from_array);
+        Self([w + x, w - x, w + y, w - y, z, w - z])
+    }
+
+    fn contains(&self, chunk: &WorldChunk) -> bool {
+        self.0.iter().all(|plane| {
+            let p = Vec3::select(plane.truncate().cmpge(Vec3::ZERO), chunk.max, chunk.min);
             plane.truncate().dot(p) + plane.w >= 0.
+        })
+    }
+}
+
+fn face_buffer(device: &Device, faces: usize) -> Result<Buffer> {
+    let size = (faces * size_of::<FaceInstance>()) as u64;
+    ensure!(
+        size <= device.limits().max_buffer_size,
+        "Scene mesh exceeds the GPU buffer limit"
+    );
+    Ok(device.create_buffer(&BufferDescriptor {
+        label: Some("Scene block faces"),
+        size,
+        usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    }))
+}
+
+struct GpuChunk {
+    index: usize,
+    opaque: Option<Buffer>,
+    translucent_indices: Vec<u32>,
+}
+
+impl GpuChunk {
+    fn upload(
+        device: &Device,
+        queue: &Queue,
+        index: usize,
+        chunk: &WorldChunk,
+        staging: &mut Vec<FaceInstance>,
+    ) -> Result<Self> {
+        staging.clear();
+        let mut translucent_indices = Vec::new();
+        for (i, quad) in chunk.quads.iter().enumerate() {
+            if quad.translucent {
+                translucent_indices.push(i as u32);
+            } else {
+                staging.push(FaceInstance::from(quad));
+            }
+        }
+        let opaque = if staging.is_empty() {
+            None
+        } else {
+            let buffer = face_buffer(device, staging.len())?;
+            queue.write_buffer(&buffer, 0, bytemuck::cast_slice(staging));
+            Some(buffer)
+        };
+        Ok(Self {
+            index,
+            opaque,
+            translucent_indices,
         })
     }
 }
 
 struct UploadedWorld {
     source: Weak<WorldMesh>,
-    vertices: Buffer,
     chunks: Vec<GpuChunk>,
-    translucent: Range<u32>,
+    translucent: Vec<(Buffer, u32)>,
+}
+
+impl UploadedWorld {
+    fn update_visibility(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        source: &WorldMesh,
+        projection: Mat4,
+        eye: Vec3,
+        show_mobs: bool,
+    ) -> Result<()> {
+        let frustum = Frustum::new(projection);
+        // Both lists follow mesh order. Reuse intersecting chunks as the camera
+        // moves, and release those that left the view instead of accumulating a
+        // GPU copy of the whole schematic during a walk.
+        let mut previous = std::mem::take(&mut self.chunks).into_iter().peekable();
+        self.chunks.reserve(previous.len());
+        let mut staging = Vec::new();
+        let mut translucent = Vec::new();
+        for (index, chunk) in source.chunks.iter().enumerate() {
+            if (!show_mobs && chunk.is_mob()) || !frustum.contains(chunk) {
+                continue;
+            }
+            while previous.peek().is_some_and(|c| c.index < index) {
+                previous.next();
+            }
+            let gpu = match previous.next_if(|c| c.index == index) {
+                Some(gpu) => gpu,
+                None => GpuChunk::upload(device, queue, index, chunk, &mut staging)?,
+            };
+            for &i in &gpu.translucent_indices {
+                let quad = &chunk.quads[i as usize];
+                let center = 0.5 * (quad.p[0] + quad.p[2]);
+                translucent.push((center.distance_squared(eye), quad));
+            }
+            self.chunks.push(gpu);
+        }
+
+        // Panes must be ordered globally, including faces in the same chunk.
+        // Stream the sorted faces in batches without a second full CPU copy.
+        translucent.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        // Retain full batches as the camera moves. Only the last buffer
+        // needs room to grow, and no adapter must fit the whole world.
+        const BATCH: usize = 32_768;
+        self.translucent.truncate(translucent.len().div_ceil(BATCH));
+        for (i, batch) in translucent.chunks(BATCH).enumerate() {
+            staging.clear();
+            staging.extend(batch.iter().map(|&(_, q)| FaceInstance::from(q)));
+            let data = bytemuck::cast_slice(&staging);
+            if self.translucent.get(i).is_none_or(|(b, _)| {
+                b.size() < data.len() as u64 || b.size() > 4 * data.len() as u64
+            }) {
+                self.translucent.truncate(i);
+                self.translucent
+                    .push((face_buffer(device, batch.len().next_power_of_two())?, 0));
+            }
+            let (buffer, count) = &mut self.translucent[i];
+            *count = batch.len() as u32;
+            queue.write_buffer(buffer, 0, data);
+        }
+        Ok(())
+    }
 }
 
 pub(super) struct WorldRenderer {
     uniform: Buffer,
+    indices: Buffer,
     bind: BindGroup,
     sky: RenderPipeline,
     blocks: RenderPipeline,
@@ -168,6 +278,12 @@ impl WorldRenderer {
         };
         Self {
             uniform,
+            // Share the two triangles so each face transforms only four corners.
+            indices: device.create_buffer_init(&util::BufferInitDescriptor {
+                label: Some("Block quad indices"),
+                contents: bytemuck::cast_slice(&[0u16, 1, 2, 2, 3, 0]),
+                usage: BufferUsages::INDEX,
+            }),
             bind,
             sky: pipeline(true, false),
             blocks: pipeline(false, false),
@@ -178,138 +294,51 @@ impl WorldRenderer {
         }
     }
 
-    pub fn prune_dropped(&mut self) {
-        if self
-            .uploaded
-            .as_ref()
-            .is_some_and(|w| w.source.strong_count() == 0)
-        {
-            self.uploaded = None;
-            self.clip_from_world = Mat4::IDENTITY;
-            self.show_mobs = true;
-        }
-    }
-
-    pub fn upload(
-        &mut self,
-        device: &Device,
-        queue: &Queue,
-        source: &Arc<WorldMesh>,
-    ) -> Result<()> {
-        if self
-            .uploaded
-            .as_ref()
-            .is_some_and(|w| w.source.as_ptr() == Arc::as_ptr(source) && w.source.strong_count() > 0)
-        {
-            return Ok(());
-        }
-        let bytes = source
-            .chunks
-            .iter()
-            .map(|chunk| chunk.quads.len() as u64)
-            .sum::<u64>()
-            * size_of::<FaceInstance>() as u64;
-        ensure!(
-            bytes <= device.limits().max_buffer_size,
-            "Scene mesh exceeds the GPU buffer limit"
-        );
-        let vertices = device.create_buffer(&BufferDescriptor {
-            label: Some("Scene block faces"),
-            size: bytes.max(4),
-            usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut start = 0;
-        let mut chunks = Vec::with_capacity(source.chunks.len());
-        let mut staging = Vec::new();
-        for chunk in &source.chunks {
-            staging.clear();
-            staging.extend(
-                chunk
-                    .quads
-                    .iter()
-                    .filter(|q| !q.translucent)
-                    .map(FaceInstance::from),
-            );
-            if !staging.is_empty() {
-                queue.write_buffer(
-                    &vertices,
-                    u64::from(start) * size_of::<FaceInstance>() as u64,
-                    bytemuck::cast_slice(&staging),
-                );
-            }
-            let end = start + staging.len() as u32;
-            chunks.push(GpuChunk {
-                min: chunk.min,
-                max: chunk.max,
-                is_mob: chunk.is_mob(),
-                opaque: start..end,
-                translucent_indices: (0..chunk.quads.len())
-                    .filter(|&i| chunk.quads[i].translucent)
-                    .collect(),
-            });
-            start = end;
-        }
-        self.uploaded = Some(UploadedWorld {
-            source: Arc::downgrade(source),
-            vertices,
-            chunks,
-            translucent: start..start,
-        });
-        self.clip_from_world = Mat4::ZERO;
-        Ok(())
+    pub fn clear(&mut self) {
+        self.uploaded = None;
     }
 
     pub fn prepare(
         &mut self,
+        device: &Device,
         queue: &Queue,
         scene: &Scene<'_>,
         light: &OverworldLight,
         size: [u32; 2],
         bgra: bool,
-    ) {
+    ) -> Result<()> {
+        let source = scene.world.as_ref().unwrap().mesh;
         let view = scene.view() * scene.model_from_world();
-        let proj = scene.world_projection(size);
-        let projection = proj * view;
+        let projection = scene.world_projection(size) * view;
         let inverse_view = view.inverse();
         let eye = inverse_view.transform_point3(Vec3::ZERO);
-        if self.clip_from_world != projection || self.show_mobs != scene.options.show_mobs {
+        let same_mesh = self
+            .uploaded
+            .as_ref()
+            .is_some_and(|w| w.source.as_ptr() == Arc::as_ptr(source));
+        if !same_mesh {
+            self.clear();
+        }
+        if !same_mesh
+            || self.clip_from_world != projection
+            || self.show_mobs != scene.options.show_mobs
+        {
+            let mut uploaded = self.uploaded.take().unwrap_or_else(|| UploadedWorld {
+                source: Arc::downgrade(source),
+                chunks: Vec::new(),
+                translucent: Vec::new(),
+            });
+            uploaded.update_visibility(
+                device,
+                queue,
+                source,
+                projection,
+                eye,
+                scene.options.show_mobs,
+            )?;
+            self.uploaded = Some(uploaded);
             self.clip_from_world = projection;
             self.show_mobs = scene.options.show_mobs;
-            let uploaded = self.uploaded.as_mut().unwrap();
-            let source_mesh = uploaded
-                .source
-                .upgrade()
-                .expect("active scene holds WorldMesh");
-            // The back-to-front order also matters within a chunk, e.g. when
-            // looking through differently colored panes. Reuse it while painting.
-            let mut visible = Vec::new();
-            for (chunk, source) in uploaded.chunks.iter().zip(&source_mesh.chunks) {
-                if (!chunk.is_mob || self.show_mobs)
-                    && !chunk.translucent_indices.is_empty()
-                    && chunk.visible(projection)
-                {
-                    for &idx in &chunk.translucent_indices {
-                        let quad = &source.quads[idx];
-                        let center = 0.5 * (quad.p[0] + quad.p[2]);
-                        visible.push((center.distance_squared(eye), quad));
-                    }
-                }
-            }
-            visible.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-            let data: Vec<_> = visible
-                .into_iter()
-                .map(|(_, q)| FaceInstance::from(q))
-                .collect();
-            let start = uploaded.translucent.start;
-            uploaded.translucent.end = start + data.len() as u32;
-            if !data.is_empty() {
-                queue.write_buffer(
-                    &uploaded.vertices,
-                    u64::from(start) * size_of::<FaceInstance>() as u64,
-                    bytemuck::cast_slice(&data),
-                );
-            }
         }
         let mut rotation = inverse_view;
         rotation.w_axis = glam::Vec4::W;
@@ -336,6 +365,7 @@ impl WorldRenderer {
             }),
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniforms));
+        Ok(())
     }
 
     pub fn draw(&self, pass: &mut RenderPass<'_>, atlas: &BindGroup, sky_atlas: &BindGroup) {
@@ -346,16 +376,19 @@ impl WorldRenderer {
         pass.draw(0..3, 0..1);
         pass.set_bind_group(1, atlas, &[]);
         pass.set_pipeline(&self.blocks);
-        pass.set_vertex_buffer(0, world.vertices.slice(..));
+        pass.set_index_buffer(self.indices.slice(..), IndexFormat::Uint16);
         for chunk in &world.chunks {
-            if (!chunk.is_mob || self.show_mobs)
-                && !chunk.opaque.is_empty()
-                && chunk.visible(self.clip_from_world)
-            {
-                pass.draw(0..6, chunk.opaque.clone());
+            if let Some(buffer) = &chunk.opaque {
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw_indexed(
+                    0..6,
+                    0,
+                    0..(buffer.size() / size_of::<FaceInstance>() as u64) as u32,
+                );
             }
         }
     }
+
     pub fn draw_translucent(&self, pass: &mut RenderPass<'_>, atlas: &BindGroup) {
         let world = self.uploaded.as_ref().unwrap();
         if world.translucent.is_empty() {
@@ -364,7 +397,66 @@ impl WorldRenderer {
         pass.set_pipeline(&self.translucent);
         pass.set_bind_group(0, &self.bind, &[]);
         pass.set_bind_group(1, atlas, &[]);
-        pass.set_vertex_buffer(0, world.vertices.slice(..));
-        pass.draw(0..6, world.translucent.clone());
+        pass.set_index_buffer(self.indices.slice(..), IndexFormat::Uint16);
+        for (buffer, count) in &world.translucent {
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            pass.draw_indexed(0..6, 0, 0..*count);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Camera, Model, Options, Renderer};
+
+    #[test]
+    #[ignore = "requires a graphics adapter"]
+    fn moving_and_switching_scenes_releases_obsolete_buffers() {
+        let mut renderer = pollster::block_on(Renderer::new()).unwrap();
+        let model = Model::builtin("Players/Steve").unwrap();
+        let image = model.default_texture().unwrap();
+        let camera = Camera::default();
+        let options = Options::default();
+        let mut world = WorldMesh::superflat();
+        let mut distant = WorldMesh::superflat().chunks.pop().unwrap();
+        let offset = Vec3::X * 10_000.;
+        distant.min += offset;
+        distant.max += offset;
+        for quad in &mut distant.quads {
+            quad.p = quad.p.map(|p| p + offset);
+            quad.translucent = true;
+        }
+        world.chunks.push(distant);
+        let world = Arc::new(world);
+        let weak = Arc::downgrade(&world);
+        let scene = || Scene::new(&model, &image, &camera, &options);
+        for index in [0, 1, 0] {
+            let feet = (Vec3::from_array(world.spawn()) + offset * index as f32).to_array();
+            let view = scene().with_world(&world, feet, 6000, true);
+            renderer.render(&view, [128, 128]).unwrap();
+            let uploaded = renderer.world.uploaded.as_ref().unwrap();
+            assert_eq!(uploaded.chunks.len(), 1);
+            assert_eq!(uploaded.chunks[0].index, index);
+            assert_eq!(uploaded.chunks[0].opaque.is_some(), index == 0);
+            assert_eq!(uploaded.translucent.is_empty(), index == 0);
+        }
+        // A gallery/studio frame must clear the GPU cache even if another
+        // window still has the original mesh. The cache never pins the CPU mesh.
+        renderer.render(&scene(), [128, 128]).unwrap();
+        assert!(renderer.world.uploaded.is_none());
+        renderer
+            .render(
+                &scene().with_world(&world, world.spawn(), 6000, true),
+                [128, 128],
+            )
+            .unwrap();
+        drop(world);
+        assert!(weak.upgrade().is_none());
+        renderer.release_viewport();
+        assert!(renderer.world.uploaded.is_none());
+        assert!(renderer.targets.is_none());
+        assert!(renderer.vertices.is_none());
+        renderer.render(&scene(), [128, 128]).unwrap();
     }
 }

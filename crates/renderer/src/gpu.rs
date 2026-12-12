@@ -168,6 +168,9 @@ async fn viewport_device() -> Result<(Device, Queue)> {
             .request_device(&DeviceDescriptor {
                 label: Some("AE Skin 3D viewport"),
                 required_limits,
+                // Scene buffers can be much larger than a normal editor frame.
+                // Favor smaller allocator pools when returning to a small scene.
+                memory_hints: MemoryHints::MemoryUsage,
                 ..Default::default()
             })
             .await;
@@ -374,10 +377,14 @@ impl Renderer {
             });
         }
         let atlas = self.textures[slot].as_mut().unwrap();
-        if atlas.pixels == *pixels.as_raw() {
-            return Ok(());
+        // Only the editable skin and cape need a previous frame for comparison.
+        // The static world sheets are already stored in the shared atlas.
+        if slot < 2 {
+            if atlas.pixels == *pixels.as_raw() {
+                return Ok(());
+            }
+            atlas.pixels.clone_from(pixels.as_raw());
         }
-        atlas.pixels.clone_from(pixels.as_raw());
         self.queue.write_texture(
             atlas.texture.as_image_copy(),
             pixels,
@@ -451,6 +458,24 @@ impl Renderer {
         self.render_with_format(scene, size, true)
     }
 
+    /// Release scene geometry even when the viewport is hidden and no further
+    /// render is scheduled.
+    pub fn clear_world(&mut self) {
+        self.world.clear();
+    }
+
+    /// Keep the device and pipelines ready, but give back the large buffers
+    /// when switching to the texture sheet or detaching the 3D preview.
+    pub fn release_viewport(&mut self) {
+        self.clear_world();
+        self.targets = None;
+        self.vertices = None;
+        self.textures[0] = None;
+        self.textures[1] = None;
+        self.textures[3] = None;
+        self.textures[4] = None;
+    }
+
     fn render_with_format(
         &mut self,
         scene: &Scene<'_>,
@@ -475,6 +500,8 @@ impl Renderer {
         self.upload(0, scene.image)?;
         if let Some((_, image, _)) = scene.accessory {
             self.upload(1, image)?;
+        } else {
+            self.textures[1] = None;
         }
         if self
             .targets
@@ -497,8 +524,8 @@ impl Renderer {
                 self.upload(3, world_atlas())?;
             }
             let light = OverworldLight::at(world.ticks);
-            self.world.upload(&self.device, &self.queue, world.mesh)?;
-            self.world.prepare(&self.queue, scene, &light, size, bgra);
+            self.world
+                .prepare(&self.device, &self.queue, scene, &light, size, bgra)?;
             if world.locked {
                 let (sky, block) = world.mesh.light_at(scene.player_eye().to_array());
                 skin_light = Vec3::from_array(light.lightmap(sky, block))
@@ -507,7 +534,7 @@ impl Renderer {
                 ambient = 1.;
             }
         } else {
-            self.world.prune_dropped();
+            self.clear_world();
         }
         let background_light = if opts.lighting && opts.surroundings {
             ambient
@@ -590,18 +617,21 @@ impl Renderer {
             batches.push((mesh[0].texture, range, false));
         }
         let bytes = bytemuck::cast_slice(&data);
+        let required = (bytes.len() as u64).max(4);
         ensure!(
-            bytes.len() as u64 <= self.device.limits().max_buffer_size,
+            required <= self.device.limits().max_buffer_size,
             "Model geometry exceeds adapter limits"
         );
+        // An HD skin with extruded layers can need much more space than
+        // subsequent models. Allow ordinary editing to reuse the buffer.
         if self
             .vertices
             .as_ref()
-            .is_none_or(|b| b.size() < bytes.len() as u64)
+            .is_none_or(|b| b.size() < required || b.size() > (4 * required).max(1024 * 1024))
         {
             self.vertices = Some(self.device.create_buffer(&BufferDescriptor {
                 label: Some("Skin meshes"),
-                size: (bytes.len() as u64).max(4),
+                size: required,
                 usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }));

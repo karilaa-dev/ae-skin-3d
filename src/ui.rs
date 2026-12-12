@@ -608,7 +608,9 @@ impl Render for EditorWindow {
         {
             self.focus.focus(window, cx);
         }
+        crate::panels::Thumbnail::begin_frame(window, cx);
         self.update_layer_thumbnails(window);
+        self.release_hidden_frames(window);
         if self.view_mode() == ViewMode::FirstPerson
             && self.view_supports_first_person() != Some(true)
         {

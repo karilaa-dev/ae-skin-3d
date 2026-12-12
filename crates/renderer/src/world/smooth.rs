@@ -23,18 +23,28 @@ impl CornerLight {
 
 use super::{
     Cell, DIRECTIONS,
-    light::LightField,
+    light::{LightField, SkyCache},
     materials::{Material, ModelFace},
 };
-use crate::grid::BlockGrid;
+use crate::grid::{BlockGrid, cell_local_index};
 
 type Sample = (u8, u8, u8); // sky and block in levels, shade in RGBA8 units
 pub(super) type FaceCache = [Option<[CornerLight; 4]>; 12];
 
 pub(super) struct BlockLighter<'a> {
-    pub field: &'a LightField,
-    pub cells: &'a BlockGrid,
-    pub materials: &'a [Material],
+    field: &'a LightField,
+    cells: &'a BlockGrid,
+    materials: &'a [Material],
+    samples: Vec<Option<(Cell, CellLight)>>,
+    sky: SkyCache,
+}
+
+#[derive(Clone, Copy)]
+struct CellLight {
+    light: (u8, u8),
+    opaque: bool,
+    fullbright: bool,
+    ambient: u8,
 }
 
 fn offset(a: Cell, b: Cell) -> Cell {
@@ -64,31 +74,60 @@ fn blend(center: Sample, adjacent: [Sample; 3]) -> CornerLight {
     }
 }
 
-impl BlockLighter<'_> {
-    fn material(&self, p: Cell) -> Option<&Material> {
-        self.cells.get(p).map(|i| &self.materials[i])
+impl<'a> BlockLighter<'a> {
+    pub fn new(field: &'a LightField, cells: &'a BlockGrid, materials: &'a [Material]) -> Self {
+        Self {
+            field,
+            cells,
+            materials,
+            samples: vec![None; 4096],
+            sky: SkyCache::new(),
+        }
     }
 
-    fn sample(&self, p: Cell) -> Sample {
-        let mat = self.material(p);
-        let (sky, block) = if mat.is_some_and(|m| m.fullbright) {
+    // Adjacent faces sample the same cells over and over. Use one chunk's
+    // worth of scratch, checking the full coordinate for cross-chunk samples.
+    fn cell(&mut self, p: Cell) -> CellLight {
+        let slot = &mut self.samples[cell_local_index(p)];
+        if let Some((pos, value)) = *slot
+            && pos == p
+        {
+            return value;
+        }
+        let mat = self.cells.get(p).map(|i| &self.materials[i]);
+        let value = CellLight {
+            light: self.field.sample_with_cache(p, Some(&mut self.sky)),
+            opaque: mat.is_some_and(|m| m.opaque),
+            fullbright: mat.is_some_and(|m| m.fullbright),
+            ambient: if mat.is_some_and(|m| m.darkens_ambient) {
+                51
+            } else {
+                255
+            },
+        };
+        *slot = Some((p, value));
+        value
+    }
+
+    pub fn light_at(&mut self, p: Cell) -> (u8, u8) {
+        self.cell(p).light
+    }
+
+    fn sample(&mut self, p: Cell) -> Sample {
+        let cell = self.cell(p);
+        let (sky, block) = if cell.fullbright {
             (15, 15)
         } else {
-            self.field.sample(p)
+            cell.light
         };
-        let ao = if mat.is_some_and(|m| m.darkens_ambient) {
-            51
-        } else {
-            255
-        };
-        (sky, block, ao)
+        (sky, block, cell.ambient)
     }
 
     // Full block faces sample in their adjacent cell. Recessed faces sample
     // in the block itself, then bilinearly weight these four reference corners
     // at the actual coordinates of the slab, stair, or other partial face.
     fn corners(
-        &self,
+        &mut self,
         cell: Cell,
         direction: usize,
         cubic: bool,
@@ -98,16 +137,14 @@ impl BlockLighter<'_> {
         let front = offset(cell, outward);
         let base = if cubic { front } else { cell };
         let mut center = self.sample(base);
-        if !cubic && self.material(front).is_none_or(|m| !m.opaque) {
-            (center.0, center.1) = self.field.sample(front);
+        if !cubic && !self.cell(front).opaque {
+            (center.0, center.1) = self.light_at(front);
         }
-        let edge = |axis: usize, positive: bool| {
+        let mut edge = |axis: usize, positive: bool| {
             let mut delta = [0; 3];
             delta[axis] = if positive { 1 } else { -1 };
             let side = offset(base, delta);
-            let permeable = self
-                .material(offset(side, outward))
-                .is_none_or(|m| !m.opaque);
+            let permeable = !self.cell(offset(side, outward)).opaque;
             (delta, self.sample(side), permeable)
         };
         let sides = [
@@ -137,7 +174,7 @@ impl BlockLighter<'_> {
     }
 
     pub fn face(
-        &self,
+        &mut self,
         cell: Cell,
         face: &ModelFace,
         cubic: bool,
@@ -154,6 +191,9 @@ impl BlockLighter<'_> {
         face.p.map(|p| {
             let u = p[axes[0]].clamp(0., 1.);
             let v = p[axes[1]].clamp(0., 1.);
+            if (u == 0. || u == 1.) && (v == 0. || v == 1.) {
+                return corners[u as usize + 2 * v as usize];
+            }
             let w = [(1. - u) * (1. - v), u * (1. - v), (1. - u) * v, u * v];
             let mix = |f: fn(CornerLight) -> u8| -> u8 {
                 corners

@@ -49,7 +49,10 @@ impl EditorWindow {
                 match result {
                     Ok((window, preview)) => {
                         this.detached = Some(window);
-                        cx.observe_release(&preview, move |this, _, cx| {
+                        cx.observe_release(&preview, move |this, preview, cx| {
+                            if let Some(renderer) = preview.renderer.take() {
+                                retire_renderer(renderer, cx.background_executor());
+                            }
                             if this.detached == Some(window) {
                                 this.detached = None;
                                 this.changed(cx);
@@ -73,9 +76,21 @@ impl EditorWindow {
     }
 }
 
+// Destroying a preview's device and waiting for its last GPU work can stall
+// the editor, even after the floating window is gone.
+fn retire_renderer(renderer: Renderer, executor: &BackgroundExecutor) {
+    executor
+        .spawn(async move {
+            drop(renderer);
+            scene_assets::release_unused_pages();
+        })
+        .detach();
+}
+
 #[derive(PartialEq)]
 struct FrameKey {
     document: Option<DocId>,
+    scene_generation: u64,
     generation: u64,
     hover: Option<u64>,
     size: [u32; 2],
@@ -103,6 +118,12 @@ impl Preview {
             .spawn(async { Renderer::new().await });
         cx.spawn(async move |this, cx| {
             let result = init.await;
+            if this.upgrade().is_none() {
+                if let Ok(renderer) = result {
+                    retire_renderer(renderer, cx.background_executor());
+                }
+                return;
+            }
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(renderer) => this.renderer = Some(renderer),
@@ -136,8 +157,10 @@ impl Preview {
             .map(|n| (f32::from(n) * w.scale_factor()).round().clamp(1., 8192.) as u32);
         self.surface.size = size;
         let vp = &editor.viewport;
+        let scene_generation = vp.scene_generation;
         let key = FrameKey {
             document: editor.main_id(),
+            scene_generation,
             generation: vp.generations[0],
             hover: vp.hover_image.as_ref().map(|_| vp.hover_generation),
             size,
@@ -150,6 +173,8 @@ impl Preview {
         let job = match editor.model_job(hover, true) {
             Ok(job) => job,
             Err(error) => {
+                self.renderer.as_mut().unwrap().release_viewport();
+                self.surface.clear(w);
                 self.error = Some(format!("{error:#}"));
                 return;
             }
@@ -160,8 +185,20 @@ impl Preview {
             (renderer, image)
         });
         cx.spawn_in(w, async move |this, cx| {
-            let (renderer, image) = task.await;
+            let (mut renderer, image) = task.await;
+            if this.upgrade().is_none() {
+                retire_renderer(renderer, cx.background_executor());
+                return;
+            }
             let _ = this.update_in(cx, |this, w, cx| {
+                if this.editor.upgrade().is_none_or(|owner| {
+                    owner.read(cx).viewport.scene_generation != scene_generation
+                }) {
+                    renderer.clear_world();
+                    this.renderer = Some(renderer);
+                    cx.notify();
+                    return;
+                }
                 this.renderer = Some(renderer);
                 match image {
                     Ok(image) => {

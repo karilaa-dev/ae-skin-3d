@@ -3,7 +3,7 @@ use super::{
     ChunkKind, CornerLight, LIBRARY, Material, WorldMesh, WorldQuad, entities::dye_tint,
     objects::ObjectFaces,
 };
-use crate::litematic::Litematic;
+use crate::litematic::{Litematic, LoadCancellation};
 use anyhow::Result;
 use glam::{Vec2, Vec3};
 use std::{collections::HashMap, sync::LazyLock};
@@ -27,19 +27,22 @@ fn pattern(layer: &Compound) -> Option<&[u16; 4]> {
     SPRITES.get(&format!("pattern/{id}"))
 }
 
-pub(super) fn append(mesh: &mut WorldMesh, schematic: &Litematic) -> Result<()> {
+pub(super) fn append(
+    mesh: &mut WorldMesh,
+    schematic: &Litematic,
+    cancel: &LoadCancellation,
+) -> Result<()> {
     let mut output = ObjectFaces::new(mesh, ChunkKind::Blocks);
     let atlas = &super::materials::ATLAS.image;
     let atlas_size = Vec2::new(atlas.width() as f32, atlas.height() as f32);
-    for (cell, data) in schematic.block_entities() {
+    for (cell, id, data) in schematic.block_entities_with_ids() {
+        cancel.check()?;
         let Some(Value::List(List::Compound(layers))) =
             data.get("patterns").or_else(|| data.get("Patterns"))
         else {
             continue;
         };
-        let Some(state) = schematic.block(cell) else {
-            continue;
-        };
+        let state = &schematic.states()[id];
         let name = state.name.strip_prefix("minecraft:").unwrap_or(&state.name);
         let Some(dye) = name
             .strip_suffix("_wall_banner")
@@ -151,7 +154,7 @@ mod tests {
         let scene = Litematic::from_bytes(&encoder.finish().unwrap()).unwrap();
         let mut mesh = WorldMesh::from_litematic(&scene).unwrap();
         mesh.chunks.clear();
-        append(&mut mesh, &scene).unwrap();
+        append(&mut mesh, &scene, &LoadCancellation::default()).unwrap();
         let quads: Vec<_> = mesh.chunks.iter().flat_map(|chunk| &chunk.quads).collect();
         assert_eq!(quads.len(), 12);
         for pair in quads.as_chunks::<2>().0 {
