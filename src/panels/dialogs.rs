@@ -10,7 +10,9 @@ impl EditorWindow {
         let value = match &dialog {
             FileDialog::Rename(p) | FileDialog::Move { source: p, .. } => Some(entry_name(p)),
             FileDialog::Folder(_) => Some(String::new()),
-            FileDialog::Project(request) => Some(request.value.clone()),
+            FileDialog::Project(request) if request.confirmation().is_none() => {
+                Some(request.value.clone())
+            }
             _ => None,
         };
         if let FileDialog::Move { parent, .. } | FileDialog::MoveBatch { parent, .. } = &dialog {
@@ -200,6 +202,9 @@ impl EditorWindow {
                 Some(FileDialog::Move { .. } | FileDialog::MoveBatch { .. }) => {
                     self.panels.move_focus.focus(window, cx)
                 }
+                Some(FileDialog::Project(request)) if request.confirmation().is_some() => {
+                    self.panels.modal_focus.focus(window, cx)
+                }
                 Some(FileDialog::Project(_) | FileDialog::Folder(_) | FileDialog::Rename(_)) => {
                     self.panels.name.update(cx, |s, cx| s.focus(window, cx))
                 }
@@ -350,13 +355,33 @@ impl EditorWindow {
             )
         };
         match dialog {
-            FileDialog::Project(request) => (
-                self.app.tr(request.title),
-                410.,
-                body.child(chrome::field(Input::new(&self.panels.name)).aria_label(request.title))
-                    .into_any_element(),
-                footer(chrome::Look::Primary, "Apply"),
-            ),
+            FileDialog::Project(request) => {
+                let (body, actions) = if let Some(label) = request.confirmation() {
+                    (
+                        body.child(
+                            div()
+                                .id("project-details")
+                                .max_h(ui_size(200.))
+                                .overflow_y_scroll()
+                                .child(request.value),
+                        ),
+                        footer(chrome::Look::Danger, label),
+                    )
+                } else {
+                    (
+                        body.child(
+                            chrome::field(Input::new(&self.panels.name)).aria_label(request.title),
+                        ),
+                        footer(chrome::Look::Primary, "Apply"),
+                    )
+                };
+                (
+                    self.app.tr(request.title),
+                    410.,
+                    body.into_any_element(),
+                    actions,
+                )
+            }
             FileDialog::Folder(dir) => (
                 "New folder".into(),
                 410.,

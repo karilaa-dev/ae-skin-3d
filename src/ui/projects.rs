@@ -3,7 +3,7 @@ use crate::panels::{DraggedPath, FileDialog};
 use anyhow::{Context as _, ensure};
 use mcskin_editor::{
     DocId, RgbaImage,
-    project::{Content, Overlay, Preset, Project},
+    project::{Content, Overlay, Project},
 };
 use std::{path::Path, sync::Arc};
 
@@ -20,8 +20,20 @@ pub(super) enum Page {
 pub(super) enum NoteTool {
     #[default]
     Pen,
+    Erase,
     Text,
     Move,
+}
+
+impl NoteTool {
+    pub(super) fn label(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Pen => ("note-ink", "Draw a note"),
+            Self::Erase => ("eraser", "Erase a stroke"),
+            Self::Text => ("rename", "Text note"),
+            Self::Move => ("move-axis", "Move note or reference"),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -35,12 +47,18 @@ pub(super) struct ProjectUi {
     thumbnails: Vec<(std::sync::Weak<RgbaImage>, Arc<RenderImage>)>,
 }
 
-#[derive(Clone)]
-enum Field {
+#[derive(Clone, Copy)]
+enum ProjectAction {
     Layer(usize),
+    Drawing(usize),
     Preset(Option<usize>),
     Text([f32; 2]),
     EditText(usize),
+    DeleteLayer(usize),
+    MergeDown(usize),
+    UpdatePreset(usize),
+    DeletePreset(usize),
+    DeleteOverlay(usize),
 }
 
 #[derive(Clone)]
@@ -49,7 +67,20 @@ pub(crate) struct ProjectPrompt {
     pub value: String,
     id: DocId,
     revision: u64,
-    field: Field,
+    action: ProjectAction,
+}
+
+impl ProjectPrompt {
+    pub(crate) fn confirmation(&self) -> Option<&'static str> {
+        match self.action {
+            ProjectAction::DeleteLayer(_)
+            | ProjectAction::DeletePreset(_)
+            | ProjectAction::DeleteOverlay(_) => Some("Delete"),
+            ProjectAction::MergeDown(_) => Some("Merge"),
+            ProjectAction::UpdatePreset(_) => Some("Update"),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -85,14 +116,24 @@ impl EditorWindow {
 
     pub(super) fn update_layer_thumbnails(&mut self, window: &mut Window) {
         let cache = &mut self.project_ui.thumbnails;
-        let layers = self.app.project().map_or(&[][..], |p| p.layers.as_slice());
-        for (_, thumb) in cache.drain(layers.len().min(cache.len())..) {
-            let _ = window.drop_image(thumb);
-        }
-        for (index, layer) in layers.iter().enumerate() {
+        let mut count = 0;
+        let images = self.app.project().into_iter().flat_map(|p| {
+            p.layers
+                .iter()
+                .map(|l| &l.pixels)
+                .chain(p.overlays.iter().filter_map(|o| {
+                    if let Content::Reference { image, .. } = &o.content {
+                        Some(image)
+                    } else {
+                        None
+                    }
+                }))
+        });
+        for (index, pixels) in images.enumerate() {
+            count += 1;
             // A weak reference does not pin pixels in memory and is invalidated
             // automatically on the first Arc::make_mut in a paint stroke.
-            let key = Arc::downgrade(&layer.pixels);
+            let key = Arc::downgrade(pixels);
             if cache.get(index).is_some_and(|cached| cached.0.ptr_eq(&key)) {
                 continue;
             }
@@ -101,13 +142,13 @@ impl EditorWindow {
                 [0; 4],
                 Some([[133, 130, 125, 255], [162, 160, 156, 255]]),
             );
-            let (w, h) = layer.pixels.dimensions();
+            let (w, h) = pixels.dimensions();
             let fit = 32. / w.max(h) as f32;
             let [w, h] = [w as f32 * fit, h as f32 * fit];
             sheet::composite_bgra(
                 &mut bitmap,
                 [(32. - w) / 2., (32. - h) / 2., w, h],
-                &layer.pixels,
+                pixels,
                 None,
             );
             let thumb = Arc::new(RenderImage::new(vec![image::Frame::new(bitmap)]));
@@ -116,6 +157,9 @@ impl EditorWindow {
             } else {
                 cache.push((key, thumb));
             }
+        }
+        for (_, thumb) in cache.drain(count..) {
+            let _ = window.drop_image(thumb);
         }
     }
 
@@ -197,21 +241,69 @@ impl EditorWindow {
     }
 
     pub(super) fn new_text_note(&mut self, at: [f32; 2], w: &mut Window, cx: &mut Context<Self>) {
-        self.project_prompt(Field::Text(at), w, cx);
+        self.project_prompt(ProjectAction::Text(at), w, cx);
     }
 
-    fn project_prompt(&mut self, field: Field, w: &mut Window, cx: &mut Context<Self>) {
+    fn project_prompt(&mut self, action: ProjectAction, w: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = self.app.project() else { return };
-        let (title, value) = match field {
-            Field::Layer(i) => ("Rename layer", p.layers[i].name.clone()),
-            Field::Preset(None) => ("Save visible layers as preset", String::new()),
-            Field::Preset(Some(i)) => ("Rename preset", p.presets[i].name.clone()),
-            Field::Text(_) => ("Text note", String::new()),
-            Field::EditText(i) => {
+        let (title, value) = match action {
+            ProjectAction::Layer(i) => ("Rename layer", p.layers[i].name.clone()),
+            ProjectAction::Drawing(i) => ("Rename drawing layer", self.overlay_label(p, i)),
+            ProjectAction::Preset(None) => ("Save layer order and visibility", String::new()),
+            ProjectAction::Preset(Some(i)) => ("Rename preset", p.presets[i].name.clone()),
+            ProjectAction::Text(_) => ("Text note", String::new()),
+            ProjectAction::EditText(i) => {
                 let Content::Text { text, .. } = &p.overlays[i].content else {
                     return;
                 };
                 ("Edit text", text.clone())
+            }
+            ProjectAction::DeleteLayer(i) => {
+                let layer = &p.layers[i];
+                let mut detail = layer.name.clone();
+                let affected = p
+                    .presets
+                    .iter()
+                    .filter(|preset| preset.visible.contains(&layer.id))
+                    .map(|preset| preset.name.as_str())
+                    .collect::<Vec<_>>();
+                if !affected.is_empty() {
+                    detail.push_str(&format!(
+                        "\n{}\n{}",
+                        self.app.tr("This also changes the following presets."),
+                        affected.join(", ")
+                    ));
+                }
+                ("Delete this layer?", detail)
+            }
+            ProjectAction::MergeDown(i) => {
+                let note = if p.merge_needs_sources(i) {
+                    "Some presets need the original layers. They will be kept hidden beneath a merged copy."
+                } else {
+                    "The two layers will become one in the project and its presets."
+                };
+                (
+                    "Merge down?",
+                    format!(
+                        "{} + {}\n{}",
+                        p.layers[i - 1].name,
+                        p.layers[i].name,
+                        self.app.tr(note)
+                    ),
+                )
+            }
+            ProjectAction::UpdatePreset(i) => (
+                "Update layer order and visibility?",
+                p.presets[i].name.clone(),
+            ),
+            ProjectAction::DeletePreset(i) => ("Delete this preset?", p.presets[i].name.clone()),
+            ProjectAction::DeleteOverlay(i) => {
+                let title = match p.overlays[i].content {
+                    Content::Reference { .. } => "Remove this reference?",
+                    Content::Text { .. } => "Delete this text note?",
+                    _ => "Delete this drawing and all its strokes?",
+                };
+                (title, self.overlay_label(p, i))
             }
         };
         let id = self.app.active.unwrap();
@@ -220,7 +312,7 @@ impl EditorWindow {
             FileDialog::Project(ProjectPrompt {
                 id,
                 revision,
-                field,
+                action,
                 title,
                 value,
             }),
@@ -234,7 +326,10 @@ impl EditorWindow {
         prompt: ProjectPrompt,
         value: String,
     ) -> Result<()> {
-        ensure!(!value.is_empty(), "Enter a value");
+        ensure!(
+            prompt.confirmation().is_some() || !value.is_empty(),
+            "Enter a value"
+        );
         ensure!(
             self.app.active == Some(prompt.id)
                 && self
@@ -245,7 +340,7 @@ impl EditorWindow {
             "The project changed. Close this dialog and try again"
         );
         let p = self.app.project().context("Project closed")?;
-        if let Field::Preset(index) = prompt.field {
+        if let ProjectAction::Preset(index) = prompt.action {
             ensure!(
                 !p.presets
                     .iter()
@@ -257,14 +352,32 @@ impl EditorWindow {
         let color = self.options.color;
         self.app
             .editor
-            .edit_project(prompt.id, |p| match prompt.field {
-                Field::Layer(i) => p.layers[i].name = value,
-                Field::Preset(Some(i)) => p.presets[i].name = value,
-                Field::Preset(None) => p.presets.push(Preset {
-                    name: value,
-                    visible: p.visible_ids(),
-                }),
-                Field::Text(position) => {
+            .edit_project(prompt.id, |p| match prompt.action {
+                ProjectAction::DeleteLayer(i) => p.remove_layer(i),
+                ProjectAction::MergeDown(i) => p.merge_down(i),
+                ProjectAction::UpdatePreset(i) => {
+                    p.presets[i] = p.preset(p.presets[i].name.clone())
+                }
+                ProjectAction::DeletePreset(i) => {
+                    p.presets.remove(i);
+                }
+                ProjectAction::DeleteOverlay(i) => {
+                    p.overlays.remove(i);
+                    self.project_ui.selected = self
+                        .project_ui
+                        .selected
+                        .filter(|&selected| selected != i)
+                        .map(|selected| if selected > i { selected - 1 } else { selected });
+                }
+                ProjectAction::Layer(i) => p.layers[i].name = value,
+                ProjectAction::Drawing(i) => {
+                    if let Content::Drawing { name, .. } = &mut p.overlays[i].content {
+                        *name = value;
+                    }
+                }
+                ProjectAction::Preset(Some(i)) => p.presets[i].name = value,
+                ProjectAction::Preset(None) => p.presets.push(p.preset(value)),
+                ProjectAction::Text(position) => {
                     p.show_overlays = true;
                     self.project_ui.selected = Some(p.overlays.len());
                     p.overlays.push(Overlay {
@@ -275,7 +388,7 @@ impl EditorWindow {
                     });
                     self.project_ui.tool = NoteTool::Move;
                 }
-                Field::EditText(i) => {
+                ProjectAction::EditText(i) => {
                     if let Content::Text { text, .. } = &mut p.overlays[i].content {
                         *text = value;
                     }
@@ -340,9 +453,9 @@ impl EditorWindow {
                 })),
             )
             .child(tabs)
-            .when(page == Page::Layers || page == Page::Presets, |header| {
+            .when(page != Page::Library, |header| {
                 let p = self.app.project().unwrap();
-                header.when(!p.overlays.is_empty(), |header| {
+                header.when(!p.overlays.is_empty() || page == Page::Notes, |header| {
                     header.child(div().flex_1()).child(
                         self.icon_button(
                             "toggle-notes",
@@ -442,6 +555,22 @@ impl EditorWindow {
                     cx,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.choose_project_images(false, cx))),
+            )
+            .child(
+                self.icon_button(
+                    "duplicate-layer",
+                    "clone",
+                    "Duplicate layer",
+                    false,
+                    false,
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let suffix = this.app.tr("Copy");
+                    this.project_edit(cx, |p| {
+                        p.duplicate_layer(i, format!("{} ({suffix})", p.layers[i].name))
+                    });
+                })),
             );
         for (key, hint, to) in [
             ("arrow-up", "Move layer up", i + 1),
@@ -454,12 +583,24 @@ impl EditorWindow {
                     })),
             );
         }
+        let can_merge = i > 0 && p.layers[i].visible && p.layers[i - 1].visible;
         tools = tools
             .child(
-                self.icon_button("rename-layer", "rename", "Rename layer", false, false, cx)
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.project_prompt(Field::Layer(i), w, cx)
-                    })),
+                self.icon_button(
+                    "merge-layer",
+                    "merge-down",
+                    if i > 0 && !can_merge {
+                        "Show both layers to merge them"
+                    } else {
+                        "Merge down"
+                    },
+                    false,
+                    !can_merge,
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.project_prompt(ProjectAction::MergeDown(i), w, cx)
+                })),
             )
             .child(
                 self.icon_button(
@@ -470,9 +611,9 @@ impl EditorWindow {
                     p.layers.len() == 1,
                     cx,
                 )
-                .on_click(
-                    cx.listener(move |this, _, _, cx| this.project_edit(cx, |p| p.remove_layer(i))),
-                ),
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.project_prompt(ProjectAction::DeleteLayer(i), w, cx)
+                })),
             )
             .child(div().flex_1())
             .child(
@@ -522,12 +663,29 @@ impl EditorWindow {
                             .when(!l.visible, |s| s.opacity(0.5))
                             .child(l.name.clone()),
                     )
-                    .when(selected, |s| s.child(self.glyph("pencil", accent, 13.)))
+                    .when(selected, |s| {
+                        s.child(
+                            self.icon_button(
+                                "rename-layer",
+                                "rename",
+                                "Rename layer",
+                                false,
+                                false,
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, w, cx| {
+                                    cx.stop_propagation();
+                                    this.project_prompt(ProjectAction::Layer(i), w, cx);
+                                },
+                            )),
+                        )
+                    })
                     .on_click(cx.listener(move |this, e: &ClickEvent, w, cx| {
                         this.app.editor.select_layer(id, index);
                         this.focus.focus(w, cx);
                         if e.click_count() >= 2 {
-                            this.project_prompt(Field::Layer(index), w, cx);
+                            this.project_prompt(ProjectAction::Layer(index), w, cx);
                         }
                         this.changed(cx);
                     }))
@@ -575,9 +733,9 @@ impl EditorWindow {
                     false,
                     cx,
                 )
-                .on_click(
-                    cx.listener(|this, _, w, cx| this.project_prompt(Field::Preset(None), w, cx)),
-                ),
+                .on_click(cx.listener(|this, _, w, cx| {
+                    this.project_prompt(ProjectAction::Preset(None), w, cx)
+                })),
             )
             .child(div().flex_1())
             .child(
@@ -592,10 +750,8 @@ impl EditorWindow {
                 .on_click(cx.listener(|this, _, _, cx| this.save_as(cx))),
             );
         let mut list = items();
-        let visible = p.visible_ids();
         for (i, preset) in p.presets.iter().enumerate() {
-            let active = visible.len() == preset.visible.len()
-                && visible.iter().all(|id| preset.visible.contains(id));
+            let active = preset.matches(p);
             list = list.child(
                 row(active, cx)
                     .id(("preset", i))
@@ -612,14 +768,14 @@ impl EditorWindow {
                         self.icon_button(
                             ("update-preset", i),
                             "save",
-                            "Update with visible layers",
+                            "Update layer order and visibility",
                             false,
-                            active,
+                            active && preset.order.len() == p.layers.len(),
                             cx,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, w, cx| {
                             cx.stop_propagation();
-                            this.project_edit(cx, |p| p.presets[i].visible = p.visible_ids());
+                            this.project_prompt(ProjectAction::UpdatePreset(i), w, cx);
                         })),
                     )
                     .child(
@@ -633,7 +789,7 @@ impl EditorWindow {
                         )
                         .on_click(cx.listener(move |this, _, w, cx| {
                             cx.stop_propagation();
-                            this.project_prompt(Field::Preset(Some(i)), w, cx);
+                            this.project_prompt(ProjectAction::Preset(Some(i)), w, cx);
                         })),
                     )
                     .child(
@@ -645,11 +801,9 @@ impl EditorWindow {
                             false,
                             cx,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, w, cx| {
                             cx.stop_propagation();
-                            this.project_edit(cx, |p| {
-                                p.presets.remove(i);
-                            });
+                            this.project_prompt(ProjectAction::DeletePreset(i), w, cx);
                         })),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -660,18 +814,66 @@ impl EditorWindow {
             );
         }
         let tip = self.app.tr(
-            "Presets share layers. Saving the project writes a PNG for each preset in presets/.",
+            "Each preset remembers layer order and visibility. Editing a shared layer changes every preset that uses it.",
         );
         (tools, list.child(hint(tip, cx)))
     }
 
+    fn overlay_label(&self, p: &Project, i: usize) -> String {
+        match &p.overlays[i].content {
+            Content::Text { text, .. } => text.clone(),
+            Content::Reference { name, .. } => name.clone(),
+            Content::Drawing { name, .. } if !name.is_empty() => name.clone(),
+            _ => {
+                let number = p.overlays[..i]
+                    .iter()
+                    .filter(|o| matches!(o.content, Content::Drawing { .. }))
+                    .count()
+                    + 1;
+                format!("{} {number}", self.app.tr("Drawing"))
+            }
+        }
+    }
+
+    pub(super) fn drawing_target(&self, p: &Project) -> Option<usize> {
+        self.project_ui
+            .selected
+            .filter(|&i| {
+                p.overlays
+                    .get(i)
+                    .is_some_and(|o| matches!(o.content, Content::Drawing { .. }))
+            })
+            .or_else(|| {
+                p.overlays
+                    .iter()
+                    .rposition(|o| o.visible && matches!(o.content, Content::Drawing { .. }))
+            })
+    }
+
+    pub(super) fn drawing_name(&self, p: &Project) -> String {
+        let base = self.app.tr("Drawing");
+        let names = p
+            .overlays
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| matches!(o.content, Content::Drawing { .. }))
+            .map(|(i, _)| self.overlay_label(p, i))
+            .collect::<std::collections::HashSet<_>>();
+        (1..)
+            .map(|n| format!("{base} {n}"))
+            .find(|name| !names.contains(name))
+            .unwrap()
+    }
+
     fn note_list(&self, p: &Project, cx: &Context<Self>) -> (Div, Div) {
         let mut tools = actions();
-        for (tool, key, tip) in [
-            (NoteTool::Pen, "pencil", "Draw a note"),
-            (NoteTool::Text, "rename", "Text note"),
-            (NoteTool::Move, "move-axis", "Move note or reference"),
+        for tool in [
+            NoteTool::Pen,
+            NoteTool::Erase,
+            NoteTool::Text,
+            NoteTool::Move,
         ] {
+            let (key, tip) = tool.label();
             tools = tools.child(
                 self.icon_button(
                     format!("note-tool-{key}"),
@@ -683,141 +885,216 @@ impl EditorWindow {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.project_ui.tool = tool;
+                    if matches!(tool, NoteTool::Pen | NoteTool::Erase) {
+                        this.project_ui.selected =
+                            this.app.project().and_then(|p| this.drawing_target(p));
+                    }
                     this.changed(cx);
                 })),
             );
         }
-        tools = tools
-            .child(
-                self.icon_button("reference", "image", "Add references", false, false, cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.choose_project_images(true, cx))),
-            )
-            .child(div().flex_1())
-            .child(
-                self.icon_button(
-                    "center-notes",
-                    "reset",
-                    "Reset sheet view",
-                    false,
-                    false,
-                    cx,
+        let selected = match self.project_ui.tool {
+            NoteTool::Pen | NoteTool::Erase => self.drawing_target(p),
+            _ => self.project_ui.selected,
+        };
+        if let Some(i) = selected
+            && let Some(item) = p.overlays.get(i)
+        {
+            let scale_button = |key, factor: f32, tip, disabled| {
+                self.icon_button(format!("scale-note-{key}"), key, tip, false, disabled, cx)
+                    .size(ui_size(24.))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.project_edit(cx, |p| {
+                            let item = &mut p.overlays[i];
+                            item.scale = (item.scale * factor).clamp(0.1, 10.);
+                        })
+                    }))
+            };
+            tools = tools
+                .child(div().flex_1())
+                .child(chrome::divider(cx))
+                .child(scale_button(
+                    "minus",
+                    0.8,
+                    "Scale down selected item",
+                    item.scale <= 0.1,
+                ))
+                .child(
+                    div()
+                        .w(ui_size(43.))
+                        .text_center()
+                        .text_size(ui_size(chrome::SMALL_TEXT))
+                        .child(format!("{:.0}%", item.scale * 100.)),
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.viewport.reset_sheet();
-                    this.changed(cx);
-                })),
+                .child(scale_button(
+                    "plus",
+                    1.25,
+                    "Scale up selected item",
+                    item.scale >= 10.,
+                ))
+                .child(chrome::divider(cx));
+        }
+        tools = tools.child(div().flex_1()).child(
+            self.icon_button(
+                "center-notes",
+                "reset",
+                "Reset sheet view",
+                false,
+                false,
+                cx,
             )
-            .child(
-                self.icon_button(
-                    "show-notes",
-                    eye(p.show_overlays),
-                    "Show notes and references",
-                    p.show_overlays,
-                    false,
-                    cx,
-                )
-                .on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.project_edit(cx, |p| p.show_overlays ^= true)
-                    }),
-                ),
-            );
-        let mut list = items();
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.viewport.reset_sheet();
+                this.changed(cx);
+            })),
+        );
         let tip = match self.project_ui.tool {
             _ if !p.show_overlays => "Notes and references are hidden",
-            NoteTool::Pen => "Draw on the sheet. Drop an image here for reference.",
+            NoteTool::Pen | NoteTool::Erase if selected.is_some_and(|i| !p.overlays[i].visible) => {
+                "Show the selected drawing layer to edit it"
+            }
+            NoteTool::Pen => "Draw on the sheet. Each stroke can be undone separately.",
+            NoteTool::Erase => "Click a stroke on the selected drawing layer to erase it.",
             NoteTool::Text => "Click the sheet to place text",
-            NoteTool::Move => "Select an item and drag on the sheet to move it",
+            NoteTool::Move => "Drag a drawing, text or reference on the sheet.",
         };
-        list = list.child(hint(self.app.tr(tip), cx));
+        let mut list = items().child(chrome::rule(cx));
+        let heading = |title: &str| {
+            div()
+                .flex()
+                .items_center()
+                .pl_2()
+                .pt_1()
+                .min_h(ui_size(30.))
+                .child(chrome::section_title(self.app.tr(title)))
+                .child(div().flex_1())
+        };
+        list = list.child(
+            heading("Annotations").child(
+                self.icon_button("new-drawing", "plus", "New drawing layer", false, false, cx)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let p = this.app.project().unwrap();
+                        let name = this.drawing_name(p);
+                        this.project_ui.selected = Some(p.overlays.len());
+                        this.project_ui.tool = NoteTool::Pen;
+                        this.project_edit(cx, |p| {
+                            p.show_overlays = true;
+                            p.overlays.push(Overlay::drawing(name));
+                        });
+                    })),
+            ),
+        );
+        let mut references = Vec::new();
+        let mut thumbs = self.project_ui.thumbnails[p.layers.len()..].iter().rev();
         for (i, item) in p.overlays.iter().enumerate().rev() {
-            let selected = self.project_ui.selected == Some(i);
-            let (icon, label) = match &item.content {
-                Content::Ink { .. } => ("pencil", format!("{} {}", self.app.tr("Drawing"), i + 1)),
-                Content::Text { text, .. } => ("rename", text.clone()),
-                Content::Reference { name, .. } => ("image", name.clone()),
+            let active = selected == Some(i);
+            let label = self.overlay_label(p, i);
+            let is_drawing = matches!(item.content, Content::Drawing { .. });
+            let icon = match &item.content {
+                Content::Reference { .. } => img(thumbs.next().unwrap().1.clone())
+                    .size(ui_size(26.))
+                    .rounded_sm()
+                    .into_any_element(),
+                Content::Text { color, .. } => div()
+                    .size(ui_size(14.))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(rgba(u32::from_be_bytes(*color)))
+                    .into_any_element(),
+                _ => self
+                    .glyph("note-ink", cx.theme().muted_foreground, 15.)
+                    .into_any_element(),
             };
-            list = list.child(
-                row(selected, cx)
-                    .id(("overlay", i))
-                    .aria_label(label.clone())
-                    .gap_1()
-                    .child(
-                        self.icon_button(
-                            ("show-overlay", i),
-                            eye(item.visible),
-                            "Toggle visibility",
-                            false,
-                            false,
-                            cx,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.project_edit(cx, |p| p.overlays[i].visible ^= true);
-                        })),
-                    )
-                    .child(self.glyph(icon, cx.theme().muted_foreground, 14.))
-                    .child(div().flex_1().truncate().child(label))
-                    .when(matches!(item.content, Content::Text { .. }), |r| {
-                        r.child(
-                            self.icon_button(
-                                ("edit-note", i),
-                                "rename",
-                                "Edit text",
-                                false,
-                                false,
-                                cx,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, w, cx| {
-                                    cx.stop_propagation();
-                                    this.project_prompt(Field::EditText(i), w, cx);
-                                },
-                            )),
-                        )
-                    })
-                    .child(
-                        self.icon_button(
-                            ("delete-overlay", i),
-                            "delete",
-                            "Remove item",
-                            false,
-                            false,
-                            cx,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.project_ui.selected = None;
-                            this.project_edit(cx, |p| {
-                                p.overlays.remove(i);
-                            });
-                        })),
+            let edit = match &item.content {
+                Content::Drawing { .. } => {
+                    Some((ProjectAction::Drawing(i), "Rename drawing layer"))
+                }
+                Content::Text { .. } => Some((ProjectAction::EditText(i), "Edit text")),
+                _ => None,
+            };
+            let mut entry = row(active, cx)
+                .id(("overlay", i))
+                .aria_label(label.clone())
+                .gap_1()
+                .child(
+                    self.icon_button(
+                        ("show-overlay", i),
+                        eye(item.visible),
+                        "Toggle visibility",
+                        false,
+                        false,
+                        cx,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.project_ui.selected = Some(i);
-                        this.project_ui.tool = NoteTool::Move;
-                        this.changed(cx);
+                        cx.stop_propagation();
+                        this.project_edit(cx, |p| p.overlays[i].visible ^= true);
                     })),
-            );
-            if selected {
-                let mut size = actions()
-                    .justify_center()
-                    .child(format!("{:.0}%", item.scale * 100.));
-                for (key, factor, tip) in [("minus", 0.8, "Smaller"), ("plus", 1.25, "Larger")] {
-                    size = size.child(
-                        self.icon_button(format!("scale-note-{key}"), key, tip, false, false, cx)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.project_edit(cx, |p| {
-                                    let item = &mut p.overlays[i];
-                                    item.scale = (item.scale * factor).clamp(0.1, 10.);
-                                })
-                            })),
-                    );
-                }
-                list = list.child(size);
+                )
+                .child(icon)
+                .child(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .when(!item.visible, |s| s.opacity(0.5))
+                        .child(label),
+                );
+            if let Some((field, title)) = edit {
+                entry = entry.child(
+                    self.icon_button(("edit-note", i), "rename", title, false, false, cx)
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            cx.stop_propagation();
+                            this.project_prompt(field, w, cx);
+                        })),
+                );
+            }
+            let entry = entry
+                .child(
+                    self.icon_button(
+                        ("delete-overlay", i),
+                        "delete",
+                        "Remove item",
+                        false,
+                        false,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        cx.stop_propagation();
+                        this.project_prompt(ProjectAction::DeleteOverlay(i), w, cx);
+                    })),
+                )
+                .on_click(cx.listener(move |this, e: &ClickEvent, w, cx| {
+                    this.project_ui.selected = Some(i);
+                    if !is_drawing {
+                        this.project_ui.tool = NoteTool::Move;
+                    } else if this.project_ui.tool == NoteTool::Text {
+                        this.project_ui.tool = NoteTool::Pen;
+                    }
+                    if e.click_count() >= 2
+                        && let Some((field, _)) = edit
+                    {
+                        this.project_prompt(field, w, cx);
+                    }
+                    this.changed(cx);
+                }));
+            match item.content {
+                Content::Reference { .. } => references.push(entry),
+                _ => list = list.child(entry),
             }
         }
-        (tools, list)
+        list = list.child(chrome::rule(cx)).child(
+            heading("References").child(
+                self.icon_button("reference", "image", "Add references", false, false, cx)
+                    .on_click(cx.listener(|this, _, _, cx| this.choose_project_images(true, cx))),
+            ),
+        );
+        if references.is_empty() {
+            list = list.child(hint(self.app.tr("Drop a reference image here"), cx));
+        }
+        (
+            tools,
+            list.children(references).child(hint(self.app.tr(tip), cx)),
+        )
     }
 }
 
