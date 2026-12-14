@@ -3,15 +3,24 @@ use super::*;
 
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(super) use windows::ScreenPick;
 
-#[cfg(target_os = "macos")]
 impl EditorWindow {
     pub(super) fn screen_pick_button(&self, cx: &Context<Self>) -> AnyElement {
-        let label = self.app.tr("Pick from screen");
+        #[cfg(windows)]
+        let active = self.screen_pick.is_some();
+        #[cfg(target_os = "macos")]
+        let active = false;
+        let label = self.app.tr(if active {
+            "Click a pixel · Esc to cancel"
+        } else {
+            "Pick from screen"
+        });
         let hint = self
             .app
             .tr("Pick a screen color. Shift-click this button for secondary.");
-        chrome::button("screen-picker", chrome::Look::Outline, false, false, cx)
+        chrome::button("screen-picker", chrome::Look::Outline, active, false, cx)
             .accessibility_label(label.clone())
             .tooltip(chrome::tip(hint.into()))
             .child(label)
@@ -22,6 +31,7 @@ impl EditorWindow {
             .into_any_element()
     }
 
+    #[cfg(target_os = "macos")]
     fn start_screen_pick(&self, secondary: bool, cx: &mut Context<Self>) {
         use block2::RcBlock;
         use objc2_app_kit::{NSColor, NSColorSampler, NSColorSpace};

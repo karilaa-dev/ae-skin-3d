@@ -149,7 +149,9 @@ fn merge_blends_and_updates_presets_as_one_undoable_edit() {
     let expected = p.composite(None);
     let mut editor = Editor::default();
     let id = editor.insert_project(p).unwrap();
-    editor.edit_project(id, |p| p.merge_down(1)).unwrap();
+    editor
+        .edit_project(id, |p| p.merge_layers(&[1, 2].into()))
+        .unwrap();
     let p = editor.document(id).unwrap().project().unwrap();
     assert_eq!(p.layers.len(), 1);
     assert_eq!(p.active, 0);
@@ -171,18 +173,18 @@ fn merge_retains_originals_when_saved_outfits_need_them() {
     p.move_layer(1, 0);
     p.presets.push(p.preset("Reverse".into()));
     p.move_layer(0, 1);
-    assert!(p.merge_needs_sources(1));
+    assert!(p.merge_needs_sources(&[1, 2].into()));
     p.add_layer("Green".into(), color([0, 255, 0, 128]));
     p.move_layer(2, 1);
     p.presets[0] = p.preset("Between".into());
     p.move_layer(1, 2);
-    assert!(p.merge_needs_sources(1));
+    assert!(p.merge_needs_sources(&[1, 2].into()));
     p.toggle(1);
     p.presets[0] = p.preset("Without blue".into());
     let without_blue = p.composite(None);
     p.toggle(1);
     let expected = p.composite(None);
-    p.merge_down(1);
+    p.merge_layers(&[1, 2].into());
     p.validate().unwrap();
     assert_eq!(p.visible_ids(), [4, 3]);
     assert_eq!(p.composite(None), expected);
@@ -255,4 +257,59 @@ fn hiding_selected_layer_never_redirects_paint_to_base() {
         editor.document(id).unwrap().image(),
         &color([120, 80, 40, 255])
     );
+}
+
+#[test]
+fn merge_uses_only_selected_ids_in_stack_order_even_across_gaps() {
+    let mut p = Project::new("Base".into(), color([20, 40, 60, 255]));
+    p.add_layer("Blue".into(), color([0, 0, 255, 128]));
+    p.add_layer("Gap".into(), color([5, 25, 50, 128]));
+    p.add_layer("Green".into(), color([0, 255, 0, 128]));
+    p.add_layer("Red".into(), color([255, 0, 0, 128]));
+    p.move_layer(4, 1);
+    let selected = [2, 4, 5].into();
+    let gap = p.layers[3].clone();
+    let mut merged = p.clone();
+    merged.toggle(0);
+    merged.toggle(3);
+    let expected = merged.composite(None);
+    p.merge_layers(&selected);
+    p.validate().unwrap();
+    assert_eq!(p.visible_ids(), [1, 5, 3]);
+    assert_eq!(p.active, 1);
+    assert_eq!(*p.layers[1].pixels, expected);
+    assert_eq!(p.layers[2].pixels, gap.pixels);
+}
+
+#[test]
+fn merge_rejects_single_hidden_and_stale_selections() {
+    let mut p = Project::new("Base".into(), color([40; 4]));
+    p.add_layer("Hidden".into(), color([100; 4]));
+    p.toggle(1);
+    p.add_layer("Top".into(), color([190; 4]));
+    for ids in [[1].into(), [1, 2, 3].into(), [1, 3, 99].into()] {
+        assert!(!p.can_merge(&ids));
+        p.merge_layers(&ids);
+        assert_eq!(p.layers.len(), 3);
+        assert_eq!(p.visible_ids(), [1, 3]);
+    }
+}
+
+#[test]
+fn merging_three_layers_preserves_a_preset_that_uses_a_subset() {
+    let mut p = Project::new("Base".into(), color([255; 4]));
+    p.add_layer("A".into(), color([0, 0, 255, 128]));
+    p.add_layer("B".into(), color([0, 255, 0, 128]));
+    p.toggle(1);
+    p.presets.push(p.preset("Without A".into()));
+    let preset = p.composite(None);
+    p.toggle(1);
+    let visible = p.composite(None);
+    p.merge_layers(&[1, 2, 3].into());
+    p.validate().unwrap();
+    assert_eq!(p.visible_ids(), [4]);
+    assert_eq!(p.composite(None), visible);
+    p.apply_preset(0);
+    assert_eq!(p.visible_ids(), [1, 3]);
+    assert_eq!(p.composite(None), preset);
 }

@@ -1,6 +1,9 @@
+mod layers;
 use super::*;
 use crate::panels::{DraggedPath, FileDialog};
 use anyhow::{Context as _, ensure};
+use gpui_kit::component::menu::ContextMenuExt;
+use layers::{LayerCommand, LayerSelection};
 use mcskin_editor::{
     DocId, RgbaImage,
     project::{Content, Overlay, Project},
@@ -42,12 +45,13 @@ pub(super) struct ProjectUi {
     pub page: Page,
     pub keep_sheet: bool,
     pub tool: NoteTool,
+    layers: LayerSelection,
     pub selected: Option<usize>,
     pub draft: Option<Overlay>,
     thumbnails: Vec<(std::sync::Weak<RgbaImage>, Arc<RenderImage>)>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum ProjectAction {
     Layer(usize),
     Drawing(usize),
@@ -55,7 +59,7 @@ enum ProjectAction {
     Text([f32; 2]),
     EditText(usize),
     DeleteLayer(usize),
-    MergeDown(usize),
+    Merge(BTreeSet<u64>),
     UpdatePreset(usize),
     DeletePreset(usize),
     DeleteOverlay(usize),
@@ -76,7 +80,7 @@ impl ProjectPrompt {
             ProjectAction::DeleteLayer(_)
             | ProjectAction::DeletePreset(_)
             | ProjectAction::DeleteOverlay(_) => Some("Delete"),
-            ProjectAction::MergeDown(_) => Some("Merge"),
+            ProjectAction::Merge(_) => Some("Merge"),
             ProjectAction::UpdatePreset(_) => Some("Update"),
             _ => None,
         }
@@ -111,6 +115,9 @@ impl EditorWindow {
                 thumbnails,
                 ..Default::default()
             };
+        }
+        if let Some(project) = self.app.project() {
+            self.project_ui.layers.sync(project);
         }
     }
 
@@ -276,21 +283,34 @@ impl EditorWindow {
                 }
                 ("Delete this layer?", detail)
             }
-            ProjectAction::MergeDown(i) => {
-                let note = if p.merge_needs_sources(i) {
-                    "Some presets need the original layers. They will be kept hidden beneath a merged copy."
+            ProjectAction::Merge(ref ids) => {
+                if !p.can_merge(ids) {
+                    return;
+                }
+                let mut detail = p
+                    .layers
+                    .iter()
+                    .filter(|l| ids.contains(&l.id))
+                    .map(|l| l.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" + ");
+                detail.push('\n');
+                detail.push_str(&self.app.tr(if p.merge_needs_sources(ids) {
+                    "Some presets need the original layers. They will stay hidden in the current stack alongside a merged copy."
                 } else {
-                    "The two layers will become one in the project and its presets."
-                };
-                (
-                    "Merge down?",
-                    format!(
-                        "{} + {}\n{}",
-                        p.layers[i - 1].name,
-                        p.layers[i].name,
-                        self.app.tr(note)
-                    ),
-                )
+                    "The selected layers will become one in the project and its presets."
+                }));
+                if !p
+                    .visible_ids()
+                    .iter()
+                    .skip_while(|id| !ids.contains(id))
+                    .take(ids.len())
+                    .all(|id| ids.contains(id))
+                {
+                    detail.push('\n');
+                    detail.push_str(&self.app.tr("The result goes at the lowest selected layer. Layers in between will appear above it."));
+                }
+                ("Merge selected layers?", detail)
             }
             ProjectAction::UpdatePreset(i) => (
                 "Update layer order and visibility?",
@@ -354,7 +374,7 @@ impl EditorWindow {
             .editor
             .edit_project(prompt.id, |p| match prompt.action {
                 ProjectAction::DeleteLayer(i) => p.remove_layer(i),
-                ProjectAction::MergeDown(i) => p.merge_down(i),
+                ProjectAction::Merge(ids) => p.merge_layers(&ids),
                 ProjectAction::UpdatePreset(i) => {
                     p.presets[i] = p.preset(p.presets[i].name.clone())
                 }
@@ -538,6 +558,7 @@ impl EditorWindow {
                     false,
                     cx,
                 )
+                .size(ui_size(26.))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.project_edit(cx, |p| {
                         let (w, h) = p.layers[0].pixels.dimensions();
@@ -554,66 +575,48 @@ impl EditorWindow {
                     false,
                     cx,
                 )
+                .size(ui_size(26.))
                 .on_click(cx.listener(|this, _, _, cx| this.choose_project_images(false, cx))),
-            )
-            .child(
-                self.icon_button(
-                    "duplicate-layer",
-                    "clone",
-                    "Duplicate layer",
-                    false,
-                    false,
-                    cx,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let suffix = this.app.tr("Copy");
-                    this.project_edit(cx, |p| {
-                        p.duplicate_layer(i, format!("{} ({suffix})", p.layers[i].name))
-                    });
-                })),
             );
-        for (key, hint, to) in [
-            ("arrow-up", "Move layer up", i + 1),
-            ("arrow-down", "Move layer down", i.wrapping_sub(1)),
+        let selection = &self.project_ui.layers;
+        for (key, hint, command) in [
+            ("clone", "Duplicate layer", LayerCommand::Duplicate),
+            ("arrow-up", "Move layer up", LayerCommand::Up),
+            ("arrow-down", "Move layer down", LayerCommand::Down),
+            ("delete", "Delete layer", LayerCommand::Delete),
         ] {
             tools = tools.child(
-                self.icon_button(key, key, hint, false, to >= p.layers.len(), cx)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.project_edit(cx, |p| p.move_layer(i, to))
-                    })),
+                self.icon_button(key, key, hint, false, !command.enabled(p, selection), cx)
+                    .size(ui_size(26.))
+                    .on_click(
+                        cx.listener(move |this, _, w, cx| this.layer_command(command, w, cx)),
+                    ),
             );
         }
-        let can_merge = i > 0 && p.layers[i].visible && p.layers[i - 1].visible;
+        let merge_hint = if selection.ids.len() < 2 {
+            if cfg!(target_os = "macos") {
+                "Cmd-click to select layers or Shift-click for a range"
+            } else {
+                "Ctrl-click to select layers or Shift-click for a range"
+            }
+        } else if !p.can_merge(&selection.ids) {
+            "Show all selected layers to merge them"
+        } else {
+            "Merge selected layers"
+        };
         tools = tools
             .child(
-                self.icon_button(
-                    "merge-layer",
-                    "merge-down",
-                    if i > 0 && !can_merge {
-                        "Show both layers to merge them"
-                    } else {
-                        "Merge down"
-                    },
-                    false,
-                    !can_merge,
+                chrome::text_button(
+                    "merge-selected",
+                    chrome::Look::Outline,
+                    self.app.tr("Merge"),
+                    !p.can_merge(&selection.ids),
                     cx,
                 )
-                .on_click(cx.listener(move |this, _, w, cx| {
-                    this.project_prompt(ProjectAction::MergeDown(i), w, cx)
-                })),
-            )
-            .child(
-                self.icon_button(
-                    "delete-layer",
-                    "delete",
-                    "Delete layer",
-                    false,
-                    p.layers.len() == 1,
-                    cx,
-                )
-                .on_click(cx.listener(move |this, _, w, cx| {
-                    this.project_prompt(ProjectAction::DeleteLayer(i), w, cx)
-                })),
+                .tooltip(chrome::tip(self.app.tr(merge_hint).into()))
+                .on_click(
+                    cx.listener(|this, _, w, cx| this.layer_command(LayerCommand::Merge, w, cx)),
+                ),
             )
             .child(div().flex_1())
             .child(
@@ -625,16 +628,18 @@ impl EditorWindow {
                     false,
                     cx,
                 )
+                .size(ui_size(26.))
                 .on_click(cx.listener(|this, _, _, cx| this.save_as(cx))),
             );
         let mut list = items();
         let id = self.app.active.unwrap();
         for (index, l) in p.layers.iter().enumerate().rev() {
-            let selected = i == index;
+            let selected = selection.ids.contains(&l.id);
             let accent = cx.theme().primary;
             list = list.child(
                 row(selected, cx)
-                    .id(("project-layer", index))
+                    .id(("project-layer", l.id))
+                    .aria_selected(selected)
                     .aria_label(l.name.clone())
                     .child(
                         self.icon_button(
@@ -663,7 +668,7 @@ impl EditorWindow {
                             .when(!l.visible, |s| s.opacity(0.5))
                             .child(l.name.clone()),
                     )
-                    .when(selected, |s| {
+                    .when(i == index, |s| {
                         s.child(
                             self.icon_button(
                                 "rename-layer",
@@ -681,13 +686,23 @@ impl EditorWindow {
                             )),
                         )
                     })
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, _, cx| {
+                            this.select_project_layer(index, None, cx);
+                        }),
+                    )
                     .on_click(cx.listener(move |this, e: &ClickEvent, w, cx| {
-                        this.app.editor.select_layer(id, index);
+                        let modifiers = e.modifiers();
+                        this.select_project_layer(index, Some(modifiers), cx);
                         this.focus.focus(w, cx);
-                        if e.click_count() >= 2 {
+                        if e.click_count() >= 2
+                            && !modifiers.shift
+                            && !modifiers.control
+                            && !modifiers.platform
+                        {
                             this.project_prompt(ProjectAction::Layer(index), w, cx);
                         }
-                        this.changed(cx);
                     }))
                     .on_drag(
                         DragLayer {
@@ -709,10 +724,11 @@ impl EditorWindow {
                         {
                             this.project_edit(cx, |p| p.move_layer(from, index));
                         }
-                    })),
+                    }))
+                    .context_menu(self.layer_menu(id, l.id, cx)),
             );
         }
-        list = list.child(hint(
+        list = list.child(hint(self.app.tr(merge_hint), cx)).child(hint(
             self.app.tr(if p.layers[i].visible {
                 "Drop a PNG here to add a layer"
             } else {
@@ -900,6 +916,12 @@ impl EditorWindow {
         if let Some(i) = selected
             && let Some(item) = p.overlays.get(i)
         {
+            let scale = self
+                .project_ui
+                .draft
+                .as_ref()
+                .filter(|draft| matches!(draft.content, Content::Reference { .. }))
+                .map_or(item.scale, |draft| draft.scale);
             let scale_button = |key, factor: f32, tip, disabled| {
                 self.icon_button(format!("scale-note-{key}"), key, tip, false, disabled, cx)
                     .size(ui_size(24.))
@@ -917,20 +939,20 @@ impl EditorWindow {
                     "minus",
                     0.8,
                     "Scale down selected item",
-                    item.scale <= 0.1,
+                    scale <= 0.1,
                 ))
                 .child(
                     div()
                         .w(ui_size(43.))
                         .text_center()
                         .text_size(ui_size(chrome::SMALL_TEXT))
-                        .child(format!("{:.0}%", item.scale * 100.)),
+                        .child(format!("{:.0}%", scale * 100.)),
                 )
                 .child(scale_button(
                     "plus",
                     1.25,
                     "Scale up selected item",
-                    item.scale >= 10.,
+                    scale >= 10.,
                 ))
                 .child(chrome::divider(cx));
         }
@@ -956,7 +978,9 @@ impl EditorWindow {
             NoteTool::Pen => "Draw on the sheet. Each stroke can be undone separately.",
             NoteTool::Erase => "Click a stroke on the selected drawing layer to erase it.",
             NoteTool::Text => "Click the sheet to place text",
-            NoteTool::Move => "Drag a drawing, text or reference on the sheet.",
+            NoteTool::Move => {
+                "Drag to move. Drag the lower-right corner of a selected reference to resize it."
+            }
         };
         let mut list = items().child(chrome::rule(cx));
         let heading = |title: &str| {
@@ -1039,12 +1063,12 @@ impl EditorWindow {
                         .when(!item.visible, |s| s.opacity(0.5))
                         .child(label),
                 );
-            if let Some((field, title)) = edit {
+            if let Some((field, title)) = edit.clone() {
                 entry = entry.child(
                     self.icon_button(("edit-note", i), "rename", title, false, false, cx)
                         .on_click(cx.listener(move |this, _, w, cx| {
                             cx.stop_propagation();
-                            this.project_prompt(field, w, cx);
+                            this.project_prompt(field.clone(), w, cx);
                         })),
                 );
             }
@@ -1071,9 +1095,9 @@ impl EditorWindow {
                         this.project_ui.tool = NoteTool::Pen;
                     }
                     if e.click_count() >= 2
-                        && let Some((field, _)) = edit
+                        && let Some((field, _)) = &edit
                     {
-                        this.project_prompt(field, w, cx);
+                        this.project_prompt(field.clone(), w, cx);
                     }
                     this.changed(cx);
                 }));

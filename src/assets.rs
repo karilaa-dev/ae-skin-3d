@@ -240,7 +240,6 @@ pub(crate) fn icon_path(key: &str, set: IconSet) -> &'static str {
         "gallery" => "icons/layout-grid.svg",
         "sidebar" => "icons/panel-left.svg",
         "project" => "icons/layers.svg",
-        "merge-down" => "icons/layers-arrow-down.svg",
         "eye-off" => "icons/eye-off.svg",
         "arrow-down" => "icons/arrow-down.svg",
         "arrow-up" => "icons/arrow-up.svg",
@@ -395,7 +394,7 @@ mod tests {
     fn project_tools_have_distinct_embedded_icons() {
         for set in [IconSet::Classic, IconSet::Lucid] {
             assert_ne!(icon_path("note-ink", set), icon_path("pencil", set));
-            for key in ["note-ink", "merge-down"] {
+            for key in ["note-ink", "project"] {
                 let path = icon_path(key, set);
                 assert!(Assets.load(path).unwrap().is_some(), "{path}");
             }

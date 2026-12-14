@@ -255,6 +255,26 @@ pub(crate) fn thumbnail(folder: &Path) -> Result<RgbaImage> {
     Ok(preview(folder)?.0.composite(None))
 }
 
+/// Head icons follow the bottom layer even when a preset hides it. Avoid
+/// loading the rest of the project for every row of the library.
+pub(crate) fn icon_layer(folder: &Path) -> Result<RgbaImage> {
+    let manifest = parse_manifest(&read_asset(folder, PROJECT_FILE)?)?;
+    let layer = manifest
+        .project
+        .layers
+        .first()
+        .context("Missing base layer")?;
+    let name = manifest
+        .files
+        .get(&layer.id)
+        .context("Missing project file name")?;
+    ensure!(
+        valid_asset_name(name, &Asset::Layer.prefix(manifest.version, layer.id)),
+        "Invalid project file name"
+    );
+    Ok(decode_png(&read_asset(folder, name)?)?)
+}
+
 /// Update only the saved model. In particular, never save a tab's unsaved
 /// layers or upgrade a legacy project just because it was viewed in the gallery.
 pub(super) fn change_model(
@@ -845,6 +865,7 @@ mod tests {
         app.close_document(id)?;
         fs::remove_file(&plain)?;
         assert_eq!(thumbnail(&folder)?, blue);
+        assert_eq!(icon_layer(&folder)?, base);
         app.load_path(&folder)?;
         let id = app.active.unwrap();
         let green = solid([0, 255, 0, 255]);
@@ -861,6 +882,7 @@ mod tests {
         })?;
         app.save()?;
         assert!(!plain.exists() && !coat.exists());
+        assert_eq!(icon_layer(&folder)?, blue);
         let expected = solid([0, 127, 128, 255]);
         assert_eq!(
             decode_png(&fs::read(folder.join("presets/New.png"))?)?,

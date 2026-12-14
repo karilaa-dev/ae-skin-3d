@@ -1,6 +1,12 @@
+use crate::session::Session;
 use gpui_kit::{App, Asset, Global, RenderImage, Window};
 use image::{Frame, RgbaImage, imageops};
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::SystemTime};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Weak},
+    time::SystemTime,
+};
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 pub(crate) enum Thumbnail {
@@ -13,20 +19,76 @@ pub(crate) enum Thumbnail {
 // A file thumbnail can have several sizes, models and successive timestamps.
 // Retain only those actually used by the editor in the last frame.
 #[derive(Default)]
-struct Requested(HashMap<Thumbnail, bool>);
+struct Requested {
+    files: HashMap<Thumbnail, bool>,
+    projects: HashMap<PathBuf, OpenIcon>,
+}
+
+struct OpenIcon {
+    id: mcskin_editor::DocId,
+    pixels: Weak<RgbaImage>,
+    image: Arc<RenderImage>,
+}
 impl Global for Requested {}
 
 impl Thumbnail {
     pub(crate) fn image(self, window: &mut Window, cx: &mut App) -> Option<Arc<RenderImage>> {
+        if let Self::Skin(path, _) = &self
+            && let Some(image) = Self::open_icon(path, cx)
+        {
+            return Some(image);
+        }
         let image = window.use_asset::<Self>(&self, cx).flatten();
-        cx.default_global::<Requested>().0.insert(self, true);
+        cx.default_global::<Requested>().files.insert(self, true);
         image
     }
 
-    pub(crate) fn begin_frame(window: &mut Window, cx: &mut App) {
-        let stale: Vec<_> = cx
-            .default_global::<Requested>()
-            .0
+    pub(crate) fn open_icon(path: &Path, cx: &App) -> Option<Arc<RenderImage>> {
+        Some(
+            cx.try_global::<Requested>()?
+                .projects
+                .get(path)?
+                .image
+                .clone(),
+        )
+    }
+
+    pub(crate) fn begin_frame(session: &Session, window: &mut Window, cx: &mut App) {
+        let cache = cx.default_global::<Requested>();
+        // Share live, unsaved base layers between tabs and library rows.
+        // A weak pointer also detects edits made through Arc::make_mut.
+        cache.projects.retain(|path, icon| {
+            let current = session
+                .documents
+                .get(&icon.id)
+                .is_some_and(|file| file.path == *path)
+                && session
+                    .editor
+                    .document(icon.id)
+                    .and_then(|doc| doc.project())
+                    .is_some_and(|p| icon.pixels.ptr_eq(&Arc::downgrade(&p.layers[0].pixels)));
+            if !current {
+                let _ = window.drop_image(icon.image.clone());
+            }
+            current
+        });
+        for (&id, file) in &session.documents {
+            if !cache.projects.contains_key(&file.path)
+                && let Some(project) = session.editor.document(id).and_then(|doc| doc.project())
+            {
+                let pixels = &project.layers[0].pixels;
+                cache.projects.insert(
+                    file.path.clone(),
+                    OpenIcon {
+                        id,
+                        pixels: Arc::downgrade(pixels),
+                        image: project_icon(pixels),
+                    },
+                );
+            }
+        }
+        let stale: Vec<_> = cache
+            .files
             .extract_if(|_, seen| !std::mem::take(seen))
             .collect();
         // GPUI caches the asset and the uploaded atlas tile separately.
@@ -76,6 +138,19 @@ fn head(image: &RgbaImage) -> Option<RgbaImage> {
     let hat = imageops::crop_imm(image, unit * 5, unit, unit, unit);
     imageops::overlay(&mut face, &*hat, 0, 0);
     face.pixels().any(|p| p[3] != 0).then_some(face)
+}
+
+fn project_icon(layer: &RgbaImage) -> Arc<RenderImage> {
+    let face = head(layer);
+    render_thumbnail(face.as_ref().unwrap_or(layer), 64, 64)
+}
+
+fn render_thumbnail(pixels: &RgbaImage, width: u32, height: u32) -> Arc<RenderImage> {
+    let mut thumbnail = imageops::resize(pixels, width, height, imageops::FilterType::Nearest);
+    for px in thumbnail.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    Arc::new(RenderImage::new(vec![Frame::new(thumbnail)]))
 }
 
 fn full_body(image: &RgbaImage, slim: bool) -> Option<RgbaImage> {
@@ -144,6 +219,10 @@ impl Asset for Thumbnail {
         async move {
             let (pixels, width, height) = match source {
                 Thumbnail::Skin(path, _) => {
+                    if path.is_dir() {
+                        let layer = crate::session::projects::icon_layer(&path).ok()?;
+                        return Some(project_icon(&layer));
+                    }
                     let image = load_skin(path)?;
                     (head(&image)?, 64, 64)
                 }
@@ -179,12 +258,7 @@ impl Asset for Thumbnail {
                     )
                 }
             };
-            let mut thumbnail =
-                imageops::resize(&pixels, width, height, imageops::FilterType::Nearest);
-            for px in thumbnail.as_chunks_mut::<4>().0 {
-                px.swap(0, 2);
-            }
-            Some(Arc::new(RenderImage::new(vec![Frame::new(thumbnail)])))
+            Some(render_thumbnail(&pixels, width, height))
         }
     }
 }

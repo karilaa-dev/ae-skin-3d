@@ -61,7 +61,8 @@ impl EditorWindow {
         let scene = self.app.settings.active_scene();
         let mesh = self.scene_assets.loaded_custom_mesh(&scene)?;
         let options = self.app.settings.scene_options(&scene);
-        let paused = self.paused_walks.get(&(scene, self.main_id()?))?;
+        // A paused walk belongs to the scene, even if the preview tab was replaced.
+        let paused = self.paused_walks.get(&scene)?;
         let placement = (options.resolved_position(mesh.spawn()), options.rotation);
         (placement == paused.placement).then_some(paused)
     }
@@ -81,7 +82,7 @@ impl EditorWindow {
     }
 
     pub(crate) fn forget_walk_placement(&mut self, scene: &SceneId) {
-        self.paused_walks.retain(|(id, _), _| id != scene);
+        self.paused_walks.remove(scene);
     }
 
     pub(super) fn can_walkthrough(&self) -> bool {
@@ -166,10 +167,8 @@ impl EditorWindow {
         if let Some(mut walk) = self.walkthrough.take() {
             walk.player.pause();
             self.viewport.camera.set_look(0., walk.player.view().pitch);
-            self.paused_walks
-                .retain(|(_, doc), _| self.app.documents.contains_key(doc));
             self.paused_walks.insert(
-                (walk.scene, walk.document),
+                walk.scene,
                 PausedWalk {
                     placement: walk.placement,
                     player: walk.player,

@@ -213,9 +213,6 @@ pub(crate) struct DraggedPath {
 
 impl DraggedPath {
     fn icon(&self, expanded: bool, window: &mut Window, cx: &mut App) -> AnyElement {
-        if self.project {
-            return icon("project", self.icons, cx.theme().primary, 16.);
-        }
         if self.is_dir {
             return icon(
                 if expanded { "folder-open" } else { "folder" },
@@ -231,6 +228,7 @@ impl DraggedPath {
                 .flex_shrink_0()
                 .bg(cx.theme().muted)
                 .into_any_element(),
+            None if self.project => icon("project", self.icons, cx.theme().primary, 16.),
             None => icon(
                 "image",
                 self.icons,

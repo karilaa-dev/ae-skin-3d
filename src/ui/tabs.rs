@@ -143,7 +143,16 @@ impl EditorWindow {
                             let dest = doc.path.clone();
                             let target = dest.clone();
                             let bg = theme.drop_target;
-                            tab.child(self.glyph("project", theme.primary, 14.))
+                            let icon = crate::panels::Thumbnail::open_icon(&doc.path, cx)
+                                .map(|thumb| {
+                                    img(thumb)
+                                        .size(ui_size(16.))
+                                        .flex_shrink_0()
+                                        .bg(theme.muted)
+                                        .into_any_element()
+                                })
+                                .unwrap_or_else(|| self.glyph("project", theme.primary, 14.));
+                            tab.child(icon)
                                 .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(bg))
                                 .drag_over::<crate::panels::DraggedPath>(move |s, _, _, _| s.bg(bg))
                                 .on_drop(cx.listener(move |this, files: &ExternalPaths, _, cx| {

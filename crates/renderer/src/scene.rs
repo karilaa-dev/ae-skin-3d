@@ -218,6 +218,12 @@ pub(crate) struct Face {
     pub bounds: [u32; 4],
 }
 
+#[derive(Clone, Copy)]
+enum PickMode {
+    Paint { accessory: bool },
+    Sample,
+}
+
 struct PickMesh<'a> {
     faces: &'a [Face],
     min: Vec3,
@@ -976,6 +982,30 @@ impl<'a> Scene<'a> {
         xy: [f32; 2],
         editing_accessory: bool,
     ) -> Option<Hit> {
+        self.pick_at(
+            size,
+            xy,
+            PickMode::Paint {
+                accessory: editing_accessory,
+            },
+        )
+    }
+
+    /// Sample the top visible skin or accessory texel before lighting. Empty
+    /// painting surfaces (e.g. the sleeve above a bare arm) do not block it.
+    pub fn sample_color(&self, size: [u32; 2], xy: [f32; 2]) -> Option<[u8; 4]> {
+        let hit = self.pick_at(size, xy, PickMode::Sample)?;
+        let image = if hit.accessory {
+            self.accessory?.1
+        } else {
+            self.image
+        };
+        let [x, y] = hit.pixel;
+        let pixel = image.get_pixel(x, y);
+        (pixel[3] != 0).then_some(pixel.0)
+    }
+
+    fn pick_at(&self, size: [u32; 2], xy: [f32; 2], mode: PickMode) -> Option<Hit> {
         let faces = self.faces();
         self.pick_ray(
             size,
@@ -983,7 +1013,7 @@ impl<'a> Scene<'a> {
             self.vp(size).inverse(),
             &PickMesh::prepare(&faces),
             self.pick_transform(),
-            editing_accessory,
+            mode,
         )
     }
 
@@ -1011,7 +1041,9 @@ impl<'a> Scene<'a> {
                 inv,
                 &meshes,
                 transform,
-                editing_accessory,
+                PickMode::Paint {
+                    accessory: editing_accessory,
+                },
             );
             if hits.last() != Some(&hit) {
                 hits.push(hit);
@@ -1034,7 +1066,7 @@ impl<'a> Scene<'a> {
         inv: Mat4,
         meshes: &[PickMesh<'_>],
         world_transform: Option<Mat4>,
-        editing_accessory: bool,
+        mode: PickMode,
     ) -> Option<Hit> {
         if w == 0 || h == 0 || x < 0. || y < 0. || x >= w as f32 || y >= h as f32 {
             return None;
@@ -1059,6 +1091,8 @@ impl<'a> Scene<'a> {
                 continue;
             }
             let accessory = mesh.faces[0].texture == 1;
+            let editable =
+                matches!(mode, PickMode::Paint { accessory: target } if target == accessory);
             let img = if accessory {
                 self.accessory?.1
             } else {
@@ -1072,6 +1106,9 @@ impl<'a> Scene<'a> {
             let mut surface_t = nearest;
             let mut fallback_t = nearest;
             for face in mesh.faces {
+                if face.pick_only && matches!(mode, PickMode::Sample) {
+                    continue;
+                }
                 for [a, b, c] in [[0, 1, 2], [2, 3, 0]] {
                     let q = &face.quad;
                     let e1 = q.p[b] - q.p[a];
@@ -1105,7 +1142,7 @@ impl<'a> Scene<'a> {
                         pixel[0].min(img.width() - 1),
                         pixel[1].min(img.height() - 1),
                     ];
-                    if (face.masked || accessory != editing_accessory)
+                    if (face.masked || !editable)
                         && !face.solid
                         && img.get_pixel(pixel[0], pixel[1])[3] == 0
                     {
@@ -1135,7 +1172,12 @@ impl<'a> Scene<'a> {
                 selected = Some(hit);
             }
         }
-        let hit = selected.filter(|h| h.accessory == editing_accessory)?;
+        let hit = selected?;
+        if let PickMode::Paint { accessory } = mode
+            && accessory != hit.accessory
+        {
+            return None;
+        }
         if let (Some(world), Some(transform)) = (&self.world, world_transform)
             && world
                 .intersections(
@@ -1182,6 +1224,44 @@ mod tests {
                     .hand()
                     .is_some(),
                 supported
+            );
+        }
+    }
+
+    #[test]
+    fn sampling_looks_through_empty_outer_layers_without_changing_paint_hits() {
+        let model = Model::builtin("Players/Steve").unwrap();
+        let camera = Camera::default();
+        let size = [400, 400];
+        let at = [200., 200.];
+        let mut image = RgbaImage::new(64, 64);
+        let color = [38, 82, 190, 255];
+        for y in 20..32 {
+            for x in 20..28 {
+                image.put_pixel(x, y, Rgba(color));
+            }
+        }
+        for layers in [false, true] {
+            let options = Options {
+                layers,
+                ..Default::default()
+            };
+            let scene = Scene::new(&model, &image, &camera, &options);
+            let paint = scene.pick(size, at).unwrap();
+            assert_eq!(model.parts[paint.part].kind, "ChestArmor");
+            assert_eq!(scene.sample_color(size, at), Some(color));
+            assert_eq!(scene.sample_color(size, [2., 2.]), None);
+            assert_eq!(scene.sample_color(size, [10., 395.]), None);
+            let mut jacket = image.clone();
+            let outer = [215, 17, 19, 128];
+            for y in 36..48 {
+                for x in 20..28 {
+                    jacket.put_pixel(x, y, Rgba(outer));
+                }
+            }
+            assert_eq!(
+                Scene::new(&model, &jacket, &camera, &options).sample_color(size, at),
+                Some(outer)
             );
         }
     }

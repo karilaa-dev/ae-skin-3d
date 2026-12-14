@@ -8,6 +8,35 @@ use mcskin_editor::project::{Content, Overlay};
 pub(super) enum Action {
     Draw(Option<usize>),
     Move(usize),
+    Resize(usize),
+}
+
+const HANDLE_RADIUS: f32 = 6.;
+
+// Project the drag onto the original diagonal. This keeps the top left
+// fixed and avoids accumulating rounding errors or sticking at the limits.
+fn resized_scale(scale: f32, [w, h]: [f32; 2], [dx, dy]: [f32; 2]) -> f32 {
+    (scale * (1. + (dx * w + dy * h) / (w * w + h * h))).clamp(0.1, 10.)
+}
+
+fn reference_pixel<'a>(
+    sheet: Sheet,
+    notes: impl DoubleEndedIterator<Item = &'a Overlay>,
+    at: [f32; 2],
+) -> Option<[u8; 4]> {
+    notes.rev().find_map(|note| {
+        let Content::Reference { image, .. } = &note.content else {
+            return None;
+        };
+        let reference = Sheet {
+            rect: sheet.reference_rect(note, image),
+            dims: [image.width(), image.height()],
+            ..sheet
+        };
+        let [x, y] = reference.pixel(at)?;
+        let pixel = image.get_pixel_checked(x, y)?;
+        (pixel[3] != 0).then_some(pixel.0)
+    })
 }
 
 fn hits_path(points: &[[f32; 2]], at: [f32; 2], radius: f32) -> bool {
@@ -69,6 +98,23 @@ impl EditorWindow {
             .find(|s| Some(s.id) == self.app.active)
     }
 
+    fn selected_reference(&self, sheet: Sheet) -> Option<(usize, [f32; 4])> {
+        if !self.notes_mode() || self.project_ui.tool != NoteTool::Move {
+            return None;
+        }
+        let project = self.app.project()?;
+        let index = self.project_ui.selected?;
+        let item = self
+            .project_ui
+            .draft
+            .as_ref()
+            .or_else(|| project.overlays.get(index))?;
+        let Content::Reference { image, .. } = &item.content else {
+            return None;
+        };
+        (project.show_overlays && item.visible).then(|| (index, sheet.reference_rect(item, image)))
+    }
+
     pub(super) fn start_note(
         &mut self,
         at: [f32; 2],
@@ -119,6 +165,14 @@ impl EditorWindow {
             NoteTool::Text => {
                 self.new_text_note(position, w, cx);
                 return None;
+            }
+            NoteTool::Move
+                if let Some((index, [x, y, width, height])) = self.selected_reference(sheet)
+                    && (at[0] - x - width).abs().max((at[1] - y - height).abs())
+                        <= HANDLE_RADIUS
+                            * self.viewport.surfaces[Pane::Sheet.index()].render_scale() =>
+            {
+                (Action::Resize(index), p.overlays[index].clone())
             }
             NoteTool::Move => {
                 // Ink and labels are painted on top of references, even when
@@ -174,7 +228,16 @@ impl EditorWindow {
         let Some(draft) = &mut self.project_ui.draft else {
             return;
         };
-        if matches!(action, Action::Move(_)) {
+        if let Action::Resize(i) = action {
+            let Some(original) = self.app.project().and_then(|p| p.overlays.get(i)) else {
+                return;
+            };
+            if let Content::Reference { image, .. } = &original.content {
+                let [_, _, width, height] = sheet.reference_rect(original, image);
+                let delta = std::array::from_fn(|axis| at[axis] - drag.start[axis]);
+                draft.scale = resized_scale(original.scale, [width, height], delta);
+            }
+        } else if matches!(action, Action::Move(_)) {
             for axis in 0..2 {
                 draft.position[axis] += (at[axis] - drag.last[axis]) / sheet.rect[2];
             }
@@ -207,13 +270,14 @@ impl EditorWindow {
                 .editor
                 .document(id)
                 .is_some_and(|d| d.revision() == revision)
-            || (matches!(action, Action::Move(_)) && at == drag.start)
+            || (matches!(action, Action::Move(_) | Action::Resize(_)) && at == drag.start)
+            || matches!(action, Action::Resize(i) if self.app.project().is_some_and(|p| p.overlays[i].scale == draft.scale))
         {
             self.changed(cx);
             return;
         }
         match action {
-            Action::Move(i) => self.project_edit(cx, |p| p.overlays[i] = draft),
+            Action::Move(i) | Action::Resize(i) => self.project_edit(cx, |p| p.overlays[i] = draft),
             Action::Draw(Some(i)) => {
                 self.project_ui.selected = Some(i);
                 self.project_edit(cx, |p| p.overlays[i].append_ink(draft));
@@ -228,14 +292,14 @@ impl EditorWindow {
         }
     }
 
-    fn visible_notes(&self) -> impl Iterator<Item = &Overlay> {
+    fn visible_notes(&self) -> impl DoubleEndedIterator<Item = &Overlay> {
         let moving = self
             .viewport
             .drag
             .as_ref()
             .and_then(|drag| match drag.gesture {
                 Gesture::Note {
-                    action: Action::Move(i),
+                    action: Action::Move(i) | Action::Resize(i),
                     ..
                 } => Some(i),
                 _ => None,
@@ -250,23 +314,8 @@ impl EditorWindow {
             .chain(self.project_ui.draft.as_ref())
     }
 
-    /// A reference may partially cover the texture itself. Only its visible
-    /// pixels should take priority over the underlying unmodified texel.
-    pub(super) fn reference_at(&self, sheet: Sheet, at: [f32; 2]) -> bool {
-        self.visible_notes().any(|note| {
-            let Content::Reference { image, .. } = &note.content else {
-                return false;
-            };
-            let reference = Sheet {
-                rect: sheet.reference_rect(note, image),
-                dims: [image.width(), image.height()],
-                ..sheet
-            };
-            reference
-                .pixel(at.map(|v| v.floor() + 0.5))
-                .and_then(|[x, y]| image.get_pixel_checked(x, y))
-                .is_some_and(|pixel| pixel[3] != 0)
-        })
+    pub(super) fn reference_color(&self, sheet: Sheet, at: [f32; 2]) -> Option<[u8; 4]> {
+        reference_pixel(sheet, self.visible_notes(), at)
     }
 
     pub(super) fn draw_references(&self, pixels: &mut RgbaImage, sheet: Sheet) {
@@ -291,11 +340,11 @@ impl EditorWindow {
                         .filter(|n| !matches!(n.content, Content::Reference { .. }))
                         .cloned()
                         .collect::<Vec<_>>();
-                    Some((sheet, scale, notes))
+                    Some((sheet, scale, notes, this.selected_reference(sheet)))
                 })
             },
             |bounds, frame, w, cx| {
-                let Some((sheet, scale, notes)) = frame else {
+                let Some((sheet, scale, notes, selection)) = frame else {
                     return;
                 };
                 let [x, y, width, _] = sheet.rect;
@@ -360,6 +409,24 @@ impl EditorWindow {
                         _ => {}
                     }
                 }
+                if let Some((_, [x, y, width, height])) = selection {
+                    let rect = Bounds::new(
+                        bounds.origin + point(px(x / scale), px(y / scale)),
+                        size(px(width / scale), px(height / scale)),
+                    );
+                    let accent = cx.theme().primary;
+                    w.paint_quad(gpui::outline(rect, accent, Default::default()));
+                    let r = px(HANDLE_RADIUS);
+                    let handle = Bounds::centered_at(rect.bottom_right(), size(r * 2., r * 2.));
+                    w.paint_quad(fill(handle, accent).corner_radii(px(2.)));
+                    w.paint_quad(
+                        gpui::outline(handle, cx.theme().primary_foreground, Default::default())
+                            .corner_radii(px(2.)),
+                    );
+                    if handle.contains(&w.mouse_position()) {
+                        w.set_window_cursor_style(CursorStyle::ResizeUpLeftDownRight);
+                    }
+                }
             },
         )
         .absolute()
@@ -370,7 +437,58 @@ impl EditorWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, Content, Overlay, hits_path, stroke_at};
+    use super::{
+        Arc, Content, Overlay, RgbaImage, Sheet, hits_path, reference_pixel, resized_scale,
+        stroke_at,
+    };
+
+    #[test]
+    fn dragging_a_corner_scales_from_the_original_size_and_stops_at_project_limits() {
+        let scale = |delta| resized_scale(2., [160., 80.], delta);
+        assert_eq!(scale([0., 0.]), 2.);
+        assert_eq!(scale([80., 40.]), 3.);
+        assert_eq!(scale([-80., -40.]), 1.);
+        assert_eq!(scale([-300., -200.]), 0.1);
+        assert_eq!(scale([1000., 500.]), 10.);
+    }
+
+    #[test]
+    fn dropper_reads_top_reference_pixels_outside_the_sheet_and_through_clear_areas() {
+        let sheet = Sheet {
+            id: 1,
+            rect: [20., 30., 100., 100.],
+            dims: [64, 64],
+        };
+        let red = [220, 10, 20, 255];
+        let blue = [10, 20, 180, 128];
+        let reference = |id, left| {
+            let mut image = RgbaImage::from_pixel(2, 1, image::Rgba(red));
+            image.put_pixel(0, 0, image::Rgba(left));
+            Overlay {
+                visible: true,
+                position: [1.1, 0.],
+                scale: 2.,
+                content: Content::Reference {
+                    id,
+                    name: String::new(),
+                    image: Arc::new(image),
+                },
+            }
+        };
+        let mut notes = [reference(2, red), reference(3, blue)];
+        let at = [164.5, 42.5];
+        assert_eq!(sheet.pixel(at), None);
+        assert_eq!(reference_pixel(sheet, notes.iter(), at), Some(blue));
+        assert_eq!(
+            reference_pixel(sheet, notes.iter(), [184.5, 42.5]),
+            Some(red)
+        );
+        assert_eq!(reference_pixel(sheet, notes.iter(), [164.5, 79.5]), None);
+        notes[1] = reference(3, [0; 4]);
+        assert_eq!(reference_pixel(sheet, notes.iter(), at), Some(red));
+        notes[0].scale = 0.5;
+        assert_eq!(reference_pixel(sheet, notes.iter(), at), None);
+    }
 
     #[test]
     fn ink_hit_test_follows_segments_dots_and_transformed_layers() {

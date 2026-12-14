@@ -115,12 +115,11 @@ pub(crate) struct EditorWindow {
     viewport: Viewport,
     detached: Option<AnyWindowHandle>,
     split_drag: Option<hybrid::SplitDrag>,
-    /// While dragging the screen picker, remember which ink Shift selected.
     #[cfg(windows)]
-    screen_drag: Option<bool>,
+    screen_pick: Option<screen_picker::ScreenPick>,
     project_ui: projects::ProjectUi,
     walkthrough: Option<walkthrough::Walkthrough>,
-    paused_walks: HashMap<(mcskin_storage::SceneId, mcskin_editor::DocId), walkthrough::PausedWalk>,
+    paused_walks: HashMap<mcskin_storage::SceneId, walkthrough::PausedWalk>,
     walk_pointer_cache: walk_pointer::WalkPointerCache,
     scene_assets: scene_assets::SceneAssets,
     scenes_open: bool,
@@ -201,7 +200,7 @@ impl EditorWindow {
         cx.observe(&sidebar_rows, |_, _, cx| cx.notify()).detach();
         cx.observe_window_activation(window, |this, w, cx| {
             #[cfg(windows)]
-            if !w.is_window_active() && this.screen_drag.take().is_some() {
+            if !w.is_window_active() && this.screen_pick.take().is_some() {
                 cx.notify();
             }
             if !w.is_window_active() && this.split_drag.is_some() {
@@ -225,7 +224,7 @@ impl EditorWindow {
             detached: None,
             split_drag: None,
             #[cfg(windows)]
-            screen_drag: None,
+            screen_pick: None,
             project_ui: Default::default(),
             walkthrough: None,
             paused_walks: HashMap::new(),
@@ -608,7 +607,7 @@ impl Render for EditorWindow {
         {
             self.focus.focus(window, cx);
         }
-        crate::panels::Thumbnail::begin_frame(window, cx);
+        crate::panels::Thumbnail::begin_frame(&self.app, window, cx);
         self.update_layer_thumbnails(window);
         self.release_hidden_frames(window);
         if self.view_mode() == ViewMode::FirstPerson
@@ -821,7 +820,7 @@ impl Render for EditorWindow {
             root = root.child(self.walkthrough_overlay(cx));
         }
         #[cfg(windows)]
-        if self.screen_drag.is_some() {
+        if self.screen_pick.is_some() {
             root = root.child(
                 canvas(
                     |_, _, _| (),

@@ -3,7 +3,7 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -302,38 +302,67 @@ impl Project {
         self.layers.insert(self.active, layer);
     }
 
-    /// Only replace both sources if every saved outfit uses them as a pair
-    /// in this order (or uses neither).
-    pub fn merge_needs_sources(&self, index: usize) -> bool {
-        let pair = [self.layers[index - 1].id, self.layers[index].id];
+    pub fn can_merge(&self, selected: &BTreeSet<u64>) -> bool {
+        selected.len() >= 2
+            && self
+                .layers
+                .iter()
+                .filter(|l| l.visible && selected.contains(&l.id))
+                .count()
+                == selected.len()
+    }
+
+    /// A preset can use the replacement only when it draws all the selected
+    /// layers consecutively in stack order, or none of them.
+    pub fn merge_needs_sources(&self, selected: &BTreeSet<u64>) -> bool {
+        let order: Vec<_> = self
+            .layers
+            .iter()
+            .map(|l| l.id)
+            .filter(|id| selected.contains(id))
+            .collect();
         self.presets.iter().any(|p| {
-            p.visible.iter().any(|id| pair.contains(id))
-                && !p.visible.windows(2).any(|ids| ids == pair)
+            p.visible
+                .iter()
+                .position(|id| selected.contains(id))
+                .is_some_and(|start| !p.visible[start..].starts_with(&order))
         })
     }
 
-    pub fn merge_down(&mut self, index: usize) {
-        if index == 0
-            || index >= self.layers.len()
-            || !self.layers[index - 1].visible
-            || !self.layers[index].visible
-        {
+    pub fn merge_layers(&mut self, selected: &BTreeSet<u64>) {
+        if !self.can_merge(selected) {
             return;
         }
-        let lower = &self.layers[index - 1];
-        let upper = &self.layers[index];
-        let pixels =
-            self.composite_layers([lower.pixels.as_ref(), upper.pixels.as_ref()].into_iter());
-        if self.merge_needs_sources(index) {
-            let name = format!("{} + {}", lower.name, upper.name);
-            self.layers[index - 1].visible = false;
-            self.layers[index].visible = false;
-            self.active = index;
+        let bottom = self
+            .layers
+            .iter()
+            .position(|l| selected.contains(&l.id))
+            .unwrap();
+        let sources = self.layers.iter().filter(|l| selected.contains(&l.id));
+        let pixels = self.composite_layers(sources.clone().map(|l| l.pixels.as_ref()));
+        self.active = bottom;
+        if self.merge_needs_sources(selected) {
+            let name = sources
+                .map(|l| l.name.as_str())
+                .collect::<Vec<_>>()
+                .join(" + ");
+            for layer in &mut self.layers {
+                if selected.contains(&layer.id) {
+                    layer.visible = false;
+                }
+            }
             self.add_layer(name, pixels);
         } else {
-            self.layers[index - 1].pixels = Arc::new(pixels);
-            self.active = index - 1;
-            self.remove_layer(index);
+            // Reuse the lowest selected ID so compatible presets still
+            // reference the result. Leave every unselected layer in order.
+            self.layers[bottom].pixels = Arc::new(pixels);
+            let keep = self.layers[bottom].id;
+            let retain = |id: &u64| *id == keep || !selected.contains(id);
+            self.layers.retain(|l| retain(&l.id));
+            for preset in &mut self.presets {
+                preset.visible.retain(retain);
+                preset.order.retain(retain);
+            }
         }
     }
 
