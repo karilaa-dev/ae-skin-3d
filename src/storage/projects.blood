@@ -1,0 +1,210 @@
+namespace skin
+
+/// The manifest is the commit point. Generated outfits and manual exports
+/// are not sources and must never participate in a project's conflict check.
+pub struct LoadedProject {
+    pub project: Project
+    pub digest: str
+    priv manifest: Manifest
+    priv manifest_hash: str
+}
+
+priv fn prefix(id: u64, reference: Option<str>, version: u32) -> str {
+    let key = if id < 10 { "00$id" } else if id < 100 { "0$id" } else { "$id" }
+    if reference is .Some(label) {
+        if version == 1 { return "reference-$key-" }
+        return "references/${safe_stem(label, "reference")}-$key-"
+    }
+    "layer-$key-"
+}
+
+priv fn source_name(m: Manifest, id: u64, ref: Option<str>) -> str fails { Error } {
+    let name = m.files.get("$id") ?? { fail problem("Missing source file $id") }
+    let head = prefix(id, ref, m.version)
+    if !name.starts_with(head) || !name.ends_with(".png") || name.len() != head.len() + 20 {
+        fail problem("Invalid source file $name")
+    }
+    for k in head.len()..(head.len() + 16) {
+        if std.enc.hex_nibble(name.byte(k)).is_none() { fail problem("Invalid source hash") }
+    }
+    name
+}
+
+priv fn load_source(folder: str, name: str, mut hashes: Vec<u8>, mut budget: u64) -> image.Image
+    needs { std.sys.Fs } fails { Error } {
+    if name.starts_with("references/") && !is_dir(std.path.join(folder, "references")) {
+        fail problem("Invalid references folder")
+    }
+    let bytes = read_file(std.path.join(folder, name))?
+    hashes.push_bytes(std.crypto.sha256(bytes))
+    let limits = image.Caps { max_pixels: std.num.min(budget, image.DEFAULT_MAX_PIXELS) }
+    let img = image.png_decode(bytes, limits, .Libpng) ?? { fail problem("Cannot decode $name") }
+    budget -= img.w.to_u64() * img.h.to_u64()
+    img
+}
+
+pub fn load_project(folder: str) -> LoadedProject needs { std.sys.Fs } fails { Error } {
+    if !is_dir(folder) { fail problem("Expected a project folder") }
+    let data = read_file(std.path.join(folder, MANIFEST), 16777216)?
+    let m = std.json.decode_bytes<Manifest>(data) ?? { fail problem("Invalid project manifest") }
+    if m.version < 1 || m.version > 3 { fail problem("Unsupported project version ${m.version}") }
+    let p = Project { model: m.model.clone(), layers: [], active: m.active, presets: m.presets.clone(), show_overlays: m.show_overlays }
+    let hashes: Vec<u8> = []
+    hashes.push_bytes(std.crypto.sha256(data))
+    let budget: u64 = 134217728
+    let seen: Set<u64> = []
+    for l in m.layers {
+        if !seen.insert(l.id) { fail problem("Duplicate layer ID") }
+        let name = source_name(m, l.id, .None)?
+        let texture = load_source(folder, name, mut hashes, mut budget)?
+        p.layers.push(Layer { id: l.id, name: l.name.clone(), visible: l.visible, texture: move texture })
+    }
+    let groups: [Option<u64>; 2] = [.None, .None]
+    for info in m.overlays {
+        let n = note_from(info)?
+        if n.kind == .Reference {
+            if !seen.insert(n.id) { fail problem("Duplicate reference ID") }
+            let name = source_name(m, n.id, .Some(n.name.clone()))?
+            n.reference = load_source(folder, name, mut hashes, mut budget)?
+        }
+        if info.content.ink.is_some() {
+            if !(n.scale >= 0.1 && n.scale <= 10.0) { fail problem("Invalid stroke scale") }
+            let group: u64 = if n.visible { 1 } else { 0 }
+            let index = groups[group] ?? p.notes.len()
+            if index == p.notes.len() {
+                p.notes.push(Note { kind: .Drawing, name: "", visible: n.visible })
+                groups[group] = .Some(index)
+            }
+            let ink = n.strokes.pop() ?? { fail problem("Missing legacy stroke") }
+            ink.width = n.scale
+            p.notes[index].append(move ink, n.position)
+        } else { p.notes.push(move n) }
+    }
+    if seen.len() != m.files.len() || !p.valid() { fail problem("Inconsistent layers, presets or notes") }
+    if m.version < 3 {
+        for preset in mut p.presets { preset.order = preset.resolve(p.layers) }
+    }
+    LoadedProject { project: move p, digest: digest(hashes), manifest: move m, manifest_hash: digest(data) }
+}
+
+priv struct PendingFile { name: str, data: Vec<u8>, expected: str = "" }
+
+priv struct Publication {
+    meta: Manifest
+    writes: Vec<PendingFile> = []
+    hashes: Vec<u8> = []
+}
+
+pub fn encoded(img: image.Image) -> Vec<u8> fails { Error } {
+    image.png_encode(img) ?? { fail problem("Could not encode PNG") }
+}
+
+priv fn stage_source(mut plan: Publication, folder: str, id: u64, ref: Option<str>, img: image.Image)
+    needs { std.sys.Fs } fails { Error } {
+    let data = encoded(img)?
+    let hash = std.crypto.sha256(data)
+    let name = "${prefix(id, ref, 3)}${std.enc.hex_str(hash[0..8])}.png"
+    let path = std.path.join(folder, name)
+    if exists(path) {
+        if !file_matches(path, std.enc.hex_32(hash)) { fail problem("File changed on disk. Reopen $name before saving.") }
+    } else { plan.writes.push(PendingFile { name: name.clone(), data: move data }) }
+    plan.meta.files.insert("$id", name.clone())
+    plan.hashes.push_bytes(hash)
+}
+
+priv fn stage_outfits(mut plan: Publication, folder: str, p: Project, old: Map<str, str>)
+    needs { std.sys.Fs } fails { Error } {
+    let used: Set<str> = []
+    for preset in p.presets {
+        let stem = if safe_name(preset.name) { preset.name.clone() } else { safe_stem(preset.name, "Preset") }
+        if !safe_name(stem) { stem = "Preset $stem" }
+        let bytes = encoded(p.flatten(preset.visible))?
+        let hash = digest(bytes)
+        let i: u64 = 0
+        loop {
+            i += 1
+            let leaf = if i == 1 { "$stem.png" } else { "$stem ($i).png" }
+            if !used.insert(leaf.lower()) { continue }
+            let name = "presets/$leaf"
+            let path = std.path.join(folder, name)
+            let expected = ""
+            if exists(path) {
+                expected = old.get(name) ?? { continue }
+                if !file_matches(path, expected) { continue }
+            }
+            if expected != hash {
+                plan.writes.push(PendingFile { name: name.clone(), data: move bytes, expected: move expected })
+            }
+            plan.meta.preset_files.insert(move name, move hash)
+            break
+        }
+    }
+}
+
+priv fn retire_outputs(folder: str, old: Manifest, fresh: Manifest) needs { std.sys.Fs } {
+    // The old layer and reference paths have been checked by load_project.
+    for name in old.files.values_view() {
+        if fresh.files.values().contains(name) { continue }
+        let path = std.path.join(folder, name)
+        let data = read_file(path) ?? { continue }
+        let hash = digest(data)
+        if name.ends_with("${hash[0..16]}.png") { std.sys.Fs.remove(path) ?? {} }
+    }
+    // Only consider real directory entries for preset cleanup. Metadata is
+    // untrusted and may contain unrelated paths or traversal components.
+    let dir = std.path.join(folder, "presets")
+    if !is_dir(dir) { return }
+    let entries = std.sys.Fs.list(dir) ?? { return }
+    for item in entries {
+        if item.kind != .File || !item.name.ends_with(".png") { continue }
+        let key = "presets/${item.name}"
+        if fresh.preset_files.contains(key) { continue }
+        let .Some(hash) = old.preset_files.get_view(key) else { continue }
+        let path = std.path.join(dir, item.name)
+        if file_matches(path, hash) { std.sys.Fs.remove(path) ?? {} }
+    }
+}
+
+pub fn save_project(folder: str, p: Project, expected: str) -> str needs { std.sys.Fs } fails { Error } {
+    if !p.valid() { fail problem("Cannot save an invalid project") }
+    ensure_dir(folder)?
+    ensure_dir(std.path.join(folder, "presets"))?
+    let path = std.path.join(folder, MANIFEST)
+    let old = Manifest { model: "", presets: [], active: 0, show_overlays: true }
+    let old_hash = ""
+    if !expected.is_empty() {
+        let loaded = load_project(folder)?
+        if loaded.digest != expected { fail problem("Project changed on disk. Reopen it before saving.") }
+        old = move loaded.manifest
+        old_hash = move loaded.manifest_hash
+    } else if exists(path) { fail problem("A project already exists here") }
+    let plan = Publication { meta: Manifest {
+        model: p.model.clone(), active: p.active, presets: p.presets.clone(), show_overlays: p.show_overlays
+    } }
+    for l in p.layers {
+        stage_source(mut plan, folder, l.id, .None, l.texture)?
+        plan.meta.layers.push(LayerInfo { id: l.id, name: l.name.clone(), visible: l.visible })
+    }
+    for n in p.notes {
+        if n.kind == .Reference {
+            ensure_dir(std.path.join(folder, "references"))?
+            stage_source(mut plan, folder, n.id, .Some(n.name.clone()), n.reference)?
+        }
+        plan.meta.overlays.push(note_info(n))
+    }
+    stage_outfits(mut plan, folder, p, old.preset_files)?
+    let data = std.json.encode_pretty(plan.meta)
+    if !expected.is_empty() && load_project(folder)?.digest != expected {
+        fail problem("Project changed during save")
+    }
+    for write in plan.writes {
+        replace_file(std.path.join(folder, write.name), write.data, write.expected)?
+    }
+    replace_file(path, data, old_hash)?
+    retire_outputs(folder, old, plan.meta)
+    ensure_dir(std.path.join(folder, "export")) ?? {}
+    let hashes: Vec<u8> = []
+    hashes.push_bytes(std.crypto.sha256(data))
+    hashes.push_bytes(plan.hashes)
+    digest(hashes)
+}

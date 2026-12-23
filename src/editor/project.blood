@@ -1,0 +1,262 @@
+namespace skin
+
+pub struct Layer {
+    pub id: u64
+    pub name: str
+    pub visible: bool = true
+    pub texture: image.Image
+}
+
+@derive(std.Json, Eq)
+pub struct Preset {
+    pub name: str
+    pub visible: Vec<u64>
+    pub order: Vec<u64> = []
+}
+
+pub struct Ink {
+    pub points: Vec<[f32; 2]>
+    pub color: [u8; 4]
+    pub width: f32
+}
+
+@derive(Copy, Eq)
+pub enum NoteKind { Drawing, Text, Reference }
+
+/// Sheet coordinates are in texture widths. Notes never enter a flattened PNG.
+pub struct Note {
+    pub kind: NoteKind
+    pub name: str
+    pub visible: bool = true
+    pub position: [f32; 2] = [0.0, 0.0]
+    pub scale: f32 = 1.0
+    pub color: [u8; 4] = [255, 255, 255, 255]
+    pub strokes: Vec<Ink> = []
+    pub id: u64 = 0
+    pub reference: image.Image = blank(0, 0)
+}
+
+pub fn Note.append(mut note: Note, move ink: Ink, origin: [f32; 2]) {
+    if note.kind != .Drawing { return }
+    if note.strokes.is_empty() { note.position = origin }
+    let width = ink.width
+    for point in mut ink.points {
+        for i in 0..2u64 {
+            point[i] = (origin[i] - note.position[i] + point[i] * width) / note.scale
+        }
+    }
+    ink.width = width / note.scale
+    note.strokes.push(move ink)
+}
+
+pub struct Project {
+    pub model: str = "Players/Steve"
+    pub layers: Vec<Layer>
+    pub active: u64 = 0
+    pub presets: Vec<Preset> = []
+    pub show_overlays: bool = true
+    pub notes: Vec<Note> = []
+}
+
+pub fn Project.new(name: str, move texture: image.Image) -> Project {
+    Project { layers: [Layer { id: 1, name: name.clone(), texture: move texture }] }
+}
+
+pub fn Project.index(p: Project, id: u64) -> Option<u64> {
+    p.layers.find_index { item => item.id == id }
+}
+
+pub fn Project.next_id(p: Project) -> u64 {
+    let last: u64 = 0
+    for l in p.layers { last = std.num.max(last, l.id) }
+    for n in p.notes { last = std.num.max(last, n.id) }
+    if last == std.u64.MAX { return last }
+    last + 1
+}
+
+priv fn valid_point(xy: [f32; 2]) -> bool { xy[0].abs() < 100000.0 && xy[1].abs() < 100000.0 }
+
+pub fn Project.valid(p: Project) -> bool {
+    if p.active >= p.layers.len() { return false }
+    let w = p.layers[0].texture.w
+    let h = p.layers[0].texture.h
+    if w == 0 || h == 0 { return false }
+    let ids: Set<u64> = []
+    for l in p.layers {
+        if l.texture.w != w || l.texture.h != h || l.id == std.u64.MAX || !ids.insert(l.id) { return false }
+    }
+    for outfit in p.presets {
+        let order = outfit.saved_order()
+        let seen: Set<u64> = []
+        let at: u64 = 0
+        for id in order {
+            if !ids.contains(id) || !seen.insert(id) { return false }
+            if outfit.visible.contains(id) {
+                if at >= outfit.visible.len() || outfit.visible[at] != id { return false }
+                at += 1
+            }
+        }
+        if at != outfit.visible.len() { return false }
+    }
+    for n in p.notes {
+        if !valid_point(n.position) || !(n.scale >= 0.1 && n.scale <= 10.0) { return false }
+        if n.kind == .Reference {
+            if n.id == std.u64.MAX || !ids.insert(n.id) || n.reference.w == 0 || n.reference.h == 0 { return false }
+        }
+        for stroke in n.strokes {
+            if !(stroke.width >= 0.01 && stroke.width <= 100.0) { return false }
+            for xy in stroke.points { if !valid_point(xy) { return false } }
+        }
+    }
+    true
+}
+
+pub fn Project.add(mut p: Project, name: str, move texture: image.Image) -> bool {
+    if texture.w != p.layers[0].texture.w || texture.h != p.layers[0].texture.h { return false }
+    let id = p.next_id()
+    if id == std.u64.MAX { return false }
+    let layer = Layer { id, name: name.clone(), texture: move texture }
+    p.layers.insert(p.active + 1, move layer) ?? { return false }
+    p.active += 1
+    true
+}
+
+pub fn Project.duplicate(mut p: Project, index: u64, name: str) -> bool {
+    if index >= p.layers.len() || p.next_id() == std.u64.MAX { return false }
+    let layer = p.layers[index].clone()
+    layer.id = p.next_id()
+    layer.name = name.clone()
+    p.layers.insert(index + 1, move layer) ?? { return false }
+    p.active = index + 1
+    true
+}
+
+pub fn Project.move_layer(mut p: Project, from: u64, to: u64) -> bool {
+    if from >= p.layers.len() || to >= p.layers.len() || from == to { return false }
+    let layer = p.layers.remove(from) ?? { return false }
+    p.layers.insert(to, move layer) ?? { return false }
+    p.active = to
+    true
+}
+
+priv fn select_visible(mut p: Project) {
+    if p.layers[p.active].visible { return }
+    for i in 0..p.layers.len() {
+        if p.layers[i].visible { p.active = i }
+    }
+}
+
+pub fn Project.remove(mut p: Project, index: u64) -> bool {
+    if index >= p.layers.len() || p.layers.len() < 2 { return false }
+    let id = p.layers[index].id
+    let _ = p.layers.remove(index) ?? { return false }
+    for preset in mut p.presets { forget_layers(mut preset,[id]) }
+    if p.active > index || p.active == p.layers.len() { p.active -= 1 }
+    select_visible(mut p)
+    true
+}
+
+pub fn Project.preset(p: Project, name: str) -> Preset {
+    let out = Preset { name: name.clone(), visible: [] }
+    for l in p.layers {
+        out.order.push(l.id)
+        if l.visible { out.visible.push(l.id) }
+    }
+    out
+}
+
+priv fn Preset.saved_order(p: Preset) -> [u64] {
+    if p.order.is_empty() { p.visible.view_of() } else { p.order.view_of() }
+}
+
+/// Replace only saved slots. Unrelated layers retain their stack position.
+pub fn Preset.resolve(preset: Preset, layers: Vec<Layer>) -> Vec<u64> {
+    let order = preset.saved_order()
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    for l in layers {
+        if (preset.order.contains(l.id) || preset.visible.contains(l.id)) && at < order.len() {
+            out.push(order[at])
+            at += 1
+        } else { out.push(l.id) }
+    }
+    out
+}
+
+pub fn Project.apply(mut p: Project, index: u64) -> bool {
+    if index >= p.presets.len() { return false }
+    let order = p.presets[index].resolve(p.layers)
+    let selected = p.layers[p.active].id
+    for i in 0..order.len() {
+        let id = order[i]
+        let .Some(j) = p.index(id) else { return false }
+        p.layers.swap(i, j)
+        p.layers[i].visible = p.presets[index].visible.contains(id)
+        if id == selected { p.active = i }
+    }
+    select_visible(mut p)
+    true
+}
+
+pub fn Project.composite(p: Project) -> image.Image { p.flatten(p.preset("").visible) }
+
+pub fn Project.flatten(p: Project, order: Vec<u64>) -> image.Image {
+    let out = blank(0, 0)
+    for id in order {
+        let .Some(i) = p.index(id) else { continue }
+        if out.w == 0 { out = p.layers[i].texture.clone(); continue }
+        for k in 0..(out.pixels.len() / 4) {
+            let c = pixel_at(p.layers[i].texture, k)
+            if c[3] != 0 {
+                let result = over(c, pixel_at(out, k))
+                put(mut out, k, result)
+            }
+        }
+    }
+    if out.w == 0 { return blank(p.layers[0].texture.w, p.layers[0].texture.h) }
+    out
+}
+
+/// A preset must either omit the entire selection or draw it consecutively
+/// in stack order. Otherwise retain the original sources as hidden layers.
+pub fn Project.needs_sources(p: Project, order: Vec<u64>) -> bool {
+    for preset in p.presets {
+        for i in 0..preset.visible.len() {
+            if !order.contains(preset.visible[i]) { continue }
+            if i + order.len() > preset.visible.len() { return true }
+            for j in 0..order.len() {
+                if preset.visible[i + j] != order[j] { return true }
+            }
+            break
+        }
+    }
+    false
+}
+
+pub fn Project.merge(mut p: Project, selected: Vec<u64>) -> bool {
+    if selected.len() < 2 { return false }
+    let order: Vec<u64> = []
+    let names: Vec<str> = []
+    for l in p.layers {
+        if l.visible && selected.contains(l.id) { order.push(l.id); names.push(l.name.clone()) }
+    }
+    if order.len() != selected.len() { return false }
+    let pixels = p.flatten(order)
+    let keep = order[0]
+    p.active = p.index(keep) ?? 0
+    if p.needs_sources(order) {
+        if p.next_id() == std.u64.MAX { return false }
+        for l in mut p.layers { if selected.contains(l.id) { l.visible = false } }
+        return p.add(std.text.join(names, " + "), move pixels)
+    }
+    p.layers[p.active].texture = move pixels
+    p.layers.retain { l => l.id == keep || !selected.contains(l.id) }
+    let removed = order.slice(1, order.len())
+    for preset in mut p.presets { forget_layers(mut preset,removed) }
+    true
+}
+
+priv fn forget_layers(mut preset: Preset, removed: Vec<u64>) {
+    preset.visible.retain { id => !removed.contains(id) }
+    preset.order.retain { id => !removed.contains(id) }
+}

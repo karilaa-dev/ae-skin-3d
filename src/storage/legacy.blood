@@ -1,0 +1,106 @@
+namespace skin
+
+pub const STEVE: str = "Players/Steve"
+pub const ALEX: str = "Players/Alex"
+pub const CAPE: str = "Players/Cape"
+pub const ELYTRA: str = "Items/Elytra"
+
+/// Legacy MCSkin3D sometimes appended the tags *after* IEND with a
+/// nonstandard CRC. Decode pixels only through IEND, then walk bounded chunks
+/// independently for the old metadata.
+pub fn skin_png(bytes: [u8]) -> image.Image fails { Error } {
+    let end: u64 = 8
+    while end + 12 <= bytes.len() {
+        let n = std.bytes.load_u32_be(bytes, end).to_u64()
+        if n > bytes.len() - end - 12 { break }
+        let last = std.bytes.eq(bytes[end + 4..end + 8], "IEND")
+        end += n + 12
+        if last { return png(bytes[0..end]) ?? { fail problem("Invalid skin PNG") } }
+    }
+    fail problem("Truncated skin PNG")
+}
+
+pub fn legacy_tags(bytes: [u8]) -> (str, bool) {
+    let model = ""
+    let checked = false
+    let pos: u64 = 8
+    while pos + 12 <= bytes.len() {
+        let n = std.bytes.load_u32_be(bytes, pos).to_u64()
+        if n > bytes.len() - pos - 12 { break }
+        let kind = bytes[pos + 4..pos + 8]
+        let data = bytes[pos + 8..pos + 8 + n]
+        pos += n + 12
+        let intl = std.bytes.eq(kind, "iTXt")
+        if n > 8192 || (!intl && !std.bytes.eq(kind, "tEXt")) { continue }
+        let sep = std.bytes.find_byte(data, 0, n, 0)
+        if sep == n { continue }
+        let key = data[0..sep]
+        if !std.bytes.eq(key, "Model") && !std.bytes.eq(key, "ModelChecked") { continue }
+        let at = sep + 1
+        let value = ""
+        if intl {
+            if at + 2 > n || data[at] != 0 || data[at + 1] != 0 { continue }
+            at = std.bytes.find_byte(data, at + 2, n, 0) + 1
+            if at > n { continue }
+            at = std.bytes.find_byte(data, at, n, 0) + 1
+            if at > n { continue }
+            value = std.text.from_utf8_slice(data[at..n]) ?? { continue }
+        } else {
+            for i in at..n { std.text.push_scalar(mut value, data[i].to_u32()) }
+        }
+        if std.bytes.eq(key, "ModelChecked") { checked = value == "1" }
+        else if !value.is_empty() && !value.contains("\0") { model = move value }
+    }
+    (move model, checked)
+}
+
+priv fn arm_pixel(img: image.Image, x: u32, y: u32) -> [u8; 4] {
+    let c = texel(img, x, y)
+    if c[3] == 0 { [0, 0, 0, 0] } else { c }
+}
+
+priv fn uv(n: u32, width: u32) -> u32 { (n.to_u64() * width.to_u64() / 64).to_u32() }
+
+priv fn same_rect(img: image.Image, x: u32, y: u32, w: u32, h: u32, c: [u8; 4]) -> bool {
+    for py in uv(y, img.w)..uv(y + h, img.w) {
+        for px in uv(x, img.w)..uv(x + w, img.w) {
+            if arm_pixel(img, px, py) != c { return false }
+        }
+    }
+    true
+}
+
+pub fn detect_model(bytes: [u8], img: image.Image) -> str {
+    let (stored, checked) = legacy_tags(bytes)
+    let legacy = img.w != img.h
+    let classic = if legacy { "Players/Steve (Minimal)" } else { STEVE }
+    let slim = if legacy { "Players/Alex (Minimal)" } else { ALEX }
+    let model = if stored.is_empty() { classic.clone() } else { stored.clone() }
+    if (checked && !stored.is_empty()) || img.w < 32 || (legacy && img.w.to_u64() != img.h.to_u64() * 2) { return model }
+    if model != STEVE && model != ALEX && model != "Players/Steve (Minimal)" && model != "Players/Alex (Minimal)" { return model }
+    let painted = false
+    for side in 0..2u32 {
+        if legacy && side == 1 { break }
+        let x: u32 = if side == 0 { 40 } else { 32 }
+        let y: u32 = if side == 0 { 16 } else { 48 }
+        let bg = arm_pixel(img, uv(x + 10, img.w), uv(y, img.w))
+        let padding = bg[3] == 0 || ((bg == [0, 0, 0, 255] || bg == [255, 255, 255, 255]) && same_rect(img, x + 12, y, 4, 4, bg))
+        if !padding || !same_rect(img, x + 10, y, 2, 4, bg) || !same_rect(img, x + 14, y + 4, 2, 12, bg) { return classic }
+        if !same_rect(img, x, y + 4, 14, 12, bg) || !same_rect(img, x + 4, y, 6, 4, bg) { painted = true }
+    }
+    if painted { slim } else { model }
+}
+
+pub fn legacy_choice(folder: str, path: str, st: std.sys.Stat) -> Option<str> needs { std.sys.Fs } {
+    if folder.is_empty() || !is_dir(folder) { return .None }
+    let ticks = 621355968000000000i64 + st.modified.ns / 100
+    let upper = ""
+    for ch in path.chars() {
+        std.text.push_scalar(mut upper, if ch == 0x131 { ch } else { std.text.upper_char(ch) })
+    }
+    let key = digest("$upper\n${st.len}\n$ticks").upper()
+    let value = std.sys.Fs.read_text(std.path.join(folder, key)) ?? { return .None }
+    let name = value.trim_matches("\u{feff}").trim()
+    if name.is_empty() || name.contains("\0") { return .None }
+    .Some(move name)
+}

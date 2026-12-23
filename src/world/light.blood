@@ -1,0 +1,92 @@
+namespace skin
+
+/// Separate sky and emitted light, packed as two four-bit levels. Restrict
+/// the dense flood field to the structure plus a small apron of air.
+pub struct LightField {
+    pub origin: Pos = pos(0,0,0)
+    pub dx: u64 = 0
+    pub dy: u64 = 0
+    pub dz: u64 = 0
+    pub values: Vec<u8> = []
+    pub flat: bool = false
+}
+
+priv fn LightField.offset(field: LightField, p: Pos) -> Option<u64> {
+    let x = p.x-field.origin.x
+    let y = p.y-field.origin.y
+    let z = p.z-field.origin.z
+    if x < 0 || y < 0 || z < 0 || x.to_u64() >= field.dx || y.to_u64() >= field.dy || z.to_u64() >= field.dz { return .None }
+    .Some((y.to_u64()*field.dz + z.to_u64())*field.dx + x.to_u64())
+}
+
+pub fn LightField.at(field: LightField, p: Pos) -> u8 {
+    if field.flat { return if p.y < 0 { 0 } else { 240 } }
+    let i = field.offset(p) ?? { return 240 }
+    field.values[i]
+}
+
+priv fn propagate(mut field: LightField, opacity: Vec<u8>, move queue: Vec<u32>, sky: bool) fails { Error } {
+    let cursor = 0u64
+    let plane = field.dx*field.dz
+    let shifts = [plane,plane,field.dx,field.dx,1,1]
+    while cursor < queue.len() {
+        if cursor%65536 == 0 { check_scene_load()? }
+        let i = queue[cursor].to_u64()
+        cursor += 1
+        let source = if sky { field.values[i] >> 4 } else { field.values[i] & 15 }
+        if source <= 1 { continue }
+        let x = i%field.dx
+        let z = (i/field.dx)%field.dz
+        let y = i/plane
+        let allowed = [y>0,y+1<field.dy,z>0,z+1<field.dz,x>0,x+1<field.dx]
+        for side in 0..6u64 {
+            if !allowed[side] { continue }
+            let j = if side%2 == 0 { i-shifts[side] } else { i+shifts[side] }
+            if opacity[j] == 15 { continue }
+            let old = if sky { field.values[j] >> 4 } else { field.values[j] & 15 }
+            let level = source - 1
+            if level <= old { continue }
+            field.values[j] = if sky { (field.values[j] & 15) | (level << 4) } else { (field.values[j] & 240) | level }
+            if level > 1 { queue.push(j.to_u32()) }
+        }
+    }
+}
+
+pub fn make_light(s: Schematic, types: Vec<BlockType>, flat: bool) -> LightField fails { Error } {
+    if flat { return LightField { flat: true } }
+    let dx = (s.max.x-s.min.x+5).to_u64()
+    let dy = (s.max.y-s.min.y+5).to_u64()
+    let dz = (s.max.z-s.min.z+5).to_u64()
+    if dx == 0 || dy == 0 || dz == 0 || dx*dz > 16777216/dy { return LightField {} }
+    let n = dx*dy*dz
+    let field = LightField { origin: s.min.add(pos(-2,-2,-2)),dx,dy,dz,values: Vec.filled(n,0) }
+    let opacity = Vec.filled(n,0u8)
+    let lamps: Vec<u32> = []
+    for section in s.sections {
+        check_scene_load()?
+        for i in 0..4096u64 {
+            let id = section.blocks[i].to_u64()
+            if id == 0 { continue }
+            let at = field.offset(section.position(i)) ?? { continue }
+            opacity[at] = if types[id].opaque || types[id].name == "tinted_glass" { 15 } else if types[id].liquid != 0 || types[id].name.ends_with("leaves") { 1 } else { 0 }
+            let emit = types[id].emission.to_u8()
+            if emit > 0 { field.values[at] = emit; lamps.push(at.to_u32()) }
+        }
+    }
+    let sun: Vec<u32> = []
+    let plane = dx*dz
+    for col in 0..plane {
+        if col%4096 == 0 { check_scene_load()? }
+        let light = 15u8
+        for row in 0..dy {
+            let i = (dy-row-1)*plane+col
+            if opacity[i] >= light { break }
+            light -= opacity[i]
+            field.values[i] |= light << 4
+            if row > 0 && light > 1 { sun.push(i.to_u32()) }
+        }
+    }
+    propagate(mut field,opacity,move sun,true)?
+    propagate(mut field,opacity,move lamps,false)?
+    field
+}

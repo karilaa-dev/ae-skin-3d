@@ -1,0 +1,253 @@
+namespace skin
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { Native, std.os.Libc, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        let result = try run()
+        if result is .Err(err) {
+            std.sys.Stdio.eprintln(err.message)
+            return 1
+        }
+        0
+    }
+}
+
+priv fn run() needs { Native, std.os.Libc, ui.desktop.Host, std.sys.Host, http.Client, std.tasks.Tasks } fails { Error } {
+    // Keep GTK from changing the encoding SDL uses for X11 window captions.
+    if std.os.linux() { Native.gtk_keep_locale() }
+    if !Native.init(32) { fail native_error("Could not initialize video") }
+    defer Native.quit()
+    if !Native.fonts_init() { fail native_error("Could not initialize fonts") }
+    defer Native.fonts_quit()
+    let paths = paths(asset_root()?)?
+    let settings = load_settings(paths.config)?
+    if settings.skin_directories.is_empty() && !setup(paths,mut settings)? { return }
+    let app = App.new(move paths,move settings)?
+    defer App.release(move app)
+    let index = 0u64
+    while std.sys.Env.arg(index) is .Some(file) {
+        if exists(file) {
+            if (try app.open_file(file,true)) is .Err(err) { app.message(err.message) }
+        }
+        index += 1
+    }
+    let ui = Ui.create(app.paths.assets,app.caption(),1140,760)?
+    defer Ui.close(move ui)
+    app.draw(mut ui)
+    let _ = Native.show(ui.window)
+    app.wayland.connect(ui.window)
+    defer app.wayland.disconnect()
+    if !app.notice.is_empty() { app.notice_until = Native.ticks()+6000 }
+    let watcher = watch.Watch.open(watch.Config.new()) ?? {
+        // Some network and removable volumes do not support native events.
+        let next = Native.ticks()+650
+        while !app.stopped {
+            if Native.ticks() >= next { app.rescan = true; next = Native.ticks()+650 }
+            app.step(mut ui)
+        }
+        app.store()?
+        return
+    }
+    defer watch.Watch.close(move watcher)
+    let roots: Set<str> = []
+    let events: Vec<watch.Event> = []
+    let overflow: Vec<watch.Overflow> = []
+    let next = Native.ticks()+5000
+    while !app.stopped {
+        for root in app.s.skin_directories {
+            if roots.insert(root.clone()) { let _ = watcher.attach(root) }
+        }
+        let n = watcher.next_batch(mut events,0) ?? 0
+        if n > 0 || watcher.take_overflow(mut overflow) > 0 || Native.ticks() >= next {
+            app.rescan = true
+            events.clear()
+            overflow.clear()
+            next = Native.ticks()+5000
+        }
+        app.step(mut ui)
+    }
+    app.store()?
+}
+
+priv fn App.pump(mut a: App, mut ui: Ui, idle: i32 = 65) needs { Native, ui.desktop.Host, std.sys.Host } {
+    a.wayland.dispatch()
+    a.poll_sampler()
+    a.advance_walk()
+    let animating = a.animate_gallery()
+    if a.rescan && a.drag.is_empty() && a.walk.active.is_none() { a.refresh() }
+    if !a.notice.is_empty() && a.notice_until == 0 { a.notice_until = Native.ticks()+5500 }
+    if !a.notice.is_empty() && Native.ticks() >= a.notice_until { a.notice = ""; a.redraw = true }
+    if a.drag == "entry" && !a.drag_over.is_empty() && Native.ticks() > a.hover_since+550 {
+        if a.gallery {
+            if a.browser.folded.remove(a.drag_over) { a.redraw = true }
+        } else if a.folded.remove(a.drag_over) { a.filter() }
+    }
+    if a.redraw { a.draw(mut ui) }
+    a.show_preview()
+    if !a.capture.is_empty() {
+        if (try a.deliver_capture()) is .Err(err) { a.message(err.message) }
+    }
+    let dragging = std.os.linux() && Native.read_number(Native.properties(),c"skin.drag",0) != 0
+    if std.os.linux() && (a.clipboard_active || dragging) {
+        while Native.gtk_events_pending() != 0 { let _ = Native.gtk_iterate(0) }
+    }
+    let wait = if dragging || a.wayland.source != 0 || a.walk.active.is_some() { 8i32 } else if animating { 14i32 } else { idle }
+    for _ in 0..64u64 {
+        let e = event(wait) ?? { break }
+        if (try a.handle(mut ui,e)) is .Err(err) { a.message(err.message); a.popup = "" }
+        wait = 0
+        if a.stopped { break }
+    }
+    if a.config_dirty && a.drag.is_empty() {
+        if (try a.store()) is .Err(err) { a.message(err.message); a.config_dirty = false }
+    }
+}
+
+priv fn asset_root() -> str needs { Native, std.sys.Fs, std.sys.Env } fails { Error } {
+    let cwd = std.sys.Fs.resolve(".") ?? "."
+    for start in [std.sys.Env.var("AE_SKIN_ASSETS") ?? "",cwd,native_text(Native.base_path())] {
+        if start.is_empty() { continue }
+        let path = start.clone()
+        for _ in 0..8u32 {
+            if exists(std.path.join(path,"crates/renderer/assets/Models/Players/Steve.xml")) { return path }
+            let up = std.path.parent(path) ?? { break }
+            if up == path { break }
+            path = move up
+        }
+    }
+    fail problem("Could not find model assets. Start in the project folder or set AE_SKIN_ASSETS to its root.")
+}
+
+priv fn App.step(mut a: App, mut ui: Ui) needs { Native, ui.desktop.Host, std.sys.Host, http.Client, std.tasks.Tasks } {
+    a.pump(mut ui,if a.waiting.is_empty() { 65i32 } else { 1i32 })
+    if a.stopped { return }
+    if a.dialog == "scenes" && a.scenes.loading {
+        let key = a.scenes.key.clone()
+        a.prepare_world(mut ui,key,true)
+    } else if !a.pending_scene.is_empty() {
+        let key = a.pending_scene.clone()
+        a.prepare_world(mut ui,key,false)
+    }
+    if !a.waiting.is_empty() && a.player.is_empty() && !a.stopped && a.walk.active.is_none() {
+        a.index_library(mut ui)
+    }
+    if a.player.is_empty() || a.stopped { return }
+    let name = a.player.clone()
+    a.player = ""
+    if a.dialog != "downloading" { return }
+    let dir = if a.gallery && !a.browser.folder.is_empty() { a.browser.folder.clone() } else { a.folder.clone() }
+    // Keep video/input on the main thread. Only a validated, bounded PNG is
+    // handed back to the editor, and cancellation cannot create a file.
+    let done = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release<u8>(move done)
+    scope {
+        let job = fork {
+            let result = try download_skin(name)
+            let _ = done.send(1)
+            result
+        }
+        while a.dialog == "downloading" && !a.stopped && done.try_recv().is_err() { a.pump(mut ui) }
+        if a.dialog != "downloading" || a.stopped {
+            job.cancel()
+        } else {
+            let result = job.join_ok()
+            let imported = try {
+                let skin = result?
+                a.import_player(dir,skin)?
+            }
+            if imported is .Err(err) {
+                a.ask(ui,"download","Import Minecraft player","Enter a Minecraft username to download its skin.","Download",.Some(name.clone()))
+                a.modal_error = err.message.clone()
+            } else {
+                a.dismiss(ui)
+                a.message("Imported $name")
+            }
+        }
+    }
+}
+
+priv struct PreparedWorld {
+    world: World
+    resources: Option<WorldPack> = .None
+}
+
+priv fn read_world(key: str, root: str, cache: Option<WorldAssets>) -> PreparedWorld needs { std.sys.Fs } fails { Error } {
+    if cache is .Some(data) { return PreparedWorld { world:load_world(key,data)? } }
+    let resources = WorldPack.load(root)?
+    check_scene_load()?
+    let world = load_world(key,resources.assets)?
+    PreparedWorld { world:move world, resources:.Some(move resources) }
+}
+
+priv fn App.wants_world(a: App, key: str, preview: bool) -> bool {
+    if a.stopped { return false }
+    if preview { return a.dialog == "scenes" && a.scenes.loading && a.scenes.key == key }
+    a.pending_scene == key
+}
+
+/// Keep the previous scene usable while the next one is built. A switch
+/// or cancellation cannot publish a stale mesh or register a failed import.
+priv fn App.prepare_world(mut a: App, mut ui: Ui, key: str, preview: bool)
+    needs { Native, ui.desktop.Host, std.sys.Host, std.tasks.Tasks } {
+    let root = a.paths.assets.clone()
+    let cache = std.mem.replace(mut a.assets,.None)
+    let done = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release<u8>(move done)
+    scope {
+        let job = fork {
+            let result = try read_world(key,root,cache)
+            let _ = done.send(1)
+            result
+        }
+        while a.wants_world(key,preview) && done.try_recv().is_err() { a.pump(mut ui) }
+        if !a.wants_world(key,preview) { job.cancel() }
+        else {
+            match job.join_ok() {
+                .Ok(loaded) => {
+                    let PreparedWorld { world,resources } = move loaded
+                    match move resources {
+                        .Some(pack) => {
+                            let WorldPack { assets,textures } = move pack
+                            a.assets = .Some(move assets)
+                            a.textures = .Some(move textures)
+                        },
+                        .None => {},
+                    }
+                    if preview { a.preview_scene(move world) }
+                    else { a.install_scene(key,move world) }
+                },
+                .Err(err) => {
+                    if preview {
+                        a.scenes.failed = err.message.clone()
+                        a.scenes.loading = false
+                        a.redraw = true
+                    } else { a.cancel_scene(); a.message(err.message) }
+                },
+            }
+        }
+    }
+    if a.assets.is_none() { a.assets = move cache }
+}
+
+/// Read only a bounded batch while continuing to service SDL events.
+/// A refresh rebuilds the queue and invalidates all old row indices.
+priv fn App.index_library(mut a: App, mut ui: Ui) needs { Native,ui.desktop.Host,std.sys.Host,std.tasks.Tasks } {
+    let targets = a.index_targets()
+    if targets.is_empty() { return }
+    let epoch = a.library_epoch
+    let cache = a.paths.cache.clone()
+    let done = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release<u8>(move done)
+    scope {
+        let job = fork {
+            let batch = read_batch(targets,cache)
+            let _ = done.send(1)
+            batch
+        }
+        while !a.stopped && a.library_epoch == epoch && done.try_recv().is_err() { a.pump(mut ui,6) }
+        if a.stopped || a.library_epoch != epoch { job.cancel() }
+        else {
+            let batch = job.join_ok()
+            if (try a.apply_batch(batch)) is .Err(err) { a.message(err.message) }
+        }
+    }
+}

@@ -1,0 +1,183 @@
+namespace skin
+
+pub struct Prompt {
+    pub title: str = ""
+    pub detail: str = ""
+    pub button: str = "OK"
+    pub input: bool = false
+    pub arg: u64 = 0
+    pub closing: Vec<u64> = []
+    pub source: str = ""
+    pub source_stamp: ItemStamp = ItemStamp {}
+}
+
+pub fn App.ask(mut a: App, ui: Ui, kind: str, title: str, detail: str, button: str,
+               value: Option<str> = .None, arg: u64 = 0) needs { Native } {
+    a.blur(ui)
+    a.dialog = kind.clone()
+    a.popup = ""
+    a.modal_error = ""
+    a.prompt = Prompt { title: title.clone(),detail: detail.clone(),button: button.clone(),input: value.is_some(),arg }
+    if value is .Some(text) { a.focus(ui,"answer",text) }
+    a.hover = .None
+    a.invalidate()
+}
+
+pub fn App.dismiss(mut a: App, ui: Ui) needs { Native } {
+    a.blur(ui)
+    if a.dialog == "scenes" { a.scenes = SceneBrowser {} }
+    a.dialog = ""
+    a.popup = ""
+    a.modal_error = ""
+    a.prompt = Prompt {}
+    a.redraw = true
+}
+
+pub fn Ui.modal(mut ui: Ui, w: f32, h: f32, title: str) -> Rect needs { Native, std.sys.Fs } {
+    let r = rect(((ui.w-w)*0.5).floor(),((ui.h-h)*0.5).floor(),w,h)
+    ui.fill(rect(0.0,0.0,ui.w,ui.h),0x0a111e,93)
+    ui.action(rect(0.0,0.0,ui.w,ui.h),"cancel")
+    ui.popup(r)
+    ui.action(r,"ignore")
+    ui.text(title,r.x+22.0,r.y+28.0,ui.colors.text,18,true,w-70.0)
+    ui.icon_button(rect(r.right()-43.0,r.y+12.0,30.0,30.0),"x","cancel","Close")
+    r
+}
+
+pub fn Ui.wrap(mut ui: Ui, value: str, x: f32, y: f32, width: f32, rgb: u32, limit: u32 = 3) needs { Native } {
+    let words = value.split(" ")
+    let line = ""
+    let n = 0u32
+    for word in words {
+        let next = if line.is_empty() { word.clone() } else { "$line $word" }
+        if !line.is_empty() && ui.width(next) > width {
+            ui.text(line,x,y+n.to_f32()*20.0,rgb,13,false,width)
+            n += 1
+            if n >= limit { return }
+            line = word.clone()
+        } else { line = move next }
+    }
+    if !line.is_empty() { ui.text(line,x,y+n.to_f32()*20.0,rgb,13,false,width) }
+}
+
+pub fn App.draw_prompt(a: App, mut ui: Ui) needs { Native, std.sys.Fs } {
+    let t = ui.colors
+    let create = a.dialog == "new" || a.dialog == "project"
+    let resize = a.dialog == "resize" || a.dialog == "mismatch"
+    let h = if create { 321.0f32 } else if resize { 277.0f32 } else if a.prompt.input { 243.0f32 } else { 211.0f32 }
+    let r = ui.modal(474.0,h,a.prompt.title)
+    let x = r.x+22.0
+    let w = r.w-44.0
+    ui.wrap(a.prompt.detail,x,r.y+64.0,w,t.muted,if a.prompt.input { 2 } else { 3 })
+    if a.prompt.input { a.text_field(mut ui,rect(x,r.y+99.0,w,34.0),"answer",a.input) }
+    if create {
+        ui.text("Model",x,r.y+161.0,t.text)
+        ui.box_button(rect(x+95.0,r.y+145.0,w-95.0,31.0),a.chosen_model,"new-model")
+        ui.toggle(rect(x,r.y+182.0,w,32.0),"Use the model's base texture","template",a.template)
+    } else if resize {
+        let y = r.y+139.0
+        ui.button(rect(x,y,w*0.5,30.0),"Scale pixels","scale",0,a.resize_scale)
+        ui.button(rect(x+w*0.5,y,w*0.5,30.0),"Crop or pad","scale",1,!a.resize_scale)
+    }
+    ui.wrap(a.modal_error,x,r.bottom()-85.0,w,t.danger,2)
+    let y = r.bottom()-52.0
+    if a.dialog == "downloading" { ui.box_button(rect(r.right()-137.0,y,115.0,33.0),"Cancel","cancel"); return }
+    ui.box_button(rect(r.right()-246.0,y,98.0,33.0),"Cancel","cancel")
+    if a.dialog == "confirm-close" || a.dialog == "confirm-quit" {
+        ui.box_button(rect(x,y,104.0,33.0),"Discard","discard")
+    }
+    ui.box_button(rect(r.right()-137.0,y,115.0,33.0),a.prompt.button,"accept",true)
+}
+
+pub fn App.discard(mut a: App) needs { std.sys.Fs } fails { Error } {
+    if a.dialog == "confirm-quit" { a.stopped = true }
+    if a.dialog == "confirm-close" {
+        let ids = a.prompt.closing.clone()
+        a.finish_close(ids)?
+    }
+}
+
+pub fn App.accept(mut a: App, ui: Ui) needs { Native, std.sys.Host } fails { Error } {
+    let kind = a.dialog.clone()
+    let text = a.input.trim()
+    if a.prompt.input && text.is_empty() { fail problem("Enter a value first") }
+    let arg = a.prompt.arg
+    // A filesystem watch can refresh the selection while the dialog is open.
+    if kind == "delete" || kind == "rename" {
+        if item_stamp(a.prompt.source)? != a.prompt.source_stamp {
+            fail problem("This item changed. Cancel and select it again.")
+        }
+    }
+    match kind {
+        "download" => {
+            if !valid_username(text) { fail problem("Use 1 to 16 letters, numbers or underscores") }
+            a.player = text.clone()
+            let name = text.clone()
+            a.ask(ui,"downloading","Import Minecraft player","Downloading the skin for $name…","Cancel")
+        },
+        "confirm-quit" => { a.save(true)?; a.stopped = true },
+        "confirm-close" => {
+            for id in a.prompt.closing {
+                let i = a.editor.index_of(id) ?? { continue }
+                if a.editor.docs[i].dirty() { save_document(mut a.editor,a.paths,i)?; a.rescan = true }
+            }
+            a.discard()?
+        },
+        "new" | "project" | "convert" => a.create_new(kind,text)?,
+        "folder-plus" => {
+            let folder = checked_folder(a.s.skin_directories,a.prompt.source)?
+            if !safe_name(text) { fail problem("Enter a valid folder name") }
+            let path = std.path.join(folder,text)
+            std.sys.Fs.create_dir(path) ?? { fail problem("Cannot create this folder. Check its name and permissions.") }
+            a.folder = path.clone()
+            a.selected = move path
+            a.refresh()
+        },
+        "rename" => {
+            let path = a.prompt.source.clone()
+            let file = if extension(path) == "png" && extension(text) != "png" { "$text.png" } else { text.clone() }
+            a.organize(path,parent(path),file,false)?
+        },
+        "delete" => {
+            let path = a.prompt.source.clone()
+            a.trash_item(path)?
+        },
+        "unregister" => {
+            let path = a.prompt.source.clone()
+            a.s.skin_directories.retain { item => item != path }
+            a.folder = if a.s.skin_directories.is_empty() { "" } else { a.s.skin_directories[0].clone() }
+            a.selected = a.folder.clone()
+            a.refresh()
+            a.changed()
+        },
+        "exact-size" => {
+            let n = std.num.parse_u32(text) ?? 0
+            if n == 0 || n > 256 { fail problem("Enter a brush size from 1 to 256") }
+            a.set_brush(n,a.s.brush_circle)
+        },
+        "resize" | "mismatch" => {
+            let parts = text.lower().replace("×","x").split("x")
+            if parts.len() != 2 { fail problem("Use width × height, for example 128 × 128") }
+            let w = std.num.parse_u32(parts[0].trim()) ?? 0
+            let h = std.num.parse_u32(parts[1].trim()) ?? 0
+            let id = if kind == "mismatch" { a.chosen_model.clone() } else { a.editor.docs[a.editor.active].project.model.clone() }
+            a.apply_resize(w,h,a.resize_scale,id)?
+        },
+        "new-palette" | "rename-palette" => {
+            if a.s.saved_palettes.contains(text) || (kind == "new-palette" && text == a.palette.name) {
+                fail problem("A palette already has that name")
+            }
+            if kind == "new-palette" { a.show_palette(Palette { name: text.clone() },true) }
+            else { a.palette.name = text.clone(); a.save_palette() }
+        },
+        "delete-palette" => {
+            let names = a.s.palette_names()
+            let p = if names.is_empty() { Palette { name: "Palette" } } else { a.s.take_palette(names[0])? }
+            a.show_palette(move p,false)
+        },
+        "rename-swatch" => { if arg < a.palette.colors.len() { a.palette.colors[arg].name = text.clone(); a.save_palette() } },
+        "about" | "credits" => {},
+        _ => a.project_answer(kind,text,arg)?,
+    }
+    if a.dialog == kind { a.dismiss(ui) }
+}

@@ -1,0 +1,160 @@
+namespace skin
+
+pub fn custom_scene(key: str) -> bool { !key.is_empty() && key != "studio" && key != "superflat" && key != "plains" }
+
+pub fn components(v: math.Vec3) -> Vec<f32> { [v.x,v.y,v.z] }
+
+pub fn Settings.scene_options(s: Settings, key: str) -> SceneOptions {
+    if key == s.scene_key() {
+        return SceneOptions {
+            time: s.scene_time, position: s.scene_position.clone(), position_set: s.scene_position_set
+            rotation: s.scene_rotation.clone(), light_locked: s.scene_light_locked, show_mobs: s.scene_show_mobs
+        }
+    }
+    let .Some(i) = s.scene_index(key) else { return SceneOptions {} }
+    let opt = s.scene_catalog[i].options.clone() ?? SceneOptions {}
+    opt.time %= 24000
+    if opt.position.len() != 3 { opt.position = [0.0,0.0,0.0] }
+    if opt.rotation.len() != 3 { opt.rotation = [0.0,0.0,0.0] }
+    opt
+}
+
+pub fn Settings.set_scene_options(mut s: Settings, key: str, options: SceneOptions) {
+    let .Some(i) = s.scene_index(key) else { return }
+    if key == s.scene_key() {
+        s.scene_time = options.time%24000
+        s.scene_position = options.position.clone()
+        s.scene_position_set = options.position_set
+        s.scene_rotation = options.rotation.clone()
+        s.scene_light_locked = options.light_locked
+        s.scene_show_mobs = options.show_mobs
+    } else { s.scene_catalog[i].options = .Some(options.clone()) }
+}
+
+pub fn Settings.scene_title(s: Settings, key: str) -> str {
+    if s.scene_index(key) is .Some(i) {
+        if s.scene_catalog[i].display_name is .Some(name) { return name.clone() }
+    }
+    scene_name(key)
+}
+
+pub fn Settings.remove_scene(mut s: Settings, key: str) {
+    if !custom_scene(key) { return }
+    if s.scene_key() == key { s.activate("studio") }
+    if s.scene_index(key) is .Some(i) { let _ = s.scene_catalog.try_remove(i) }
+    if s.litematic_path == .Some(key.clone()) { s.litematic_path = .None }
+}
+
+pub fn parse_coordinate(value: str) -> f32 fails { Error } {
+    let v = std.num.parse_f64(value.trim()) ?? { fail problem("Enter a coordinate or angle") }
+    if !v.is_finite() || v < -2147483648.0 || v > 2147483647.0 { fail problem("Coordinate out of range") }
+    v.to_f32()
+}
+
+pub fn compact_number(n: f32) -> str {
+    let s = ""
+    std.text.push_f32(mut s,n,3)
+    while s.ends_with("0") && s.contains(".") { s = s[0..(s.len()-1)].clone() }
+    if s.ends_with(".") { s = s[0..(s.len()-1)].clone() }
+    if s == "-0" { return "0" }
+    s
+}
+
+pub fn day_clock(ticks: u32) -> str {
+    let time = (ticks%24000+6000)%24000
+    let h = time/1000
+    let m = (time%1000)*60/1000
+    let hour = if h < 10 { "0$h" } else { "$h" }
+    if m < 10 { "$hour:0$m" } else { "$hour:$m" }
+}
+
+test "catalog edits preserve inactive options and explicit origin placements" {
+    let s = Settings {}
+    s.normalize()
+    let file = "/scenes/Forest.litematic"
+    s.register(file)
+    s.set_scene_options(file,SceneOptions { time: 18000,position_set: true,rotation: [30.0,20.0,0.0] })
+    assert s.scene_key() == "studio" && s.scene_time == 6000
+    s.activate(file)
+    assert s.scene_position_set && s.scene_time == 18000 && s.scene_rotation[1] == 20.0
+    s.activate("plains")
+    assert s.scene_options(file).position_set && s.scene_options(file).time == 18000
+    s.activate(file)
+    s.remove_scene(file)
+    assert s.scene_key() == "studio" && s.scene_index(file).is_none()
+    assert day_clock(0) == "06:00" && day_clock(18000) == "00:00"
+    assert compact_number(-0.0001) == "0" && compact_number(parse_coordinate(" -10.125 ")?) == "-10.125"
+    assert (try parse_coordinate("NaN")).is_err() && (try parse_coordinate("2147483648")).is_err()
+}
+
+priv fn SceneOptions.restore(mut o: SceneOptions, key: str, upgrade: bool) {
+    o.time %= 24000
+    if o.position.len() != 3 { o.position = [0.0,0.0,0.0] }
+    if o.rotation.len() != 3 { o.rotation = [0.0,0.0,0.0] }
+    if custom_scene(key) { o.position_set = true }
+    if upgrade && (key == "plains" || key == "superflat") {
+        o.rotation[0] = 0.0
+        o.rotation[2] = 0.0
+    }
+}
+
+/// Before per-scene settings, all environments shared a clock. A saved
+/// position belonged to the last schematic even after switching to Studio.
+pub fn Settings.restore_scenes(mut s: Settings) {
+    let active = s.scene_key()
+    if active == "studio" { s.scene = "studio" }
+    let current = s.scene_options(active)
+    let upgrade = s.scene_rotation_version == 0
+    if s.scene_catalog.is_empty() {
+        let builtin = SceneOptions { time:current.time, light_locked:current.light_locked, show_mobs:current.show_mobs }
+        s.register("studio")
+        for key in ["plains","superflat"] {
+            s.scene_catalog.push(SceneEntry { id:.Str(key.clone()),options:.Some(builtin.clone()) })
+        }
+        if s.litematic_path is .Some(path) {
+            s.register(path)
+            if s.scene_index(path) is .Some(i) { s.scene_catalog[i].options = .Some(current.clone()) }
+            if !custom_scene(active) {
+                current.position = [0.0,0.0,0.0]
+                current.position_set = false
+            }
+        }
+    }
+    let seen: Set<str> = []
+    let catalog: Vec<SceneEntry> = std.mem.replace(mut s.scene_catalog,[])
+    for item in move catalog {
+        let key = item.key()
+        if !key.is_empty() && !seen.insert(key.clone()) { continue }
+        if key == active { item.options = .None }
+        else if item.options is .Some(opts) {
+            let o = opts.clone()
+            o.restore(key,upgrade)
+            item.options = .Some(move o)
+        }
+        s.scene_catalog.push(move item)
+    }
+    for key in ["studio","plains","superflat"] { s.register(key) }
+    s.register(active)
+    current.restore(active,upgrade)
+    s.set_scene_options(active,current)
+    s.scene_rotation_version = std.num.max(1,s.scene_rotation_version)
+}
+
+test "old scene catalogs recover schematic placement and only upgrade rotations once" {
+    let s = Settings { scene:"plains",scene_time:42500,scene_position:[6.0,7.0,8.0],
+                       scene_rotation:[30.0,45.0,90.0],litematic_path:.Some("House.litematic") }
+    s.normalize()
+    assert s.scene_rotation == [0.0,45.0,0.0] && !s.scene_position_set
+    assert s.scene_position == [0.0,0.0,0.0] && s.scene_options("superflat").time == 18500
+    assert s.scene_options("House.litematic").position == [6.0,7.0,8.0]
+    assert s.scene_options("House.litematic").position_set
+    assert s.scene_options("House.litematic").rotation == [30.0,45.0,90.0]
+    s.scene_catalog.push(SceneEntry { id:.Str("studio") })
+    s.scene_rotation[2] = 6.0
+    s.normalize()
+    assert s.scene_rotation[2] == 6.0 && s.scene_catalog.len() == 4
+    s.activate("House.litematic")
+    assert s.scene_position == [6.0,7.0,8.0] && s.scene_position_set
+    s.remove_scene("House.litematic")
+    assert s.litematic_path.is_none() && s.scene_key() == "studio"
+}

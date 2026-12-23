@@ -1,0 +1,223 @@
+namespace skin
+
+/// Only read known editor preferences in the global section. Legacy account
+/// fields never enter the imported settings or their serialized representation.
+pub struct LegacySettings {
+    fields: Map<str,str> = Map.new<str,str>()
+}
+
+pub fn LegacySettings.parse(text: str) -> LegacySettings {
+    let prefs = LegacySettings {}
+    let global = false
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("[") { global = line.lower() == "[globalsettings]"; continue }
+        if !global { continue }
+        let kv = line.split_once("=") ?? { continue }
+        let key = kv.before.trim()
+        if allowed_preference(key) { prefs.fields.insert(key.clone(),kv.after.trim()) }
+    }
+    prefs
+}
+
+pub fn LegacySettings.get(p: LegacySettings, key: str, fallback: str = "") -> str {
+    p.fields.get(key) ?? fallback.clone()
+}
+
+priv fn LegacySettings.integer(p: LegacySettings, key: str, fallback: i32) -> i32 {
+    std.num.parse_i32(p.get(key)) ?? fallback
+}
+
+priv fn LegacySettings.decimal(p: LegacySettings, key: str, fallback: f32) -> f32 {
+    let n = std.num.parse_f32(p.get(key).replace(",",".")) ?? fallback
+    if n.is_finite() { n } else { fallback }
+}
+
+priv fn LegacySettings.flag(p: LegacySettings, key: str, fallback: bool) -> bool {
+    match p.get(key).lower() { "true" => true,"false" => false,_ => fallback }
+}
+
+priv fn LegacySettings.color(p: LegacySettings, key: str, fallback: Vec<u8>) -> Vec<u8> {
+    let pieces = p.get(key).split_whitespace()
+    if pieces.len() != 4 { return fallback.clone() }
+    let out: Vec<u8> = []
+    for piece in pieces { out.push(std.num.parse_u8(piece) ?? { return fallback.clone() }) }
+    out
+}
+
+priv fn legacy_key(raw: str) -> Option<str> {
+    if raw == "None" { return .Some("") }
+    let parts = raw.split("+")
+    if parts.is_empty() { return .None }
+    let key = parts[0].lower()
+    let mods: Vec<str> = []
+    for i in 1..parts.len() { for m in parts[i].split(",") { mods.push(m.trim()) } }
+    let combo = ""
+    if mods.contains("Control") { combo.push("mod-") }
+    if mods.contains("Alt") { combo.push("alt-") }
+    if mods.contains("Shift") { combo.push("shift-") }
+    let k = match key {
+        "oemminus" => "-", "oemplus" => "=", "oemcomma" => ",", "oemperiod" => ".",
+        "oemopenbrackets" => "[","oemclosebrackets" => "]","oemsemicolon" => ";","oemquotes" => "'",
+        "oemquestion" | "oem2" => "/","oem5" | "oempipe" => "\\","return" => "enter",
+        "back" => "backspace","prior" => "pageup","next" => "pagedown",
+        _ => {
+            if key.is_empty() { return .None }
+            for i in 0..key.len() { if !std.text.is_ascii_alnum(key.byte(i)) { return .None } }
+            if key.len() == 2 && key.byte(0) == 'd' && std.text.is_ascii_digit(key.byte(1)) { key[1..2].clone() }
+            else { key.clone() }
+        },
+    }
+    combo.push(k)
+    .Some(move combo)
+}
+
+priv fn allowed_preference(key: str) -> bool {
+    match key {
+        "SkinDirectories" | "LastSkin" | "SkinLayerParts" | "Transparency" => true,
+        "ShortcutKeys" | "LastBackground" | "LanguageFile" | "RenderBenchmark" => true,
+        "InfiniteMouse" | "PencilIncremental" | "DodgeBurnIncremental" | "DarkenLightenIncremental" => true,
+        "Grass" | "Ghost" | "AutoUpdate" | "GridEnabled" => true,
+        "TextureOverlay" | "AlphaCheckerboard" | "UseTextureBases" | "UseSquareColorPicker" => true,
+        "SkinLayerFastRender" | "MinecraftLighting" | "PreviewLightSurroundings" | "FirstPersonLeftHand" => true,
+        "SkinLayers3D" | "NoiseSaturation" | "FloodFillThreshold" | "DodgeBurnExposure" => true,
+        "DarkenLightenExposure" | "SkinLayerPixelSize" | "SkinLayerHeadSize" | "SkinLayerBodyWidth" => true,
+        "BackgroundColor" | "DynamicOverlayGridColor" | "DynamicOverlayLineColor" | "DynamicOverlayTextColor" => true,
+        "TreeViewHeight" | "PreviewResolution" | "PreviewLightLevel" | "PreviewLightAngle" => true,
+        "DynamicOverlayLineSize" | "DynamicOverlayTextSize" => true,
+        _ => false,
+    }
+}
+
+priv fn old_action(key: str) -> str {
+    match key {
+        "M_UNDO" => "Undo",
+        "M_REDO" => "Redo",
+        "M_PERSPECTIVE" => "3D view",
+        "M_TEXTURE" => "2D view",
+        "M_HYBRID" => "Hybrid view",
+        "M_GRASS" => "Grass",
+        "M_GHOST" => "Ghost hidden parts",
+        "M_ALPHACHECKER" => "Checkerboard",
+        "M_ENABLEOVERLAY" => "Texture overlay",
+        "M_OFF" => "Opaque",
+        "M_HELMETONLY" => "Helmet transparency",
+        "M_ALL" => "All transparency",
+        "M_HEAD" => "Head",
+        "M_HELMET" => "Hat",
+        "M_CHEST" => "Torso",
+        "M_LEFTARM" => "Left arm",
+        "M_RIGHTARM" => "Right arm",
+        "M_LEFTLEG" => "Left leg",
+        "M_RIGHTLEG" => "Right leg",
+        "M_CHESTARMOR" => "Jacket",
+        "M_LEFTARMARMOR" => "Left sleeve",
+        "M_RIGHTARMARMOR" => "Right sleeve",
+        "M_LEFTLEGARMOR" => "Left trouser layer",
+        "M_RIGHTLEGARMOR" => "Right trouser layer",
+        "M_SAVE" => "Save",
+        "M_SAVEAS" => "Save as",
+        "M_SAVEALL" => "Save all",
+        "T_TOOL_CAMERA" => "Camera",
+        "T_TOOL_PENCIL" => "Pencil",
+        "T_TOOL_ERASER" => "Eraser",
+        "T_TOOL_DROPPER" => "Eyedropper",
+        "T_TOOL_DODGEBURN" => "Dodge / Burn",
+        "T_TOOL_DARKENLIGHTEN" => "Darken / Lighten",
+        "T_TOOL_BUCKET" => "Fill",
+        "T_TOOL_NOISE" => "Noise",
+        "T_TOOL_STAMP" => "Stamp",
+        "S_TOGGLETRANS" => "Cycle transparency",
+        "S_TOGGLEVIEW" => "Cycle view",
+        "S_SCREENSHOT_CLIP" => "Copy screenshot",
+        "S_SCREENSHOT_SAVE" => "Save screenshot",
+        "S_DELETE" => "Delete selection",
+        "S_CLONE" => "Duplicate skin",
+        "S_RENAME" => "Rename selection",
+        "T_TREE_IMPORTHERE" => "Import skins",
+        "T_TREE_NEWFOLDER" => "New folder",
+        "M_NEWSKIN_HERE" => "New skin",
+        "S_COLORSWAP" => "Swap colors",
+        "S_TREEVIEW_ZOOMIN" => "Increase explorer row size",
+        "S_TREEVIEW_ZOOMOUT" => "Decrease explorer row size",
+        "T_DECRES" => "Halve resolution",
+        "T_INCRES" => "Double resolution",
+        "T_RESETCAMERA" => "Reset camera",
+        "T_SWATCHEDIT" => "Edit swatches",
+        "S_SWATCH_ZOOMIN" => "Increase swatch size",
+        "S_SWATCH_ZOOMOUT" => "Decrease swatch size",
+        "T_ADDSWATCH" => "Add swatch",
+        "T_DELETESWATCH" => "Remove swatch",
+        _ => "",
+    }
+}
+
+pub fn LegacySettings.apply(p: LegacySettings, mut s: Settings, languages: Languages) {
+    let default = Settings {}
+    if s.render_benchmark == default.render_benchmark { s.render_benchmark = p.flag("RenderBenchmark",s.render_benchmark) }
+    if s.infinite_mouse == default.infinite_mouse { s.infinite_mouse = p.flag("InfiniteMouse",s.infinite_mouse) }
+    if s.pencil_incremental == default.pencil_incremental { s.pencil_incremental = p.flag("PencilIncremental",s.pencil_incremental) }
+    if s.dodge_burn_incremental == default.dodge_burn_incremental { s.dodge_burn_incremental = p.flag("DodgeBurnIncremental",s.dodge_burn_incremental) }
+    if s.darken_lighten_incremental == default.darken_lighten_incremental { s.darken_lighten_incremental = p.flag("DarkenLightenIncremental",s.darken_lighten_incremental) }
+    if s.grass == default.grass { s.grass = p.flag("Grass",s.grass) }
+    if s.ghost == default.ghost { s.ghost = p.flag("Ghost",s.ghost) }
+    if s.auto_update == default.auto_update { s.auto_update = p.flag("AutoUpdate",s.auto_update) }
+    if s.grid == default.grid { s.grid = p.flag("GridEnabled",s.grid) }
+    if s.texture_overlay == default.texture_overlay { s.texture_overlay = p.flag("TextureOverlay",s.texture_overlay) }
+    if s.checkerboard == default.checkerboard { s.checkerboard = p.flag("AlphaCheckerboard",s.checkerboard) }
+    if s.use_texture_bases == default.use_texture_bases { s.use_texture_bases = p.flag("UseTextureBases",s.use_texture_bases) }
+    if s.square_color_picker == default.square_color_picker { s.square_color_picker = p.flag("UseSquareColorPicker",s.square_color_picker) }
+    if s.layer_fast_render == default.layer_fast_render { s.layer_fast_render = p.flag("SkinLayerFastRender",s.layer_fast_render) }
+    if s.minecraft_lighting == default.minecraft_lighting { s.minecraft_lighting = p.flag("MinecraftLighting",s.minecraft_lighting) }
+    if s.light_surroundings == default.light_surroundings { s.light_surroundings = p.flag("PreviewLightSurroundings",s.light_surroundings) }
+    if s.first_person_left_hand == default.first_person_left_hand { s.first_person_left_hand = p.flag("FirstPersonLeftHand",s.first_person_left_hand) }
+    if s.skin_layers_3d == default.skin_layers_3d && s.skin_layers_mod { s.skin_layers_3d = p.flag("SkinLayers3D",s.skin_layers_3d) }
+    if s.noise_saturation == default.noise_saturation { s.noise_saturation = p.decimal("NoiseSaturation",s.noise_saturation) }
+    if s.flood_fill_threshold == default.flood_fill_threshold { s.flood_fill_threshold = p.decimal("FloodFillThreshold",s.flood_fill_threshold) }
+    if s.dodge_burn_exposure == default.dodge_burn_exposure { s.dodge_burn_exposure = p.decimal("DodgeBurnExposure",s.dodge_burn_exposure) }
+    if s.darken_lighten_exposure == default.darken_lighten_exposure { s.darken_lighten_exposure = p.decimal("DarkenLightenExposure",s.darken_lighten_exposure) }
+    if s.pixel_scale == default.pixel_scale { s.pixel_scale = p.decimal("SkinLayerPixelSize",s.pixel_scale) }
+    if s.head_scale == default.head_scale { s.head_scale = p.decimal("SkinLayerHeadSize",s.head_scale) }
+    if s.body_width == default.body_width { s.body_width = p.decimal("SkinLayerBodyWidth",s.body_width) }
+    if s.background_color == default.background_color { s.background_color = p.color("BackgroundColor",s.background_color) }
+    if s.grid_color == default.grid_color { s.grid_color = p.color("DynamicOverlayGridColor",s.grid_color) }
+    if s.guide_line_color == default.guide_line_color { s.guide_line_color = p.color("DynamicOverlayLineColor",s.guide_line_color) }
+    if s.guide_text_color == default.guide_text_color { s.guide_text_color = p.color("DynamicOverlayTextColor",s.guide_text_color) }
+    if s.explorer_row_height == default.explorer_row_height { s.explorer_row_height = std.num.max(p.integer("TreeViewHeight",s.explorer_row_height.to_i32()),0).to_u32() }
+    if s.preview_resolution == default.preview_resolution { s.preview_resolution = std.num.max(p.integer("PreviewResolution",s.preview_resolution.to_i32()),0).to_u32() }
+    if s.light_level == default.light_level { s.light_level = std.num.max(p.integer("PreviewLightLevel",s.light_level.to_i32()),0).to_u32() }
+    if s.light_angle == default.light_angle { s.light_angle = p.integer("PreviewLightAngle",s.light_angle) }
+    if s.guide_line_size == default.guide_line_size { s.guide_line_size = std.num.max(p.integer("DynamicOverlayLineSize",s.guide_line_size.to_i32()),0).to_u32() }
+    if s.guide_text_size == default.guide_text_size { s.guide_text_size = std.num.max(p.integer("DynamicOverlayTextSize",s.guide_text_size.to_i32()),0).to_u32() }
+    if s.layer_parts == default.layer_parts { s.layer_parts = p.integer("SkinLayerParts",63).cast_unsigned()&63 }
+    if s.transparency == default.transparency {
+        s.transparency = match p.get("Transparency").lower() {
+            "0" | "off" => "off","2" | "all" => "all",_ => "helmet",
+        }
+    }
+    if s.language == default.language {
+        if languages.for_culture(p.get("LanguageFile")) is .Some(name) { s.language = move name }
+    }
+    if s.overlay.is_none() {
+        let background = p.get("LastBackground").replace("\\","/")
+        if !background.is_empty() && background != "Dynamic" { s.overlay = .Some(stem(background)) }
+    }
+    for binding in p.get("ShortcutKeys").split("|") {
+        let kv = binding.split_once("=") ?? { continue }
+        let action = old_action(kv.before)
+        if action.is_empty() || s.shortcuts.contains(action) { continue }
+        if legacy_key(kv.after) is .Some(key) { s.shortcuts.insert(move action,move key) }
+    }
+    s.normalize()
+}
+
+test "legacy settings only fill defaults and ignore unrelated account fields" {
+    let source = "[Other]\nGrass=True\n[GlobalSettings]\nGrass=False\nPreviewLightLevel=7\nNoiseSaturation=0,43\nDarkenLightenIncremental=True\nShortcutKeys=T_TOOL_ERASER=X+Shift, Control|M_REDO=None\nLastUsername=discard\nLastPassword=discard"
+    let prefs = LegacySettings.parse(source)
+    assert prefs.get("LastUsername").is_empty() && prefs.get("LastPassword").is_empty()
+    let s = Settings { light_level: 3 }
+    prefs.apply(mut s,Languages {})
+    assert !s.grass && s.light_level == 3 && s.noise_saturation == 0.43 && s.darken_lighten_incremental
+    assert s.shortcuts.get("Eraser")? == "mod-shift-x" && s.shortcuts.get("Redo")?.is_empty()
+    assert !std.json.encode(s).contains("discard")
+}

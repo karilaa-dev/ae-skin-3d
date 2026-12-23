@@ -1,0 +1,176 @@
+namespace skin
+
+pub struct Walkthrough {
+    pub active: Option<Walker> = .None
+    pub paused: Map<str,Walker> = Map.new<str,Walker>()
+    pub keys: WalkInput = WalkInput {}
+    pub tick: u64 = 0
+    pub hint: str = ""
+    pub until: u64 = 0
+    pub attack: Option<u64> = .None
+    pub from: f32 = 0.0
+    pub resolution: f32 = 1.0
+}
+
+pub fn Walkthrough.punch(mut w: Walkthrough, now: u64) {
+    if w.attack is .Some(start) {
+        let elapsed = now-start
+        if elapsed < 150 { return }
+        w.from = ((elapsed/50).to_f32()/6.0).min(1.0)
+    } else { w.from = 0.0 }
+    w.attack = .Some(now)
+}
+
+pub fn Walkthrough.swing(mut w: Walkthrough, now: u64) -> f32 {
+    let .Some(start) = w.attack else { return 0.0 }
+    let ticks = (now-start).to_f32()/50.0
+    if ticks < 1.0 { return if w.from == 0.0 { 0.0 } else { w.from+(1.0-w.from)*ticks } }
+    if ticks < 7.0 { return (ticks-1.0)/6.0 }
+    w.attack = .None
+    0.0
+}
+
+pub fn App.walk_view(a: App) -> Option<WalkView> {
+    if a.walk.active is .Some(p) { return .Some(p.view()) }
+    if !a.hand || a.placement.active || a.world.is_none() { return .None }
+    let .Some(p) = a.walk.paused.get_cloned(a.s.scene_key()) else { return .None }
+    let view = p.view()
+    view.heading.x += a.camera.look.x
+    view.heading.y = a.camera.look.y
+    view.perspective = .Eyes
+    .Some(view)
+}
+
+pub fn App.start_walk(mut a: App, ui: Ui) needs { Native } fails { Error } {
+    if !a.has_doc() || a.walk.active.is_some() || !a.model.player() || a.world.is_none() { return }
+    let key = a.s.scene_key()
+    let .Some(world) = a.world else { return }
+    let player = a.walk.paused.get_cloned(key) ?? {
+        let feet = precise(vector3(a.s.scene_position))
+        let .Some(spawn) = world.walk_spawn(feet) else { fail problem("No room to walk at this position") }
+        let rotation = orientation(vector3(a.s.scene_rotation))
+        let (sy,cy) = a.camera.look.x.sin_cos()
+        let (sp,cp) = a.camera.look.y.sin_cos()
+        let aim = rotation.transform_vector3(math.Vec3.new(-sy*cp,-sp,cy*cp))
+        Walker.new(world,spawn,math.Vec2.new((-aim.x).atan2(aim.z),(-aim.y).clamp(-1.0,1.0).asin()))
+    }
+    if a.walk_view() is .Some(view) { player.look = view.heading }
+    a.close_preview()
+    if !Native.relative(ui.window,true) { fail native_error("Could not capture the mouse") }
+    a.editor.end()
+    a.gallery = false
+    a.hover = .None
+    a.drag = ""
+    a.hand = true
+    a.s.view_mode = "first_person"
+    a.walk.active = .Some(player)
+    a.walk.keys = WalkInput {}
+    a.walk.tick = Native.ticks()
+    a.walk.resolution = 1.0
+    a.walk.hint = "WASD to move  ·  Space to jump  ·  N for noclip  ·  F5 to change view  ·  Esc to release"
+    a.walk.until = a.walk.tick+4200
+    a.changed()
+}
+
+pub fn App.pause_walk(mut a: App, ui: Ui) needs { Native } {
+    let .Some(player) = a.walk.active else { return }
+    let _ = Native.relative(ui.window,false)
+    player.pause()
+    a.camera.look = math.Vec2.new(0.0,player.look.y)
+    a.walk.paused.insert(a.s.scene_key(),player)
+    a.walk.active = .None
+    a.walk.keys = WalkInput {}
+    a.walk.attack = .None
+    a.paint.shift = false
+    a.swing = 0.0
+    a.invalidate()
+}
+
+pub fn App.walk_event(mut a: App, ui: Ui, e: Event) needs { Native } {
+    let .Some(p) = a.walk.active else { return }
+    if e.kind == BLUR || (e.kind == KEY_DOWN && e.key == 27) { a.pause_walk(ui); return }
+    if e.kind == EXPOSED || e.kind == RESIZED { a.invalidate(); return }
+    if e.kind == MOTION {
+        let c = Camera { look: p.look }
+        c.turn(e.dx,e.dy)
+        p.look = c.look
+        a.invalidate()
+    }
+    if e.kind == DOWN && e.button == 1 { a.walk.punch(Native.ticks()) }
+    if e.kind == KEY_DOWN || e.kind == KEY_UP {
+        let down = e.kind == KEY_DOWN
+        a.walk.keys.sprint = e.ctrl
+        a.walk.keys.crouch = e.shift
+        if down && !e.repeat && (e.key == 'n' || e.scancode == 62) {
+            if e.key == 'n' {
+                if a.world is .Some(world) { p.toggle_noclip(world) }
+                a.walk.hint = if p.noclip { "Noclip on" } else { "Noclip off" }
+            } else {
+                p.perspective = match p.perspective { .Eyes => .Behind,.Behind => .Front,.Front => .Eyes }
+                a.walk.hint = match p.perspective { .Eyes => "First person",.Behind => "Third person",.Front => "Front-facing view" }
+            }
+            a.walk.until = Native.ticks()+2000
+            a.invalidate()
+        }
+        match e.key {
+            'w' => { a.walk.keys.forward = down },
+            's' => { a.walk.keys.back = down },
+            'a' => { a.walk.keys.left = down },
+            'd' => { a.walk.keys.right = down },
+            32 => { if down && !a.walk.keys.jump { p.jump() }; a.walk.keys.jump = down },
+            _ => {},
+        }
+    }
+    a.walk.active = .Some(p)
+}
+
+pub fn App.advance_walk(mut a: App) needs { Native } {
+    let .Some(p) = a.walk.active else { return }
+    let .Some(world) = a.world else { return }
+    let now = Native.ticks()
+    let old = p.view()
+    let swing = a.walk.swing(now)
+    a.walk.keys.swinging = swing > 0.0
+    p.advance(world,now-a.walk.tick,a.walk.keys)
+    a.walk.tick = now
+    a.walk.active = .Some(p)
+    let v = p.view()
+    if now >= a.walk.until && !a.walk.hint.is_empty() { a.walk.hint = ""; a.redraw = true }
+    if v.feet != old.feet || v.eye != old.eye || v.amplitude != old.amplitude || v.fov != old.fov ||
+       v.perspective != .Eyes || swing != a.swing {
+        a.swing = swing
+        a.invalidate()
+    }
+}
+
+pub fn App.walk_overlay(a: App, mut ui: Ui) needs { Native } {
+    let .Some(p) = a.walk.active else { return }
+    let area = a.volume
+    if !a.walk.hint.is_empty() {
+        let w = (ui.width(a.walk.hint)+34.0).min(area.w-30.0)
+        let hint = rect(area.cx()-w*0.5,area.y+18.0,w,34.0)
+        ui.rounded(hint,0x10151e,8.0,190)
+        ui.center(a.walk.hint,hint,0xffffff)
+    }
+    if p.perspective == .Eyes {
+        let x = area.cx()
+        let y = area.cy()
+        ui.fill(rect(x-8.0,y-1.5,16.0,3.0),0x000000,138)
+        ui.fill(rect(x-1.5,y-8.0,3.0,16.0),0x000000,138)
+        ui.line(x-7.0,y,x+7.0,y,0xffffff)
+        ui.line(x,y-7.0,x,y+7.0,0xffffff)
+    }
+}
+
+test "a hand swing spans six ticks after windup and ignores early repeats" {
+    let walk = Walkthrough {}
+    walk.punch(0)
+    assert walk.swing(25) == 0.0
+    walk.punch(100)
+    assert walk.swing(125) == 0.25
+    walk.punch(150)
+    assert walk.swing(175) == 0.75
+    assert walk.swing(200) == 0.0
+    assert walk.swing(350) == 0.5
+    assert walk.swing(500) == 0.0 && walk.attack.is_none()
+}

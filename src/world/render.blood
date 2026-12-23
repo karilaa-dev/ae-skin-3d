@@ -1,0 +1,81 @@
+namespace skin
+
+priv fn visible(chunk: Chunk, view: View) -> bool {
+    let p = view.world_eye.transform_point3(chunk.center)
+    let r = chunk.radius*16.0
+    let proj = view.world_projection
+    if p.z > r - proj.near || p.z < -2560.0-r { return false }
+    p.x.abs() < r + (r-p.z)*proj.width*0.5/proj.focal && p.y.abs() < r + (r-p.z)*proj.height*0.5/proj.focal
+}
+
+priv fn draw_surface(mut frame: Frame, face: WorldFace, view: View, assets: WorldTextures, lightmap: [math.Vec3;256], fog: math.Vec3) {
+    let q = face.quad.transformed(view.world_eye)
+    let tint = lightmap[face.light.to_u64()].mul(face.tint)
+    let mat = Material { front: tint, back: tint, alpha_cutoff: 2, distance_fog: true, fog }
+    if view.options.smooth && face.smooth[0].ambient != 0 {
+        for i in 0..4u64 { mat.colors[i] = face.smooth[i].color(lightmap).mul(face.tint) }
+        mat.gradient = mat.colors[1] != mat.colors[0] || mat.colors[2] != mat.colors[0] || mat.colors[3] != mat.colors[0]
+        mat.front = mat.colors[0]
+        mat.back = mat.colors[0]
+    }
+    if face.kind == .Flat {
+        let w = face.quad.p[3].sub(face.quad.p[0]).length()
+        let h = face.quad.p[1].sub(face.quad.p[0]).length()
+        mat.tiled = true
+        mat.tile_origin = q.uv[0]
+        mat.tile_x = q.uv[3].sub(q.uv[0])
+        mat.tile_y = q.uv[1].sub(q.uv[0])
+        q.uv = [math.Vec2.ZERO, math.Vec2.new(0.0,h), math.Vec2.new(w,h), math.Vec2.new(w,0.0)]
+    }
+    match face.kind {
+        .Block | .Prop | .Flat | .Fluid => frame.quad(q,view.world_projection,assets.blocks,mat),
+        .Sign => frame.quad(q,view.world_projection,assets.signs,mat),
+        .Entity | .Mob => frame.quad(q,view.world_projection,assets.entities,mat),
+    }
+}
+
+pub fn Frame.terrain(mut frame: Frame, view: View, world: World, assets: WorldTextures, day: Day, show_mobs: bool) {
+    let inverse = view.world_eye.try_inverse() ?? { return }
+    let eye = inverse.transform_point3(math.Vec3.ZERO)
+    let fog = day.fog(inverse.transform_vector3(math.Vec3.NEG_Z).normalize_or_zero().x)
+    let lightmap = [math.Vec3.ONE;256]
+    for i in 0..256u64 { lightmap[i] = day.lightmap((i>>4).to_u32(),(i&15).to_u32()) }
+    let visible_chunks: Vec<u64> = []
+    for i in 0..world.chunks.len() {
+        if visible(world.chunks[i],view) { visible_chunks.push(i) }
+    }
+    // Far-to-near translucent pieces are composited over the opaque pass.
+    visible_chunks.sort_by_key { i => -world.chunks[i].center.sub(eye).length_sq() }
+    for translucent in [false,true] {
+        for i in visible_chunks {
+            for face in world.chunks[i].faces {
+                if face.translucent != translucent || (!show_mobs && face.kind == .Mob) { continue }
+                if face.kind == .Block && face.quad.normal().dot(eye.sub(face.quad.p[0])) < 0.0 { continue }
+                draw_surface(mut frame,face,view,assets,lightmap,fog)
+            }
+        }
+    }
+}
+
+/// Unproject the same reciprocal depth used for the preview. Placement is
+/// evaluated on the terrain pass, before the skin hides the target surface.
+pub fn terrain_surface(depth: [f32], view: View, x: i32, y: i32) -> Option<math.Vec3> {
+    let p = view.world_projection
+    if x < 0 || y < 0 || x.to_f32() >= p.width || y.to_f32() >= p.height { return .None }
+    let i = y.to_u64()*p.width.to_u64()+x.to_u64()
+    if i >= depth.len { return .None }
+    let z = depth[i]
+    if z <= 0.0 { return .None }
+    let eye = view.world_projection.ray(x.to_f32()+0.5,y.to_f32()+0.5).scale(1.0/z)
+    let inverse = view.world_eye.try_inverse() ?? { return .None }
+    .Some(inverse.transform_point3(eye))
+}
+
+pub fn World.illuminate(world: World, mut opt: ViewOptions, day: Day, lock: bool) {
+    opt.world = true
+    if lock && opt.lighting {
+        let sample = world.light.at(block_at(opt.feet.add(math.Vec3.new(0.0,1.5,0.0))))
+        opt.tint = day.lightmap((sample>>4).to_u32(),(sample&15).to_u32())
+        opt.level = 15
+    }
+}

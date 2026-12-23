@@ -1,0 +1,37 @@
+namespace skin
+
+test "PNG and nearest resizing preserve invisible RGB and translucent pixels" {
+    let original = blank(128, 64)
+    for i in 0..8192u64 {
+        put(mut original, i, [(i % 128).to_u8(), (i / 128).to_u8(), 232, ((i % 2) * 63).to_u8()])
+    }
+    let decoded = png(image.png_encode(original)?)?
+    assert decoded.pixels == original.pixels
+    let doubled = resized(decoded, 256, 128, true)?
+    assert resized(doubled, 128, 64, true)?.pixels == original.pixels
+    assert texel(resized(original, 129, 65, false)?, 128, 64) == [0, 0, 0, 0]
+}
+
+test "hex color and seven percent shading match legacy channels" {
+    let source: [u8; 4] = [56, 113, 177, 130]
+    assert parse_hex("  #3871b182 ") == .Some(source)
+    assert parse_hex("3871b1") == .Some([56, 113, 177, 255])
+    assert parse_hex("123") is .None
+    assert dodge_burn(source, 0.07, false) == [57, 115, 179, 131]
+    assert dodge_burn(source, 0.07, true) == [55, 112, 175, 130]
+    assert lightness(source, 0.07 / 5.0) == [58, 117, 184, 130]
+    assert lightness(source, -0.07 / 5.0) == [55, 110, 173, 130]
+}
+
+test "HSV round trip for grays, alpha edges and seeded colors" {
+    let random = std.rand.seeded(0xcebdfed6)
+    for i in 0..4096u64 {
+        let a = (i%256).to_u8()
+        let c: [u8;4] = [a,a,a,a]
+        if i >= 256 {
+            for channel in 0..3u64 { c[channel] = random.below(256).to_u8() }
+        }
+        let v = hsv(c)
+        assert from_hsv(v[0],v[1],v[2],c[3]) == c
+    }
+}

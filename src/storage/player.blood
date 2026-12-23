@@ -1,0 +1,111 @@
+namespace skin
+
+/// Only the public profile, session and content-addressed texture endpoints
+/// participate in player imports. Never follow a URL from a profile directly.
+pub struct Download {
+    pub name: str
+    pub model: str
+    pub data: Vec<u8>
+}
+
+@derive(std.Json)
+priv struct Profile { id: str }
+
+@derive(std.Json)
+priv struct Property { name: str, value: str }
+
+@derive(std.Json)
+priv struct Properties { properties: Vec<Property> }
+
+@derive(std.Json)
+priv struct SkinMeta { model: str = "" }
+
+@derive(std.Json)
+priv struct SkinTexture { url: str, metadata: Option<SkinMeta> = .None }
+
+@derive(std.Json)
+priv struct Textures { @std.Json(rename: "SKIN") skin: Option<SkinTexture> = .None }
+
+@derive(std.Json)
+priv struct SkinProfile { textures: Textures }
+
+pub fn valid_username(name: str) -> bool {
+    if name.is_empty() || name.len() > 16 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' { return false }
+    }
+    true
+}
+
+priv fn hex_token(input: str) -> bool {
+    if input.is_empty() { return false }
+    for i in 0..input.len() { if !std.text.is_ascii_hexdigit(input.byte(i)) { return false } }
+    true
+}
+
+pub fn minecraft_texture_url(input: str) -> str fails { Error } {
+    let hash = std.text.strip_prefix(input,"https://textures.minecraft.net/texture/") ?? {
+        std.text.strip_prefix(input,"http://textures.minecraft.net/texture/") ?? { fail problem("Unsupported Minecraft texture address") }
+    }
+    if hash.len() > 64 || !hex_token(hash) { fail problem("Invalid Minecraft texture hash") }
+    "https://textures.minecraft.net/texture/$hash"
+}
+
+priv fn get_player_data(url: str, deadline: u64) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail problem("Minecraft skin download timed out") }
+    let ms = std.num.max(1u64,(deadline-now)/1000000)
+    let response = http.Client.get(url,http.RequestOptions {
+        headers: [("user-agent","ae-skin-3d/0.1.0")]
+        timeout: .Some(http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms })
+        max_response_bytes: .Some(1048576)
+    }) ?? { fail problem("Cannot reach the Minecraft skin service") }
+    if response.status == 404 || response.status == 204 { fail problem("No skin found for this Minecraft player") }
+    if response.status < 200 || response.status >= 300 { fail problem("Minecraft returned HTTP ${response.status}") }
+    if response.body.len() > 1048576 { fail problem("Minecraft response is too large") }
+    move response.body
+}
+
+pub fn download_skin(name: str) -> Download needs { http.Client, std.sys.Clock } fails { Error } {
+    if !valid_username(name) { fail problem("Use 1 to 16 letters, numbers or underscores") }
+    let deadline = std.sys.Clock.now().saturating_add(30000000000)
+    let data = get_player_data("https://api.mojang.com/users/profiles/minecraft/$name",deadline)?
+    let profile = std.json.decode_bytes<Profile>(data) ?? { fail problem("Invalid player profile") }
+    if profile.id.len() != 32 || !hex_token(profile.id) { fail problem("Invalid player ID") }
+    let session = get_player_data("https://sessionserver.mojang.com/session/minecraft/profile/${profile.id}",deadline)?
+    let props = std.json.decode_bytes<Properties>(session) ?? { fail problem("Invalid player session") }
+    let .Some(i) = (props.properties.find_index { p => p.name == "textures" }) else { fail problem("No player texture") }
+    let decoded = std.enc.base64_decode_vec(props.properties[i].value,.Standard) ?? { fail problem("Invalid player texture data") }
+    let info = std.json.decode_bytes<SkinProfile>(decoded) ?? { fail problem("Invalid player texture details") }
+    let .Some(texture) = info.textures.skin else { fail problem("This player does not have a skin") }
+    let bytes = get_player_data(minecraft_texture_url(texture.url)?,deadline)?
+    let img = image.png_decode(bytes,image.Caps { max_pixels: 4096 },.Libpng) ?? { fail problem("Invalid player PNG") }
+    if img.w != 64 || (img.h != 32 && img.h != 64) { fail problem("Expected a 64 × 32 or 64 × 64 Minecraft skin") }
+    let slim = if texture.metadata is .Some(meta) { meta.model == "slim" } else { false }
+    let id = if slim { ALEX.clone() } else { STEVE.clone() }
+    if img.h == 32 { id.push(" (Minimal)") }
+    Download { name: name.clone(),model: move id,data: move bytes }
+}
+
+test "player import decodes the texture property, respects model metadata and refuses foreign URLs" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let id = "0123456789abcdef0123456789abcdef"
+        let img = blank(64,32)
+        let texture = SkinTexture { url: "http://textures.minecraft.net/texture/ab01", metadata: .Some(SkinMeta { model: "slim" }) }
+        let data = std.json.encode(SkinProfile { textures: Textures { skin: .Some(move texture) } })
+        let prop = Property { name: "textures", value: std.enc.base64_str(data,.Standard) }
+        http.ClientStubCtrl.on_get("/users/profiles/minecraft/Player_01",200,std.json.encode(Profile { id: id.clone() }))
+        http.ClientStubCtrl.on_get("/session/minecraft/profile/$id",200,std.json.encode(Properties { properties: [move prop] }))
+        http.ClientStubCtrl.on_bytes(.Get,.Url { url: "https://textures.minecraft.net/texture/ab01" },200,encoded(img)?)
+        let skin = download_skin("Player_01")?
+        assert skin.model == "Players/Alex (Minimal)"
+        assert skin_png(skin.data)?.pixels == img.pixels
+        assert (try download_skin("a/b")).is_err()
+        assert http.ClientStubCtrl.request_count() == 3
+        for url in ["https://textures.minecraft.net:80/texture/ab","https://u@textures.minecraft.net/texture/ab",
+                    "https://textures.minecraft.net/texture/ab?extra","https://example.org/texture/ab","https://textures.minecraft.net/texture/z"] {
+            assert (try minecraft_texture_url(url)).is_err()
+        }
+    }
+}

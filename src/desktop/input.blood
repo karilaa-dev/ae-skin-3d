@@ -1,0 +1,87 @@
+namespace skin
+
+pub const QUIT: u32 = 0x100
+pub const EXPOSED: u32 = 0x204
+pub const RESIZED: u32 = 0x206
+pub const LEAVE: u32 = 0x20d
+pub const BLUR: u32 = 0x20f
+pub const CLOSE: u32 = 0x210
+pub const KEY_DOWN: u32 = 0x300
+pub const KEY_UP: u32 = 0x301
+pub const TEXT_INPUT: u32 = 0x303
+pub const MOTION: u32 = 0x400
+pub const DOWN: u32 = 0x401
+pub const UP: u32 = 0x402
+pub const WHEEL: u32 = 0x403
+pub const DROP_FILE: u32 = 0x1000
+pub const DROP_BEGIN: u32 = 0x1002
+pub const DROP_COMPLETE: u32 = 0x1003
+
+pub struct Event {
+    pub kind: u32
+    pub window: u32
+    pub key: u32 = 0
+    pub scancode: u32 = 0
+    pub repeat: bool = false
+    pub text: str = ""
+    pub button: u8 = 0
+    pub clicks: u8 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub dx: f32 = 0.0
+    pub dy: f32 = 0.0
+    pub ctrl: bool = false
+    pub shift: bool = false
+    pub alt: bool = false
+}
+
+priv fn low(word: u64) -> u32 { (word & 0xffffffff).to_u32() }
+priv fn high(word: u64) -> u32 { (word >> 32).to_u32() }
+
+/// SDL3 fixes SDL_Event at 128 bytes. Use aligned words for the union and
+/// decode the variant by type. The supported desktop ABIs are little endian
+/// with 64-bit pointers. The timestamp occupies word 1 in every event.
+pub fn read_event(raw: [u64;16], mods: u16) -> Event needs { Native } {
+    let kind = low(raw[0])
+    let e = Event { kind, window: low(raw[2]) }
+    let flags = mods
+    if kind == KEY_DOWN || kind == KEY_UP {
+        e.key = high(raw[3])
+        e.scancode = low(raw[3])
+        flags = (raw[4] & 65535).to_u16()
+        e.repeat = (raw[4] >> 40) & 255 != 0
+    } else if kind == TEXT_INPUT {
+        e.text = native_text(raw[3])
+    } else if kind == MOTION || kind == DOWN || kind == UP {
+        e.x = std.f32.from_bits(high(raw[3]))
+        e.y = std.f32.from_bits(low(raw[4]))
+        if kind == MOTION {
+            e.dx = std.f32.from_bits(high(raw[4]))
+            e.dy = std.f32.from_bits(low(raw[5]))
+        } else {
+            e.button = (raw[3] & 255).to_u8()
+            e.clicks = ((raw[3] >> 16) & 255).to_u8()
+        }
+    } else if kind == WHEEL {
+        let sign = if low(raw[4]) == 1 { -1.0f32 } else { 1.0f32 }
+        e.x = std.f32.from_bits(high(raw[4]))
+        e.y = std.f32.from_bits(low(raw[5]))
+        e.dx = sign*std.f32.from_bits(low(raw[3]))
+        e.dy = sign*std.f32.from_bits(high(raw[3]))
+    } else if kind == DROP_FILE {
+        e.x = std.f32.from_bits(high(raw[2]))
+        e.y = std.f32.from_bits(low(raw[3]))
+        e.text = native_text(raw[5])
+    }
+    e.shift = flags & 3 != 0
+    e.ctrl = flags & 192 != 0 || (std.os.macos() && flags & 3072 != 0)
+    e.alt = flags & 768 != 0
+    e
+}
+
+pub fn event(timeout: i32 = 0) -> Option<Event> needs { Native } {
+    let raw = [0u64;16]
+    let found = if timeout > 0 { Native.wait(mut raw,timeout) } else { Native.poll(mut raw) }
+    if !found { return .None }
+    .Some(read_event(raw,Native.mods()))
+}

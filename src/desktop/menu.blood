@@ -1,0 +1,410 @@
+namespace skin
+
+pub struct MenuItem {
+    pub label: str
+    pub id: str
+    pub arg: u64 = 0
+    pub checked: bool = false
+    pub enabled: bool = true
+    pub detail: str = ""
+    pub icon: str = ""
+}
+
+pub struct Menu {
+    pub rows: Vec<MenuItem> = []
+    pub width: f32 = 278.0
+}
+
+pub fn Menu.item(mut m: Menu, label: str, id: str, arg: u64 = 0, checked: bool = false, enabled: bool = true, icon: str = "") {
+    m.rows.push(MenuItem { label: label.clone(), id: id.clone(), arg, checked, enabled, icon: icon.clone() })
+}
+
+pub fn Menu.rule(mut m: Menu) { m.item("","") }
+
+pub fn App.menu(a: App) -> Menu needs { std.sys.Fs } {
+    let m = Menu {}
+    let i = a.editor.active
+    let open = a.has_doc()
+    let project = open && a.editor.docs[i].layered
+    let editable = open && !a.editor.docs[i].read_only
+    let root = a.s.skin_directories.contains(a.selected)
+    let selected = !a.selected.is_empty() && !root
+    match a.popup {
+        "file" => {
+            m.item("New skin…","new",0,false,true,"new")
+            m.item("New project…","project",0,false,true,"project")
+            m.item("Open PNG or project…","open",0,false,true,"folder-open")
+            m.item("Add folder…","folder-open")
+            m.rule()
+            m.item("Import skins…","import",0,false,true,"import")
+            m.item("Import Minecraft player…","download",0,false,true,"download")
+            m.rule()
+            m.item("Save","save",0,false,editable,"save")
+            m.item("Save as…","save-as",0,false,open,"save-as")
+            m.item("Save all","save-all",0,false,open,"save-all")
+            m.rule()
+            m.item("Copy screenshot","copy-shot",0,false,open)
+            m.item("Save screenshot…","screenshot",0,false,open,"screenshot")
+            m.rule()
+            m.item("Close tab","close-tab",i,false,open)
+            m.item("Quit AE Skin 3D","quit",0,false,true,"quit")
+        },
+        "edit" => {
+            m.item("Undo","undo",0,false,!a.editor.undo.is_empty(),"undo")
+            m.item("Redo","redo",0,false,!a.editor.redo.is_empty(),"redo")
+            m.item("History","history",0,false,open)
+            m.rule()
+            m.item("Swap colors","swap",0,false,true,"swap")
+            m.item("Saved colors","saved-colors",0,false,true,"palette")
+            m.item("Add swatch","add-swatch")
+            m.item("Import palette…","palette-in")
+            m.item("Export palette…","palette-out")
+            m.rule()
+            m.item("Keyboard shortcuts…","shortcuts",0,false,true,"keyboard")
+        },
+        "view" => {
+            m.item("Skin gallery","gallery",0,a.gallery,true,"gallery")
+            m.item("Sidebar","sidebar",0,a.sidebar)
+            m.item("Toolbars","toolbar",0,a.toolbar)
+            m.item("Full screen","fullscreen",0,a.full)
+            m.rule()
+            m.item("3D","mode",0,a.s.view_mode == "perspective")
+            m.item("2D","mode",1,a.s.view_mode == "texture")
+            m.item("Hybrid","mode",2,a.s.view_mode == "hybrid")
+            m.item("3D preview layout","layout")
+            m.item(if a.detached { "Close 3D preview window" } else { "Open 3D preview window" },"preview",0,false,open)
+            m.item("First-person view","hand",0,a.hand,open && a.model.player())
+            m.item("Reset camera","reset-angle")
+            m.item("Snap camera","snap")
+            m.rule()
+            m.item("Zoom interface in","zoom-in")
+            m.item("Zoom interface out","zoom-out")
+            m.item("Reset interface zoom","zoom-reset")
+        },
+        "skin" => {
+            m.width = 304.0
+            m.item("Choose model…","model",0,false,editable,"model")
+            m.item("Import custom model…","import-model")
+            m.item("Visible parts","parts",0,false,open)
+            m.item("Skin + Cape","skin-cape")
+            m.item("Official capes…","capes")
+            m.rule()
+            m.item("Resize texture…","resize",0,false,editable,"resize")
+            m.item("Double resolution","double",0,false,editable)
+            m.item("Halve resolution","halve",0,false,editable)
+            m.rule()
+            if project {
+                m.item("Layers","layers-pane",0,a.pane == "layers")
+                m.item("Presets","presets")
+                m.item("Notes","notes")
+                m.item("Import layers…","import-layers")
+            } else { m.item("Create project from skin…","convert",0,false,open) }
+        },
+        "scenes" => {
+            m.item("Open Scenes…","scene-browser")
+            m.item("Import Litematica scene…","scene-import")
+            m.item("Scene settings…","scene-settings")
+            m.rule()
+            for j in 0..a.s.scene_catalog.len() {
+                let key = a.s.scene_catalog[j].key()
+                let title = a.s.scene_catalog[j].display_name.clone() ?? scene_name(key)
+                m.item(title,"scene",j,key == a.s.scene_key())
+            }
+            if a.world.is_some() && custom_scene(a.s.scene_key()) {
+                m.rule()
+                m.item("Place skin…","place")
+                m.item("Walk around","walk",0,false,a.model.player())
+            }
+        },
+        "tools" => {
+            for j in 0..9u64 { m.item(TOOL_NAMES[j],"tool",j,a.paint.tool == TOOLS[j],true,TOOL_ICONS[j]) }
+            m.rule()
+            if a.world.is_some() { m.item("Time of day…","clock") }
+            m.item("Brush presets…","brush-size")
+            m.item("Load PNG brush…","brush-file")
+            m.item("Invert shading","inverse",0,a.paint.inverted)
+            m.item("Pick from screen","screen-color")
+        },
+        "options" => {
+            m.item("Settings…","settings",0,false,true,"settings")
+            m.item("Keyboard shortcuts…","shortcuts")
+            m.item("Language editor…","lang-editor")
+            m.rule()
+            m.item("Grass","grass",0,a.s.grass)
+            m.item("Ghost hidden parts","ghost",0,a.s.ghost)
+            m.item("Checkerboard","checker",0,a.s.checkerboard)
+            m.item("Grid","grid",0,a.s.grid)
+            m.item("Texture overlay","guide",0,a.s.texture_overlay)
+            m.item("Choose overlay","overlays")
+            m.item("Transparency","transparency-menu")
+            m.rule()
+            m.item("Lighting settings…","quick-light")
+            m.item("Minecraft lighting","lighting",0,a.s.minecraft_lighting)
+            m.item("Smooth lighting","smooth",0,a.s.smooth_lighting)
+            m.item("3D skin layers","skin-layers",0,a.s.skin_layers_3d,a.s.skin_layers_mod)
+            m.item("Layer settings…","layer-options")
+        },
+        "library-menu" | "context" => {
+            m.item("New folder…","folder-plus",0,false,true,"folder-plus")
+            m.item("New skin…","new",0,false,true,"new")
+            m.item("New project…","project",0,false,true,"project")
+            m.item("Import skins…","import",0,false,true,"import")
+            m.item("Import Minecraft player…","download")
+            if selected {
+                m.rule()
+                if !is_dir(a.selected) && extension(a.selected) == "png" { m.item("Create project from skin…","entry-convert") }
+                m.item("Rename…","rename",0,false,true,"rename")
+                m.item("Duplicate","clone",0,false,true,"clone")
+                m.item("Move to folder…","move",0,false,true,"move")
+                m.item("Move to trash…","delete",0,false,true,"delete")
+            }
+            m.rule()
+            m.item("Add library folder…","folder-open")
+            if root { m.item("Remove folder from library…","unregister") }
+            m.item("Show in file manager","reveal")
+            m.item("Larger rows","row-larger")
+            m.item("Smaller rows","row-smaller")
+            m.item("Refresh","refresh")
+        },
+        "tab-menu" => {
+            if a.popup_arg < a.editor.docs.len() {
+                let k = a.popup_arg
+                if a.editor.docs[k].temporary { m.item("Keep open","keep-tab",k) }
+                m.item(if a.editor.docs[k].pinned { "Unpin tab" } else { "Pin tab" },"pin",k,false,true,"pin")
+                if !a.editor.docs[k].layered { m.item("Create project from skin…","tab-convert",k) }
+                m.rule()
+                m.item("Close tab","close-tab",k)
+                m.item("Close other tabs","close-others",k)
+                m.item("Close tabs to the right","close-right",k)
+                m.item("Close saved tabs","close-saved",k)
+                m.item("Close all tabs","close-all",k)
+            }
+        },
+        "help" => {
+            m.item("Keyboard shortcuts…","shortcuts")
+            m.item("Language editor…","lang-editor")
+            m.item("About AE Skin 3D","about")
+            m.item("License and credits","credits")
+        },
+        _ => a.submenu(mut m),
+    }
+    let keys = shortcuts()
+    for row in mut m.rows {
+        for binding in keys {
+            if binding.id == row.id && binding.arg == row.arg {
+                row.detail = display_chord(binding.binding(a.s))
+                if !row.detail.is_empty() { break }
+            }
+        }
+    }
+    m
+}
+
+pub fn scene_name(key: str) -> str {
+    match key {
+        "studio" => "Classic editor", "superflat" => "Superflat", "plains" => "Vanilla plains", _ => stem(key),
+    }
+}
+
+pub const SNAP_VIEWS: [str;6] = ["Front","Back","Left","Right","Top","Bottom"]
+pub const SIDES: [str;4] = ["top","bottom","left","right"]
+
+priv fn App.submenu(a: App, mut m: Menu) needs { std.sys.Fs } {
+    let i = a.editor.active
+    let layered = a.has_doc() && a.editor.docs[i].layered
+    match a.popup {
+        "gallery-view" | "gallery-presets" => a.gallery_menu(mut m),
+        "skin-cape" | "cape-slot" | "skin-slot" => a.slot_menu(mut m),
+        "models-filter" => a.model_filter_menu(mut m),
+        "model" | "new-model" | "gallery-choices" => {
+            let current = if a.popup == "new-model" { a.chosen_model.clone() } else if a.popup == "gallery-choices" { a.browser.selected_model.clone() } else { a.model.id.clone() }
+            let cmd = if a.popup == "new-model" { "template-model" } else if a.popup == "gallery-choices" { "gallery-assign" } else { "change-model" }
+            a.picker.rows(mut m,a.catalog,current,cmd)
+        },
+        "history" => {
+            let count = a.editor.undo.len()
+            for j in 0..count {
+                let k = count-1-j
+                m.item("Undo ${a.editor.undo[k].label}","step-back",j+1)
+            }
+            if count > 0 && !a.editor.redo.is_empty() { m.rule() }
+            for j in 0..a.editor.redo.len() {
+                let k = a.editor.redo.len()-1-j
+                m.item("Redo ${a.editor.redo[k].label}","step-forward",j+1)
+            }
+        },
+        "snap" => { for j in 0..6u64 { m.item(SNAP_VIEWS[j],"snap-to",j) } },
+        "layout" => {
+            m.item("Default","arrange",4)
+            m.rule()
+            for j in 0..4u64 { m.item(["Top","Bottom","Left","Right"][j],"arrange",j,a.s.preview_side == SIDES[j]) }
+        },
+        "overlays" => {
+            let files = a.overlays()
+            let active = a.s.overlay.clone() ?? ""
+            m.item("Dynamic model guides","dynamic-guides",0,a.s.overlay.is_none())
+            for j in 0..files.len() { m.item(files[j].label,"overlay-file",j,files[j].label == active) }
+        },
+        "brush-size" => {
+            m.item("Set exact brush size…","exact-size")
+            m.item("Load PNG brush…","brush-file")
+            let brushes = a.brush_files()
+            for i in 0..brushes.len() { m.item(brushes[i].label,"custom-brush",i,brushes[i].path == a.brush_path) }
+            let builtin = a.brush_path.is_empty()
+            m.rule()
+            m.item("Pixel","preset-size",1,builtin && a.brush.w == 1)
+            for n in 3..16u64 {
+                if n%2 != 0 { m.item("Circle  ·  $n px","preset-size",256+n,builtin && a.s.brush_circle && a.brush.w == n.to_u32()) }
+            }
+            m.rule()
+            for n in 2..17u64 {
+                m.item("Square  ·  $n px","preset-size",n,builtin && !a.s.brush_circle && a.brush.w == n.to_u32())
+            }
+        },
+        "transparency-menu" => {
+            m.item("Opaque","opaque",0,a.s.transparency == "off")
+            m.item("Helmet","helmet",0,a.s.transparency == "helmet")
+            m.item("All parts","all-transparency",0,a.s.transparency == "all")
+        },
+        "palette" => {
+            m.item(a.palette.name,"ignore",0,true)
+            let names = a.s.palette_names()
+            for j in 0..names.len() { m.item(names[j],"switch-palette",j) }
+            m.rule()
+            m.item("New palette…","new-palette")
+            m.item("Rename palette…","rename-palette")
+            m.item("Delete palette…","delete-palette")
+            m.rule()
+            m.item("Add primary","add-primary")
+            m.item("Replace swatch","update-swatch",0,false,a.selected_swatch.is_some())
+            m.item("Rename swatch…","rename-swatch",0,false,a.selected_swatch.is_some())
+            m.item("Remove swatch","remove-swatch",0,false,a.selected_swatch.is_some())
+            m.rule()
+            m.item("Larger swatches","swatch-larger")
+            m.item("Smaller swatches","swatch-smaller")
+            m.item("Import palette…","palette-in")
+            m.item("Export palette…","palette-out")
+        },
+        "layer-more" => {
+            if !layered { return }
+            let active = a.editor.docs[i].project.active
+            m.item("New layer…","layer-plus")
+            m.item("Import layers…","import-layers")
+            m.item("Duplicate","layer-clone")
+            m.item("Rename…","layer-rename")
+            m.item("Show or hide","layer-visible",active)
+            m.item("Move up","layer-arrow-up",0,false,active+1 < a.editor.docs[i].project.layers.len())
+            m.item("Move down","layer-arrow-down",0,false,active > 0)
+            m.item("Merge selected layers","layer-merge",0,false,a.selected_layers.len() >= 2)
+            m.item("Delete layer…","layer-delete",0,false,a.editor.docs[i].project.layers.len() > 1)
+            m.rule()
+            m.item("Presets","presets")
+            m.item("Notes","notes")
+        },
+        "presets" => {
+            if !layered { return }
+            m.item("Save as preset…","preset-save")
+            m.item("Manage presets…","preset-manage",0,false,!a.editor.docs[i].project.presets.is_empty())
+            m.rule()
+            for j in 0..a.editor.docs[i].project.presets.len() {
+                m.item(a.editor.docs[i].project.presets[j].name,"preset-apply",j)
+            }
+        },
+        "preset-manage" => {
+            if !layered { return }
+            for j in 0..a.editor.docs[i].project.presets.len() {
+                let name = a.editor.docs[i].project.presets[j].name.clone()
+                m.item("Rename $name…","preset-rename",j)
+                m.item("Replace $name…","preset-replace",j)
+                m.item("Delete $name…","preset-delete",j)
+                m.rule()
+            }
+        },
+        _ => {},
+    }
+}
+
+pub fn App.show_menu(mut a: App, id: str, arg: u64 = 0) {
+    a.popup = id.clone()
+    a.popup_arg = arg
+    a.popup_scroll = 0.0
+    a.hover = .None
+    a.invalidate()
+}
+
+pub fn App.draw_menu(mut a: App, mut ui: Ui) needs { Native, std.sys.Fs } {
+    if a.popup == "quick-light" { a.light_panel(mut ui); return }
+    let m = a.menu()
+    let t = ui.colors
+    let picking = picking_model(a.popup)
+    let header = if picking { 37.0f32 } else { 0.0f32 }
+    let height = 10.0f32+header
+    for row in m.rows { height += if row.id.is_empty() { 9.0 } else { 28.0 } }
+    let h = height.min(ui.h-18.0).max(40.0)
+    let w = m.width.min(ui.w-16.0)
+    let x = a.popup_at.x.clamp(5.0,ui.w-5.0-w)
+    let y = if a.popup_at.bottom()+h+6.0 <= ui.h { a.popup_at.bottom() }
+            else if a.popup_at.y >= h+6.0 { a.popup_at.y-h }
+            else { ui.h-h-9.0 }
+    let box = rect(x,y,w,h)
+    a.popup_bounds = box
+    a.popup_scroll = a.popup_scroll.clamp(0.0,(height-h).max(0.0))
+    ui.action(rect(0.0,0.0,ui.w,ui.h),"dismiss")
+    ui.popup(box)
+    ui.action(box,"ignore")
+    if picking {
+        if !a.picker.listening { a.picker.listening = Native.start_text(ui.window) }
+        let text = rect(box.x+6.0,box.y+6.0,box.w-12.0,29.0)
+        let empty = a.picker.query.is_empty()
+        let hint = if a.picker.folder.is_empty() { "Search models…" } else { a.picker.folder.clone() }
+        ui.input_line(rect(text.x,text.y,text.w-if empty { 0.0f32 } else { 30.0f32 },text.h),
+                      "picker-find",a.picker.query,hint,a.picker.selection,!empty)
+        if !empty { ui.icon_button(rect(text.right()-28.0,text.y,28.0,29.0),"x","picker-clear","Clear search") }
+    }
+    let area = rect(box.x+5.0,box.y+5.0+header,box.w-10.0,box.h-10.0-header)
+    ui.clip(area)
+    let top = area.y-a.popup_scroll
+    if m.rows.is_empty() { ui.center("No items available",area,t.muted) }
+    for row in m.rows {
+        if row.id.is_empty() {
+            ui.fill(rect(area.x+3.0,top+4.0,area.w-6.0,1.0),t.line)
+            top += 9.0
+            continue
+        }
+        let r = rect(area.x,top,area.w,28.0)
+        top += r.h
+        if r.bottom() <= area.y || r.y >= area.bottom() { continue }
+        let color = if !row.enabled { t.muted } else if row.checked { t.active } else { t.text }
+        if row.enabled {
+            if ui.over(r) { ui.rounded(r,t.hover,4.0) }
+            let start = r.y.max(area.y)
+            ui.action(rect(r.x,start,r.w,r.bottom().min(area.bottom())-start),row.id,row.arg)
+        }
+        if picking {
+            ui.icon(row.icon,rect(r.x+4.0,r.y,23.0,28.0),color,16.0)
+            if row.checked { ui.icon("check",rect(r.right()-26.0,r.y,22.0,28.0),color,16.0) }
+            if row.id == "picker-folder" { ui.icon("chevron-right",rect(r.right()-26.0,r.y,22.0,28.0),t.muted,14.0) }
+        } else if row.checked || !row.icon.is_empty() {
+            ui.icon(if row.checked { "check" } else { row.icon.clone() },rect(r.x+4.0,top-28.0,23.0,28.0),color,16.0)
+        } else if row.id == "preset-size" {
+            let n = ((row.arg-1)%256+1).to_u32()
+            let stamp = Brush.new(n,row.arg > 256)
+            let x0 = (r.x+16.0-n.to_f32()*0.5).round()
+            let y0 = (r.cy()-n.to_f32()*0.5).round()
+            for j in 0..n {
+                let k = 0u32
+                while k < n && stamp.alpha[(j*n+k).to_u64()] == 0 { k += 1 }
+                if k < n { ui.fill(rect(x0+k.to_f32(),y0+j.to_f32(),(n-k*2).to_f32(),1.0),color) }
+            }
+        }
+        let sw = ui.width(row.detail,12)
+        ui.text(ui.tr(row.label),r.x+31.0,r.cy(),color,13,false,r.w-49.0-sw-if picking { 11.0f32 } else { 0.0f32 })
+        if !row.detail.is_empty() { ui.text(row.detail,r.right()-sw-9.0,r.cy(),t.muted,12) }
+    }
+    ui.unclip()
+    if height > h {
+        let track = area.h
+        let content = height-10.0-header
+        ui.rounded(rect(box.right()-5.0,area.y+track*a.popup_scroll/content,3.0,track*track/content),t.muted,1.0,155)
+    }
+}

@@ -1,0 +1,144 @@
+namespace skin
+
+pub fn App.layered(a: App) -> bool { a.has_doc() && a.editor.docs[a.editor.active].layered }
+
+pub fn App.select_layer(mut a: App, index: u64, ctrl: bool, shift: bool) {
+    if !a.layered() { return }
+    let i = a.editor.active
+    if index >= a.editor.docs[i].project.layers.len() { return }
+    a.editor.end()
+    let active = a.editor.docs[i].project.active
+    let id = a.editor.docs[i].project.layers[index].id
+    if a.selected_layers.is_empty() { a.selected_layers.push(a.editor.docs[i].project.layers[active].id) }
+    if shift {
+        a.selected_layers.clear()
+        for j in std.num.min(active,index)..(std.num.max(active,index)+1) {
+            a.selected_layers.push(a.editor.docs[i].project.layers[j].id)
+        }
+    } else if ctrl && a.selected_layers.contains(id) {
+        a.selected_layers.retain { other => other != id }
+    } else {
+        if !ctrl { a.selected_layers.clear() }
+        a.selected_layers.push(id)
+    }
+    a.editor.docs[i].project.active = index
+    a.redraw = true
+}
+
+pub fn App.commit_project(mut a: App, label: str, move project: Project) fails { Error } {
+    if !a.editor.commit(label,move project) { fail problem("Could not apply the project edit") }
+    a.selected_layers.clear()
+    a.invalidate()
+}
+
+pub fn App.project_answer(mut a: App, kind: str, text: str, arg: u64) fails { Error } {
+    if !a.layered() { fail problem("Choose a layered project") }
+    let p = a.editor.docs[a.editor.active].project.clone()
+    let active = p.active
+    let label = ""
+    match kind {
+        "note-text" => {
+            a.notes.selected = .Some(p.notes.len())
+            p.notes.push(Note { kind: .Text,name: text.clone(),color: a.paint.primary,position: a.notes.start })
+            label = "Add text"
+        },
+        "note-delete" => {
+            let _ = p.notes.try_remove(arg)
+            a.notes.selected = .None
+            label = "Delete annotation"
+        },
+        "note-rename" => {
+            if arg >= p.notes.len() { return }
+            p.notes[arg].name = text.clone()
+            label = "Edit annotation"
+        },
+        "layer-plus" => {
+            if !p.add(text,blank(p.layers[0].texture.w,p.layers[0].texture.h)) { fail problem("Could not add this layer") }
+            label = "Add layer"
+        },
+        "layer-rename" => { p.layers[active].name = text.clone(); label = "Rename layer" },
+        "layer-delete" => {
+            if !p.remove(active) { fail problem("Keep at least one layer") }
+            label = "Delete layer"
+        },
+        "preset-save" | "preset-rename" => {
+            if !safe_name(text) { fail problem("Choose a valid preset name") }
+            for j in 0..p.presets.len() {
+                if (kind != "preset-rename" || j != arg) && p.presets[j].name.lower() == text.lower() {
+                    fail problem("This name is already in use. Choose Replace in Manage presets to overwrite it.")
+                }
+            }
+            if kind == "preset-save" { p.presets.push(p.preset(text)); label = "Add preset" }
+            else { p.presets[arg].name = text.clone(); label = "Rename preset" }
+        },
+        "preset-replace" => { p.presets[arg] = p.preset(p.presets[arg].name); label = "Replace preset" },
+        "preset-delete" => { let _ = p.presets.remove(arg) ?? { return }; label = "Delete preset" },
+        _ => { fail problem("Unknown project action") },
+    }
+    a.commit_project(label,move p)?
+}
+
+/// Validate the complete batch before replacing the project and history.
+pub fn App.add_images(mut a: App, files: Vec<str>) needs { std.sys.Fs } fails { Error } {
+    if !a.layered() || files.is_empty() { return }
+    let p = a.editor.docs[a.editor.active].project.clone()
+    let w = p.layers[0].texture.w
+    let h = p.layers[0].texture.h
+    for path in files {
+        let img = skin_png(read_file(path)?)?
+        if !p.add(stem(path),move img) { fail problem("Every layer must be $w × $h pixels") }
+    }
+    a.commit_project("Import layers",move p)?
+    a.sidebar = true
+    a.pane = "layers"
+    a.layers_scroll = 0.0
+}
+
+pub fn App.layer_command(mut a: App, ui: Ui, id: str, arg: u64) needs { Native, std.sys.Fs, ui.desktop.Host } fails { Error } {
+    if !a.layered() { return }
+    let i = a.editor.active
+    let p = a.editor.docs[i].project.clone()
+    let k = p.active
+    let name = p.layers[k].name.clone()
+    let label = ""
+    match id {
+        "layer-plus" => a.ask(ui,id,"New layer","Add an empty texture above $name.","Add",.Some("Layer ${p.layers.len()+1}")),
+        "layer-rename" => a.ask(ui,id,"Rename layer","Layer name","Rename",.Some(name.clone())),
+        "layer-delete" => {
+            if p.layers.len() < 2 { fail problem("Keep at least one layer") }
+            let affected: Vec<str> = []
+            for preset in p.presets { if preset.visible.contains(p.layers[k].id) { affected.push(preset.name.clone()) } }
+            let info = if affected.is_empty() { "You can undo this change." } else { "Used by ${std.text.join(affected,", ")}" }
+            a.ask(ui,id,"Delete $name?",info,"Delete")
+        },
+        "layer-clone" => { if p.duplicate(k,"$name copy") { label = "Duplicate layer" } },
+        "layer-arrow-up" => { if p.move_layer(k,k+1) { label = "Move layer" } },
+        "layer-arrow-down" => { if k > 0 && p.move_layer(k,k-1) { label = "Move layer" } },
+        "layer-move" => { if p.move_layer(k,arg) { label = "Move layer" } },
+        "layer-merge" => {
+            if !p.merge(a.selected_layers) { fail problem("Select at least two visible layers to merge") }
+            label = "Merge layers"
+        },
+        "layer-visible" => {
+            if arg < p.layers.len() {
+                p.layers[arg].visible = !p.layers[arg].visible
+                label = "Layer visibility"
+            }
+        },
+        "import-layers" => {
+            let files = choose(Picker { title: "Import layers", multiple: true, extensions: ["png"] })?
+            a.add_images(files)?
+        },
+        "preset-save" => a.ask(ui,id,"Save as preset","Remember the current layer order and visibility.","Save",.Some("Outfit ${p.presets.len()+1}")),
+        "preset-apply" => { if p.apply(arg) { label = "Apply preset" } },
+        "preset-replace" | "preset-rename" | "preset-delete" => {
+            if arg >= p.presets.len() { return }
+            let title = p.presets[arg].name.clone()
+            if id == "preset-delete" { a.ask(ui,id,"Delete $title?","Remove this preset and its generated PNG on the next save.","Delete",.None,arg) }
+            else if id == "preset-rename" { a.ask(ui,id,"Rename preset","Choose a unique preset name.","Rename",.Some(title.clone()),arg) }
+            else { a.ask(ui,id,"Replace $title?","Update this preset with the current layer order and visibility.","Replace",.None,arg) }
+        },
+        _ => {},
+    }
+    if !label.is_empty() { a.commit_project(label,move p)? }
+}

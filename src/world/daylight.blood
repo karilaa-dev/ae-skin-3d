@@ -1,0 +1,135 @@
+namespace skin
+
+// Clear-weather timeline, in ticks after dawn. The curve wraps at midnight in the tick counter.
+priv const STARS_TIME: [u32; 12] = [
+    92, 627, 11373, 11732, 11959, 12399,
+    12729, 13228, 22772, 23032, 23356, 23758,
+]
+
+priv const STARS_VALUE: [f32; 12] = [
+    0.037, 0.0, 0.0, 0.016, 0.044, 0.143,
+    0.258, 0.5, 0.5, 0.364, 0.225, 0.101,
+]
+
+priv const SUNSET_TIME: [u32; 32] = [
+    71, 310, 565, 730, 11270, 11397,
+    11522, 11690, 11929, 12243, 12358, 12512,
+    12613, 12732, 12841, 13035, 13252, 13775,
+    13888, 14039, 14192, 21807, 21961, 22112,
+    22225, 22748, 22965, 23159, 23272, 23488,
+    23642, 23757,
+]
+
+priv const SUNSET_VALUE: [u32; 32] = [
+    0x5fefa333, 0x29f5ba33, 0x06fbd433, 0x00ffe533, 0x00ffe533, 0x04fcd833,
+    0x0ff9cb33, 0x29f5ba33, 0x5fefa333, 0xb1e78733, 0xcce47e33, 0xe9e07233,
+    0xf6dd6b33, 0xfeda6333, 0xfed75c33, 0xecd25133, 0xc1cc4733, 0x36be3733,
+    0x1fbb3533, 0x09b73333, 0x00b33333, 0x00b23333, 0x09b73333, 0x1fbb3533,
+    0x36be3733, 0xc1cc4733, 0xecd25133, 0xfed75c33, 0xfeda6333, 0xe9e07233,
+    0xcce47e33, 0xb1e78733,
+]
+
+@derive(Copy)
+pub struct Day {
+    pub sky: math.Vec3
+    pub horizon: math.Vec3
+    pub sunset: math.Vec3
+    pub opacity: f32
+    pub sun: math.Vec3
+    pub stars: f32
+    pub level: u32
+    pub radiance: math.Vec3
+}
+
+priv fn cubic(t: f32, control: f32) -> f32 {
+    let s = 1.0f32 - t
+    3.0 * s * s * t * control + 3.0 * s * t * t * (1.0 - control) + t * t * t
+}
+
+priv fn orbit_phase(phase: f32) -> f32 {
+    let t = phase
+    for _ in 0..4u32 {
+        let slope = 3.0f32 * (0.362 + 2.0 * t * (1.0 - t) * (1.0 - 3.0 * 0.362))
+        t -= (cubic(t,0.362) - phase) / slope
+    }
+    cubic(t,0.241)
+}
+
+priv fn segment(ticks: u32, track: [u32]) -> (u64,u64,f32) {
+    let a = track.len() - 1
+    let b = 0u64
+    for i in 0..track.len() {
+        if ticks < track[i] { b = i; break }
+        a = i
+    }
+    let length = (track[b] + 24000 - track[a]) % 24000
+    let passed = (ticks + 24000 - track[a]) % 24000
+    (a,b,passed.to_f32() / length.to_f32())
+}
+
+pub fn rgb_vec(rgb: u32) -> math.Vec3 {
+    math.Vec3.new(((rgb >> 16) & 255).to_f32(),((rgb >> 8) & 255).to_f32(),(rgb & 255).to_f32()).scale(1.0 / 255.0)
+}
+
+pub fn Day.at(time: u32) -> Day {
+    let ticks = time % 24000
+    let phase = ((ticks + 18000) % 24000).to_f32() / 24000.0
+    let angle = std.f32.TAU * orbit_phase(phase)
+    let distance = (ticks.to_i32() - 6000).abs().to_f32()
+    distance = distance.min(24000.0 - distance)
+    let day = ((7670.0 - distance) / 1803.0).clamp(0.0,1.0)
+    let light = ((7140.0 - distance) / 1870.0).clamp(0.0,1.0)
+    let tint = (122.0 + 133.0 * light) / 255.0
+    let (i,j,k) = segment(ticks,SUNSET_TIME)
+    let a = SUNSET_VALUE[i]
+    let b = SUNSET_VALUE[j]
+    let (m,n,f) = segment(ticks,STARS_TIME)
+    Day {
+        sky: rgb_vec(0x78a7ff).scale(day)
+        horizon: rgb_vec(0xc0d8ff).mul(rgb_vec(0x0f0f16).lerp(math.Vec3.ONE,day))
+        sunset: rgb_vec(a).lerp(rgb_vec(b),k)
+        opacity: ((a >> 24).to_f32() * (1.0-k) + (b >> 24).to_f32() * k) / 255.0
+        sun: math.Vec3.new(-angle.sin(),angle.cos(),0.0)
+        stars: STARS_VALUE[m] * (1.0-f) + STARS_VALUE[n] * f
+        level: 15 - ((1.0-day) * 11.0).to_u32()
+        radiance: math.Vec3.new(tint,tint,1.0).scale(0.24 + 0.76 * light)
+    }
+}
+
+pub fn Day.fog(d: Day, forward_x: f32) -> math.Vec3 {
+    let toward = (if d.sun.x < 0.0 { -forward_x } else { forward_x }).max(0.0)
+    d.sky.lerp(d.horizon.lerp(d.sunset,toward * d.opacity), 0.4375f32.pow(0.25))
+}
+
+pub fn Day.lightmap(d: Day, sky_level: u32, block_level: u32) -> math.Vec3 {
+    let sky = std.num.min(sky_level,15).to_f32() / 15.0
+    let block = std.num.min(block_level,15).to_f32() / 15.0
+    let whiten = (2.0 * block - 1.0) * (2.0 * block - 1.0) * 0.9
+    let torch = rgb_vec(0xffd88c).lerp(math.Vec3.ONE,whiten)
+    let c = d.radiance.scale(sky / (4.0 - 3.0 * sky)).add(torch.scale(1.4 * block / (4.0 - 3.0 * block)))
+        .add(math.Vec3.splat(10.0 / 255.0)).min(math.Vec3.ONE)
+    let peak = c.x.max(c.y).max(c.z)
+    let v = 1.0f32 - peak
+    c.scale((1.0 - v*v*v*v) * 255.0 / peak).round().scale(1.0 / 255.0)
+}
+
+test "sun orbit, sky light, sunset and fog follow the original day timeline" {
+    let dawn = Day.at(0)
+    let day = Day.at(1000)
+    let noon = Day.at(6000)
+    let dusk = Day.at(12732)
+    let night = Day.at(18000)
+    assert (dawn.sun.y.asin() / DEGREE - 12.3711).abs() < 0.0001
+    assert (day.sun.x - 0.886642).abs() < 0.00001
+    assert day.level == 15 && day.stars == 0.0 && day.opacity == 0.0
+    assert noon.sun.y == 1.0 && noon.lightmap(15,0).x == 1.0
+    assert noon.fog(0.0).scale(255.0).round().x == 179.0
+    assert dusk.fog(-1.0).x > dusk.fog(1.0).x
+    assert night.level == 4 && night.stars == 0.5
+    assert night.lightmap(15,0).z > night.lightmap(15,0).x
+    for a in 0..16u32 {
+        for b in 0..16u32 {
+            assert day.lightmap(a,b).sub(noon.lightmap(a,b)).length_sq() < 0.00001
+        }
+    }
+}

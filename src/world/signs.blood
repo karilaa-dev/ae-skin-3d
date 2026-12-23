@@ -1,0 +1,218 @@
+namespace skin
+
+@derive(Copy)
+priv struct Glyph {
+    x: f32, y: f32, width: f32, height: f32, ascent: f32
+}
+
+priv fn sign_font(root: str) -> Map<u32,Glyph> needs { std.sys.Fs } fails { Error } {
+    let data = world_asset(root,"sign-glyphs.bin.gz")?
+    if data.len()%11 != 0 { fail problem("Invalid sign font table") }
+    let result: Map<u32,Glyph> = []
+    for n in 0..(data.len()/11) {
+        let i = n*11
+        let c = std.bytes.load_u32_le(data,i)
+        let g = Glyph { x: std.bytes.load_u16_le(data,i+4).to_f32(), y: std.bytes.load_u16_le(data,i+6).to_f32(),
+            width: data[i+8].to_f32(), height: data[i+9].to_f32(), ascent: data[i+10].to_f32() - (if data[i+10] >= 128 { 256.0 } else { 0.0 }) }
+        result.insert(c,g)
+    }
+    result
+}
+
+priv fn dye(name: str) -> math.Vec3 {
+    let code: u32 = match name {
+        "white" => 0xffffff, "orange" => 0xff681f, "magenta" => 0xff00ff, "light_blue" => 0x9ac0cd,
+        "yellow" => 0xffff00, "lime" => 0xbfff00, "pink" => 0xff69b4, "gray" => 0x808080,
+        "light_gray" => 0xd3d3d3, "cyan" => 0x00ffff, "purple" => 0xa020f0, "blue" => 0x0000ff,
+        "brown" => 0x8b4513, "green" => 0x00ff00, "red" => 0xff0000, _ => 0,
+    }
+    rgb_vec(code)
+}
+
+priv const CHAT: [u32;16] = [0,0x0000aa,0x00aa00,0x00aaaa,0xaa0000,0xaa00aa,0xffaa00,0xaaaaaa,
+    0x555555,0x5555ff,0x55ff55,0x55ffff,0xff5555,0xff55ff,0xffff55,0xffffff]
+
+@derive(Copy)
+priv struct Style {
+    bold: bool = false
+    italic: bool = false
+    color: Option<math.Vec3> = .None
+}
+
+@derive(Copy)
+priv struct Letter { code: u32, style: Style }
+
+priv fn letters(mut out: Vec<Letter>, text: str, initial: Style) {
+    let style = initial
+    let control = false
+    for c in text.chars() {
+        if out.len() >= 96 { break }
+        if control {
+            control = false
+            if c == 'l' || c == 'L' { style.bold = true }
+            else if c == 'o' || c == 'O' { style.italic = true }
+            else if c == 'r' || c == 'R' { style = Style {} }
+            else {
+                let hex = "0123456789abcdef"
+                for i in 0..16u64 {
+                    if hex.byte(i).to_u32() == c { style = Style { color: .Some(rgb_vec(CHAT[i])) } }
+                }
+            }
+        } else if c == 167 { control = true } else { out.push(Letter { code: c, style }) }
+    }
+}
+
+priv fn json_text(mut out: Vec<Letter>, value: std.json.Value, initial: Style) {
+    if out.len() >= 96 { return }
+    if value.as_str() is .Some(text) { letters(mut out,text,initial); return }
+    if value is .List { items } {
+        for child in items.view_of() { json_text(mut out,child,initial) }
+        return
+    }
+    let style = initial
+    if (try value.get("bold")).ok() is .Some(b) { style.bold = b.as_bool() ?? false }
+    if (try value.get("italic")).ok() is .Some(it) { style.italic = it.as_bool() ?? false }
+    if (try value.get("color")).ok() is .Some(v) {
+        let name = v.as_str() ?? ""
+        let names = ["black","dark_blue","dark_green","dark_aqua","dark_red","dark_purple","gold","gray",
+                     "dark_gray","blue","green","aqua","red","light_purple","yellow","white"]
+        for i in 0..16u64 { if name == names[i] { style.color = .Some(rgb_vec(CHAT[i])) } }
+        if parse_hex(name) is .Some(c) { style.color = .Some(rgb_float(c)) }
+    }
+    if (try value.get("text")).ok() is .Some(fragment) { letters(mut out,fragment.as_str() ?? "",style) }
+    if (try value.get("extra")).ok() is .Some(children) { json_text(mut out,children,style) }
+}
+
+priv fn nbt_letters(mut out: Vec<Letter>, t: Tags, i: u64, style: Style) {
+    if out.len() >= 96 { return }
+    if t.items[i].kind == 8 {
+        let text = t.items[i].text
+        if (try std.json.Value.parse(text)).ok() is .Some(value) {
+            if value.is_str() || value.is_object() || value.is_array() { json_text(mut out,value,style); return }
+        }
+        letters(mut out,text,style)
+    } else if t.items[i].kind == 9 {
+        for j in t.children(i) { nbt_letters(mut out,t,j,style) }
+    } else if t.items[i].kind == 10 {
+        let next = style
+        if t.value(i,"bold") != 0.0 { next.bold = true }
+        if t.value(i,"italic") != 0.0 { next.italic = true }
+        letters(mut out,t.text(i,"text"),next)
+        for j in t.list(i,"extra") { nbt_letters(mut out,t,j,next) }
+    }
+}
+
+@derive(Copy)
+priv struct Board {
+    center: math.Vec3
+    right: math.Vec3
+    normal: math.Vec3
+    scale: f32
+    width: f32
+    line_height: f32
+}
+
+priv fn board(p: Pos, state: BlockState, back: bool) -> Board {
+    let wall = state.name.contains("wall_")
+    let hanging = state.name.ends_with("hanging_sign")
+    let angle: f32 = if wall {
+        match state.property("facing","north") {
+            "west" => 90.0, "north" => 180.0, "east" => 270.0, _ => 0.0,
+        }
+    } else { ((std.num.parse_u32(state.property("rotation")) ?? 0)%16).to_f32()*22.5 }
+    let rotation = ry(-angle)
+    let front = rotation.transform_vector3(math.Vec3.Z)
+    let sign = if back { -1.0f32 } else { 1.0f32 }
+    let center = p.point().add(math.Vec3.splat(0.5))
+    if hanging {
+        center.y -= 0.195
+        center = center.add(front.scale(sign*0.073))
+    } else {
+        if wall { center = center.sub(front.scale(0.4375)); center.y -= 0.3125 }
+        center.y += 1.0/3.0
+        center = center.add(front.scale(sign*0.046666667))
+    }
+    Board { center, normal: front.scale(sign), right: rotation.transform_vector3(math.Vec3.X).scale(sign),
+        scale: if hanging { 0.0140625 } else { 1.0/96.0 }, width: if hanging { 60.0 } else { 90.0 }, line_height: if hanging { 9.0 } else { 10.0 } }
+}
+
+priv fn sign_quad(b: Board, glyph: Glyph, style: Style, atlas: math.Vec2, x: f32, y: f32, outline: bool) -> Quad {
+    let width = glyph.width+2.0
+    let height = glyph.height+2.0
+    let p = [math.Vec3.ZERO;4]
+    let uv = [math.Vec2.ZERO;4]
+    for i in 0..4u64 {
+        let u = if i >= 2 { width } else { 0.0f32 }
+        let v = if i == 1 || i == 2 { height } else { 0.0f32 }
+        let italic = if style.italic { (height*0.5-v)*0.25 } else { 0.0f32 }
+        let local = b.right.scale(x-1.0+u+italic).sub(math.Vec3.Y.scale(y+6.0-glyph.ascent+v))
+        p[i] = b.center.add(local.scale(b.scale))
+        if !outline { p[i] = p[i].add(b.normal.scale(0.0003)) }
+        let origin = if outline { glyph.x+width } else { glyph.x }
+        uv[i] = math.Vec2.new(origin+u.clamp(0.001,width-0.001),glyph.y+v.clamp(0.001,height-0.001)).div(atlas)
+    }
+    Quad { p, uv }
+}
+
+priv fn sign_side(mut chunk: Chunk, t: Tags, tile: u64, b: Board, back: bool, glyphs: Map<u32,Glyph>, atlas: math.Vec2, light: u8) {
+    let side = t.find(tile,if back { "back_text" } else { "front_text" }) ?? tile
+    let legacy = side == tile
+    if legacy && back { return }
+    let glow = t.value(side,if legacy { "GlowingText" } else { "has_glowing_text" }) != 0.0
+    let color = dye(t.text(side,if legacy { "Color" } else { "color" }))
+    let dark = if glow && color.length_sq() == 0.0 { rgb_vec(0xf0ebcc) } else { color.scale(0.4) }
+    let lines = t.list(side,"messages")
+    for row in 0..4u64 {
+        let number = row+1
+        let message = if legacy { t.find(tile,"Text$number") ?? { continue } } else {
+            if row >= lines.len() { continue }
+            lines[row]
+        }
+        let chars: Vec<Letter> = []
+        nbt_letters(mut chars,t,message,Style {})
+        let advance: Vec<f32> = []
+        let width = 0.0f32
+        for letter in chars {
+            let glyph = glyphs.get(letter.code) ?? (glyphs.get(65533) ?? { break })
+            let step = if letter.code == 32 { 4.0f32 } else { glyph.width+1.0 }
+            if letter.style.bold { step += 1.0 }
+            if width+step > b.width { break }
+            advance.push(step)
+            width += step
+        }
+        let y = (row.to_f32()-2.0)*b.line_height
+        for outline in [true,false] {
+            if outline && !glow { continue }
+            let x = -(width*0.5).floor()
+            for k in 0..advance.len() {
+                let letter = chars[k]
+                if letter.code != 32 {
+                    let glyph = glyphs.get(letter.code) ?? (glyphs.get(65533) ?? { break })
+                    let tint = if outline { dark } else { letter.style.color ?? (if glow { color } else { dark }) }
+                    let copies = if letter.style.bold { 2u32 } else { 1u32 }
+                    for n in 0..copies {
+                        let q = sign_quad(b,glyph,letter.style,atlas,x+n.to_f32(),y,outline)
+                        chunk.faces.push(WorldFace { quad: q, light: if glow { 255 } else { light }, tint, kind: .Sign })
+                    }
+                }
+                x += advance[k]
+            }
+        }
+    }
+}
+
+pub fn add_signs(mut w: World, assets: WorldAssets) needs { std.sys.Fs } fails { Error } {
+    if w.map.tiles.is_empty() { return }
+    let glyphs = sign_font(assets.root)?
+    let atlas = assets.signs
+    for p in w.map.tiles.keys() {
+        let id = w.map.block(p).to_u64()
+        if !w.map.states[id].name.ends_with("_sign") { continue }
+        let tile = w.map.tiles.get(p) ?? { continue }
+        let piece = Chunk { center: p.point().add(math.Vec3.splat(0.5)), radius: 1.5 }
+        for back in [false,true] {
+            sign_side(mut piece,w.map.tags,tile,board(p,w.map.states[id],back),back,glyphs,atlas,w.light.at(p))
+        }
+        if !piece.faces.is_empty() { w.faces += piece.faces.len(); w.chunks.push(move piece) }
+    }
+}

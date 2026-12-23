@@ -1,0 +1,246 @@
+namespace skin
+
+/// Tabs have stable identities. Renaming a skin, reordering tabs or switching
+/// between a player and a cape must not redirect an existing history entry.
+pub struct Document {
+    pub id: u64
+    pub path: str
+    pub project: Project
+    pub layered: bool = false
+    pub read_only: bool = false
+    pub pinned: bool = false
+    pub temporary: bool = false
+    pub revision: u64 = 0
+    pub saved_revision: u64 = 0
+    pub edited: bool = false
+    pub digest: str = ""
+    pub database_id: i64 = 0
+    pub stored_model: str = ""
+    pub file_id: Option<std.sys.FileId> = .None
+}
+
+pub fn Document.dirty(doc: Document) -> bool {
+    doc.revision != doc.saved_revision || (doc.layered && !doc.stored_model.is_empty() && doc.project.model != doc.stored_model)
+}
+pub fn Document.editable(doc: Document) -> bool {
+    !doc.read_only && doc.project.layers[doc.project.active].visible
+}
+
+pub fn Document.width(doc: Document) -> u32 { doc.project.layers[0].texture.w }
+pub fn Document.height(doc: Document) -> u32 { doc.project.layers[0].texture.h }
+
+pub fn Document.sample(doc: Document, x: u32, y: u32) -> Option<[u8; 4]> {
+    if x >= doc.width() || y >= doc.height() { return .None }
+    let c: [u8; 4] = [0, 0, 0, 0]
+    let first = true
+    for l in doc.project.layers {
+        if !l.visible { continue }
+        let next = texel(l.texture, x, y)
+        c = if first { next } else { over(next, c) }
+        first = false
+    }
+    .Some(c)
+}
+
+pub struct Change {
+    pub id: u64
+    pub revision: u64
+    pub label: str
+    pub layer: u64 = 0
+    pub patches: Vec<Patch> = []
+    pub pixels: u64 = 0
+    pub other: Option<Project> = .None
+    pub model: Option<str> = .None
+}
+
+pub struct Editor {
+    pub docs: Vec<Document> = []
+    pub active: u64 = 0
+    pub undo: Vec<Change> = []
+    pub redo: Vec<Change> = []
+    pub painting: bool = false
+    pub stamp: Stamp = Stamp {}
+    priv serial: u64 = 0
+    priv revision: u64 = 0
+    priv stroke: Stroke = Stroke {}
+    priv tool: Tool = .Pencil
+}
+
+pub fn Editor.open(mut e: Editor, path: str, move project: Project, layered: bool, read_only: bool) -> u64 {
+    e.end()
+    e.serial += 1
+    e.active = e.docs.len()
+    e.docs.push(Document { id: e.serial, path: path.clone(), project: move project, layered, read_only })
+    e.serial
+}
+
+pub fn Editor.select(mut e: Editor, index: u64) {
+    if index < e.docs.len() { e.end(); e.active = index }
+}
+
+pub fn Editor.close(mut e: Editor, index: u64) {
+    e.end()
+    let doc = e.docs.remove(index) ?? { return }
+    let id = doc.id
+    e.undo.retain { change => change.id != id }
+    e.redo.retain { change => change.id != id }
+    if e.active > 0 && (e.active >= index && (e.active > index || e.active == e.docs.len())) { e.active -= 1 }
+}
+
+pub fn Editor.saved(mut e: Editor, index: u64) {
+    e.end()
+    if index < e.docs.len() { e.docs[index].saved_revision = e.docs[index].revision }
+}
+
+pub fn Editor.begin(mut e: Editor) {
+    e.end()
+    if e.docs.is_empty() { return }
+    e.painting = true
+    e.stroke = Stroke { seed: e.revision + 1 }
+}
+
+pub fn Editor.paint(mut e: Editor, x: u32, y: u32, paint: Paint, brush: Brush) -> Option<[u8; 4]> {
+    if !e.painting { return .None }
+    let i = e.active
+    if paint.tool == .Dropper { return e.docs[i].sample(x, y) }
+    if !e.docs[i].editable() { return .None }
+    let layer = e.docs[i].project.active
+    e.tool = paint.tool
+    e.stroke.dab(mut e.docs[i].project.layers[layer].texture, x, y, paint, brush, mut e.stamp, false)
+    .None
+}
+
+/// Interpolate only on a flat sheet. The 3D viewport resamples along the
+/// screen-space path so it never draws across disconnected UV islands.
+pub fn Editor.line(mut e: Editor, from: [u32; 2], to: [u32; 2], paint: Paint, brush: Brush) {
+    if !e.painting { return }
+    let w = e.docs[e.active].width()
+    let h = e.docs[e.active].height()
+    if from[0] >= w || to[0] >= w || from[1] >= h || to[1] >= h { return }
+    let x = from[0].to_i64()
+    let y = from[1].to_i64()
+    let ex = to[0].to_i64()
+    let ey = to[1].to_i64()
+    let dx = (ex - x).abs()
+    let dy = -(ey - y).abs()
+    let error = dx + dy
+    loop {
+        let _ = e.paint(x.to_u32(), y.to_u32(), paint, brush)
+        if x == ex && y == ey { break }
+        let twice = 2 * error
+        if twice >= dy { error += dy; x += if x < ex { 1 } else { -1 } }
+        if twice <= dx { error += dx; y += if y < ey { 1 } else { -1 } }
+    }
+}
+
+pub fn Editor.preview(e: Editor, x: u32, y: u32, paint: Paint, brush: Brush) -> Option<image.Image> {
+    if e.painting || e.docs.is_empty() || !e.docs[e.active].editable() || paint.tool is .Camera | .Dropper {
+        return .None
+    }
+    if x >= e.docs[e.active].width() || y >= e.docs[e.active].height() { return .None }
+    let index = e.docs[e.active].project.active
+    let stroke = Stroke { seed: e.revision + 1 }
+    let stamp = if paint.tool == .Stamp { e.stamp.clone() } else { Stamp {} }
+    let img = e.docs[e.active].project.layers[index].texture.clone()
+    stroke.dab(mut img, x, y, paint, brush, mut stamp, true)
+    if !stroke.changed() && paint.tool != .Fill && !(paint.tool == .Stamp && paint.shift) { return .None }
+    if e.docs[e.active].project.layers.len() == 1 { return .Some(move img) }
+    let out = e.docs[e.active].project.clone()
+    out.layers[index].texture = move img
+    .Some(out.composite())
+}
+
+priv fn record(mut e: Editor, move change: Change, dirty: bool) {
+    e.revision += 1
+    if dirty { e.docs[e.active].revision = e.revision }
+    e.docs[e.active].edited = true
+    e.docs[e.active].temporary = false
+    e.redo.clear()
+    e.undo.push(move change)
+}
+
+pub fn Editor.end(mut e: Editor) {
+    if !e.painting { return }
+    e.painting = false
+    let i = e.active
+    let layer = e.docs[i].project.active
+    let stroke = std.mem.replace(mut e.stroke, Stroke {})
+    let patches = Stroke.patches(move stroke, e.docs[i].project.layers[layer].texture)
+    if patches.is_empty() { return }
+    let count: u64 = 0
+    for item in patches { count += item.count }
+    let change = Change {
+        id: e.docs[i].id, revision: e.docs[i].revision, label: std.text.show(e.tool)
+        layer, patches: move patches, pixels: count
+    }
+    record(mut e, move change, true)
+}
+
+pub fn Editor.commit(mut e: Editor, label: str, move project: Project) -> bool {
+    e.end()
+    let i = e.active
+    if e.docs.is_empty() || e.docs[i].read_only || !project.valid() { return false }
+    let old = std.mem.replace(mut e.docs[i].project, move project)
+    let change = Change { id: e.docs[i].id, revision: e.docs[i].revision, label: label.clone(), other: .Some(move old) }
+    record(mut e, move change, true)
+    true
+}
+
+pub fn Document.resized_project(d: Document, w: u32, h: u32, scale: bool, model: str) -> Project fails { Error } {
+    if d.read_only { fail problem("This skin is read-only") }
+    if w == 0 || h == 0 || w > 16384 || h > 16384 || d.project.layers.is_empty() ||
+        w.to_u64()*h.to_u64() > 16777216/d.project.layers.len() {
+        fail problem("Choose smaller, positive dimensions")
+    }
+    let p = d.project.clone()
+    for layer in mut p.layers {
+        layer.texture = resized(layer.texture,w,h,scale) ?? { fail problem("Could not resize the skin") }
+    }
+    if !model.is_empty() { p.model = model.clone() }
+    if !p.valid() { fail problem("The resized project is invalid") }
+    p
+}
+
+pub fn Editor.resize(mut e: Editor, w: u32, h: u32, scale: bool, model: str = "") -> bool {
+    e.end()
+    let i = e.active
+    if e.docs.is_empty() || (e.docs[i].width() == w && e.docs[i].height() == h) { return false }
+    let p = e.docs[i].resized_project(w,h,scale,model) ?? { return false }
+    e.commit("Resize",move p)
+}
+
+pub fn Editor.model(mut e: Editor, name: str, persisted: bool = false) -> bool {
+    e.end()
+    let i = e.active
+    if e.docs.is_empty() || e.docs[i].read_only || e.docs[i].project.model == name { return false }
+    let old = std.mem.replace(mut e.docs[i].project.model, name.clone())
+    let change = Change { id: e.docs[i].id, revision: e.docs[i].revision, label: "Model", model: .Some(move old) }
+    let dirty = e.docs[i].layered && !persisted
+    record(mut e, move change, dirty)
+    true
+}
+
+priv fn exchange(mut doc: Document, mut change: Change) {
+    let revision = doc.revision
+    doc.revision = change.revision
+    change.revision = revision
+    if std.mem.replace(mut change.other, .None) is .Some(p) {
+        change.other = .Some(std.mem.replace(mut doc.project, move p))
+    } else if std.mem.replace(mut change.model, .None) is .Some(m) {
+        change.model = .Some(std.mem.replace(mut doc.project.model, move m))
+    } else {
+        doc.project.active = change.layer
+        for patch in mut change.patches { patch.swap(mut doc.project.layers[change.layer].texture) }
+    }
+}
+
+pub fn Editor.replay(mut e: Editor, forward: bool) -> Option<u64> {
+    e.end()
+    let change = if forward { e.redo.pop() ?? { return .None } } else { e.undo.pop() ?? { return .None } }
+    let id = change.id
+    let .Some(i) = (e.docs.find_index { doc => doc.id == id }) else { return .None }
+    exchange(mut e.docs[i], mut change)
+    e.active = i
+    if forward { e.undo.push(move change) } else { e.redo.push(move change) }
+    .Some(id)
+}

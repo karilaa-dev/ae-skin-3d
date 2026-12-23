@@ -1,0 +1,130 @@
+namespace skin
+
+/// Orthographic rays are shared by the navigation cube and its hit targets.
+/// Each axis is -1, 0 or 1, giving six faces, twelve edges and eight corners.
+@derive(Copy)
+pub struct CubeAxes {
+    pub right: math.Vec3
+    pub down: math.Vec3
+    pub front: math.Vec3
+}
+
+pub fn Camera.cube(c: Camera) -> CubeAxes {
+    let sy = c.yaw.sin()
+    let cy = c.yaw.cos()
+    let sp = c.pitch.sin()
+    let cp = c.pitch.cos()
+    CubeAxes {
+        right: math.Vec3.new(cy,0.0,-sy),
+        down: math.Vec3.new(-sy*sp,cp,-cy*sp),
+        front: math.Vec3.new(-sy*cp,-sp,-cy*cp)
+    }
+}
+
+@derive(Copy)
+pub struct CubeHit {
+    pub direction: math.Vec3
+    pub tile: u32
+    pub u: f32
+    pub v: f32
+    pub inset: f32
+}
+
+priv fn snap_axis(v: f32) -> f32 { if v < -0.58 { -1.0 } else if v > 0.58 { 1.0 } else { 0.0 } }
+
+pub fn CubeAxes.hit(b: CubeAxes, x: f32, y: f32) -> Option<CubeHit> {
+    let origin = b.right.scale(x).add(b.down.scale(y))
+    let one = math.Vec3.X
+    let two = math.Vec3.Y
+    let three = math.Vec3.Z
+    let faces = [
+        (three.neg(),one,two.neg()),(three,one.neg(),two.neg()),
+        (two.neg(),one,three),(two,one,three.neg()),
+        (one.neg(),three.neg(),two.neg()),(one,three,two.neg())
+    ]
+    for i in 0..6u64 {
+        let (normal,across,up) = faces[i]
+        let k = normal.dot(b.front)
+        if k <= 0.00001 { continue }
+        let point = origin.add(b.front.scale((1.0-normal.dot(origin))/k))
+        let u = point.dot(across)
+        let v = point.dot(up)
+        if u.abs() > 1.00001 || v.abs() > 1.00001 { continue }
+        let direction = normal.add(across.scale(snap_axis(u))).add(up.scale(snap_axis(v)))
+        let flip = if normal.y != 0.0 && b.right.x < 0.0 { -1.0f32 } else { 1.0f32 }
+        let dx = u.abs()*32.0-26.0
+        let dy = v.abs()*32.0-26.0
+        let outside = (dx.max(0.0)*dx.max(0.0)+dy.max(0.0)*dy.max(0.0)).sqrt()
+        let inset = 6.0f32-outside-dx.max(dy).min(0.0)
+        if (u.abs() > 0.8 && across.dot(b.front)*u > 0.00001) ||
+           (v.abs() > 0.8 && up.dot(b.front)*v > 0.00001) { inset = inset.max(1.0) }
+        if inset > 0.0 {
+            return .Some(CubeHit { direction,tile:i.to_u32(),u:(1.0+u*flip)*32.0,v:(1.0-v*flip)*32.0,inset })
+        }
+    }
+    .None
+}
+
+pub fn Camera.snap_direction(mut c: Camera, dir: math.Vec3) {
+    let horizontal = (dir.x*dir.x+dir.z*dir.z).sqrt()
+    c.pitch = (-dir.y).atan2(horizontal)
+    c.yaw = if horizontal < 0.001 { 0.0 } else { (-dir.x).atan2(-dir.z) }
+}
+
+priv fn CubeHit.letter(hit: CubeHit, atlas: image.Image) -> f32 {
+    if atlas.w < 256 || atlas.h < 128 { return 0.0 }
+    let x = (hit.u-0.5).clamp(0.0,62.999)
+    let y = (hit.v-0.5).clamp(0.0,62.999)
+    let u = hit.tile%4*64+x.to_u32()
+    let v = hit.tile/4*64+y.to_u32()
+    let ax = x-x.floor()
+    let ay = y-y.floor()
+    let top = texel(atlas,u,v)[0].to_f32()*(1.0-ax)+texel(atlas,u+1,v)[0].to_f32()*ax
+    let low = texel(atlas,u,v+1)[0].to_f32()*(1.0-ax)+texel(atlas,u+1,v+1)[0].to_f32()*ax
+    ((232.0-top*(1.0-ay)-low*ay)/144.0).clamp(0.0,1.0)
+}
+
+pub fn CubeAxes.paint(b: CubeAxes, atlas: image.Image, size: u32, t: Theme, hover: math.Vec3) -> image.Image {
+    let img = blank(size,size)
+    let unit = 4.0f32/size.to_f32()
+    for y in 0..size {
+        for x in 0..size {
+            let .Some(hit) = b.hit((x.to_f32()+0.5)*unit-2.0,(y.to_f32()+0.5)*unit-2.0) else { continue }
+            let active = hit.direction.sub(hover).length_sq() == 0.0
+            let fill = if active { t.accent } else if hit.tile > 3 { t.selected } else if hit.tile > 1 { t.surface } else { t.panel }
+            let dx = (hit.u-32.0).abs()
+            let dy = (hit.v-32.0).abs()
+            let tick = (5.0-dx.min(dy)).clamp(0.0,1.0)*(1.2-(dx.max(dy)-26.0).abs()).clamp(0.0,1.0)
+            let ink = rgb_vec(if active { 0xffffff } else { t.text })
+            let base = rgb_vec(fill).lerp(ink,0.28*tick)
+            let shade = rgb_vec(t.muted).lerp(base,(hit.inset-1.0).clamp(0.0,1.0))
+            let c = float_pixel(shade.lerp(ink,hit.letter(atlas)))
+            c[3] = channel(hit.inset.to_f64())
+            put(mut img,y.to_u64()*size.to_u64()+x.to_u64(),c)
+        }
+    }
+    img
+}
+
+test "navigation cube snaps the center, edges and corners to their own camera directions" {
+    let c = Camera {}
+    let front = c.cube()
+    let middle = front.hit(0.0,0.0) ?? { fail problem("front") }
+    let edge = front.hit(0.8,0.0) ?? { fail problem("edge") }
+    let corner = front.hit(-0.8,0.8) ?? { fail problem("corner") }
+    assert middle.direction.z == -1.0 && middle.direction.x == 0.0
+    assert edge.direction.x == 1.0 && edge.direction.z == -1.0
+    assert corner.direction.x == -1.0 && corner.direction.y == 1.0
+    assert front.hit(0.99,0.99).is_none()
+    for x in 0..3i32 {
+        for y in 0..3i32 {
+            for z in 0..3i32 {
+                if x == 1 && y == 1 && z == 1 { continue }
+                let d = math.Vec3.new((x-1).to_f32(),(y-1).to_f32(),(z-1).to_f32())
+                c.snap_direction(d)
+                let hit = c.cube().hit(0.0,0.0) ?? { fail problem("miss") }
+                assert hit.direction.sub(d).length_sq() == 0.0
+            }
+        }
+    }
+}

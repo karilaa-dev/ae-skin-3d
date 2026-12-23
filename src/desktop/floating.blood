@@ -1,0 +1,176 @@
+namespace skin
+
+/// Size each group from the available canvas. A narrow view puts the view
+/// selector on a second line, leaving the orientation cube unobstructed.
+priv fn App.floating_view(a: App, mut ui: Ui, r: Rect) needs { Native, std.sys.Fs } {
+    let top = r.y+10.0
+    let compact = r.w < 515.0
+    let model = rect(r.x+10.0,top,if compact { 128.0 } else { 173.0 },39.0)
+    ui.popup(model)
+    let name = if a.model.name.is_empty() { "Model" } else { a.model.name.clone() }
+    ui.button(rect(model.x+4.0,model.y+4.0,model.w-43.0,31.0),name,"model")
+    ui.icon_button(rect(model.right()-36.0,model.y+4.0,32.0,31.0),"parts","parts","Visible parts",a.parts.open)
+    let show_names = r.w >= 720.0 && !a.hand
+    let room = if show_names { 326.0f32 } else { 146.0f32 }
+    let extra = if a.hand && r.w >= 675.0 { 211.0f32 } else { 0.0f32 }
+    let width = room+extra
+    let right = if a.volume.w > 0.0 && !a.hand { 119.0f32 } else { 55.0f32 }
+    let stacked = model.w+width+right+24.0 > r.w
+    let x = if stacked { r.x+10.0 } else { (r.cx()-width*0.5).max(model.right()+7.0).min(r.right()-right-width) }
+    let modes = rect(x,if stacked { top+45.0 } else { top },width,39.0)
+    ui.popup(modes)
+    x += 4.0
+    let y = modes.y+4.0
+    for j in 0..4u64 {
+        let span = if show_names { [65.0f32,65.0,84.0,104.0][j] } else { 34.5f32 }
+        let enabled = j != 3 || a.model.supports_first_person(a.image.w,a.image.h)
+        let active = if a.detached { j == 1 } else if j == 3 { a.hand } else { a.s.view_mode == MODES[j] }
+        let id = if j == 3 { "hand" } else { "mode" }
+        let key = ["view-3d","view-2d","hybrid","first-person"][j]
+        let label = ["3D","2D","Hybrid","First person"][j]
+        let cell = rect(x,y,span,31.0)
+        if show_names {
+            let t = ui.colors
+            if active || ui.over(cell) { ui.rounded(cell,if active { t.selected } else { t.hover }) }
+            let color = if !enabled { t.muted } else if active { t.active } else { t.text }
+            ui.icon(key,rect(x+4.0,y,24.0,31.0),color,17.0)
+            ui.text(label,x+29.0,cell.cy(),color,12,active,span-31.0)
+            if enabled { ui.action(cell,id,j,label) }
+        } else { ui.icon_button(cell,key,id,label,active,j,enabled) }
+        x += span
+    }
+    if extra > 0.0 {
+        ui.button(rect(x,y,69.0,31.0),if a.s.first_person_left_hand { "Left" } else { "Right" },"pref-hand")
+        a.value_slider(mut ui,rect(x+69.0,y+3.0,130.0,25.0),FOV,31.0)
+    }
+}
+
+priv fn App.floating_tools(a: App, mut ui: Ui, r: Rect) needs { Native, std.sys.Fs } {
+    let t = ui.colors
+    let size = ((r.w-123.0)/9.0).clamp(24.0,35.0)
+    let w = size*9.0+92.0
+    let dock = rect((r.cx()-w*0.5).round(),r.bottom()-size-18.0,w,size+8.0)
+    ui.popup(dock)
+    ui.tool_strip(a,dock.x+4.0,dock.y+4.0,size,false)
+    let cx = dock.right()-78.0
+    ui.fill(rect(cx-5.0,dock.y+8.0,1.0,dock.h-16.0),t.line)
+    for j in 0..2u64 {
+        let tile = rect(cx+24.0*j.to_f32(),dock.cy()-11.0,22.0,22.0)
+        let c = if j == 0 { a.paint.primary } else { a.paint.secondary }
+        ui.checker(tile.inset(1.0),4.0,0xffffff,0x999999)
+        ui.fill(tile.inset(1.0),packed(c),c[3])
+        ui.border(tile,if a.picking_secondary == (j == 1) { t.accent } else { t.line })
+        ui.action(tile,"ink",j,if j == 0 { "Primary" } else { "Secondary" })
+    }
+    ui.icon_button(rect(cx+47.0,dock.cy()-13.0,26.0,26.0),"swap","swap","Swap colors")
+    let tool = a.paint.tool
+    if tool == .Camera { return }
+    let shade = tool is .DodgeBurn | .DarkenLighten
+    let effect = shade || tool is .Fill | .Noise
+    let max = r.w-22.0
+    let compact = max < 550.0
+    let width = if tool == .Dropper { 148.0f32 } else if tool == .Fill { 218.0f32 } else {
+        let n = if compact { 111.0f32 } else { 175.0f32 }
+        if shade { n += if compact { 28.0 } else { 73.0 } }
+        if tool == .Pencil || shade && !compact { n += 104.0 }
+        if effect { n += 203.0 }
+        n
+    }
+    let bar = rect((r.cx()-width.min(max)*0.5).round(),dock.y-45.0,width.min(max),39.0)
+    ui.popup(bar)
+    let x = bar.x+4.0
+    let y = bar.y+4.0
+    if tool == .Dropper { ui.button(bar.inset(4.0),"Pick from screen","screen-color"); return }
+    if tool != .Fill {
+        if !compact {
+            let name = if !a.brush_path.is_empty() { "Custom" } else if a.s.brush_circle { "Circle" } else { "Square" }
+            ui.button(rect(x,y,63.0,31.0),name,"brush")
+            x += 64.0
+        }
+        ui.icon_button(rect(x,y,25.0,31.0),"minus","smaller","Smaller brush")
+        ui.button(rect(x+25.0,y,51.0,31.0),"${a.brush.w} px","brush-size")
+        ui.icon_button(rect(x+76.0,y,25.0,31.0),"plus","larger","Larger brush")
+        x += 103.0
+    }
+    if tool == .Pencil || shade && !compact {
+        ui.button(rect(x,y,100.0,31.0),"Incremental","incremental",0,a.ink().incremental)
+        x += 104.0
+    }
+    if shade {
+        let label = if tool == .DodgeBurn { if a.paint.inverted { "Burn" } else { "Dodge" } }
+                    else if a.paint.inverted { "Darken" } else { "Lighten" }
+        if compact { ui.icon_button(rect(x,y,27.0,31.0),"swap","inverse",label,a.paint.inverted); x += 28.0 }
+        else { ui.button(rect(x,y,69.0,31.0),label,"inverse",0,a.paint.inverted); x += 73.0 }
+    }
+    if effect { a.value_slider(mut ui,rect(x+3.0,y+2.0,bar.right()-x-9.0,27.0),EFFECT,75.0) }
+}
+
+pub fn App.floating_controls(a: App, mut ui: Ui, canvas: Rect) needs { Native, std.sys.Fs } {
+    if !a.has_doc() { return }
+    a.floating_view(mut ui,canvas)
+    a.floating_tools(mut ui,canvas)
+    let has_volume = a.volume.w > 0.0
+    let top = if has_volume && !a.hand { canvas.y+118.0 } else { canvas.y+56.0 }
+    let ceiling = if a.pair.enabled { 151.0f32 } else { 104.0f32 }
+    let space = canvas.bottom()-top-ceiling
+    let icons: Vec<(str,str,str,bool)> = []
+    if has_volume {
+        icons.push(("lighting","quick-light","Lighting",a.s.minecraft_lighting))
+        if a.s.skin_layers_mod { icons.push(("skin-layers","skin-layers","3D skin layers",a.s.skin_layers_3d)) }
+        icons.push(("skin-cape","skin-cape","Pair skin and cape",a.pair.enabled))
+        if custom_scene(a.s.scene_key()) && a.model.player() { icons.push(("walk","walk","Walk around",false)) }
+    }
+    if a.flat.w > 0.0 {
+        icons.push(("checker","checker","Checkerboard",a.s.checkerboard))
+        icons.push(("grid","grid","Grid",a.s.grid))
+        icons.push(("image","guide","Texture overlay",a.s.texture_overlay))
+    }
+    icons.push(("reset-angle","reset-angle","Reset camera",false))
+    icons.push(("screenshot","copy-shot","Copy screenshot",false))
+    let count = std.num.min(icons.len(),((space-8.0).max(0.0)/24.0).floor().to_u64())
+    if count == 0 { return }
+    let step = ((space-8.0)/count.to_f32()).min(34.0)
+    let r = rect(canvas.right()-50.0,top,40.0,step*count.to_f32()+8.0)
+    ui.popup(r)
+    for i in 0..count {
+        let box = rect(r.x+4.0,r.y+4.0+step*i.to_f32(),32.0,step)
+        if i+1 == count && count < icons.len() { ui.icon_button(box,"more","options","More settings") }
+        else {
+            let (key,id,tip,active) = icons[i]
+            ui.icon_button(box,key,id,tip,active)
+        }
+    }
+}
+
+pub fn App.light_panel(mut a: App, mut ui: Ui) needs { Native } {
+    let timed = a.world.is_some()
+    let locked = timed && a.s.scene_light_locked && a.s.minecraft_lighting
+    let w = 306.0f32
+    let h = 175.0f32+if timed { 109.0 } else { 0.0 }
+    let box = rect((a.popup_at.x-w-6.0).clamp(6.0,ui.w-w-6.0),a.popup_at.y.clamp(6.0,ui.h-h-6.0),w,h)
+    a.popup_bounds = box
+    ui.action(rect(0.0,0.0,ui.w,ui.h),"dismiss")
+    ui.popup(box)
+    ui.action(box,"ignore")
+    let x = box.x+13.0
+    let y = box.y+8.0
+    let span = w-26.0
+    ui.toggle(rect(x,y,span,30.0),"Minecraft lighting","lighting",a.s.minecraft_lighting)
+    y += 33.0
+    if timed {
+        a.value_slider(mut ui,rect(x+7.0,y,span-13.0,29.0),TIME_OF_DAY,86.0)
+        y += 32.0
+        ui.time_choices(rect(x,y,span,30.0),a.s.scene_time,"time-choice")
+        y += 34.0
+        ui.toggle(rect(x,y,span,32.0),"Lock lighting to scene","scene-lock",a.s.scene_light_locked)
+        y += 43.0
+    }
+    if locked {
+        ui.wrap("Skin brightness follows the light at the player's position in the scene.",x+7.0,y+12.0,span-14.0,ui.colors.muted)
+    } else {
+        a.value_slider(mut ui,rect(x+7.0,y,span-13.0,28.0),BRIGHTNESS,86.0)
+        a.value_slider(mut ui,rect(x+7.0,y+32.0,span-13.0,28.0),ANGLE,86.0)
+    }
+    ui.toggle(rect(x,y+63.0,span,31.0),"Light surroundings","surroundings",a.s.light_surroundings)
+    ui.toggle(rect(x,y+95.0,span,31.0),"Smooth lighting","smooth",a.s.smooth_lighting)
+}

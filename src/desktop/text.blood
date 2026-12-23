@@ -1,0 +1,172 @@
+namespace skin
+
+/// Caret positions are UTF-8 byte offsets at extended grapheme boundaries.
+@derive(Copy, Eq)
+pub struct Selection {
+    pub anchor: u64 = 0
+    pub caret: u64 = 0
+}
+
+pub fn Selection.all(text: str) -> Selection { Selection { caret: text.len() } }
+pub fn Selection.left(s: Selection) -> u64 { if s.anchor < s.caret { s.anchor } else { s.caret } }
+pub fn Selection.right(s: Selection) -> u64 { if s.anchor > s.caret { s.anchor } else { s.caret } }
+pub fn Selection.place(mut s: Selection, to: u64, extend: bool) {
+    if !extend { s.anchor = to }
+    s.caret = to
+}
+
+priv fn word_class(text: str, offset: u64) -> u8 {
+    let c = std.text.decode_char(text,offset).c
+    if std.text.is_whitespace(c) { return 0 }
+    if text.byte(offset) == '_' || std.text.is_alphanumeric(c) { return 1 }
+    2
+}
+
+priv fn advance(text: str, offset: u64, right: bool, word: bool) -> u64 {
+    let p = offset
+    if right {
+        if p >= text.len() { return text.len() }
+        if !word { return text.next_grapheme(p) }
+        let kind = word_class(text,p)
+        while p < text.len() && word_class(text,p) == kind { p = text.next_grapheme(p) }
+        while p < text.len() && word_class(text,p) == 0 { p = text.next_grapheme(p) }
+    } else {
+        if p == 0 { return 0 }
+        p = text.prev_grapheme(p)
+        if !word { return p }
+        while p > 0 && word_class(text,p) == 0 { p = text.prev_grapheme(p) }
+        let kind = word_class(text,p)
+        while p > 0 && word_class(text,text.prev_grapheme(p)) == kind { p = text.prev_grapheme(p) }
+    }
+    p
+}
+
+pub fn Selection.navigate(mut s: Selection, text: str, right: bool, word: bool, extend: bool) {
+    if !extend && s.anchor != s.caret && !word {
+        s.place(if right { s.right() } else { s.left() },false)
+    } else { s.place(advance(text,s.caret,right,word),extend) }
+}
+
+pub fn Selection.insert(mut s: Selection, mut text: str, part: str) {
+    let left = s.left()
+    let right = s.right()
+    if text.len()-right+left+part.len() >= 65536 { return }
+    let updated = text[0..left].clone()
+    updated.push(part)
+    updated.push(text[right..text.len()])
+    text = move updated
+    let end = left+part.len()
+    // A combining mark on the right may have joined the preceding glyph.
+    let start = 0u64
+    if left > 0 { start = text.prev_grapheme(left) }
+    while start < end { start = text.next_grapheme(start) }
+    s.place(start,false)
+}
+
+pub fn Selection.delete(mut s: Selection, mut text: str, right: bool, word: bool) {
+    if s.caret == s.anchor { s.navigate(text,right,word,true) }
+    s.insert(mut text,"")
+}
+
+pub fn App.focus(mut a: App, ui: Ui, field: str, value: str) needs { Native } {
+    a.field = field.clone()
+    a.input = value.clone()
+    a.selection = Selection.all(value)
+    a.redraw = true
+    let _ = Native.start_text(ui.window)
+}
+
+pub fn App.blur(mut a: App, ui: Ui) needs { Native } {
+    if a.field.is_empty() { return }
+    let _ = Native.stop_text(ui.window)
+    a.field = ""
+    a.selection = Selection {}
+    a.redraw = true
+}
+
+pub fn App.edit_text(mut a: App, ui: Ui, e: Event) needs { Native } {
+    if e.kind != TEXT_INPUT && (e.key == 27 || e.key == 13 || e.scancode == 88) {
+        if e.key != 27 && a.field == "hex" {
+            if parse_hex(a.input.trim()) is .Some(c) { a.select_color(c) }
+            else { a.message("Enter #RRGGBB or #RRGGBBAA"); return }
+        }
+        a.blur(ui)
+        return
+    }
+    a.selection.edit(mut a.input,e)
+    if a.field == "search" { a.query = a.input.clone(); a.scroll = 0.0; a.gallery_scroll = 0.0; a.filter() }
+    a.redraw = true
+}
+
+pub fn Selection.edit(mut s: Selection, mut value: str, e: Event) needs { Native } {
+    let data = ""
+    if e.kind == TEXT_INPUT { data = e.text.clone() }
+    else if e.ctrl && e.key == 'a' {
+        s = Selection.all(value)
+        return
+    } else if e.ctrl && e.key == 'v' { data = clipboard() }
+    else if e.ctrl && (e.key == 'c' || e.key == 'x') {
+        let left = s.left()
+        let right = s.right()
+        if left == right || !Native.set_clipboard(nul(value[left..right].clone())) || e.key == 'c' { return }
+        s.insert(mut value,"")
+    } else if e.key == 8 || e.scancode == 76 {
+        s.delete(mut value,e.scancode == 76,e.ctrl || e.alt)
+    } else if e.scancode == 79 || e.scancode == 80 {
+        s.navigate(value,e.scancode == 79,e.ctrl || e.alt,e.shift)
+        return
+    } else if e.scancode == 74 || e.scancode == 77 {
+        s.place(if e.scancode == 74 { 0 } else { value.len() },e.shift)
+        return
+    } else { return }
+    if !data.is_empty() {
+        let line = data.replace("\r\n"," ").replace("\n"," ").replace("\r"," ").replace("\t"," ")
+        s.insert(mut value,line)
+    }
+}
+
+pub fn Selection.origin(s: Selection, mut ui: Ui, text: str, r: Rect) -> f32 needs { Native } {
+    let w = ui.width(text[0..s.caret].clone())
+    (r.x+8.0).min(r.right()-w-8.0)
+}
+
+pub fn App.select_at(mut a: App, mut ui: Ui, extend: bool) needs { Native } {
+    a.selection.point(mut ui,a.input,a.drag_box,extend)
+}
+
+pub fn Selection.point(mut cursor: Selection, mut ui: Ui, text: str, box: Rect, extend: bool) needs { Native } {
+    let dx = ui.mx-cursor.origin(mut ui,text,box)
+    let lo = 0u64
+    let hi = text.len()
+    // Bisect by byte index, then snap to the nearer grapheme boundary.
+    while hi > lo && text.next_grapheme(lo) < hi {
+        let mid = (hi+lo)/2
+        while mid > lo && !text.is_char_boundary(mid) { mid -= 1 }
+        if mid > lo { mid = text.next_grapheme(text.prev_grapheme(mid)) }
+        if mid <= lo || mid >= hi { mid = text.next_grapheme(lo) }
+        if ui.width(text[0..mid].clone()) < dx { lo = mid } else { hi = mid }
+    }
+    let center = (ui.width(text[0..lo].clone())+ui.width(text[0..hi].clone()))*0.5
+    cursor.place(if dx < center { lo } else { hi },extend)
+}
+
+test "caret edits respect UTF-8 graphemes, selection direction, and word breaks" {
+    let text = "Skin e\u{301}🧑‍🎨!"
+    let s = Selection.all(text)
+    s.navigate(text,true,false,false)
+    s.navigate(text,false,false,false)
+    s.delete(mut text,false,false)
+    assert text == "Skin e\u{301}!"
+    s.navigate(text,false,false,true)
+    assert s.left() == 5
+    s.insert(mut text,"Étude")
+    assert text == "Skin Étude!"
+    s.delete(mut text,false,true)
+    assert text == "Skin !"
+    s.delete(mut text,true,false)
+    assert text == "Skin "
+    s.navigate(text,false,true,false)
+    assert s.caret == 0
+    s.delete(mut text,false,false)
+    assert text == "Skin "
+}

@@ -1,0 +1,489 @@
+namespace skin
+
+@derive(Copy)
+pub struct Preferences {
+    pub page: u64 = 0
+    pub scroll: f32 = 0.0
+    pub color: Option<u64> = .None
+    pub record: Option<u64> = .None
+    pub number: Option<u64> = .None
+}
+
+pub const PREF_PAGES: [str;7] = ["Interface","Canvas","3D preview","Skin layers","Skin folders","Shortcuts","Language"]
+priv const COLOR_SETTINGS: [str;7] = ["Accent color","Background","Grid","Guide lines","Guide labels","Checkerboard A","Checkerboard B"]
+
+pub fn Settings.pref_color(s: Settings, key: u64) -> [u8;4] {
+    match key {
+        0 => rgba(theme(s).accent),
+        1 => setting_color(s.background_color,0x87ceeb),
+        2 => setting_color(s.grid_color,0xffffff),
+        3 => setting_color(s.guide_line_color,0xffffff),
+        4 => setting_color(s.guide_text_color,0xffffff),
+        _ => setting_color(s.checkerboard_colors[key-5],0x808080),
+    }
+}
+
+priv fn Settings.set_pref_color(mut s: Settings, key: u64, c: [u8;4]) {
+    let v: Vec<u8> = [c[0],c[1],c[2],c[3]]
+    match key {
+        0 => { v[3] = 255; s.accent_color = .Some(move v) },
+        1 => { s.background_color = move v },
+        2 => { s.grid_color = move v },
+        3 => { s.guide_line_color = move v },
+        4 => { s.guide_text_color = move v },
+        _ => { s.checkerboard_colors[key-5] = move v },
+    }
+}
+
+pub struct RangeSetting {
+    pub label: str
+    pub low: i32
+    pub high: i32
+    pub value: i32
+    pub unit: str
+}
+
+pub fn range_setting(label: str, low: i32, high: i32, value: i32, unit: str = "") -> RangeSetting {
+    RangeSetting { label: label.clone(),low,high,value,unit: unit.clone() }
+}
+
+pub fn Settings.range(s: Settings, key: u64) -> RangeSetting {
+    match key {
+        0 => range_setting("Interface zoom",75,200,s.interface_zoom.to_i32(),"%"),
+        1 => range_setting("Explorer row height",12,128,s.explorer_row_height.to_i32()," px"),
+        2 => range_setting("Swatch size",11,128,s.swatch_size.to_i32()," px"),
+        3 => range_setting("Guide line width",1,16,s.guide_line_size.to_i32()," px"),
+        4 => range_setting("Guide label scale",1,16,s.guide_text_size.to_i32(),"×"),
+        5 => range_setting("Render resolution",50,200,s.preview_resolution.to_i32(),"%"),
+        6 => range_setting("First-person FOV",30,110,s.first_person_fov.to_i32(),"°"),
+        7 => range_setting("Light level",0,15,s.light_level.to_i32()),
+        8 => range_setting("Light angle",-90,90,s.light_angle,"°"),
+        9 => range_setting("Pixel scale",1001,1400,(s.pixel_scale*1000.0).round().to_i32(),"‰"),
+        10 => range_setting("Head scale",1001,1250,(s.head_scale*1000.0).round().to_i32(),"‰"),
+        11 => range_setting("Body width",1001,1400,(s.body_width*1000.0).round().to_i32(),"‰"),
+        _ => range_setting("Time of day",0,23999,s.scene_time.to_i32()),
+    }
+}
+
+pub fn Settings.set_range(mut s: Settings, key: u64, value: i32) {
+    let r = s.range(key)
+    let x = std.num.clamp(value,r.low,r.high)
+    match key {
+        0 => { s.interface_zoom = x.to_u32() },
+        1 => { s.explorer_row_height = x.to_u32() },
+        2 => { s.swatch_size = x.to_u32() },
+        3 => { s.guide_line_size = x.to_u32() },
+        4 => { s.guide_text_size = x.to_u32() },
+        5 => { s.preview_resolution = x.to_u32() },
+        6 => { s.first_person_fov = x.to_u32() },
+        7 => { s.light_level = x.to_u32() },
+        8 => { s.light_angle = x },
+        9 => { s.pixel_scale = x.to_f32()/1000.0 },
+        10 => { s.head_scale = x.to_f32()/1000.0 },
+        11 => { s.body_width = x.to_f32()/1000.0 },
+        12 => { s.scene_time = x.to_u32() },
+        _ => {},
+    }
+}
+
+pub fn App.adjust_pref(mut a: App, u: f32) {
+    let key = a.drag_arg
+    if a.drag == "pref-channel" {
+        let .Some(index) = a.prefs.color else { return }
+        let c = a.s.pref_color(index)
+        c[key] = (u*255.0).round().to_u8()
+        a.s.set_pref_color(index,c)
+        a.input = color_hex(c)
+        a.selection = Selection.all(a.input)
+    } else {
+        let r = a.s.range(key)
+        a.s.set_range(key,r.low+((r.high-r.low).to_f32()*u).round().to_i32())
+    }
+    a.guide_stamp = ""
+    a.changed()
+}
+
+pub fn Settings.assign_key(mut s: Settings, index: u64, key: str) {
+    let list = shortcuts()
+    if index >= list.len() { return }
+    let cmd = list[index].clone()
+    if !key.is_empty() {
+        for other in list {
+            if other.name != cmd.name && other.binding(s) == key { s.shortcuts.insert(other.name.clone(),"") }
+        }
+    }
+    if key == cmd.key { let _ = s.shortcuts.remove(cmd.name) }
+    else { s.shortcuts.insert(cmd.name.clone(),key.clone()) }
+}
+
+pub fn App.pref_key(mut a: App, ui: Ui, e: Event) -> bool needs { Native } {
+    if a.prefs.record is .Some(i) {
+        if e.kind != KEY_DOWN || e.repeat { return true }
+        if e.key == 27 { a.prefs.record = .None; return true }
+        let key = chord(e)
+        if !key.is_empty() {
+            a.s.assign_key(i,key)
+            a.prefs.record = .None
+            a.changed()
+        }
+        return true
+    }
+    if e.kind != KEY_DOWN { return false }
+    if e.key == 27 {
+        if a.prefs.number.is_some() { a.prefs.number = .None }
+        else if a.prefs.color.is_some() { a.prefs.color = .None }
+        else { a.dismiss(ui) }
+        a.blur(ui)
+        a.modal_error = ""
+        return true
+    }
+    if e.key == 13 || e.scancode == 88 {
+        if a.prefs.color.is_some() { a.apply_pref_input(ui) }
+        else if a.prefs.number.is_some() { a.apply_pref_input(ui) }
+        else { a.dismiss(ui) }
+        return true
+    }
+    if a.field.is_empty() {
+        let step: i32 = match e.scancode { 81 => 1,82 => -1,75 => -7,78 => 7,_ => 0 }
+        a.prefs.scroll = (a.prefs.scroll+step.to_f32()).max(0.0)
+    }
+    false
+}
+
+pub fn App.apply_pref_input(mut a: App, ui: Ui) needs { Native } {
+    if a.prefs.number is .Some(key) {
+        let r = a.s.range(key)
+        let x = r.number(a.input) ?? (r.low-1)
+        if x < r.low || x > r.high {
+            a.modal_error = "Enter a number between ${r.low} and ${r.high}."
+            return
+        }
+        a.s.set_range(key,x)
+        a.prefs.number = .None
+    } else if a.prefs.color is .Some(key) {
+        let .Some(c) = parse_hex(a.input.trim()) else { a.modal_error = "Enter #RRGGBB or #RRGGBBAA."; return }
+        a.s.set_pref_color(key,c)
+        a.prefs.color = .None
+    }
+    a.modal_error = ""
+    a.blur(ui)
+    a.guide_stamp = ""
+    a.changed()
+}
+
+pub fn App.preferences(mut a: App, ui: Ui, id: str, arg: u64) needs { Native, ui.desktop.Host, std.sys.Fs, std.sys.Env } fails { Error } {
+    a.modal_error = ""
+    if id != "pref-hex" && id != "pref-value" { a.blur(ui) }
+    a.prefs.record = .None
+    match id {
+        "settings" | "layer-options" | "shortcuts" => {
+            a.ask(ui,"settings","Settings","","Done")
+            a.prefs = Preferences { page: if id == "layer-options" { 3 } else if id == "shortcuts" { 5 } else { 0 } }
+        },
+        "pref-page" => { a.prefs = Preferences { page: arg } },
+        "pref-theme" => { a.s.theme = match arg { 0 => "light",1 => "dark", _ => "gray" } },
+        "pref-icons" => { a.s.icons = if arg == 0 { "lucid" } else { "classic" } },
+        "pref-layout" => { a.s.layout = if arg == 0 { "toolbars" } else { "floating" } },
+        "pref-tabs" => {
+            a.s.preview_skin_tabs = !a.s.preview_skin_tabs
+            if !a.s.preview_skin_tabs { for doc in mut a.editor.docs { doc.temporary = false } }
+        },
+        "pref-circle" => { a.s.square_color_picker = !a.s.square_color_picker },
+        "pref-base" => { a.s.use_texture_bases = !a.s.use_texture_bases; a.template = a.s.use_texture_bases },
+        "pref-mouse" => { a.s.infinite_mouse = !a.s.infinite_mouse },
+        "pref-hand" => { a.s.first_person_left_hand = !a.s.first_person_left_hand },
+        "pref-benchmark" => { a.s.render_benchmark = !a.s.render_benchmark },
+        "pref-mod" => {
+            a.s.skin_layers_mod = !a.s.skin_layers_mod
+            if !a.s.skin_layers_mod { a.s.skin_layers_3d = false }
+        },
+        "pref-fast" => { a.s.layer_fast_render = !a.s.layer_fast_render },
+        "pref-part" => { a.s.layer_parts ^= (1u32 << arg.to_u32()) },
+        "pref-color" | "pref-hex" => {
+            let key = if id == "pref-hex" { a.prefs.color ?? 0 } else { arg }
+            a.prefs.color = .Some(key)
+            a.focus(ui,"pref-hex",color_hex(a.s.pref_color(key)))
+        },
+        "pref-number" | "pref-value" => {
+            let key = if id == "pref-value" { a.prefs.number ?? 0 } else { arg }
+            let v = a.s.range(key)
+            a.prefs.number = .Some(key)
+            a.focus(ui,"pref-value","${v.value}")
+        },
+        "pref-default" => {
+            if a.prefs.color is .Some(key) {
+                if key == 0 { a.s.accent_color = .None }
+                else { a.s.set_pref_color(key,Settings {}.pref_color(key)) }
+                a.prefs.color = .None
+                a.guide_stamp = ""
+            }
+            if a.prefs.number is .Some(key) {
+                a.s.set_range(key,Settings {}.range(key).value)
+                a.prefs.number = .None
+                a.guide_stamp = ""
+            }
+        },
+        "pref-apply" => { a.apply_pref_input(ui); return },
+        "pref-record" => { a.prefs.record = .Some(arg) },
+        "pref-clear" => a.s.assign_key(arg,""),
+        "pref-reset" => { let list = shortcuts(); if arg < list.len() { a.s.assign_key(arg,list[arg].key) } },
+        "pref-reset-all" => a.s.shortcuts.clear(),
+        "pref-legacy" => { a.import_legacy(ui)?; return },
+        "pref-language" => { if arg < a.languages.names.len() { a.s.language = a.languages.names[arg].clone() } },
+        "pref-lang-import" => {
+            if one_file("Import a language catalog",["lang"])? is .Some(path) {
+                let data = read_file(path,8388608)?
+                let language = Language.parse(data)?
+                let name = language.text("#Name").trim()
+                if name.is_empty() || a.languages.names.contains(name) { fail problem("Choose a language with a new name") }
+                let dir = std.path.join(a.paths.data,"Languages")
+                ensure_dir(dir)?
+                create_file(available_path(dir,stem(path),".lang","Copy")?,data)?
+                a.languages = Languages.load(a.paths)?
+                a.s.language = move name
+            }
+        },
+        "pref-add" => {
+            if add_folders(mut a.s)? {
+                a.refresh()
+                if a.folder.is_empty() { a.folder = a.s.skin_directories[0].clone() }
+            }
+        },
+        "pref-remove" => {
+            if a.s.skin_directories.len() <= 1 { return }
+            let _ = a.s.skin_directories.remove(arg) ?? { return }
+            a.refresh()
+            if (try checked_folder(a.s.skin_directories,a.folder)).is_err() { a.folder = a.s.skin_directories[0].clone() }
+            if a.gallery { a.browser.folder = "" }
+        },
+        _ => { return },
+    }
+    a.changed()
+}
+
+pub fn Ui.pref_range(mut ui: Ui, r: Rect, s: Settings, key: u64) needs { Native } {
+    let v = s.range(key)
+    let start = r.x+std.num.min(165.0f32,r.w*0.4)
+    ui.text(v.label,r.x+8.0,r.cy(),ui.colors.text,13,false,start-r.x-12.0)
+    ui.slider(rect(start,r.y,r.right()-start-84.0,r.h),(v.value-v.low).to_f32()/(v.high-v.low).to_f32(),"pref-range",key)
+    ui.box_button(rect(r.right()-74.0,r.y+2.0,70.0,r.h-4.0),"${v.value}${v.unit}","pref-number",false,true,key)
+}
+
+priv fn Ui.pref_choice(mut ui: Ui, r: Rect, label: str, buttons: [str], id: str, current: u64) needs { Native } {
+    let x = r.x+(r.w*0.35).min(160.0)
+    ui.text(label,r.x+8.0,r.cy(),ui.colors.text,13,false,x-r.x-10.0)
+    let w = (r.right()-x)/buttons.len.to_f32()
+    for i in 0..buttons.len {
+        ui.button(rect(x+w*i.to_f32(),r.y+1.0,w-3.0,r.h-2.0),buttons[i],id,i,current == i)
+    }
+}
+
+priv fn Ui.pref_swatch(mut ui: Ui, r: Rect, s: Settings, key: u64) needs { Native } {
+    let c = s.pref_color(key)
+    if ui.over(r) { ui.rounded(r,ui.colors.hover) }
+    ui.text(COLOR_SETTINGS[key],r.x+8.0,r.cy(),ui.colors.text)
+    let sw = rect(r.right()-47.0,r.y+5.0,39.0,r.h-10.0)
+    ui.checker(sw,5.0,0xffffff,0xaaaaaa)
+    ui.fill(sw,packed(c),c[3])
+    ui.border(sw,ui.colors.line)
+    ui.text(color_hex(c),sw.x-94.0,r.cy(),ui.colors.muted,12)
+    ui.action(r,"pref-color",key)
+}
+
+priv fn App.number_panel(a: App, mut ui: Ui, area: Rect, key: u64) needs { Native } {
+    let value = a.s.range(key)
+    ui.text(value.label,area.x,area.y+23.0,ui.colors.text,16,true)
+    ui.text("Enter a value from ${value.low} to ${value.high}${value.unit}.",area.x,area.y+59.0,ui.colors.muted)
+    a.text_field(mut ui,rect(area.x,area.y+84.0,182.0,34.0),"pref-value",a.input)
+}
+
+priv fn App.color_panel(a: App, mut ui: Ui, area: Rect, key: u64) needs { Native } {
+    let c = a.s.pref_color(key)
+    ui.text(COLOR_SETTINGS[key],area.x,area.y+22.0,ui.colors.text,16,true)
+    let sw = rect(area.x,area.y+48.0,90.0,36.0)
+    ui.checker(sw,9.0,0xffffff,0xaaaaaa)
+    ui.fill(sw,packed(c),c[3])
+    ui.border(sw,ui.colors.line)
+    a.text_field(mut ui,rect(area.x+101.0,sw.y,147.0,sw.h),"pref-hex",a.input)
+    let names = ["Red","Green","Blue","Alpha"]
+    for i in 0..4u64 {
+        if key == 0 && i == 3 { break }
+        let y = area.y+106.0+i.to_f32()*38.0
+        ui.text(names[i],area.x,y+16.0,ui.colors.text)
+        ui.slider(rect(area.x+87.0,y,area.w-147.0,32.0),c[i].to_f32()/255.0,"pref-channel",i)
+        ui.text("${c[i]}",area.right()-42.0,y+16.0,ui.colors.muted)
+    }
+}
+
+priv fn App.interface_option(a: App, mut ui: Ui, row: Rect, i: u64) needs { Native } {
+    let s = a.s
+    match i {
+        0 => ui.pref_choice(row,"Theme",["Light","Dark","Gray"],"pref-theme",match s.theme { "dark" => 1, "gray" => 2, _ => 0 }),
+        1 => ui.pref_swatch(row,s,0),
+        2 => ui.pref_choice(row,"Layout",["Toolbars","Floating"],"pref-layout",if s.layout == "floating" { 1 } else { 0 }),
+        3 => ui.pref_choice(row,"Icons",["Lucid","Classic"],"pref-icons",if s.icons == "classic" { 1 } else { 0 }),
+        4 | 5 | 6 => ui.pref_range(row,s,i-4),
+        7 => ui.toggle(row,"Preview skins in a temporary tab","pref-tabs",s.preview_skin_tabs),
+        8 => ui.toggle(row,"Use the square color picker","pref-circle",s.square_color_picker),
+        9 => ui.toggle(row,"Use base textures for new skins","pref-base",s.use_texture_bases),
+        _ => {},
+    }
+}
+
+priv fn App.canvas_option(a: App, mut ui: Ui, row: Rect, i: u64) needs { Native } {
+    let s = a.s
+    match i {
+        0 => ui.toggle(row,"Show texture guides","guide",s.texture_overlay),
+        1 | 2 => ui.pref_range(row,s,i+2),
+        3 | 4 => ui.pref_swatch(row,s,i),
+        5 => ui.toggle(row,"Show pixel grid","grid",s.grid),
+        6 => ui.pref_swatch(row,s,2),
+        7 => ui.toggle(row,"Show checkerboard","checker",s.checkerboard),
+        8 | 9 => ui.pref_swatch(row,s,i-3),
+        _ => {},
+    }
+}
+
+priv fn App.render_option(a: App, mut ui: Ui, row: Rect, i: u64) needs { Native } {
+    let s = a.s
+    match i {
+        0 => ui.pref_swatch(row,s,1),
+        1 | 2 => ui.pref_range(row,s,i+4),
+        3 => ui.toggle(row,"Left hand in first person","pref-hand",s.first_person_left_hand),
+        4 => ui.toggle(row,"Minecraft lighting","lighting",s.minecraft_lighting),
+        5 | 6 => ui.pref_range(row,s,i+2),
+        7 => ui.toggle(row,"Light surroundings","surroundings",s.light_surroundings),
+        8 => ui.toggle(row,"Smooth lighting","smooth",s.smooth_lighting),
+        9 => ui.toggle(row,"Show grass in the studio","grass",s.grass),
+        10 => ui.toggle(row,"Show hidden parts as ghosts","ghost",s.ghost),
+        11 => ui.toggle(row,"Continuous camera rotation","pref-mouse",s.infinite_mouse),
+        12 => ui.toggle(row,"Show rendering time","pref-benchmark",s.render_benchmark),
+        13 => ui.toggle(row,"Lock lighting to scene","scene-lock",s.scene_light_locked),
+        14 => ui.pref_range(row,s,12),
+        _ => {},
+    }
+}
+
+priv fn App.layer_option(a: App, mut ui: Ui, row: Rect, i: u64) needs { Native } {
+    let s = a.s
+    match i {
+        0 => ui.toggle(row,"Enable the 3D skin layers mod","pref-mod",s.skin_layers_mod),
+        1 => ui.toggle(row,"Render raised outer pixels","skin-layers",s.skin_layers_3d),
+        2 => ui.toggle(row,"Use fast geometry","pref-fast",s.layer_fast_render),
+        3 | 4 | 5 => ui.pref_range(row,s,i+6),
+        _ => {
+            let names = ["Head","Torso","Left arm","Right arm","Left leg","Right leg"]
+            let key = i-6
+            ui.toggle(row,names[key],"pref-part",s.layer_parts & (1u32 << key.to_u32()) != 0,key)
+        },
+    }
+}
+
+priv fn App.key_row(a: App, mut ui: Ui, r: Rect, index: u64, cmd: Shortcut) needs { Native, std.sys.Fs } {
+    let selected = a.prefs.record == .Some(index)
+    let binding = display_chord(cmd.binding(a.s))
+    let label = if selected { "Press a key…" } else if binding.is_empty() { "Unassigned" } else { binding.clone() }
+    ui.text(cmd.name,r.x+5.0,r.cy(),ui.colors.text,13,false,r.w-225.0)
+    ui.box_button(rect(r.right()-212.0,r.y+1.0,140.0,r.h-2.0),label,"pref-record",selected,true,index)
+    ui.icon_button(rect(r.right()-67.0,r.y+1.0,30.0,r.h-2.0),"x","pref-clear","Remove shortcut",false,index,!binding.is_empty())
+    ui.icon_button(rect(r.right()-34.0,r.y+1.0,30.0,r.h-2.0),"reset-angle","pref-reset","Restore default",false,index)
+}
+
+pub fn App.draw_preferences(mut a: App, mut ui: Ui) needs { Native, std.sys.Fs } {
+    let t = ui.colors
+    let box = ui.modal(790.0f32.min(ui.w-24.0),565.0f32.min(ui.h-24.0),"Settings")
+    let top = box.y+58.0
+    let x = box.x+170.0
+    let body = rect(x+17.0,top,box.right()-x-39.0,box.h-125.0)
+    let y = box.bottom()-50.0
+    let page = a.prefs.page
+    ui.fill(rect(box.x+1.0,top-1.0,box.w-2.0,1.0),t.line)
+    ui.fill(rect(box.x+1.0,top,169.0,body.h+6.0),t.surface)
+    ui.fill(rect(x,top,1.0,body.h+6.0),t.line)
+    for j in 0..PREF_PAGES.len {
+        let nav = rect(box.x+10.0,top+11.0+37.0*j.to_f32(),151.0,33.0)
+        if page == j || ui.over(nav) { ui.rounded(nav,if page == j { t.selected } else { t.hover }) }
+        ui.text(PREF_PAGES[j],nav.x+12.0,nav.cy(),if page == j { t.active } else { t.text },13,page == j)
+        ui.action(nav,"pref-page",j)
+    }
+    ui.fill(rect(box.x+1.0,box.bottom()-61.0,box.w-2.0,1.0),t.line)
+    if a.prefs.color.is_some() || a.prefs.number.is_some() {
+        if a.prefs.color is .Some(key) { a.color_panel(mut ui,body,key) }
+        else if a.prefs.number is .Some(key) { a.number_panel(mut ui,body,key) }
+        ui.box_button(rect(box.right()-262.0,y,130.0,33.0),"Use default","pref-default")
+        ui.box_button(rect(box.right()-119.0,y,97.0,33.0),"Apply","pref-apply",true)
+    } else {
+        let keys = if page == 5 { shortcuts() } else { Vec.new<Shortcut>() }
+        let count: u64 = match page { 0 | 1 => 10, 2 => if a.world.is_some() { 15 } else { 13 }, 3 => 12, 4 => a.s.skin_directories.len()+1, 6 => a.languages.names.len()+1, _ => keys.len() }
+        let visible = ((body.h-10.0)/37.0).floor().to_u64()
+        let max_start = count-std.num.min(count,visible)
+        a.prefs.scroll = a.prefs.scroll.clamp(0.0,max_start.to_f32())
+        let start = a.prefs.scroll.floor().to_u64()
+        let end = std.num.min(count,start+visible)
+        for i in start..end {
+            let row = rect(body.x,top+9.0+(i-start).to_f32()*37.0,body.w,33.0)
+            match page {
+                0 => a.interface_option(mut ui,row,i),
+                1 => a.canvas_option(mut ui,row,i),
+                2 => a.render_option(mut ui,row,i),
+                3 => a.layer_option(mut ui,row,i),
+                4 => {
+                    if i == 0 {
+                        ui.box_button(rect(row.x,row.y,151.0,row.h),"Add skin folder…","pref-add")
+                        ui.box_button(rect(row.x+160.0,row.y,row.w-160.0,row.h),"Import MCSkin3D installation…","pref-legacy")
+                    }
+                    else {
+                        ui.text(a.s.skin_directories[i-1],row.x,row.cy(),t.text,13,false,row.w-106.0)
+                        ui.button(rect(row.right()-96.0,row.y,96.0,row.h),"Remove","pref-remove",i-1,false,count > 2)
+                    }
+                },
+                5 => a.key_row(mut ui,row,i,keys[i]),
+                6 => {
+                    if i == 0 {
+                        ui.box_button(rect(row.x,row.y,(row.w-10.0)*0.5,row.h),"Import language…","pref-lang-import")
+                        ui.box_button(rect(row.x+(row.w-10.0)*0.5+10.0,row.y,(row.w-10.0)*0.5,row.h),"Language editor…","lang-editor")
+                    } else {
+                        let name = a.languages.names[i-1]
+                        ui.button(row,name,"pref-language",i-1,name == a.s.language)
+                    }
+                },
+                _ => {},
+            }
+        }
+        if count > visible {
+            let step = (body.h-10.0)/count.to_f32()
+            ui.rounded(rect(body.right()+8.0,body.y+6.0+step*start.to_f32(),4.0,step*visible.to_f32()),t.muted,2.0,134)
+        }
+        if page == 5 {
+            ui.box_button(rect(box.x+15.0,y,138.0,33.0),"Reset shortcuts","pref-reset-all")
+            ui.text(if a.prefs.record.is_some() { "Press a key combination, or Esc to cancel." } else { "Click a shortcut to change it." },body.x,y+16.0,t.muted,12,false,body.w-113.0)
+        } else if page == 4 && a.modal_error.is_empty() {
+            ui.text("Removing a folder keeps its files on disk.",box.x+21.0,y+16.0,t.muted)
+        }
+        ui.box_button(rect(box.right()-119.0,y,97.0,33.0),"Done","cancel",true)
+    }
+    if !a.modal_error.is_empty() { ui.wrap(a.modal_error,box.x+18.0,y+7.0,box.w-293.0,t.danger,2) }
+}
+
+test "shortcut conflicts and resets are deterministic across sessions" {
+    let s = Settings {}
+    let keys = shortcuts()
+    s.assign_key(0,keys[1].key)
+    assert keys[0].binding(s).is_empty()
+    s.assign_key(1,"mod-s")
+    assert keys[1].binding(s) == "mod-s" && keys[3].binding(s).is_empty()
+    s.assign_key(3,"mod-s")
+    assert keys[1].binding(s).is_empty() && keys[3].binding(s) == "mod-s"
+    s.assign_key(0,keys[0].key)
+    assert keys[0].binding(s) == keys[0].key
+}
+
+test "preference ranges clamp and color controls preserve alpha" {
+    let s = Settings {}
+    s.set_range(8,-160)
+    s.set_range(6,129)
+    s.set_range(3,0)
+    s.set_pref_color(5,[32,45,80,192])
+    assert s.light_angle == -90 && s.first_person_fov == 110 && s.guide_line_size == 1
+    assert s.pref_color(5) == [32,45,80,192]
+}

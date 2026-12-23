@@ -1,0 +1,97 @@
+namespace skin
+
+/// Restore a path after an external rename. Multiple hard links are
+/// ambiguous, so they cannot redirect the last active document.
+pub fn moved_file(entries: Vec<Entry>, native: str) -> Option<str> {
+    let path: Option<str> = .None
+    for entry in entries {
+        if entry.kind != .Skin { continue }
+        let .Some(id) = entry.id else { continue }
+        if std.enc.hex_str(identity_key(id)) != native { continue }
+        if path.is_some() { return .None }
+        path = .Some(entry.path.clone())
+    }
+    path
+}
+
+pub struct IndexTarget {
+    pub index: u64
+    pub file: str
+    pub kind: EntryKind
+    pub revision: str
+    pub id: Option<std.sys.FileId>
+}
+
+pub struct LibraryBatch {
+    pub skins: Vec<SkinFingerprint> = []
+    pub indices: Vec<u64> = []
+    pub projects: Map<u64,str> = Map.new<u64,str>()
+    pub skipped: Vec<u64> = []
+    pub changed: bool = false
+}
+
+pub fn App.index_targets(mut a: App) -> Vec<IndexTarget> {
+    let targets: Vec<IndexTarget> = []
+    while targets.len() < 32 {
+        let i = a.waiting.pop() ?? { break }
+        if i >= a.library.len() { continue }
+        let item = a.library[i]
+        if item.indexed || item.kind == .Folder { continue }
+        targets.push(IndexTarget { index:i,file:item.path.clone(),kind:item.kind,revision:item.revision.clone(),id:item.id })
+    }
+    targets
+}
+
+pub fn read_batch(targets: Vec<IndexTarget>, cache: str) -> LibraryBatch needs { std.sys.Fs } {
+    let batch = LibraryBatch {}
+    for item in targets {
+        if std.tasks.scope_cancelled() { break }
+        let project = item.kind == .Project
+        let path = if project { std.path.join(item.file,MANIFEST) } else { item.file.clone() }
+        let st = std.sys.Fs.lstat(path) ?? { batch.skipped.push(item.index); continue }
+        if (!project && st.file_id() != item.id) || std.enc.hex_str(file_revision(st)) != item.revision {
+            batch.changed = true
+            continue
+        }
+        let data = read_file(path,if project { 16777216u64 } else { 134217728u64 }) ?? { batch.skipped.push(item.index); continue }
+        if project {
+            let manifest = std.json.decode_bytes<Manifest>(data) ?? { batch.skipped.push(item.index); continue }
+            batch.projects.insert(item.index,manifest.model.clone())
+        } else {
+            let img = skin_png(data) ?? { batch.skipped.push(item.index); continue }
+            batch.skins.push(fingerprint(path,st,data,img,cache))
+            batch.indices.push(item.index)
+        }
+    }
+    batch
+}
+
+pub fn App.apply_batch(mut a: App, batch: LibraryBatch) needs { std.sys.Fs } fails { Error } {
+    if batch.changed { a.rescan = true }
+    for i in batch.skipped { a.library[i].indexed = true }
+    for i in batch.projects.keys() {
+        a.library[i].indexed = true
+        a.library[i].model = batch.projects.get_cloned(i) ?? ""
+    }
+    let ids = index_batch(a.paths.database,batch.skins) ?? { fail problem("Could not update the library index") }
+    for i in 0..ids.len() {
+        let index = batch.indices[i]
+        let record = batch.skins[i]
+        let identity = ids[i]
+        if identity.id == 0 { a.rescan = true; continue }
+        a.library[index].indexed = true
+        a.library[index].model = identity.model.clone()
+        if (a.editor.docs.find_index { doc => doc.database_id == identity.id && !doc.read_only }) is .Some(j) {
+            let old = a.editor.docs[j].path.clone()
+            a.library[index].model = a.editor.docs[j].project.model.clone()
+            if old == record.path || exists(old) || a.editor.docs[j].digest != std.enc.hex_32(record.encoded) { continue }
+            a.editor.docs[j].path = record.path.clone()
+            a.editor.docs[j].file_id = record.stat.file_id()
+            if a.selected == old { a.selected = record.path.clone(); a.folder = parent(a.selected) }
+            if a.browser.selection == old { a.browser.selection = record.path.clone() }
+            if a.editor.active == j { a.s.last_skin = .Some(record.path.clone()); a.config_dirty = true }
+        }
+    }
+    if a.gallery { a.browser.keys.clear() }
+    a.redraw = true
+}

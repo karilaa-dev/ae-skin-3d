@@ -1,0 +1,160 @@
+namespace skin
+
+/// A preorder index into the decompressed file. Primitive arrays stay in
+/// their original byte range, including the packed block words. A region can
+/// therefore put BlockStates before its dimensions without a second copy.
+pub struct Tag {
+    pub name: str
+    pub kind: u8
+    pub end: u64 = 0
+    pub text: str = ""
+    pub number: f64 = 0.0
+    pub count: u64 = 0
+    pub start: u64 = 0
+}
+
+pub struct Tags { pub items: Vec<Tag> = [] }
+
+priv struct NbtReader { data: Vec<u8>, pos: u64 = 0, tags: Tags = Tags {} }
+
+priv fn NbtReader.take(mut r: NbtReader, count: u64) -> u64 fails { Error } {
+    if count > r.data.len() - r.pos { fail problem("Truncated NBT data") }
+    let start = r.pos
+    r.pos += count
+    start
+}
+
+priv fn NbtReader.byte_value(mut r: NbtReader) -> u8 fails { Error } {
+    let i = r.take(1)?
+    r.data[i]
+}
+
+priv fn NbtReader.count(mut r: NbtReader) -> u64 fails { Error } {
+    let i = r.take(4)?
+    let n = std.bytes.load_i32_be(r.data,i)
+    if n < 0 { fail problem("Negative NBT array length") }
+    n.to_u64()
+}
+
+/// NBT uses Java's modified UTF-8 (encoded NUL and UTF-16 surrogates).
+/// Ordinary UTF-8 also occurs in schematics exported by other tools.
+pub fn java_string(bytes: [u8]) -> str fails { Error } {
+    if (try std.text.from_utf8_slice(bytes)).ok() is .Some(plain) { return plain }
+    let units: Vec<u16> = []
+    let i = 0u64
+    while i < bytes.len() {
+        let c = bytes[i]
+        i += 1
+        if c <= 127 { units.push(c.to_u16()); continue }
+        let n = if c & 224 == 192 { 1u64 } else if c & 240 == 224 { 2u64 } else { fail problem("Invalid modified UTF-8") }
+        if i + n > bytes.len() { fail problem("Incomplete modified UTF-8") }
+        let value = (c & (if n == 1 { 31u8 } else { 15u8 })).to_u16()
+        for _ in 0..n {
+            if bytes[i] & 192 != 128 { fail problem("Invalid modified UTF-8 continuation") }
+            value = (value << 6) | (bytes[i] & 63).to_u16()
+            i += 1
+        }
+        if (n == 2 && value < 2048) || (n == 1 && value < 128 && value != 0) { fail problem("Overlong modified UTF-8") }
+        units.push(value)
+    }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+priv fn NbtReader.string(mut r: NbtReader) -> str fails { Error } {
+    let i = r.take(2)?
+    let n = std.bytes.load_u16_be(r.data,i).to_u64()
+    let start = r.take(n)?
+    java_string(r.data[start..(start+n)])?
+}
+
+priv fn NbtReader.payload(mut r: NbtReader, kind: u8, move name: str, depth: u32) fails { Error } {
+    if depth > 512 || r.tags.items.len() >= 2000000 { fail problem("Excessive NBT nesting or number of tags") }
+    let index = r.tags.items.len()
+    r.tags.items.push(Tag { name: move name, kind })
+    match kind {
+        1 => {
+            let b = r.byte_value()?.to_i32()
+            r.tags.items[index].number = (if b >= 128 { b - 256 } else { b }).to_f64()
+        },
+        2 => { let i = r.take(2)?; r.tags.items[index].number = std.bytes.load_i16_be(r.data,i).to_f64() },
+        3 => { let i = r.take(4)?; r.tags.items[index].number = std.bytes.load_i32_be(r.data,i).to_f64() },
+        4 => { let i = r.take(8)?; r.tags.items[index].number = std.bytes.load_i64_be(r.data,i).to_f64() },
+        5 => { let i = r.take(4)?; r.tags.items[index].number = std.f32.from_bits(std.bytes.load_u32_be(r.data,i)).to_f64() },
+        6 => { let i = r.take(8)?; r.tags.items[index].number = std.f64.from_bits(std.bytes.load_u64_be(r.data,i)) },
+        7 | 11 | 12 => {
+            let n = r.count()?
+            let size = if kind == 7 { 1u64 } else if kind == 11 { 4u64 } else { 8u64 }
+            let start = r.take(n * size)?
+            r.tags.items[index].start = start
+            r.tags.items[index].count = n
+        },
+        8 => { let text = r.string()?; r.tags.items[index].text = move text },
+        9 => {
+            let sub = r.byte_value()?
+            let n = r.count()?
+            if n > r.data.len() - r.pos || (n != 0 && (sub == 0 || sub > 12)) { fail problem("Invalid NBT list") }
+            r.tags.items[index].count = n
+            for _ in 0..n { r.payload(sub,"",depth + 1)? }
+        },
+        10 => {
+            loop {
+                let sub = r.byte_value()?
+                if sub == 0 { break }
+                let key = r.string()?
+                r.payload(sub,move key,depth + 1)?
+            }
+        },
+        _ => fail problem("Invalid NBT tag"),
+    }
+    r.tags.items[index].end = r.tags.items.len()
+}
+
+priv fn decode_nbt(compressed: [u8]) -> NbtReader fails { Error } {
+    let data = std.compress.gzip.decompress(compressed, 536870912) ?? { fail problem("Cannot decompress the schematic") }
+    let r = NbtReader { data: move data }
+    if r.byte_value()? != 10 { fail problem("Expected a compound NBT root") }
+    let root = r.string()?
+    r.payload(10,move root,0)?
+    if r.pos != r.data.len() { fail problem("Unexpected bytes after NBT document") }
+    r
+}
+
+pub fn Tags.find(t: Tags, parent: u64, key: str) -> Option<u64> {
+    if parent >= t.items.len() { return .None }
+    let i = parent + 1
+    while i < t.items[parent].end {
+        if t.items[i].name == key { return .Some(i) }
+        i = t.items[i].end
+    }
+    .None
+}
+
+pub fn Tags.require(t: Tags, parent: u64, key: str, kind: u8) -> u64 fails { Error } {
+    let i = t.find(parent,key) ?? { fail problem("Missing $key in schematic") }
+    if t.items[i].kind != kind { fail problem("Invalid $key tag") }
+    i
+}
+
+pub fn Tags.text(t: Tags, parent: u64, key: str, fallback: str = "") -> str {
+    let i = t.find(parent,key) ?? { return fallback.clone() }
+    t.items[i].text.clone()
+}
+
+pub fn Tags.value(t: Tags, parent: u64, key: str, fallback: f64 = 0.0) -> f64 {
+    let i = t.find(parent,key) ?? { return fallback }
+    let n = t.items[i].number
+    if n.is_finite() { n } else { fallback }
+}
+
+pub fn Tags.children(t: Tags, root: u64) -> Vec<u64> {
+    let children: Vec<u64> = []
+    if root >= t.items.len() { return children }
+    let i = root + 1
+    while i < t.items[root].end { children.push(i); i = t.items[i].end }
+    children
+}
+
+pub fn Tags.list(t: Tags, root: u64, key: str) -> Vec<u64> {
+    let tag = t.find(root,key) ?? { return [] }
+    t.children(tag)
+}

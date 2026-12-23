@@ -1,0 +1,62 @@
+namespace skin
+
+/// The gallery's expansion state is independent from the editor explorer.
+pub fn App.gallery_tree(mut a: App, mut ui: Ui, area: Rect) needs { Native,std.sys.Fs } {
+    let t = ui.colors
+    ui.fill(area,t.panel)
+    ui.fill(rect(area.right()-1.0,area.y,1.0,area.h),t.line)
+    ui.text("Folders",area.x+14.0,area.y+22.0,t.text,14,true)
+    ui.icon_button(rect(area.right()-38.0,area.y+8.0,28.0,28.0),"folder-plus","folder-open","Add library folder")
+    let list = rect(area.x+6.0,area.y+44.0,area.w-13.0,area.h-50.0)
+    let indices: Vec<u64> = []
+    let hidden = 100u32
+    for k in 0..a.library.len() {
+        let entry = a.library[k]
+        if entry.kind != .Folder || entry.depth > hidden { continue }
+        hidden = if a.browser.folded.contains(entry.path) { entry.depth } else { 100 }
+        indices.push(k)
+    }
+    let height = 30.0f32
+    let total = height*indices.len().to_f32()
+    a.browser.tree_scroll = a.browser.tree_scroll.clamp(0.0,(total-list.h).max(0.0))
+    let first = (a.browser.tree_scroll/height).floor().to_u64()
+    let end = std.num.min(indices.len(),first+(list.h/height).ceil().to_u64()+1)
+    ui.clip(list)
+    ui.action(list,"ignore")
+    for j in first..end {
+        let k = indices[j]
+        let entry = a.library[k]
+        let row = rect(list.x,list.y+height*j.to_f32()-a.browser.tree_scroll,list.w,height-1.0)
+        let active = entry.path == a.browser.folder
+        let color = if active { t.active } else { t.text }
+        let over = a.drag_over == entry.path
+        if over || active || ui.over(row) { ui.rounded(row,if active || over { t.selected } else { t.hover }) }
+        if over { ui.border(row,t.accent) }
+        let left = row.x+entry.depth.to_f32().min(6.0)*12.0
+        let closed = a.browser.folded.contains(entry.path)
+        let y = row.y.max(list.y)
+        let h = row.bottom().min(list.bottom())-y
+        if h <= 0.0 { continue }
+        ui.action(rect(row.x,y,row.w,h),"gallery-node",k,entry.path)
+        if entry.folders != 0 {
+            ui.icon(if closed { "chevron-right" } else { "chevron-down" },rect(left,row.y,19.0,row.h),t.muted,14.0)
+            ui.action(rect(left,y,19.0,h),"gallery-fold",k)
+        }
+        ui.icon(if active { "folder-open" } else { "folder" },rect(left+19.0,row.y,20.0,row.h),color,16.0)
+        let count = "${entry.skins}"
+        let w = ui.width(count,11)
+        ui.text(count,row.right()-w-7.0,row.cy(),t.muted,11)
+        ui.text(entry.name,left+43.0,row.cy(),color,12,active,row.right()-left-w-55.0)
+    }
+    ui.unclip()
+    if total > list.h {
+        ui.rounded(rect(list.right()+1.0,list.y+list.h*a.browser.tree_scroll/total,3.0,list.h*list.h/total),t.muted,2.0,128)
+    }
+}
+
+pub fn App.start_folder_drag(mut a: App, ui: Ui, index: u64) {
+    if index >= a.library.len() { return }
+    a.drag_path = a.library[index].path.clone()
+    a.drag = "start-folder"
+    a.drag_box = rect(ui.mx,ui.my,1.0,1.0)
+}

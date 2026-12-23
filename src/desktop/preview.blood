@@ -1,0 +1,96 @@
+namespace skin
+
+/// This window shares the active document, composed hover pixels, poses and
+/// camera with the main editor. Only its display and pointer state are local.
+pub struct Preview {
+    pub ui: Option<Ui> = .None
+    pub id: u32 = 0
+    pub dirty: bool = false
+    pub drag: u8 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub width: f32 = 1.0
+}
+
+pub fn Preview.close(move p: Preview) needs { Native } {
+    if p.ui is .Some(window) { Ui.close(move window) }
+}
+
+pub fn App.close_preview(mut a: App) needs { Native } {
+    if !a.detached { return }
+    Preview.close(std.mem.replace(mut a.preview,Preview {}))
+    a.detached = false
+    a.hover = .None
+    a.invalidate()
+}
+
+pub fn App.release(move a: App) needs { Native } {
+    if std.os.target_os() == 1u8 { if a.drag_source != 0 { Native.release_object(a.drag_source) } }
+    Preview.close(move a.preview)
+}
+
+pub fn App.toggle_preview(mut a: App) needs { Native, std.sys.Fs } fails { Error } {
+    if a.detached { a.close_preview(); return }
+    if !a.has_doc() { return }
+    let ui = Ui.create(a.paths.assets,"3D Preview — AE Skin 3D",476,560,true)?
+    let _ = Native.show(ui.window)
+    a.preview = Preview { id: ui.id,ui: .Some(move ui),dirty: true }
+    a.detached = true
+    a.gallery = false
+    a.hover = .None
+    a.invalidate()
+}
+
+pub fn App.show_preview(mut a: App) needs { Native } {
+    if !a.detached || !a.preview.dirty || a.gallery { return }
+    if !a.has_doc() { a.close_preview(); return }
+    let .Some(ui) = std.mem.replace(mut a.preview.ui,.None) else { return }
+    let w = 0i32
+    let h = 0i32
+    let _ = Native.size(ui.window,mut w,mut h)
+    if w > 0 && h > 0 && a.image.w > 0 {
+        ui.w = w.to_f32()
+        ui.h = h.to_f32()
+        a.preview.width = ui.w
+        let scale = (a.s.preview_resolution.to_f32()/100.0).min(3072.0/ui.w).min(2048.0/ui.h)
+        let frame = a.render_frame((ui.w*scale).max(1.0).to_u32(),(ui.h*scale).max(1.0).to_u32())
+        ui.begin(a.s)
+        ui.picture("live",frame.pixels,rect(0.0,0.0,ui.w,ui.h),true)
+        ui.end()
+    }
+    a.preview.ui = .Some(move ui)
+    a.preview.dirty = false
+}
+
+pub fn App.preview_event(mut a: App, e: Event) needs { Native } {
+    if e.kind == CLOSE || (e.kind == KEY_DOWN && (e.key == 27 || (e.ctrl && e.key == 'w'))) {
+        a.close_preview()
+        return
+    }
+    if e.kind == EXPOSED || e.kind == RESIZED { a.preview.dirty = true }
+    if e.kind == DOWN {
+        if e.clicks >= 2 {
+            a.camera = Camera {}
+            a.preview.dirty = true
+            a.preview.drag = 0
+        } else {
+            a.preview.drag = if e.shift || e.button == 2 { 2 } else { 1 }
+            a.preview.x = e.x
+            a.preview.y = e.y
+        }
+    } else if e.kind == UP || e.kind == BLUR {
+        a.preview.drag = 0
+    } else if e.kind == MOTION && a.preview.drag != 0 {
+        let dx = e.x-a.preview.x
+        let dy = e.y-a.preview.y
+        if a.preview.drag == 2 { a.camera.pan(dx,dy) }
+        else if a.hand { a.camera.turn(dx,dy) }
+        else { a.camera.orbit(a.preview.width,dx,dy) }
+        a.preview.x = e.x
+        a.preview.y = e.y
+        a.preview.dirty = true
+    } else if e.kind == WHEEL {
+        a.camera.zoom(e.dy)
+        a.preview.dirty = true
+    }
+}

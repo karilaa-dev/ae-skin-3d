@@ -1,0 +1,296 @@
+namespace skin
+
+/// In split view the fraction always belongs to the 3D preview.
+pub fn App.layout_canvas(mut a: App, bounds: Rect) -> Rect {
+    let v = bounds
+    let f = bounds
+    let divider = rect(0.0,0.0,0.0,0.0)
+    if a.placement.active || a.walk.active.is_some() { f.w = 0.0 }
+    else if a.detached || a.s.view_mode == "texture" { v.w = 0.0 }
+    else if a.s.view_mode == "hybrid" {
+        let side = a.s.preview_side.clone()
+        if side == "left" || side == "right" {
+            v.w = ((bounds.w-5.0)*a.s.preview_fraction).round()
+            f.w -= v.w+5.0
+            if side == "right" { v.x += f.w+5.0 } else { f.x += v.w+5.0 }
+            divider = rect(v.right().min(f.right()),v.y,5.0,v.h)
+        } else {
+            v.h = ((bounds.h-5.0)*a.s.preview_fraction).round()
+            f.h -= v.h+5.0
+            if side == "bottom" { v.y += f.h+5.0 } else { f.y += v.h+5.0 }
+            divider = rect(v.x,v.bottom().min(f.bottom()),v.w,5.0)
+        }
+    } else { f.w = 0.0 }
+    if a.volume.values() != v.values() || a.flat.values() != f.values() { a.render = true }
+    a.volume = v
+    a.flat = f
+    divider
+}
+
+pub fn App.sheet_for(a: App, other: bool) -> SheetView {
+    let i = a.editor.active
+    let cape = a.paired() && (a.pair.editing_cape != other)
+    let w = if other { a.pair.texture.w } else { a.editor.docs[i].width() }
+    let h = if other { a.pair.texture.h } else { a.editor.docs[i].height() }
+    let base = if other { a.pair.other.w } else { a.model.w }
+    let total_w = if a.paired() { std.num.max(a.model.w,a.pair.other.w) } else { base }
+    let total_h = if a.paired() { a.model.h+a.pair.other.h+2 } else { a.model.h }
+    let margin = if a.layered() { 0.70f32 } else { 1.0f32 }
+    let zoom = (a.flat.w*0.86/total_w.to_f32()).min(a.flat.h*0.84/total_h.to_f32())*a.sheet.zoom*margin
+    let width = base.to_f32()*zoom
+    let x = a.flat.cx()-width*0.5+a.sheet.offset.x
+    let y = a.flat.cy()-total_h.to_f32()*zoom*0.5+a.sheet.offset.y
+    if a.paired() && !cape {
+        let cape_h = if a.pair.editing_cape { a.model.h } else { a.pair.other.h }
+        y += (cape_h+2).to_f32()*zoom
+    }
+    SheetView { x,y,w,h,pixel: width/w.to_f32() }
+}
+
+pub fn App.sheet_view(a: App) -> SheetView { a.sheet_for(false) }
+
+pub fn App.pick(a: App, x: f32, y: f32, sample: bool) -> Option<Hit> {
+    if !a.has_doc() || a.gallery { return .None }
+    if a.flat.contains(x,y) {
+        let .Some(t) = a.sheet_view().at(x,y) else { return .None }
+        return .Some(Hit { x: t[0], y: t[1], part: std.u64.MAX, face: 0, accessory: false })
+    }
+    if !a.volume.contains(x,y) { return .None }
+    let fx = (x-a.volume.x)*a.frame.pixels.w.to_f32()/a.volume.w
+    let fy = (y-a.volume.y)*a.frame.pixels.h.to_f32()/a.volume.h
+    a.frame.hit(fx.to_i32(),fy.to_i32(),sample)
+}
+
+pub fn App.hit_face(a: App, hit: Hit) -> Option<Face> {
+    let i = a.editor.active
+    let w = a.editor.docs[i].width()
+    let h = a.editor.docs[i].height()
+    if hit.part >= a.model.parts.len() { return a.model.face(hit.x,hit.y,w,h) }
+    .Some(a.model.parts[hit.part].faces[hit.face].bounds(w,h))
+}
+
+pub fn App.point(mut a: App, x: f32, y: f32) {
+    let pixel: Option<[u32;2]> = .None
+    let face: Option<Face> = .None
+    if !a.placement.active && a.drag.is_empty() && a.popup.is_empty() && a.dialog.is_empty() && a.paint.tool != .Camera && !(a.pane == "notes" && a.flat.contains(x,y)) {
+        if a.pick(x,y,a.paint.tool == .Dropper) is .Some(hit) {
+            pixel = .Some([hit.x,hit.y])
+            if a.paint.tool == .Fill { face = a.hit_face(hit) }
+        }
+    }
+    if pixel != a.hover || face != a.face {
+        a.hover = pixel
+        a.face = face
+        a.invalidate()
+    }
+}
+
+pub fn App.apply_point(mut a: App, x: f32, y: f32) {
+    let ink = a.ink()
+    let .Some(hit) = a.pick(x,y,ink.tool == .Dropper) else { a.last_texel = .None; return }
+    let t = [hit.x,hit.y]
+    if a.last_texel == .Some(t) { return }
+    if ink.tool == .Fill { ink.face = a.hit_face(hit) }
+    if hit.part == std.u64.MAX && a.last_texel.is_some() && ink.tool != .Dropper {
+        a.editor.line(a.last_texel ?? t,t,ink,a.brush)
+    } else if a.editor.paint(hit.x,hit.y,ink,a.brush) is .Some(c) {
+        a.picked(c,ink.shift)
+    }
+    a.last_texel = .Some(t)
+    a.invalidate()
+}
+
+pub fn App.stroke(mut a: App, x: f32, y: f32) {
+    if a.volume.contains(a.last_x,a.last_y) {
+        let dx = x-a.last_x
+        let dy = y-a.last_y
+        let n = dx.abs().max(dy.abs()).ceil().clamp(1.0,4096.0).to_u32()
+        for j in 1u32..n {
+            let u = j.to_f32()/n.to_f32()
+            a.apply_point(a.last_x+dx*u,a.last_y+dy*u)
+        }
+    }
+    a.apply_point(x,y)
+}
+
+pub fn App.presented(a: App) -> image.Image {
+    if a.hover is .Some(t) {
+        if a.editor.preview(t[0],t[1],a.ink(),a.brush) is .Some(img) { return move img }
+    }
+    a.editor.docs[a.editor.active].project.composite()
+}
+
+pub fn App.options(a: App) -> ViewOptions {
+    let opt = view_options(a.s)
+    if a.placement.active { opt.anchor = .Some(a.placement.anchor) }
+    else if a.hand { opt.hand = if a.s.first_person_left_hand { .Left } else { .Right } }
+    if a.walk_view() is .Some(view) {
+        opt.walk = .Some(view)
+        opt.feet = world_point(view.feet)
+        opt.left_arm = a.s.first_person_left_hand
+        if view.perspective != .Eyes {
+            opt.hand = .None
+            if a.world is .Some(world) { opt.clearance = world.camera_clearance(view) }
+        }
+    }
+    opt.edit_accessory = a.paired() && a.pair.editing_cape
+    opt.swing = a.swing
+    opt.phase = a.phase
+    opt.stride = a.stride
+    opt.spread = a.spread
+    opt
+}
+
+pub fn App.render_frame(mut a: App, width: u32, height: u32) -> Frame {
+    let f = Frame.new(width,height,setting_color(a.s.background_color,0x87ceeb))
+    let opt = a.options()
+    let day = Day.at(a.s.scene_time)
+    if a.world is .Some(world) { world.illuminate(mut opt,day,a.s.scene_light_locked) }
+    let view = if opt.edit_accessory { View.new(a.pair.other,a.camera,opt,width,height) }
+               else { View.new(a.model,a.camera,opt,width,height) }
+    if a.world is .Some(world) {
+        if a.textures is .Some(assets) {
+            f.sky(view,assets.sky,day)
+            f.terrain(view,world,assets,day,a.s.scene_show_mobs)
+            if a.placement.active {
+                a.placement.view = .Some(view)
+                if a.placement.tool == .Surface { a.placement.terrain = f.depth.clone() }
+            }
+        }
+    } else if a.s.grass { f.grass(view,a.grass) }
+    if opt.edit_accessory {
+        prepare_shells(mut a.shells,a.pair.other,a.pair.texture,opt)
+        f.model(view,a.pair.other,a.pair.texture,false,a.shells)
+        f.model(view,a.model,a.image,true)
+    } else {
+        prepare_shells(mut a.shells,a.model,a.image,opt)
+        f.model(view,a.model,a.image,false,a.shells)
+        if a.paired() { f.model(view,a.pair.other,a.pair.texture,true) }
+    }
+    f
+}
+
+pub fn Ui.checker(ui: Ui, area: Rect, cell: f32, c1: u32, c2: u32) needs { Native } {
+    ui.fill(area,c1)
+    let rows = (area.h/cell).ceil().to_u32()
+    let cols = (area.w/cell).ceil().to_u32()
+    for y in 0..rows {
+        let sy = area.y+y.to_f32()*cell
+        let x = y%2
+        while x < cols {
+            let sx = area.x+x.to_f32()*cell
+            ui.fill(rect(sx,sy,(area.right()-sx).min(cell),(area.bottom()-sy).min(cell)),c2)
+            x += 2
+        }
+    }
+}
+
+pub fn Ui.sheet_grid(ui: Ui, r: Rect, box: Rect, view: SheetView, c: [u8;4]) needs { Native } {
+    if view.pixel < 3.0 { return }
+    let color = packed(c)
+    for x in 0..(view.w+1) {
+        let px = (box.x+x.to_f32()*view.pixel).round()
+        if px >= r.x && px <= r.right() { ui.line(px,box.y,px,box.bottom(),color,c[3]) }
+    }
+    for y in 0..(view.h+1) {
+        let py = (box.y+y.to_f32()*view.pixel).round()
+        if py >= r.y && py <= r.bottom() { ui.line(box.x,py,box.right(),py,color,c[3]) }
+    }
+}
+
+priv fn App.draw_sheet(mut a: App, mut ui: Ui) needs { Native } {
+    let r = a.flat
+    let view = a.sheet_view()
+    let box = rect(view.x,view.y,view.pixel*view.w.to_f32(),view.pixel*view.h.to_f32())
+    ui.clip(r)
+    if a.s.checkerboard && a.s.checkerboard_colors.len() >= 2 {
+        let c1 = setting_color(a.s.checkerboard_colors[0],0x7f7f7f)
+        let c2 = setting_color(a.s.checkerboard_colors[1],0x505050)
+        ui.checker(r,12.0,packed(c1),packed(c2))
+    } else { ui.fill(r,packed(setting_color(a.s.background_color,0x87ceeb))) }
+    if a.layered() && !a.paired() {
+        ui.fill(rect(r.x,r.y,r.w,(box.y-r.y).clamp(0.0,r.h)),0x383c45)
+        ui.fill(rect(r.x,box.bottom().max(r.y),r.w,(r.bottom()-box.bottom()).clamp(0.0,r.h)),0x383c45)
+        ui.fill(rect(r.x,r.y,(box.x-r.x).clamp(0.0,r.w),r.h),0x383c45)
+        ui.fill(rect(box.right().max(r.x),r.y,(r.right()-box.right()).clamp(0.0,r.w),r.h),0x383c45)
+    }
+    if a.paired() {
+        let other = a.sheet_for(true)
+        let b = rect(other.x,other.y,other.pixel*other.w.to_f32(),other.pixel*other.h.to_f32())
+        ui.picture("paired",a.pair.texture,b,a.render)
+        if a.s.grid { ui.sheet_grid(r,b,other,setting_color(a.s.grid_color,0xffffff)) }
+        let inactive = if a.pair.editing_cape { "Skin" } else { "Cape" }
+        let active = if a.pair.editing_cape { "Cape" } else { "Skin" }
+        ui.text(inactive,b.x,if a.pair.editing_cape { b.bottom()+10.0 } else { b.y-10.0 },0xffffff,11,true)
+        ui.text(active,box.x,if a.pair.editing_cape { box.y-10.0 } else { box.bottom()+10.0 },0xf9c052,11,true)
+        ui.border(box.inset(-1.0),0xf3b730)
+    }
+    ui.picture("sheet",a.image,box,a.render)
+    if a.s.grid { ui.sheet_grid(r,box,view,setting_color(a.s.grid_color,0xffffff)) }
+    if a.s.texture_overlay {
+        if a.s.overlay.is_some() && a.guide.w > 0 {
+            ui.picture("sheet-guide",a.guide,box,a.render)
+        } else {
+            let local = view
+            local.x -= r.x
+            local.y -= r.y
+            let line = color_hex(setting_color(a.s.guide_line_color,0xffffff))
+            let text = color_hex(setting_color(a.s.guide_text_color,0xffffff))
+            let key = "${a.model.id}/${local.x}/${local.y}/${local.w}/${local.h}/${view.pixel}/${r.w}/${r.h}/$line/$text/${a.s.guide_line_size}/${a.s.guide_text_size}"
+            if a.guide_stamp != key && r.w <= 8192.0 && r.h <= 8192.0 {
+                let surface = dynamic_guides(a.model,a.tiny,a.s,local,r.w.to_u32(),r.h.to_u32())
+                let _ = ui.upload("auto-guide",surface)
+                a.guide_stamp = key.clone()
+            }
+            if a.guide_stamp == key { ui.blit(ui.sprites.get("auto-guide") ?? Sprite {},r) }
+        }
+    }
+    if a.layered() { ui.border(box,0x78879d,200); a.draw_notes(mut ui,view) }
+    ui.unclip()
+}
+
+pub fn App.draw_canvas(mut a: App, mut ui: Ui, r: Rect) needs { Native } {
+    let divider = a.layout_canvas(r)
+    if !a.has_doc() {
+        ui.fill(r,ui.colors.canvas)
+        ui.center("Open a skin or create one",rect(r.x,r.cy()-65.0,r.w,36.0),ui.colors.text,20,true)
+        ui.box_button(rect(r.cx()-135.0,r.cy()-4.0,128.0,35.0),"New skin","new",true)
+        ui.box_button(rect(r.cx()+7.0,r.cy()-4.0,128.0,35.0),"Open file…","open")
+        return
+    }
+    if a.render { a.image = a.presented() }
+    if a.volume.w > 0.0 && a.volume.h > 0.0 {
+        if a.render {
+            let scale = (ui.scale*a.s.preview_resolution.to_f32()/100.0).min(3072.0/a.volume.w).min(2048.0/a.volume.h)
+            if a.walk.active.is_some() { scale *= a.walk.resolution }
+            let w = (scale*a.volume.w).round().max(1.0).to_u32()
+            let h = (scale*a.volume.h).round().max(1.0).to_u32()
+            let start = Native.ticks_ns()
+            a.frame = a.render_frame(w,h)
+            a.render_micros = (Native.ticks_ns()-start)/1000
+            if a.walk.active.is_some() {
+                if a.render_micros > 38000 { a.walk.resolution = (a.walk.resolution*0.86).max(0.48) }
+                else if a.render_micros < 15500 { a.walk.resolution = (a.walk.resolution+0.025).min(1.0) }
+            }
+        }
+        ui.picture("volume",a.frame.pixels,a.volume,a.render)
+    }
+    if a.flat.w > 0.0 && a.flat.h > 0.0 { a.draw_sheet(mut ui) }
+    if !a.capture.is_empty() {
+        a.snapshot = ui.read_canvas(r) ?? { a.message("Could not capture the canvas"); blank(0,0) }
+    }
+    if a.placement.active { a.placement_ui(mut ui) }
+    else if a.pair.enabled && a.walk.active.is_none() {
+        let width = (r.w-24.0).min(330.0)
+        let box = rect(r.right()-width-12.0,r.bottom()-if a.toolbar && a.s.layout == "floating" { 139.0 } else { 42.0 },width,32.0)
+        ui.popup(box)
+        ui.button(rect(box.x+3.0,box.y+3.0,62.0,26.0),"Skin","edit-slot",0,!a.pair.editing_cape)
+        ui.button(rect(box.x+66.0,box.y+3.0,62.0,26.0),"Cape","edit-slot",1,a.pair.editing_cape,a.paired())
+        ui.button(rect(box.x+131.0,box.y+3.0,box.w-135.0,26.0),"Skin + Cape…","skin-cape")
+    }
+    if divider.w > 0.0 {
+        ui.fill(divider,if ui.over(divider) { ui.colors.accent } else { ui.colors.line })
+        ui.action(divider,"view-divider")
+    }
+    a.render = false
+}

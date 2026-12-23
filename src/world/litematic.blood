@@ -1,0 +1,227 @@
+namespace skin
+
+@derive(Copy, Eq, std.Hash, Show)
+pub struct Pos { pub x: i32, pub y: i32, pub z: i32 }
+
+pub fn pos(x: i32, y: i32, z: i32) -> Pos { Pos { x, y, z } }
+pub fn Pos.add(a: Pos, b: Pos) -> Pos { pos(a.x+b.x,a.y+b.y,a.z+b.z) }
+pub fn Pos.point(a: Pos) -> math.Vec3 { math.Vec3.new(a.x.to_f32(),a.y.to_f32(),a.z.to_f32()) }
+pub fn block_at(p: math.Vec3) -> Pos { pos(p.x.floor().to_i32(),p.y.floor().to_i32(),p.z.floor().to_i32()) }
+
+pub struct BlockState {
+    pub name: str
+    pub properties: Map<str,str> = Map.new<str,str>()
+}
+
+pub fn BlockState.property(s: BlockState, key: str, fallback: str = "") -> str {
+    s.properties.get(key) ?? fallback.clone()
+}
+
+@derive(Copy)
+pub struct Entity {
+    pub position: math.Vec3
+    pub data: u64
+}
+
+pub struct Section {
+    pub base: Pos
+    pub blocks: Vec<u32> = Vec.filled(4096,0)
+}
+
+pub fn Section.position(s: Section, index: u64) -> Pos {
+    pos(s.base.x + (index & 15).to_i32(), s.base.y + (index >> 8).to_i32(), s.base.z + ((index >> 4) & 15).to_i32())
+}
+
+pub struct Schematic {
+    pub min: Pos = pos(30000001,30000001,30000001)
+    pub max: Pos = pos(-30000001,-30000001,-30000001)
+    pub states: Vec<BlockState> = [BlockState { name: "minecraft:air" }]
+    pub sections: Vec<Section> = []
+    pub index: Map<Pos,u64> = Map.new<Pos,u64>()
+    pub tags: Tags = Tags {}
+    pub tiles: Map<Pos,u64> = Map.new<Pos,u64>()
+    pub entities: Vec<Entity> = []
+    pub count: u64 = 0
+}
+
+pub fn section_base(p: Pos) -> Pos { pos(p.x & -16,p.y & -16,p.z & -16) }
+pub fn local_index(p: Pos) -> u64 { ((p.x & 15) | ((p.z & 15) << 4) | ((p.y & 15) << 8)).to_u64() }
+
+pub fn Schematic.block(s: Schematic, p: Pos) -> u32 {
+    let i = s.index.get(section_base(p)) ?? { return 0 }
+    s.sections[i].blocks[local_index(p)]
+}
+
+pub fn Schematic.set(mut s: Schematic, p: Pos, id: u32) fails { Error } {
+    if id == 0 { return }
+    let base = section_base(p)
+    let i = s.index.get(base) ?? {
+        if s.sections.len() >= 65536 { fail problem("Schematic has too many occupied chunks") }
+        let j = s.sections.len()
+        s.sections.push(Section { base })
+        s.index.insert(base,j)
+        j
+    }
+    let n = local_index(p)
+    if s.sections[i].blocks[n] == 0 {
+        if s.count >= 67108864 { fail problem("Schematic exceeds 64 million occupied blocks") }
+        s.count += 1
+    } else if !s.tiles.is_empty() { let _ = s.tiles.remove(p) }
+    s.sections[i].blocks[n] = id
+}
+
+pub fn read_state(t: Tags, i: u64) -> BlockState fails { Error } {
+    let name = t.text(i,"Name")
+    if name.is_empty() { fail problem("Missing block name") }
+    if !name.contains(":") { name = "minecraft:$name" }
+    let properties: Map<str,str> = []
+    if t.find(i,"Properties") is .Some(props) {
+        if t.items[props].kind != 10 { fail problem("Invalid block properties") }
+        for j in t.children(props) {
+            if t.items[j].kind != 8 { fail problem("Invalid property on $name") }
+            properties.insert(t.items[j].name.clone(),t.items[j].text.clone())
+        }
+    }
+    let key = match name {
+        "minecraft:chain" => "minecraft:iron_chain",
+        "minecraft:grass" => if properties.contains("snowy") { "minecraft:grass_block" } else { "minecraft:short_grass" },
+        "minecraft:grass_path" => "minecraft:dirt_path",
+        "minecraft:sign" => "minecraft:oak_sign",
+        "minecraft:wall_sign" => "minecraft:oak_wall_sign",
+        "minecraft:flowing_water" => "minecraft:water",
+        "minecraft:flowing_lava" => "minecraft:lava",
+        _ => name.clone(),
+    }
+    BlockState { name: move key, properties: move properties }
+}
+
+priv fn vector_tag(t: Tags, root: u64) -> Option<Pos> {
+    let x = t.find(root,"x") ?? { return .None }
+    let y = t.find(root,"y") ?? { return .None }
+    let z = t.find(root,"z") ?? { return .None }
+    if t.items[x].kind != 3 || t.items[y].kind != 3 || t.items[z].kind != 3 { return .None }
+    .Some(pos(t.items[x].number.to_i32(),t.items[y].number.to_i32(),t.items[z].number.to_i32()))
+}
+
+priv fn limits(start: i32, size: i32) -> (i32,i32) fails { Error } {
+    if size == 0 { fail problem("Empty region dimension") }
+    let end = start.to_i64() + size.to_i64() + (if size > 0 { -1i64 } else { 1i64 })
+    let lo = std.num.min(start.to_i64(),end)
+    let hi = std.num.max(start.to_i64(),end)
+    if lo < -30000000 || hi > 30000000 { fail problem("Region outside world bounds") }
+    (lo.to_i32(), hi.to_i32())
+}
+
+priv fn unpack(mut s: Schematic, data: [u8], origin: Pos, dx: u64, dz: u64, volume: u64, palette: Vec<u32>) fails { Error } {
+    if palette.is_empty() { fail problem("Empty block state palette") }
+    let bits = std.num.max(2u64,64 - (palette.len()-1).leading_zeros())
+    let words = (volume*bits + 63)/64
+    if data.len() != words * 8 { fail problem("Wrong packed block state array length") }
+    let mask = (1u64 << bits) - 1
+    let cell = 0u64
+    let layer = dx*dz
+    let checkpoint = 0u64
+    while cell < volume {
+        if cell >= checkpoint { check_scene_load()?; checkpoint = cell+65536 }
+        let bit = cell * bits
+        let index = (bit / 64) * 8
+        let skip = bit & 63
+        let raw = std.bytes.load_u64_be(data,index)
+        if raw == 0 && palette[0] == 0 && skip + bits <= 64 {
+            cell += (64 - skip) / bits
+            continue
+        }
+        let value = raw >> skip
+        if skip + bits > 64 { value |= std.bytes.load_u64_be(data,index+8) << (64-skip) }
+        value &= mask
+        if value >= palette.len() { fail problem("Block uses a missing palette entry") }
+        if palette[value] != 0 {
+            let p = pos(origin.x + (cell % dx).to_i32(), origin.y + (cell / layer).to_i32(), origin.z + ((cell / dx) % dz).to_i32())
+            s.set(p,palette[value])?
+        }
+        cell += 1
+    }
+}
+
+priv fn entity_at(t: Tags, i: u64, origin: Pos) -> Option<Entity> {
+    let coords = [0.0f64; 3]
+    let data = i
+    if t.find(i,"EntityData") is .Some(inner) {
+        data = inner
+        let keys = ["dx","dy","dz"]
+        for axis in 0..3u64 {
+            let j = t.find(i,keys[axis]) ?? { return .None }
+            if t.items[j].kind != 6 { return .None }
+            coords[axis] = t.items[j].number
+        }
+    } else {
+        let values = t.list(i,"Pos")
+        if values.len() != 3 { return .None }
+        for axis in 0..3u64 {
+            if t.items[values[axis]].kind != 6 { return .None }
+            coords[axis] = t.items[values[axis]].number
+        }
+    }
+    coords[0] += origin.x.to_f64()
+    coords[1] += origin.y.to_f64()
+    coords[2] += origin.z.to_f64()
+    for n in coords { if !n.is_finite() || n.abs() > 30000001.0 { return .None } }
+    .Some(Entity { position: math.Vec3.new(coords[0].to_f32(),coords[1].to_f32(),coords[2].to_f32()), data })
+}
+
+priv fn load_region(mut s: Schematic, r: NbtReader, index: u64, mut remaining: u64) fails { Error } {
+    let pos_tag = r.tags.require(index,"Position",10)?
+    let size_tag = r.tags.require(index,"Size",10)?
+    let at = vector_tag(r.tags,pos_tag) ?? { fail problem("Invalid region position") }
+    let size = vector_tag(r.tags,size_tag) ?? { fail problem("Invalid region size") }
+    let (x0,x1) = limits(at.x,size.x)?
+    let (y0,y1) = limits(at.y,size.y)?
+    let (z0,z1) = limits(at.z,size.z)?
+    let lo = pos(x0,y0,z0)
+    let dx = (x1-x0+1).to_u64()
+    let dy = (y1-y0+1).to_u64()
+    let dz = (z1-z0+1).to_u64()
+    if dx*dz > remaining/dy { fail problem("Schematic exceeds 512 million region cells") }
+    let volume = dx*dy*dz
+    remaining -= volume
+    s.min = pos(std.num.min(s.min.x,x0),std.num.min(s.min.y,y0),std.num.min(s.min.z,z0))
+    s.max = pos(std.num.max(s.max.x,x1),std.num.max(s.max.y,y1),std.num.max(s.max.z,z1))
+    let pal = r.tags.require(index,"BlockStatePalette",9)?
+    let palette: Vec<u32> = []
+    for j in r.tags.children(pal) {
+        let state = read_state(r.tags,j)?
+        match state.name {
+            "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air" | "minecraft:structure_void" => palette.push(0),
+            _ => { palette.push(s.states.len().to_u32()); s.states.push(move state) },
+        }
+    }
+    let states = r.tags.require(index,"BlockStates",12)?
+    let start = r.tags.items[states].start
+    let end = start + r.tags.items[states].count*8
+    unpack(mut s,r.data[start..end],lo,dx,dz,volume,palette)?
+    // Tile coordinates are relative to the minimum corner. Entity coordinates
+    // are relative to the selected corner, even on a reversed axis.
+    for tile in r.tags.list(index,"TileEntities") {
+        let local = vector_tag(r.tags,tile) ?? { continue }
+        if local.x < 0 || local.y < 0 || local.z < 0 || local.x.to_u64() >= dx || local.y.to_u64() >= dy || local.z.to_u64() >= dz { continue }
+        let location = lo.add(local)
+        if s.block(location) != 0 { s.tiles.insert(location,r.tags.find(tile,"TileNBT") ?? tile) }
+    }
+    for entity in r.tags.list(index,"Entities") {
+        if entity_at(r.tags,entity,at) is .Some(value) { s.entities.push(move value) }
+    }
+}
+
+pub fn litematic(bytes: [u8]) -> Schematic fails { Error } {
+    let r = decode_nbt(bytes)?
+    let v = r.tags.require(0,"Version",3)?
+    if r.tags.items[v].number <= 0.0 { fail problem("Invalid Litematica version") }
+    let regions = r.tags.require(0,"Regions",10)?
+    let list = r.tags.children(regions)
+    if list.is_empty() { fail problem("Schematic contains no regions") }
+    let scene = Schematic {}
+    let remaining = 536870912u64
+    for i in list { load_region(mut scene,r,i,mut remaining)? }
+    scene.tags = move r.tags
+    scene
+}

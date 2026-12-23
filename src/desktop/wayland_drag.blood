@@ -1,0 +1,197 @@
+namespace skin
+
+/// SDL accepts drops but doesn't expose an outgoing drag source. The
+/// compositor requires the serial of the button press on this surface.
+/// Listen on the same connection with a private queue, leaving SDL's own
+/// pointer, clipboard, event reader and incoming drops untouched.
+pub struct WaylandDrag {
+    pub display: u64 = 0
+    pub source: u64 = 0
+    surface: u64 = 0
+    queue: u64 = 0
+    seat: u64 = 0
+    pointer: u64 = 0
+    manager: u64 = 0
+    device: u64 = 0
+    uri: u64 = 0
+}
+
+priv const WL_REGISTRY: u64 = 1
+priv const WL_SEAT: u64 = 2
+priv const WL_POINTER: u64 = 3
+priv const WL_SOURCE: u64 = 4
+priv const WL_DEVICE: u64 = 5
+
+priv fn listen_wl(proxy: u64, kind: u64, data: u64 = 0) -> bool needs { Native } {
+    if std.os.linux() {
+        if proxy != 0 { return Native.wl_dispatcher(proxy,Native.wl_callback().raw(),kind,data) == 0 }
+    }
+    false
+}
+
+priv fn wl_arg(args: u64, index: u64) -> u64 needs { Native } {
+    let value = [0u64;1]
+    if std.os.linux() { let _ = Native.wl_copy(mut value,args+8*index,8) }
+    value[0]
+}
+
+priv fn wl_uint(args: u64, index: u64) -> u64 needs { Native } { wl_arg(args,index)&0xffffffff }
+
+@target(os = "linux")
+@c_fn("skin_wayland_event")
+pub fn dispatch_wayland(kind: u64, _proxy: u64, op: u32, _message: u64, args: u64) -> i32 {
+    provide { Native } {
+        let props = Native.properties()
+        if kind == WL_REGISTRY && op == 0 {
+            let interface = native_text(wl_arg(args,1))
+            let name = wl_uint(args,0).to_i64()
+            let version = wl_uint(args,2)
+            if interface == "wl_seat" && version >= 5 && Native.read_number(props,c"skin.seat",0) == 0 {
+                let _ = Native.set_number(props,c"skin.seat",name)
+            }
+            if interface == "wl_data_device_manager" && version >= 3 {
+                let _ = Native.set_number(props,c"skin.manager",name)
+            }
+        } else if kind == WL_SEAT && op == 0 {
+            let _ = Native.set_number(props,c"skin.pointer",(wl_uint(args,0)&1).to_i64())
+        } else if kind == WL_POINTER {
+            if op == 0 { let _ = Native.set_number(props,c"skin.focus",wl_arg(args,1).cast_signed()) }
+            if op == 1 { let _ = Native.set_number(props,c"skin.focus",0) }
+            if op == 3 && wl_uint(args,2) == 0x110 {
+                let serial = if wl_uint(args,3) == 1 { wl_uint(args,0).to_i64() } else { 0i64 }
+                let _ = Native.set_number(props,c"skin.press",serial)
+            }
+        } else if kind == WL_SOURCE {
+            if op == 1 {
+                let fd = wl_uint(args,1).to_u32().cast_signed()
+                let uri = Native.read_number(props,c"skin.uri",0).cast_unsigned()
+                if fd >= 0 {
+                    if uri != 0 && native_text(wl_arg(args,0)) == "text/uri-list" {
+                        let url = native_text(uri)
+                        let _ = Native.wl_write(fd,std.bytes.of_str("$url\r\n"))
+                    }
+                    let _ = Native.wl_close(fd)
+                }
+            } else if op == 2 || op == 4 {
+                let _ = Native.set_number(props,c"skin.done",1)
+            }
+        } else if kind == WL_DEVICE && op == 0 {
+            // This short-lived source has no clipboard or destination.
+            // Dispose of any extra offer sent to this data device.
+            let offer = wl_arg(args,0)
+            if offer != 0 { let _ = Native.wl_request(offer,2,0,3,1,[0u64]) }
+        }
+        0
+    }
+}
+
+priv fn bind_wl(registry: u64, name: u64, interface: u64, version: u32) -> u64 needs { Native } {
+    if std.os.linux() {
+        if interface == 0 || name == 0 { return 0 }
+        // registry.bind takes global ID, interface name, version, new_id.
+        return Native.wl_request(registry,0,interface,version,0,[name,wl_arg(interface,0),version.to_u64(),0])
+    }
+    0
+}
+
+pub fn WaylandDrag.connect(mut w: WaylandDrag, window: u64) needs { Native } {
+    if std.os.linux() {
+        if native_text(Native.video_driver()) != "wayland" { return }
+        let win = Native.window_properties(window)
+        let display = Native.read_pointer(win,c"SDL.window.wayland.display",0)
+        let surface = Native.read_pointer(win,c"SDL.window.wayland.surface",0)
+        if display == 0 || surface == 0 { return }
+        let interface = Native.wl_symbol(0,c"wl_registry_interface")
+        if interface == 0 { return }
+        let queue = Native.wl_queue(display)
+        if queue == 0 { return }
+        w.display = display
+        w.surface = surface
+        w.queue = queue
+        let registry = Native.wl_request(display,1,interface,1,0,[0u64])
+        if registry == 0 { return }
+        defer Native.wl_destroy(registry)
+        Native.wl_set_queue(registry,queue)
+        if !listen_wl(registry,WL_REGISTRY) || Native.wl_roundtrip(display,queue) < 0 { return }
+        let props = Native.properties()
+        let seat = Native.read_number(props,c"skin.seat",0).to_u64()
+        let manager = Native.read_number(props,c"skin.manager",0).to_u64()
+        if seat == 0 || manager == 0 { return }
+        w.seat = bind_wl(registry,seat,Native.wl_symbol(0,c"wl_seat_interface"),5)
+        w.manager = bind_wl(registry,manager,Native.wl_symbol(0,c"wl_data_device_manager_interface"),3)
+        if !listen_wl(w.seat,WL_SEAT) || Native.wl_roundtrip(display,queue) < 0 { return }
+        w.dispatch()
+    }
+}
+
+priv fn WaylandDrag.finish(mut w: WaylandDrag) needs { Native } {
+    if std.os.linux() {
+        if w.source != 0 { let _ = Native.wl_request(w.source,1,0,3,1,[0u64]); w.source = 0 }
+        if w.device != 0 { let _ = Native.wl_request(w.device,2,0,3,1,[0u64]); w.device = 0 }
+        let _ = Native.set_number(Native.properties(),c"skin.uri",0)
+        if w.uri != 0 { Native.gtk_release(w.uri); w.uri = 0 }
+    }
+}
+
+pub fn WaylandDrag.disconnect(mut w: WaylandDrag) needs { Native } {
+    if std.os.linux() {
+        if w.display == 0 { return }
+        w.finish()
+        if w.pointer != 0 { let _ = Native.wl_request(w.pointer,1,0,5,1,[0u64]) }
+        if w.seat != 0 { let _ = Native.wl_request(w.seat,3,0,5,1,[0u64]) }
+        if w.manager != 0 { Native.wl_destroy(w.manager) }
+        Native.wl_queue_free(w.queue)
+        w = WaylandDrag {}
+    }
+}
+
+pub fn WaylandDrag.dispatch(mut w: WaylandDrag) needs { Native } {
+    if std.os.linux() {
+        if w.display == 0 || w.seat == 0 { return }
+        let _ = Native.wl_pending(w.display,w.queue)
+        let props = Native.properties()
+        if w.source != 0 && Native.read_number(props,c"skin.done",0) != 0 { w.finish() }
+        let has_pointer = Native.read_number(props,c"skin.pointer",0) != 0
+        if !has_pointer && w.pointer != 0 {
+            let _ = Native.wl_request(w.pointer,1,0,5,1,[0u64])
+            w.pointer = 0
+        }
+        if has_pointer && w.pointer == 0 {
+            let interface = Native.wl_symbol(0,c"wl_pointer_interface")
+            if interface == 0 { return }
+            w.pointer = Native.wl_request(w.seat,0,interface,5,0,[0u64])
+            let _ = listen_wl(w.pointer,WL_POINTER)
+            let _ = Native.wl_flush(w.display)
+        }
+    }
+}
+
+pub fn WaylandDrag.begin(mut w: WaylandDrag, path: str) -> bool needs { Native } {
+    if std.os.linux() {
+        w.dispatch()
+        if w.manager == 0 || w.pointer == 0 || w.source != 0 { return false }
+        let props = Native.properties()
+        let serial = Native.read_number(props,c"skin.press",0).to_u64()
+        if serial == 0 || Native.read_number(props,c"skin.focus",0).cast_unsigned() != w.surface { return false }
+        let source = Native.wl_symbol(0,c"wl_data_source_interface")
+        let device = Native.wl_symbol(0,c"wl_data_device_interface")
+        if source == 0 || device == 0 { return false }
+        let mime = Native.wl_text(c"text/uri-list")
+        if mime == 0 { return false }
+        defer Native.free(mime)
+        w.uri = Native.file_uri(nul(path),0,0)
+        if w.uri == 0 { return false }
+        w.source = Native.wl_request(w.manager,0,source,3,0,[0u64])
+        w.device = Native.wl_request(w.manager,1,device,3,0,[0u64,w.seat])
+        if !listen_wl(w.source,WL_SOURCE) || !listen_wl(w.device,WL_DEVICE) { w.finish(); return false }
+        let _ = Native.set_number(props,c"skin.done",0)
+        let _ = Native.set_number(props,c"skin.uri",w.uri.cast_signed())
+        let _ = Native.set_number(props,c"skin.press",0)
+        let _ = Native.wl_request(w.source,0,0,3,0,[mime])
+        let _ = Native.wl_request(w.source,2,0,3,0,[1u64])
+        let _ = Native.wl_request(w.device,0,0,3,0,[w.source,w.surface,0,serial])
+        let _ = Native.wl_flush(w.display)
+        return true
+    }
+    false
+}

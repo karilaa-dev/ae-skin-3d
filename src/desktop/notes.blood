@@ -1,0 +1,289 @@
+namespace skin
+
+pub struct NoteState {
+    pub selected: Option<u64> = .None
+    pub tool: u64 = 0
+    pub scroll: f32 = 0.0
+    pub start: [f32;2] = [0.0,0.0]
+    pub delta: [f32;2] = [0.0,0.0]
+    pub scale: f32 = 1.0
+    pub draft: Ink = Ink { points: [],color: [0,0,0,255],width: 1.0 }
+    pub document: u64 = 0
+    pub revision: u64 = 0
+}
+
+pub fn App.add_references(mut a: App, files: Vec<str>) needs { std.sys.Fs } fails { Error } {
+    if !a.layered() || files.is_empty() { return }
+    let p = a.editor.docs[a.editor.active].project.clone()
+    let count = 0u64
+    for note in p.notes { if note.kind == .Reference { count += 1 } }
+    for path in files {
+        let data = read_file(path)?
+        let img = if data.len() >= 8 && std.bytes.eq(data[1..4],"PNG") { skin_png(data)? }
+                  else { image.decode(data,image.Caps.default()) ?? { fail problem("Cannot read reference ${basename(path)}") } }
+        let offset = (count%6).to_f32()*0.06
+        count += 1
+        let id = p.next_id()
+        p.notes.push(Note { kind: .Reference, name: stem(path), position: [1.06+offset,offset], id, reference: move img })
+    }
+    p.show_overlays = true
+    let selected = p.notes.len()-1
+    a.commit_project("Add references",move p)?
+    a.notes.selected = .Some(selected)
+    a.notes.tool = 2
+    a.pane = "notes"
+    if a.s.view_mode == "perspective" || a.hand { a.set_mode(1) }
+    a.sheet = Sheet { zoom:0.7 }
+}
+
+pub fn App.note_command(mut a: App, ui: Ui, id: str, arg: u64) needs { Native, ui.desktop.Host, std.sys.Fs } fails { Error } {
+    if !a.layered() { return }
+    let i = a.editor.active
+    let count = a.editor.docs[i].project.notes.len()
+    let selected = a.notes.selected ?? count
+    match id {
+        "notes" => {
+            a.pane = "notes"
+            a.sidebar = true
+            if a.s.view_mode == "perspective" { a.set_mode(1) }
+            a.invalidate()
+        },
+        "note-tool" => { a.notes.tool = arg; a.hover = .None; a.invalidate() },
+        "note-select" => {
+            if arg < count {
+                a.notes.selected = .Some(arg)
+                a.notes.tool = if a.editor.docs[i].project.notes[arg].kind == .Drawing { 0 } else { 2 }
+            }
+        },
+        "note-delete" | "note-rename" => {
+            if selected >= count { return }
+            let name = a.editor.docs[i].project.notes[selected].name.clone()
+            if id == "note-delete" { a.ask(ui,id,"Delete $name?","This item will be removed from the project.","Delete",.None,selected) }
+            else { a.ask(ui,id,"Edit annotation","Name or text","Apply",.Some(name.clone()),selected) }
+        },
+        "note-import" => {
+            let files = choose(Picker { title: "Add reference images", multiple: true,
+                                        extensions: ["png","jpg","jpeg","webp","gif","bmp","ppm","qoi"] })?
+            a.add_references(files)?
+        },
+        _ => {
+            let p = a.editor.docs[i].project.clone()
+            if id == "note-add" {
+                p.notes.push(Note { kind: .Drawing,name: "Drawing ${count+1}" })
+                a.notes.selected = .Some(count)
+                a.notes.tool = 0
+                p.show_overlays = true
+            } else if id == "note-show" { p.show_overlays = !p.show_overlays }
+            else if id == "note-visible" && arg < count { p.notes[arg].visible = !p.notes[arg].visible }
+            else if (id == "note-grow" || id == "note-shrink") && selected < count {
+                let factor = if id == "note-grow" { 1.15f32 } else { 1.0f32/1.15 }
+                p.notes[selected].scale = (p.notes[selected].scale*factor).clamp(0.1,10.0)
+            } else { return }
+            a.commit_project("Edit notes",move p)?
+        },
+    }
+}
+
+pub fn App.note_panel(mut a: App, mut ui: Ui, area: Rect) needs { Native, std.sys.Fs } {
+    let i = a.editor.active
+    let t = ui.colors
+    let x = area.x+6.0
+    let y = area.y+3.0
+    let unit = ((area.w-12.0)/7.0).min(36.0)
+    for k in 0..5u64 {
+        let icon = ["note-ink","eraser","move","rename","dropper"][k]
+        let name = ["Draw","Erase stroke","Move or resize","Text","Sample reference color"][k]
+        ui.icon_button(rect(x,y,unit,28.0),icon,"note-tool",name,a.notes.tool == k,k)
+        x += unit
+    }
+    ui.icon_button(rect(x,y,unit,28.0),"image","note-import","Add references")
+    ui.icon_button(rect(x+unit,y,unit,28.0),"eye","note-show","Show notes and references",a.editor.docs[i].project.show_overlays)
+    y += 35.0
+    ui.text("Annotations",area.x+10.0,y+12.0,t.muted,12,true)
+    ui.icon_button(rect(area.right()-38.0,y,30.0,25.0),"plus","note-add","Add a drawing layer")
+    y += 28.0
+    let count = a.editor.docs[i].project.notes.len()
+    let r = rect(area.x+5.0,y,area.w-10.0,(area.bottom()-y-40.0).max(1.0))
+    a.notes.scroll = a.notes.scroll.clamp(0.0,(count.to_f32()*30.0-r.h).max(0.0))
+    ui.clip(r)
+    if count == 0 { ui.wrap("Draw on the sheet or drop a reference image.",r.x+9.0,r.y+20.0,r.w-18.0,t.muted,3) }
+    for k in 0..count {
+        let row = rect(r.x,r.y+k.to_f32()*30.0-a.notes.scroll,r.w,29.0)
+        if row.y < r.y-0.5 || row.bottom() > r.bottom()+0.5 { continue }
+        let active = a.notes.selected == .Some(k)
+        let show = a.editor.docs[i].project.notes[k].visible
+        if active || ui.over(row) { ui.rounded(row,if active { t.selected } else { t.hover }) }
+        ui.action(row,"note-select",k)
+        ui.icon_button(rect(row.x,row.y,27.0,28.0),if show { "eye" } else { "eye-off" },"note-visible","Toggle visibility",false,k)
+        let icon = match a.editor.docs[i].project.notes[k].kind { .Reference => "image",.Text => "rename",.Drawing => "note-ink" }
+        ui.icon(icon,rect(row.x+30.0,row.y,24.0,row.h),t.muted,15.0)
+        ui.text(a.editor.docs[i].project.notes[k].name,row.x+60.0,row.cy(),if show { t.text } else { t.muted },13,active,row.w-66.0)
+    }
+    ui.unclip()
+    let bottom = area.bottom()-34.0
+    let enabled = (a.notes.selected ?? count) < count
+    for k in 0..4u64 {
+        let id = ["note-shrink","note-grow","note-rename","note-delete"][k]
+        ui.icon_button(rect(8.0+k.to_f32()*30.0,bottom,28.0,27.0),["minus","plus","rename","delete"][k],id,
+                       ["Shrink","Enlarge","Edit","Delete"][k],false,0,enabled)
+    }
+    ui.button(rect(area.right()-76.0,bottom,70.0,27.0),"Layers","layers-pane")
+}
+
+priv fn Ui.ink_path(ui: Ui, ink: Ink, ox: f32, oy: f32, unit: f32) needs { Native } {
+    if ink.points.is_empty() { return }
+    let color = packed(ink.color)
+    let width = (unit*ink.width*0.006).clamp(1.5,32.0).round().to_i32()
+    let x = ox+ink.points[0][0]*unit
+    let y = oy+ink.points[0][1]*unit
+    for point in ink.points {
+        let u = ox+point[0]*unit
+        let v = oy+point[1]*unit
+        let flat = (x-u).abs() > (y-v).abs()
+        for j in 0..width {
+            let offset = (j-width/2).to_f32()
+            if flat { ui.line(x,y+offset,u,v+offset,color,ink.color[3]) }
+            else { ui.line(x+offset,y,u+offset,v,color,ink.color[3]) }
+        }
+        x = u
+        y = v
+    }
+}
+
+priv fn App.draw_note(a: App, mut ui: Ui, n: Note, j: u64, sheet: SheetView) needs { Native } {
+    let selected = a.pane == "notes" && a.notes.selected == .Some(j)
+    let shift = if selected && a.drag == "note-move" { a.notes.delta } else { [0.0f32,0.0f32] }
+    let factor = if selected && a.drag == "note-resize" { a.notes.scale } else { n.scale }
+    let x = sheet.x+(n.position[0]+shift[0])*sheet.width()
+    let y = sheet.y+(n.position[1]+shift[1])*sheet.width()
+    let unit = factor*sheet.width()
+    match n.kind {
+        .Reference => {
+            let original = sheet.reference_box(n)
+            let box = rect(x,y,original.w*factor/n.scale,original.h*factor/n.scale)
+            ui.picture("reference/$j",n.reference,box,a.render)
+            if selected {
+                ui.border(box,ui.colors.accent)
+                ui.fill(rect(box.right()-6.0,box.bottom()-6.0,12.0,12.0),ui.colors.accent)
+            }
+        },
+        .Drawing => { for stroke in n.strokes { ui.ink_path(stroke,x,y,unit) } },
+        .Text => {
+            let size = (unit*0.044).clamp(8.0,160.0).round().to_u32()
+            let contrast = if n.color[0].to_u32()+n.color[1].to_u32()+n.color[2].to_u32() > 380 { 0x111827u32 } else { 0xffffffu32 }
+            let r = rect(x-4.0,y,ui.width(n.name,size)+8.0,size.to_f32()*1.35)
+            ui.rounded(r,contrast,4.0,226)
+            ui.text(n.name,x,r.cy(),packed(n.color),size)
+            if selected { ui.border(r,ui.colors.accent) }
+        },
+    }
+}
+
+pub fn App.draw_notes(a: App, mut ui: Ui, view: SheetView) needs { Native } {
+    let i = a.editor.active
+    if !a.layered() || !a.editor.docs[i].project.show_overlays { return }
+    for references in [true,false] {
+        for j in 0..a.editor.docs[i].project.notes.len() {
+            if !a.editor.docs[i].project.notes[j].visible || (a.editor.docs[i].project.notes[j].kind == .Reference) != references { continue }
+            a.draw_note(mut ui,a.editor.docs[i].project.notes[j],j,view)
+        }
+    }
+    if a.drag == "note-draw" {
+        ui.ink_path(a.notes.draft,view.x+a.notes.start[0]*view.width(),view.y+a.notes.start[1]*view.width(),view.width())
+    }
+}
+
+pub fn App.start_note(mut a: App, ui: Ui) needs { Native } fails { Error } {
+    if !a.layered() { return }
+    let i = a.editor.active
+    if !a.editor.docs[i].project.show_overlays { fail problem("Show notes and references before editing them") }
+    let v = a.sheet_view()
+    let at = v.normalized(ui.mx,ui.my)
+    let count = a.editor.docs[i].project.notes.len()
+    let index = a.notes.selected ?? count
+    a.notes.start = at
+    a.notes.delta = [0.0,0.0]
+    a.notes.document = a.editor.docs[i].id
+    a.notes.revision = a.editor.docs[i].revision
+    if a.notes.tool == 4 {
+        if a.editor.docs[i].project.reference_color(v,ui.mx,ui.my) is .Some(color) { a.select_color(color) }
+        else if v.at(ui.mx,ui.my) is .Some(t) {
+            if a.editor.docs[i].sample(t[0],t[1]) is .Some(color) { a.select_color(color) }
+        }
+    } else if a.notes.tool == 3 {
+        a.ask(ui,"note-text","New label","Text on the texture sheet","Add",.Some("Note"))
+    } else if a.notes.tool == 2 {
+        if index < count && a.editor.docs[i].project.notes[index].kind == .Reference && a.editor.docs[i].project.notes[index].visible {
+            let box = v.reference_box(a.editor.docs[i].project.notes[index])
+            if (ui.mx-box.right()).abs() < 10.0 && (ui.my-box.bottom()).abs() < 10.0 {
+                a.notes.scale = a.editor.docs[i].project.notes[index].scale
+                a.drag = "note-resize"
+                a.drag_box = box
+                return
+            }
+        }
+        a.notes.selected = a.editor.docs[i].project.note_at(v,ui.mx,ui.my)
+        if a.notes.selected.is_some() { a.drag = "note-move" }
+    } else {
+        if index < count && a.editor.docs[i].project.notes[index].kind == .Drawing {
+            if !a.editor.docs[i].project.notes[index].visible { fail problem("Show the drawing before editing it") }
+        } else {
+            a.notes.selected = .None
+            index = count
+        }
+        if a.notes.tool == 1 {
+            if index >= count { return }
+            let .Some(stroke) = a.editor.docs[i].project.notes[index].stroke_at(at,5.0/v.width()) else { return }
+            let p = a.editor.docs[i].project.clone()
+            let _ = p.notes[index].strokes.try_remove(stroke)
+            a.commit_project("Erase annotation",move p)?
+        } else {
+            a.notes.draft = Ink { points: [[0.0,0.0]], color: a.paint.primary, width: 1.0 }
+            a.drag = "note-draw"
+        }
+    }
+    a.redraw = true
+}
+
+pub fn App.drag_note(mut a: App, x: f32, y: f32) {
+    let i = a.editor.active
+    if !a.layered() || a.editor.docs[i].id != a.notes.document || a.editor.docs[i].revision != a.notes.revision { return }
+    let sheet = a.sheet_view()
+    let at = sheet.normalized(x,y)
+    let delta = [at[0]-a.notes.start[0],at[1]-a.notes.start[1]]
+    a.notes.delta = delta
+    if a.drag == "note-draw" {
+        let n = a.notes.draft.points.len()
+        if n > 0 && a.notes.draft.points[n-1] != delta { a.notes.draft.points.push(delta) }
+    } else if a.drag == "note-resize" {
+        let .Some(k) = a.notes.selected else { return }
+        let w = a.drag_box.w
+        let h = a.drag_box.h
+        let factor = 1.0+(w*delta[0]+h*delta[1])*sheet.width()/(w*w+h*h).max(0.001)
+        a.notes.scale = (a.editor.docs[i].project.notes[k].scale*factor).clamp(0.1,10.0)
+    }
+    a.redraw = true
+}
+
+pub fn App.finish_note(mut a: App, ui: Ui) fails { Error } {
+    let i = a.editor.active
+    if !a.layered() || a.editor.docs[i].id != a.notes.document || a.editor.docs[i].revision != a.notes.revision { return }
+    a.drag_note(ui.mx,ui.my)
+    let p = a.editor.docs[i].project.clone()
+    let k = a.notes.selected ?? p.notes.len()
+    if a.drag == "note-draw" {
+        if k >= p.notes.len() {
+            let name = "Drawing ${p.notes.len()+1}"
+            p.notes.push(Note { kind: .Drawing,name: move name })
+            a.notes.selected = .Some(k)
+        }
+        let ink = std.mem.replace(mut a.notes.draft,Ink { points: [], color: [0,0,0,0], width: 1.0 })
+        p.notes[k].append(move ink,a.notes.start)
+    } else if k < p.notes.len() {
+        if a.notes.delta == [0.0f32,0.0f32] { return }
+        if a.drag == "note-move" {
+            for axis in 0..2u64 { p.notes[k].position[axis] += a.notes.delta[axis] }
+        } else { p.notes[k].scale = a.notes.scale }
+    } else { return }
+    a.commit_project("Edit annotation",move p)?
+}

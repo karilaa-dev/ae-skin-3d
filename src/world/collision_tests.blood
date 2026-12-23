@@ -1,0 +1,58 @@
+namespace skin
+
+pub fn walk_floor() -> World needs { std.sys.Fs } fails { Error } {
+    let lib = CollisionRegistry.load(".")?
+    let w = World { map: Schematic { min: pos(-5,0,-5),max: pos(5,4,5) },types: [],light: LightField {} }
+    for name in ["air","stone","stone_slab","ice","oak_stairs","water"] {
+        w.physics.push(lib.physics(BlockState { name: "minecraft:$name" })?)
+    }
+    for x in -5i32..6i32 { for z in -5i32..6i32 { w.map.set(pos(x,0,z),1)? } }
+    w
+}
+
+test "player sweeps stop on registered floors walls and ceilings but slide along the wall" {
+    provide { std.sys.Host } {
+        let w = walk_floor()?
+        assert w.physics[0].boxes.is_empty() && w.physics[5].boxes.is_empty()
+        assert w.physics[4].boxes.len() > 1
+        w.map.set(pos(1,0,1),3)?
+        w.map.set(pos(0,4,0),1)?
+        for z in -2i32..5i32 { w.map.set(pos(2,1,z),1)? }
+        let p = [0.5f64,1.0,0.5]
+        let m = w.move_player(p,[12.0,-0.075,1.2],true)
+        assert m.blocked == [true,true,false] && m.grounded
+        assert (m.feet[0]-1.7).abs() < 0.000001 && (m.feet[2]-1.7).abs() < 0.000001
+        assert (w.friction(m.feet)-0.98).abs() < 0.00001
+        let jump = w.move_player(p,[0.0,20.0,0.0],true)
+        assert !jump.grounded && jump.blocked[1] && (jump.feet[1]-2.2).abs() < 0.000001
+        let landed = w.move_player(jump.feet,[0.0,-50.0,0.0],false)
+        assert landed.grounded && landed.feet == p
+    }
+}
+
+test "registered half block steps require headroom and ground contact" {
+    provide { std.sys.Host } {
+        let w = walk_floor()?
+        w.map.set(pos(1,1,0),2)?
+        let feet = [0.5f64,1.0,0.5]
+        let m = w.move_player(feet,[1.0,-0.08,0.0],true)
+        assert m.feet == [1.5,1.5,0.5] && m.grounded
+        assert w.move_player(feet,[1.0,0.0,0.0],false).blocked[0]
+        assert w.move_player(feet,[1.0,-0.08,0.0],true,0.0).blocked[0]
+        w.map.set(pos(1,3,0),1)?
+        assert w.move_player(feet,[1.0,-0.08,0.0],true).blocked[0]
+        assert w.can_fit(m.feet,true) && !w.can_fit(m.feet)
+    }
+}
+
+test "large sweeps cross sparse sections and preserve the first collision" {
+    provide { std.sys.Host } {
+        let w = walk_floor()?
+        w.map.set(pos(1500000,1,0),1)?
+        let origin = [0.5f64,1.0,0.5]
+        let trip = w.move_player(origin,[29000000.0,0.0,0.0],false)
+        assert trip.blocked[0] && (trip.feet[0]-1499999.7).abs() < 0.00001
+        let inverse = w.move_player([2500000.0f64,1.0,0.5],[-4600000.0,0.0,0.0],false)
+        assert inverse.blocked[0] && (inverse.feet[0]-1500001.3).abs() < 0.00001
+    }
+}

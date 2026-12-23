@@ -1,0 +1,45 @@
+namespace skin
+
+test "brush opacity and coverage use the primary even with secondary ink" {
+    let mask = solid([40, 60, 20, 128])
+    let brush = Brush.from_png(image.png_encode(resized(mask, 1, 1, false)?)?)?
+    for incremental in [false, true] {
+        let img = blank(8, 8)
+        let s = Stroke {}
+        let stamp = Stamp {}
+        let settings = Paint { primary: [0, 0, 0, 128], secondary: [210, 110, 25, 90], shift: true, incremental }
+        s.dab(mut img, 0, 0, settings, brush, mut stamp, false)
+        assert texel(img, 0, 0) == [210, 110, 25, 64]
+        s.dab(mut img, 1, 0, settings, brush, mut stamp, false)
+        s.dab(mut img, 0, 0, settings, brush, mut stamp, false)
+        assert texel(img, 0, 0)[3] == (if incremental { 128 } else { 90 })
+        let changes = Stroke.patches(move s, img)
+        assert changes.len() == 2
+        for i in 0..changes.len() { changes[i].swap(mut img) }
+        assert img.pixels == blank(8, 8).pixels
+    }
+}
+
+test "fill respects faces, tolerance, alpha, and diagonal gaps" {
+    let img = solid([80, 80, 80, 255])
+    put(mut img, 9, [70, 81, 82, 255])
+    for i in [16u64, 2, 25, 18] { put(mut img, i, [80, 80, 80, 0]) }
+    let s = Stroke {}
+    let stamp = Stamp {}
+    let paint = Paint { tool: .Fill, primary: [200, 50, 91, 125], threshold: 0.2, face: .Some(Face { x: 0, y: 0, w: 3, h: 3 }) }
+    s.dab(mut img, 1, 1, paint, Brush {}, mut stamp, false)
+    assert texel(img, 0, 0) == paint.primary
+    assert texel(img, 2, 2) == [80, 80, 80, 0]
+    assert texel(img, 3, 0) == [80, 80, 80, 255]
+}
+
+test "solid fills compress history by row" {
+    let img = blank(512, 128)
+    let s = Stroke {}
+    let stamp = Stamp {}
+    s.dab(mut img, 4, 1, Paint { tool: .Fill }, Brush {}, mut stamp, false)
+    let records = Stroke.patches(move s, img)
+    assert records.len() == 128
+    assert records[0].count == 512
+    assert texel(img, 511, 127) == [255, 255, 255, 255]
+}

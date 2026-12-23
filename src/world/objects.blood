@@ -1,0 +1,188 @@
+namespace skin
+
+priv const CLOTH: [u32;16] = [
+    0xf9fffe,0xf9801d,0xc74ebd,0x3ab3da,0xfed83d,0x80c71f,0xf38baa,0x474f52,
+    0x9d9d97,0x169c9c,0x8932b8,0x3c44aa,0x835432,0x5e7c16,0xb02e26,0x1d1d21
+]
+
+pub const DYE_NAMES: [str;16] = ["white","orange","magenta","light_blue","yellow","lime","pink","gray",
+                 "light_gray","cyan","purple","blue","brown","green","red","black"]
+
+pub fn Tags.dye_tint(t: Tags, tag: u64) -> math.Vec3 {
+    let value = t.text(tag,"color")
+    for i in 0..DYE_NAMES.len { if DYE_NAMES[i] == value { return rgb_vec(CLOTH[i]) } }
+    let n = t.value(tag,"Color",t.value(tag,"color"))
+    rgb_vec(CLOTH[if n >= 0.0 && n < 16.0 { n.to_u64() } else { 0 }])
+}
+
+pub fn vanilla_name(name: str) -> str { name.strip_prefix("minecraft:") ?? name.clone() }
+
+priv fn Tags.pottery(t: Tags, stack: u64) -> str {
+    if t.find(stack,"components") is .Some(tags) {
+        let key = "minecraft:provides_pottery_pattern"
+        if t.find(tags,key).is_some() { return vanilla_name(t.text(tags,key)) }
+        if t.find(tags,"!$key").is_some() { return "brick" }
+    }
+    let item = if t.items[stack].kind == 8 { t.items[stack].text.clone() } else { t.text(stack,"id") }
+    vanilla_name(item).strip_suffix("_pottery_sherd") ?? "brick"
+}
+
+pub fn Tags.pot_sides(t: Tags, tag: u64) -> [str;4] {
+    let sides = ["back","left","right","front"]
+    let out = ["brick","brick","brick","brick"]
+    let root = t.find(tag,"sherds") ?? (t.find(tag,"shards") ?? { return out })
+    if t.items[root].kind == 10 {
+        for i in 0..4u64 {
+            if t.find(root,sides[i]) is .Some(stack) { out[i] = t.pottery(stack) }
+        }
+    } else {
+        let children = t.children(root)
+        for i in 0..std.num.min(4u64,children.len()) { out[i] = t.pottery(children[i]) }
+    }
+    out
+}
+
+/// Decorated pots share palette entries until their block entities specify
+/// different patterns. Resolve each distinct combination once per schematic.
+pub fn Schematic.decorate_pots(mut s: Schematic) fails { Error } {
+    let variants: Map<str,u32> = []
+    for p in s.tiles.keys() {
+        let id = s.block(p).to_u64()
+        if vanilla_name(s.states[id].name) != "decorated_pot" { continue }
+        let tag = s.tiles.get(p) ?? { continue }
+        let sides = s.tags.pot_sides(tag)
+        let key = "$id#"
+        for pattern in sides { key.push("${pattern.len()}#$pattern") }
+        let index = variants.get(key) ?? {
+            if variants.len() >= 8192 { fail problem("Too many distinct decorated pot designs") }
+            let next = s.states.len().to_u32()
+            let state = s.states[id].clone()
+            for i in 0..4u64 {
+                let side = ["back","left","right","front"][i]
+                state.properties.insert("pot_$side",sides[i].clone())
+            }
+            s.states.push(move state)
+            variants.insert(key.clone(),next)
+            next
+        }
+        let j = s.index.get(section_base(p)) ?? { continue }
+        s.sections[j].blocks[local_index(p)] = index
+    }
+}
+
+pub fn Chunk.object(mut chunk: Chunk, blocks: Blocks, state: BlockState, sample: Pos, origin: math.Vec3, field: LightField) fails { Error } {
+    let material = blocks.resolve(state)?
+    for choices in material.groups {
+        let index = choices.choice(position_seed(sample))
+        for face in choices.list[index].faces {
+            let q = face.quad
+            for i in 0..4u64 { q.p[i] = q.p[i].add(origin) }
+            let light = field.at(if face.cull < 6 { sample.add(NEIGHBORS[face.dir]) } else { sample })
+            let level = std.num.max(light&15,std.num.max(material.emission,face.emissive).to_u8())
+            chunk.faces.push(WorldFace { quad:q,light:(light&240)|level,tint:face.tint.scale(face.shade),translucent:face.translucent })
+        }
+    }
+}
+
+pub fn World.piston(w: World, mut chunk: Chunk, lib: Blocks, p: Pos, tag: u64) fails { Error } {
+    let t = w.map.tags
+    let data = t.find(tag,"blockState") ?? { return }
+    let state = read_state(t,data) ?? { return }
+    let name = vanilla_name(state.name)
+    if name == "air" || name == "cave_air" || name == "void_air" { return }
+    let face = t.value(tag,"facing")
+    let facing = NEIGHBORS[if face < 0.0 || face >= 6.0 { 0 } else { face.to_u64() }]
+    let progress = t.value(tag,"progress").clamp(0.0,1.0).to_f32()
+    let extending = t.value(tag,"extending") != 0.0
+    let sign = if extending { 1i32 } else { -1i32 }
+    let delta = pos(facing.x*sign,facing.y*sign,facing.z*sign)
+    let sample = pos(p.x-delta.x,p.y-delta.y,p.z-delta.z)
+    let offset = p.point().add(delta.point().scale(progress-1.0))
+    if name == "piston_head" {
+        state.properties.insert("short",if progress <= 0.5 { "true" } else { "false" })
+    } else if !extending && t.value(tag,"source") != 0.0 && (name == "piston" || name == "sticky_piston") {
+        let head = BlockState { name:"piston_head" }
+        head.properties.insert("type",if name == "sticky_piston" { "sticky" } else { "normal" })
+        head.properties.insert("short",if progress >= 0.5 { "true" } else { "false" })
+        head.properties.insert("facing",state.property("facing","north"))
+        chunk.object(lib,head,sample,offset,w.light)?
+        state.properties.insert("extended","true")
+        chunk.object(lib,state,p,p.point(),w.light)?
+        return
+    }
+    chunk.object(lib,state,sample,offset,w.light)?
+}
+
+@derive(Copy)
+priv struct PatternLayer {
+    origin: math.Vec2
+    extent: math.Vec2
+    tint: math.Vec3
+}
+
+priv fn Tags.patterns(t: Tags, tag: u64, atlas: Map<str,Vec<u32>>) -> Vec<PatternLayer> {
+    let out: Vec<PatternLayer> = []
+    let root = t.find(tag,"patterns") ?? (t.find(tag,"Patterns") ?? { return out })
+    let children = t.children(root)
+    for i in 0..std.num.min(16u64,children.len()) {
+        let layer = children[i]
+        let value = t.find(layer,"pattern") ?? (t.find(layer,"Pattern") ?? { continue })
+        let id = if t.items[value].kind == 8 { t.items[value].text.clone() } else { t.text(value,"asset_id") }
+        let .Some(area) = atlas.lookup_str("pattern/${vanilla_name(id)}") else { continue }
+        if area.len() != 4 { continue }
+        out.push(PatternLayer { origin:math.Vec2.new(area[0].to_f32(),area[1].to_f32()),
+            extent:math.Vec2.new(area[2].to_f32(),area[3].to_f32()), tint:t.dye_tint(layer) })
+    }
+    out
+}
+
+priv fn World.banner(w: World, mut piece: Chunk, lib: Blocks, atlas: Map<str,Vec<u32>>, p: Pos, id: u64, tag: u64) {
+    let name = w.types[id].name
+    let dye = name.strip_suffix("_wall_banner") ?? (name.strip_suffix("_banner") ?? { return })
+    let .Some(area) = atlas.lookup_str("cloth/$dye") else { return }
+    let patterns = w.map.tags.patterns(tag,atlas)
+    if area.len() != 4 || area[2] == 0 || area[3] == 0 || patterns.is_empty() || w.types[id].groups.is_empty() { return }
+    let atlas_size = lib.atlas
+    let start = math.Vec2.new(area[0].to_f32(),area[1].to_f32())
+    let size = math.Vec2.new(area[2].to_f32(),area[3].to_f32())
+    let group = w.types[id].groups[0]
+    for face in group.list[group.choice(position_seed(p))].faces {
+        let uv = face.quad.uv
+        let cloth = for i in 0..4u64 {
+            let v = uv[i].mul(atlas_size).sub(start).div(size)
+            if v.x < 0.0 || v.x > 1.0 || v.y < 0.0 || v.y > 1.0 { break false }
+            uv[i] = v
+        } else { true }
+        if !cloth { continue }
+        let normal = face.quad.normal()
+        for j in 0..patterns.len() {
+            let translation = p.point().add(normal.scale(0.00025*(j+1).to_f32()))
+            let q = face.quad
+            for i in 0..4u64 {
+                q.p[i] = q.p[i].add(translation)
+                q.uv[i] = patterns[j].origin.add(uv[i].mul(patterns[j].extent)).div(atlas_size)
+            }
+            piece.faces.push(WorldFace { quad:q,light:w.light.at(p),tint:patterns[j].tint.scale(face.shade) })
+        }
+    }
+}
+
+pub fn add_objects(mut w: World, assets: WorldAssets) needs { std.sys.Fs } fails { Error } {
+    if w.map.tiles.is_empty() { return }
+    let sprites = std.json.decode_bytes<Map<str,Vec<u32>>>(world_asset(assets.root,"banner-patterns.json")?) ?? { fail problem("Invalid banner sprite table") }
+    for p in w.map.tiles.keys() {
+        let id = w.map.block(p).to_u64()
+        let tag = w.map.tiles.get(p) ?? { continue }
+        let piece = Chunk { center:p.point().add(math.Vec3.splat(0.5)),radius:3.0 }
+        if w.types[id].name == "moving_piston" {
+            w.piston(mut piece,assets.blocks,p,tag)?
+        } else if w.types[id].name.ends_with("_banner") {
+            w.banner(mut piece,assets.blocks,sprites,p,id,tag)
+        }
+        if !piece.faces.is_empty() {
+            w.faces += piece.faces.len()
+            if w.faces > 4000000 { fail problem("Scene exceeds the visible face limit") }
+            w.chunks.push(move piece)
+        }
+    }
+}

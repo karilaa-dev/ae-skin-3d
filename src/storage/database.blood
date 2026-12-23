@@ -1,0 +1,398 @@
+namespace skin
+
+// The database format and binary keys are shared with existing installations.
+// Keep file identity separate from the PNG hash (atomic saves replace inodes)
+// and the straight RGBA hash (re-encoding can change the PNG bytes).
+priv const MIGRATIONS: [str; 4] = [
+    "CREATE TABLE skin (id INTEGER PRIMARY KEY, path BLOB NOT NULL, native_id BLOB, birth TEXT, pixels BLOB NOT NULL, encoded BLOB NOT NULL, model TEXT NOT NULL); CREATE INDEX by_native_id ON skin(native_id,birth); CREATE INDEX by_pixels ON skin(pixels); PRAGMA user_version=1;",
+    "ALTER TABLE skin ADD COLUMN revision BLOB; CREATE INDEX by_path ON skin(path); PRAGMA user_version=2;",
+    "CREATE TABLE pending_save (token BLOB PRIMARY KEY, document INTEGER NOT NULL, destination BLOB NOT NULL, native_id BLOB, encoded BLOB NOT NULL, model TEXT NOT NULL); CREATE INDEX pending_digest ON pending_save(encoded); PRAGMA user_version=3;",
+    "CREATE TABLE detection_notice (document INTEGER PRIMARY KEY, model TEXT NOT NULL); PRAGMA user_version=4;"
+]
+
+priv fn migrate(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let st = db.prepare("PRAGMA user_version")?
+    let read: Result<i64, bsqlite.Error> = try {
+        if st.step(mut db)? != .Row { fail bsqlite.Error.Corrupt }
+        let n = st.column(0)?.to_owned().as_i64() ?? { fail bsqlite.Error.Corrupt }
+        if st.step(mut db)? != .Done { fail bsqlite.Error.Corrupt }
+        n
+    }
+    match bsqlite.Statement.finish(move st, mut db) {
+        .Closed => ()
+        .Failed(err) => fail err
+        .WrongOwner(live) => { bsqlite.internal.release_statement(move live); fail .Usage }
+    }
+    let n = read?
+    if n < 0 || n > 4 { fail .Unsupported }
+    for i in n.to_u64()..4u64 { let _ = db.exec(MIGRATIONS[i])? }
+}
+
+priv fn path_key(path: str) -> Vec<u8> {
+    if !std.os.windows() { return std.bytes.of_str(path) }
+    let bytes: Vec<u8> = []
+    for unit in std.utf16.utf8_to_utf16(path) { bytes.push_u16_le(unit) }
+    bytes
+}
+
+priv fn key_path(bytes: [u8]) -> str {
+    if !std.os.windows() { return std.text.from_utf8_slice(bytes) ?? "" }
+    let units: Vec<u16> = []
+    for i in 0..(bytes.len() / 2) { units.push(std.bytes.load_u16_le(bytes, i * 2)) }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+pub fn identity_key(id: std.sys.FileId) -> Vec<u8> {
+    let bytes: Vec<u8> = [if std.os.windows() { 2 } else { 0 }]
+    bytes.push_u64_be(id.dev)
+    bytes.push_u64_be(id.high)
+    bytes.push_u64_be(id.low)
+    bytes
+}
+
+pub fn native_key(st: std.sys.Stat) -> Vec<u8> {
+    identity_key(std.sys.FileId { dev:st.dev,high:st.inode_hi,low:st.inode })
+}
+
+priv fn pixel_digest(img: image.Image) -> [u8; 32] {
+    let dims: Vec<u8> = []
+    dims.push_u32_le(img.w)
+    dims.push_u32_le(img.h)
+    let hash = std.crypto.Sha256.new()
+    hash.update(dims)
+    hash.update(img.pixels)
+    hash.finish()
+}
+
+pub struct Identity {
+    pub id: i64 = 0
+    pub model: str = ""
+    pub published: Vec<u8> = []
+}
+
+/// MetadataDb revision bytes used by existing libraries. Preserve the
+/// signed 128-bit modification timestamp, plus Unix ctime where available.
+pub fn file_revision(st: std.sys.Stat) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    bytes.push_u64_be(st.len)
+    bytes.push_u64_be(if st.modified.ns < 0 { (-1i64).cast_unsigned() } else { 0u64 })
+    bytes.push_u64_be(st.modified.ns.cast_unsigned())
+    if !std.os.windows() {
+        let ns = st.changed.ns
+        let nanos = ((ns%1000000000)+1000000000)%1000000000
+        let seconds = ns/1000000000 - if ns < 0 && nanos != 0 { 1i64 } else { 0i64 }
+        bytes.push_u64_be(seconds.cast_unsigned())
+        bytes.push_u64_be(nanos.cast_unsigned())
+    }
+    bytes
+}
+
+priv fn was_moved(old: str, native: [u8]) -> bool needs { std.sys.Fs } {
+    if old.is_empty() { return false }
+    if !(std.sys.Fs.exists(old) ?? true) { return true }
+    let stat = std.sys.Fs.stat(old) ?? { return false }
+    !native.is_empty() && !std.bytes.eq(native,native_key(stat))
+}
+
+priv fn identity_at(rows: bsqlite.RowSet, i: u64) -> Identity fails { bsqlite.Error } {
+    let .Some(id) = rows.cell(i, 0) else { fail .Corrupt }
+    let .Some(model) = rows.cell(i, 1) else { fail .Corrupt }
+    Identity { id: id.as_i64() ?? { fail .Corrupt }, model: model.as_str() ?? { fail .Corrupt } }
+}
+
+priv fn blob_at(rows: bsqlite.RowSet, row: u64, col: u64) -> [u8] {
+    let .Some(cell) = rows.cell(row, col) else { return [] }
+    cell.as_blob() ?? []
+}
+
+priv fn lookup_identity(mut db: bsqlite.Database, path: str, native: [u8], pixels: [u8], hash: [u8])
+    -> Identity needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Pending rows must precede historical pixels. After an interrupted
+    // publication a copy of the old skin cannot claim the new document.
+    let pending = db.query("SELECT document,model,destination,native_id,encoded,token FROM pending_save")?
+    let rows = db.query_params("SELECT id,model,path,native_id,encoded FROM skin WHERE pixels=? ORDER BY id",
+        [bsqlite.OwnedVal.blob(pixels)])?
+    let missing: Vec<Identity> = []
+    let identical: Vec<Identity> = []
+    let choices: Set<str> = []
+    let published: Set<i64> = []
+    for staged in [true,false] {
+        let candidates = if staged { pending } else { rows }
+        for i in 0..candidates.len() {
+            let candidate = identity_at(candidates,i)?
+            let old = key_path(blob_at(candidates,i,2))
+            let prior_id = blob_at(candidates,i,3)
+            let same_bytes = std.bytes.eq(hash,blob_at(candidates,i,4))
+            if staged {
+                let token = blob_at(candidates,i,5)
+                if std.sys.Fs.exists(key_path(token)) ?? true { continue }
+                let _ = published.insert(candidate.id)
+                if !same_bytes { continue }
+                for byte in token { candidate.published.push(byte) }
+            } else if published.contains(candidate.id) && was_moved(old,prior_id) { continue }
+            if std.bytes.eq(native,prior_id) || (old == path && prior_id.len() == 0) { return candidate }
+            if old != path && was_moved(old,prior_id) {
+                if (missing.find_index { previous => previous.id == candidate.id }).is_some() { continue }
+                if same_bytes { identical.push(candidate.clone()) }
+                missing.push(move candidate)
+            } else if same_bytes { let _ = choices.insert(candidate.model.clone()) }
+        }
+    }
+    if !identical.is_empty() { missing = move identical }
+    if missing.len() == 1 { return missing.pop() ?? Identity {} }
+    if !missing.is_empty() {
+        choices.clear()
+        for item in missing { let _ = choices.insert(item.model.clone()) }
+    }
+    if choices.len() == 1 { return Identity { model: choices.items_view()[0].clone() } }
+    Identity {}
+}
+
+/// A worker computes these fingerprints without retaining a decoded
+/// image. Only the main task owns write transactions on the library.
+pub struct SkinFingerprint {
+    pub path: str
+    pub stat: std.sys.Stat
+    pub pixels: [u8;32]
+    pub encoded: [u8;32]
+    pub legacy: Option<str>
+    pub detected: str
+    pub switched: bool
+}
+
+pub fn fingerprint(path: str, st: std.sys.Stat, data: [u8], img: image.Image, cache: str)
+    -> SkinFingerprint needs { std.sys.Fs } {
+    let (stored,_) = legacy_tags(data)
+    let initial = if !stored.is_empty() { stored.clone() } else if img.w == img.h { STEVE.clone() } else { "Players/Steve (Minimal)" }
+    let model = detect_model(data,img)
+    let switched = initial != model
+    SkinFingerprint { path:path.clone(),stat:st,pixels:pixel_digest(img),encoded:std.crypto.sha256(data),
+                      legacy:legacy_choice(cache,path,st),detected:move model,switched }
+}
+
+priv fn write_record(mut db: bsqlite.Database, record: SkinFingerprint, model: str = "", known: i64 = 0, expected: str = "")
+    -> Identity needs { std.sys.Fs } fails { bsqlite.Error } {
+    let st = record.stat
+    let path = record.path
+    let native = native_key(st)
+    let pixels = record.pixels
+    let hash = record.encoded
+    let found = if known > 0 && expected.is_empty() { Identity { id:known } }
+                else { lookup_identity(mut db,path,native,pixels,hash)? }
+    if !expected.is_empty() {
+        if found.id != known { fail .Busy }
+        let prior = db.query_params("SELECT model,encoded FROM skin WHERE id=?", [bsqlite.OwnedVal.Int(found.id)])?
+        let .Some(cell) = prior.cell(0,0) else { fail .NotFound }
+        if cell.as_str() != .Some(expected.clone()) || !std.bytes.eq(blob_at(prior,0,1),hash) { fail .Busy }
+    }
+    let detected = false
+    if !model.is_empty() { found.model = model.clone() }
+    else if found.id == 0 {
+        if record.legacy is .Some(old) { found.model = old.clone() }
+        else if found.model.is_empty() {
+            found.model = record.detected.clone()
+            detected = record.switched
+        }
+    }
+    let key = bsqlite.OwnedVal.blob(path_key(path))
+    let os_id = bsqlite.OwnedVal.blob(native)
+    let bytes = bsqlite.OwnedVal.blob(hash)
+    let params: Vec<bsqlite.OwnedVal> = [key.clone(), os_id.clone(), bsqlite.OwnedVal.blob(pixels), bytes.clone(), bsqlite.OwnedVal.text(found.model)]
+    params.push(bsqlite.OwnedVal.blob(file_revision(st)))
+    if found.id == 0 {
+        let _ = db.exec_params("INSERT INTO skin(path,native_id,pixels,encoded,model,revision) VALUES(?,?,?,?,?,?)",params)?
+        found.id = db.last_insert_rowid()
+    } else {
+        let _ = db.exec_params("DELETE FROM skin WHERE path=? AND native_id=? AND encoded=? AND id<>?",
+            [key.clone(), os_id.clone(), bytes.clone(), .Int(found.id)])?
+        params.push(.Int(found.id))
+        let n = db.exec_params("UPDATE skin SET path=?,native_id=?,birth=NULL,pixels=?,encoded=?,model=?,revision=? WHERE id=?", params)?
+        if n != 1 { fail .NotFound }
+    }
+    if detected {
+        let _ = db.exec_params("INSERT OR REPLACE INTO detection_notice(document,model) VALUES(?,?)",
+            [.Int(found.id),bsqlite.OwnedVal.text(found.model)])?
+    } else if !model.is_empty() || !found.published.is_empty() {
+        let _ = db.exec_params("DELETE FROM detection_notice WHERE document=?",[.Int(found.id)])?
+    }
+    if !found.published.is_empty() {
+        let _ = db.exec_params("DELETE FROM pending_save WHERE token=?",[bsqlite.OwnedVal.blob(found.published)])?
+    } else if known > 0 {
+        let _ = db.exec_params("DELETE FROM pending_save WHERE destination=? AND native_id=? AND encoded=?", [move key,move os_id,move bytes])?
+    }
+    found
+}
+
+priv fn index_file(db_path: str, path: str, st: std.sys.Stat, data: [u8], img: image.Image,
+                   model: str, known: i64, cache: str, expected: str = "") -> Identity needs { std.sys.Fs } fails { bsqlite.Error } {
+    let record = fingerprint(path,st,data,img,cache)
+    let hash = record.encoded
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    migrate(mut db)?
+    let latest = std.sys.Fs.lstat(path) ?? { fail .Io }
+    if st.file_id() != latest.file_id() || file_revision(st) != file_revision(latest) || !file_matches(path,std.enc.hex_32(hash)) {
+        fail .Busy
+    }
+    let found = write_record(mut db,record,model,known,expected)?
+    let _ = db.exec("COMMIT")?
+    found
+}
+
+pub fn identify(db_path: str, path: str, data: [u8], img: image.Image, model: str = "", known: i64 = 0, cache: str = "", expected: str = "")
+    -> Identity needs { std.sys.Fs } fails { Error } {
+    let full = std.sys.Fs.resolve(path) ?? { fail problem("Cannot locate $path") }
+    let st = std.sys.Fs.stat(full) ?? { fail problem("Cannot inspect $path") }
+    index_file(db_path, full, st, data, img, model, known, cache, expected) catch {
+        err => fail problem("Cannot update library ($err)")
+    }
+}
+
+/// Record the inode of the staged replacement *before* publishing. If the
+/// process stops between rename and reindex, lookup_identity can complete it.
+priv fn intent(database: str, doc: Document, temp: str, next: [u8]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(database)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let rows = db.query_params("SELECT model,encoded FROM skin WHERE id=?", [bsqlite.OwnedVal.Int(doc.database_id)])?
+    let .Some(choice) = rows.cell(0, 0) else { fail .NotFound }
+    if choice.as_str() != .Some(doc.stored_model.clone()) || std.enc.hex_str(blob_at(rows, 0, 1)) != doc.digest {
+        fail .Busy
+    }
+    let st = std.sys.Fs.stat(temp) ?? { fail .Io }
+    let _ = db.exec_params("INSERT INTO pending_save(token,document,destination,native_id,encoded,model) VALUES(?,?,?,?,?,?)", [
+        bsqlite.OwnedVal.blob(path_key(temp)), .Int(doc.database_id), bsqlite.OwnedVal.blob(path_key(doc.path)),
+        bsqlite.OwnedVal.blob(native_key(st)), bsqlite.OwnedVal.blob(std.crypto.sha256(next)), bsqlite.OwnedVal.text(doc.project.model)
+    ])?
+    let _ = db.exec("COMMIT")?
+}
+
+pub fn disk_matches(doc: Document) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(doc.path) ?? { return false }
+    if doc.file_id.is_some() && st.file_id() != doc.file_id { return false }
+    file_matches(doc.path,doc.digest)
+}
+
+pub fn publish_skin(paths: Paths, doc: Document, data: [u8]) needs { std.sys.Fs } fails { Error } {
+    let path = doc.path
+    if doc.digest.is_empty() { create_file(path, data)?; return }
+    let temp = std.sys.AtomicFile.create(path, 420) ?? { fail problem("Cannot save $path") }
+    temp.write_all(data) ?? {
+        std.sys.AtomicFile.abort(move temp)
+        fail problem("Could not stage $path")
+    }
+    if !disk_matches(doc) {
+        std.sys.AtomicFile.abort(move temp)
+        fail problem("File changed on disk. Use Save As to keep both versions.")
+    }
+    if doc.database_id != 0 {
+        let name = temp.temp_path().to_str_lossy()
+        intent(paths.database, doc, name, data) ?? {
+            std.sys.AtomicFile.abort(move temp)
+            fail problem("Could not verify the current model and skin. Use Save As to keep both versions.")
+        }
+    }
+    if !disk_matches(doc) {
+        std.sys.AtomicFile.abort(move temp)
+        fail problem("File changed during save")
+    }
+    std.sys.AtomicFile.commit(move temp) ?? { fail problem("Failed to replace $path") }
+}
+
+pub struct ModelHint {
+    pub model: str
+    pub encoded: str
+    pub id: i64
+    pub revision: str
+    pub native: str
+}
+
+/// One read-only query supplies gallery cards. Verify the encoded file hash
+/// before using any hint, so a new PNG at an old path is detected afresh.
+pub fn indexed_models(path: str) -> Map<str,ModelHint> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT path,model,encoded,id,revision,native_id FROM skin ORDER BY id")?
+    let hints: Map<str,ModelHint> = []
+    for i in 0..rows.len() {
+        let file = key_path(blob_at(rows,i,0))
+        let .Some(value) = rows.cell(i,1) else { continue }
+        let .Some(model) = value.as_str() else { continue }
+        let encoded = std.enc.hex_str(blob_at(rows,i,2))
+        let .Some(key) = rows.cell(i,3) else { continue }
+        let id = key.as_i64() ?? { continue }
+        hints.insert(move file,ModelHint {
+            model:model.clone(),encoded:move encoded,id
+            revision:std.enc.hex_str(blob_at(rows,i,4)),native:std.enc.hex_str(blob_at(rows,i,5))
+        })
+    }
+    hints
+}
+
+/// Copy metadata into new identities, or keep the same rows for a move.
+/// The complete batch commits together so duplicate images stay distinct.
+pub fn record_transfer(database: str, dest: str, files: Vec<TransferredSkin>, copy: bool)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if files.is_empty() { return }
+    let db = bsqlite.Database.open_rw(database)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let sql = if copy {
+        "INSERT INTO skin(path,native_id,revision,pixels,encoded,model) SELECT ?,?,?,pixels,encoded,model FROM skin WHERE id=? AND encoded=?"
+    } else {
+        "UPDATE skin SET path=?,native_id=?,birth=NULL,revision=? WHERE id=? AND encoded=?"
+    }
+    for file in files {
+        let path = transferred_path(dest,file.relative)
+        let stat = std.sys.Fs.lstat(path) ?? { fail .Io }
+        let bytes = read_file(path) ?? { fail .Io }
+        if std.crypto.sha256(bytes) != file.encoded { fail .Busy }
+        let count = db.exec_params(sql,[bsqlite.OwnedVal.blob(path_key(path)),bsqlite.OwnedVal.blob(native_key(stat)),
+            bsqlite.OwnedVal.blob(file_revision(stat)),.Int(file.id),bsqlite.OwnedVal.blob(file.encoded)])?
+        if count != 1 { fail .Busy }
+    }
+    let _ = db.exec("COMMIT")?
+}
+
+/// Consume a detection notice once even if background indexing ran first.
+pub fn take_detection_notice(database: str, id: i64) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(database)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let rows = db.query_params("SELECT model FROM detection_notice WHERE document=?",[.Int(id)])?
+    let notice: Option<str> = .None
+    if rows.cell(0,0) is .Some(value) {
+        notice = value.as_str()
+        let _ = db.exec_params("DELETE FROM detection_notice WHERE document=?",[.Int(id)])?
+    }
+    let _ = db.exec("COMMIT")?
+    notice
+}
+
+pub fn same_revision(expected: std.sys.Stat, current: std.sys.Stat) -> bool {
+    expected.kind == current.kind && current.file_id() == expected.file_id() &&
+        expected.len == current.len && expected.modified.ns == current.modified.ns && expected.changed.ns == current.changed.ns
+}
+
+/// The worker can finish after a save, rename or another program's edit.
+/// Recheck the original stat inside the transaction before applying it.
+pub fn index_batch(path: str, records: Vec<SkinFingerprint>) -> Vec<Identity> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<Identity> = []
+    if records.is_empty() { return out }
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    migrate(mut db)?
+    for record in records {
+        if (try std.sys.Fs.lstat(record.path)) is .Ok(current) {
+            if same_revision(record.stat,current) {
+                out.push(write_record(mut db,record)?)
+                continue
+            }
+        }
+        out.push(Identity {})
+    }
+    let _ = db.exec("COMMIT")?
+    out
+}

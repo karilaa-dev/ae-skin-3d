@@ -1,0 +1,71 @@
+namespace skin
+
+/// Joint origins are in the player model's 16-pixels-per-block coordinates.
+/// Outer clothing uses the same joints as the body beneath it.
+pub fn avatar_pose(part: Part, model: Model, opt: ViewOptions, view: WalkView, accessory: bool) -> math.Mat4 {
+    let attack = opt.swing.clamp(0.0,1.0)
+    let hand = if opt.left_arm { -1.0f32 } else { 1.0f32 }
+    let twist = (attack.sqrt()*std.f32.TAU).sin()*0.2*hand
+    let gait = (view.gait*0.6662).cos()*view.stride
+    let side = if part.kind.starts_with("Left") { -1.0f32 } else { 1.0f32 }
+    let offset = math.Vec3.ZERO
+    let angles = math.Vec3.ZERO
+    if accessory || part.kind == "Chest" || part.kind == "ChestArmor" {
+        angles.y = twist
+        if view.crouching { angles.x = 0.5; offset.y = 3.2 }
+    } else if part.kind == "Head" || part.kind == "Helmet" {
+        angles = math.Vec3.new(view.heading.y,wrap_angle(view.heading.x-view.body),0.0)
+        if view.crouching { offset.y = 4.2 }
+    } else if part.kind.contains("Arm") {
+        offset = math.Vec3.new(-5.0*twist.cos()*side,2.0,5.0*twist.sin()*side)
+        angles = math.Vec3.new(-gait*side,twist,0.0)
+        if side < 0.0 { angles.x += twist }
+        if side == hand {
+            let v = 1.0f32-attack
+            let follow = (attack*std.f32.PI).sin()
+            angles.x -= ((1.0-v*v*v*v)*std.f32.PI).sin()*1.2+follow*(0.7-view.heading.y)*0.75
+            angles.y += twist*2.0
+            angles.z -= follow*0.4
+        }
+        if view.crouching { offset.y += 3.2; angles.x += 0.4 }
+        angles.z += side*((view.age*0.09).cos()*0.05+0.05)
+        angles.x += side*(view.age*0.067).sin()*0.05
+    } else if part.kind.contains("Leg") {
+        offset = math.Vec3.new(-1.9*side,12.0,if view.crouching { 4.0 } else { 0.0 })
+        angles = math.Vec3.new(1.4*gait*side,0.005*side,0.005*side)
+    } else { return part.pose }
+    let delta = math.Mat4.from_rotation_z(angles.z).mul(math.Mat4.from_rotation_y(angles.y)).mul(math.Mat4.from_rotation_x(angles.x))
+    let joint = math.Mat4.from_translation(offset)
+    if accessory { return joint.mul(delta).mul(accessory_pose(model,part,opt.spread)) }
+    let pivot = part.pose.transform_point3(math.Vec3.ZERO)
+    let basis = math.Mat4.from_translation(pivot.neg()).mul(part.pose)
+    joint.mul(basis).mul(delta)
+}
+
+pub fn walking_view(model: Model, opt: ViewOptions, walk: WalkView, w: u32, h: u32) -> View {
+    let bounds = model.bounds()
+    let hand = walk.perspective == .Eyes
+    let front = walk.perspective == .Front
+    let yaw = walk.heading.x+if front { std.f32.PI } else { 0.0f32 }
+    let pitch = if front { -walk.heading.y } else { walk.heading.y }
+    let look = math.Mat4.from_rotation_x(pitch).mul(math.Mat4.from_rotation_y(std.f32.PI+yaw))
+    let (sin,cos) = walk.phase.sin_cos()
+    let amount = walk.amplitude
+    let bob = translate(sin*amount*8.0,-(cos*amount).abs()*16.0,0.0)
+        .mul(rz(sin*amount*3.0)).mul(rx(((walk.phase-0.2).cos()*amount).abs()*5.0))
+    let camera = bob.mul(translate(0.0,0.0,-opt.clearance*16.0)).mul(look)
+    let head = world_point(walk.feet).add(math.Vec3.new(0.0,walk.eye,0.0))
+    let world_eye = camera.mul(math.Mat4.from_scale(math.Vec3.splat(16.0))).mul(math.Mat4.from_translation(head.neg()))
+    let world_projection = Projection.new(w,h,opt.fov.clamp(30.0,110.0)*walk.fov,0.8)
+    let projection = if hand { Projection.new(w,h,70.0,0.8) } else { world_projection }
+    let placement = math.Mat4.IDENTITY
+    let eye = bob
+    if !hand {
+        eye = camera.mul(translate(0.0,-walk.eye*16.0,0.0)).mul(axes()).mul(translate(0.0,-bounds.ground,0.0))
+        let drop = if walk.crouching { 2.0f32 } else { 0.0f32 }
+        placement = translate(0.0,bounds.ground+drop,0.0).mul(math.Mat4.from_rotation_y(walk.body))
+            .mul(math.Mat4.from_scale(math.Vec3.splat(0.9375))).mul(translate(0.0,-24.016,0.0))
+    }
+    View { options: opt,projection,world_projection,eye,world_eye,placement,
+        normals: if hand { look.transpose() } else { axes() },bounds }
+}

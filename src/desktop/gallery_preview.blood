@@ -1,0 +1,127 @@
+namespace skin
+
+pub fn Gallery.has_head(b: Gallery) -> bool {
+    b.model.parts.any { part => part.kind == "Head" }
+}
+
+pub fn Gallery.reset_view(mut b: Gallery) {
+    if !b.has_head() { b.head = false }
+    b.camera = if is_accessory(b.model.id) { Camera { distance: 30.0, yaw: std.f32.PI+0.21 } }
+               else { Camera { distance: if b.head { 25.0 } else { 54.0 }, yaw: -0.36,pitch: 0.13 } }
+    b.sheet = Sheet {}
+    b.playing = false
+    b.phase = 0.0
+    b.refresh = true
+}
+
+pub fn App.animate_gallery(mut a: App) -> bool needs { Native } {
+    if !a.gallery || !a.browser.playing || !a.dialog.is_empty() { return false }
+    let now = Native.ticks()
+    if now > a.browser.tick+24 {
+        let seconds = ((now-a.browser.tick).to_f32()*0.001).min(0.1)
+        a.browser.phase = (a.browser.phase+seconds*6.0).rem_euclid(std.f32.TAU*2.0)
+        a.browser.tick = now
+        a.browser.refresh = true
+        a.redraw = true
+    }
+    true
+}
+
+priv fn App.gallery_map(a: App, mut ui: Ui, well: Rect) needs { Native } {
+    let b = a.browser
+    let local = b.sheet.view(well.w,well.h,b.texture.w,b.texture.h)
+    let target = rect(well.x+local.x,well.y+local.y,local.pixel*b.texture.w.to_f32(),local.pixel*b.texture.h.to_f32())
+    ui.clip(well)
+    if a.s.checkerboard && a.s.checkerboard_colors.len() >= 2 {
+        let first = setting_color(a.s.checkerboard_colors[0],0x7f7f7f)
+        let second = setting_color(a.s.checkerboard_colors[1],0x505050)
+        ui.checker(well,10.0,packed(first),packed(second))
+    }
+    ui.picture("gallery-texture",b.texture,target,b.refresh)
+    if b.guides {
+        ui.sheet_grid(well,target,local,setting_color(a.s.grid_color,0xffffff))
+        if a.s.overlay.is_some() && a.guide.w > 0 {
+            ui.picture("gallery-guide",a.guide,target,b.refresh)
+        } else if well.w <= 4096.0 && well.h <= 4096.0 {
+            if b.refresh || !ui.sprites.contains("gallery-guides") {
+                let surface = dynamic_guides(b.model,a.tiny,a.s,local,well.w.to_u32(),well.h.to_u32())
+                let _ = ui.upload("gallery-guides",surface)
+            }
+            ui.blit(ui.sprites.get("gallery-guides") ?? Sprite {},well)
+        }
+    }
+    ui.unclip()
+}
+
+priv fn Gallery.draw_body(b: Gallery, mut ui: Ui, well: Rect) needs { Native } {
+    if b.refresh || !ui.sprites.contains("gallery-model") {
+        let model = b.model.clone()
+        if b.head {
+            for part in mut model.parts { part.visible = part.kind == "Head" || part.kind == "Helmet" }
+        }
+        let cam = b.camera
+        let scale = (well.w/well.h).min(1.0)
+        if cam.distance >= 24.0 { cam.distance /= scale.max(0.63) }
+        let w = std.num.min(1536u32,well.w.to_u32())
+        let h = std.num.min(1536u32,well.h.to_u32())
+        let f = Frame.new(w,h,[0;4])
+        let opt = ViewOptions {
+            transparency: .All,lighting: b.light,phase: b.phase,stride: if b.playing { 1.0 } else { 0.0 }
+        }
+        f.model(View.new(model,cam,opt,w,h),model,b.texture)
+        let _ = ui.upload("gallery-model",f.pixels)
+    }
+    ui.blit(ui.sprites.get("gallery-model") ?? Sprite {},well)
+}
+
+pub fn App.gallery_detail(mut a: App, mut ui: Ui, r: Rect) needs { Native, std.sys.Fs } {
+    let t = ui.colors
+    ui.fill(r,t.panel)
+    ui.fill(rect(r.x,r.y,1.0,r.h),t.line)
+    if a.browser.texture.w == 0 {
+        ui.center("Select a skin to preview",r,t.muted)
+        return
+    }
+    let title = if a.browser.official { a.browser.selection.clone() } else { basename(a.browser.selection) }
+    ui.text(title,r.x+15.0,r.y+22.0,t.text,15,true,r.w-55.0)
+    ui.icon_button(rect(r.right()-41.0,r.y+7.0,30.0,30.0),"reset-angle","gallery-reset","Reset preview")
+    let compact = r.h < 428.0
+    let width = r.w-28.0
+    let top = r.y+43.0
+    let mode = if a.browser.maps { 2u64 } else if a.browser.head { 1u64 } else { 0u64 }
+    let span = (width-58.0)/3.0
+    for i in 0..3u64 {
+        let label = if span < 67.0 { ["Body","Head","Map"][i] } else { ["Full body","Head","Skin map"][i] }
+        ui.button(rect(r.x+14.0+span*i.to_f32(),top,span,29.0),label,"gallery-shape",i,mode == i,i != 1 || a.browser.has_head())
+    }
+    if a.browser.maps {
+        ui.icon_button(rect(r.right()-44.0,top,29.0,29.0),"grid","gallery-guides","Grid and guides",a.browser.guides)
+    } else {
+        if !a.browser.head && a.browser.model.player() {
+            ui.icon_button(rect(r.right()-73.0,top,29.0,29.0),if a.browser.playing { "pause" } else { "play" },"gallery-play",
+                           if a.browser.playing { "Pause walk cycle" } else { "Play walk cycle" },a.browser.playing)
+        }
+        ui.icon_button(rect(r.right()-44.0,top,29.0,29.0),"lighting","gallery-light","Minecraft lighting",a.browser.light)
+    }
+    let well = rect(r.x+14.0,top+37.0,width,r.h-if compact { 175.0 } else { 213.0 })
+    ui.rounded(well,t.canvas,8.0)
+    if a.browser.preview.values() != well.values() { a.browser.preview = well; a.browser.refresh = true }
+    ui.action(well,"gallery-orbit")
+    if a.browser.maps { a.gallery_map(mut ui,well) } else { a.browser.draw_body(mut ui,well) }
+    a.browser.refresh = false
+    if a.browser.project is .Some(p) {
+        if !p.presets.is_empty() {
+            let k = a.browser.preset ?? p.presets.len()
+            let label = if k < p.presets.len() { p.presets[k].name.clone() } else { "Current layers" }
+            ui.box_button(rect(well.x+8.0,well.y+8.0,(well.w-16.0).min(186.0),29.0),label,"gallery-presets")
+        }
+    }
+    let meta = if a.browser.official { "Released ${a.capes[a.browser.cape].release}" }
+               else { "${a.browser.texture.w} × ${a.browser.texture.h} pixels" }
+    if !compact { ui.center(meta,rect(r.x,well.bottom()+6.0,r.w,23.0),t.muted,12) }
+    let y = well.bottom()+if compact { 4.0 } else { 32.0 }
+    if !a.browser.official {
+        ui.button(rect(well.x,y,width,29.0),"Model  ·  ${model_title(a.browser.selected_model)}","gallery-model")
+    } else { ui.center("Read-only reference",rect(r.x,y,r.w,26.0),t.muted,12) }
+    ui.box_button(rect(well.x,r.bottom()-55.0,width,38.0),if a.browser.official { "Use cape" } else { "Open in editor" },"gallery-open",true)
+}

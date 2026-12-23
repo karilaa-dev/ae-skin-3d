@@ -1,0 +1,109 @@
+namespace skin
+
+pub struct PartsPanel {
+    pub open: bool = false
+    pub locked: bool = false
+    pub box: Rect = rect(0.0,0.0,0.0,0.0)
+    pub scroll: f32 = 0.0
+    pub armor: image.Image = blank(0,0)
+}
+
+pub fn armor_mask(root: str) -> image.Image needs { std.sys.Fs } {
+    let mask = blank(64,32)
+    for file in ["iron_layer_2.png","iron_layer_1.png"] {
+        let bytes = read_file(std.path.join(root,"assets/armor/$file")) ?? { continue }
+        let layer = png(bytes) ?? { continue }
+        if layer.w != 64 || layer.h != 32 { continue }
+        for i in 0..2048u64 {
+            let c = pixel_at(layer,i)
+            if c[3] > 0 { put(mut mask,i,c) }
+        }
+    }
+    mask
+}
+
+priv const PART_NAMES: [str;12] = [
+    "Head","Torso","Left arm","Right arm","Left leg","Right leg",
+    "Hat","Jacket","Left sleeve","Right sleeve","Left trouser layer","Right trouser layer"
+]
+
+/// Front-facing silhouettes. The avatar's right is the viewer's left.
+priv fn App.figure(a: App, mut ui: Ui, center: f32, top: f32, outer: bool) needs { Native } {
+    let t = ui.colors
+    let slim = a.model.id == ALEX || a.model.id == "Players/Alex (Minimal)"
+    let slots = [
+        [-4i32,0,8,8,8,8],[-4,8,8,12,20,20],[4,8,4,12,36,52],[-8,8,4,12,44,20],
+        [0,20,4,12,20,52],[-4,20,4,12,4,20]
+    ]
+    let scale = 4.0f32
+    for k in 0..6u64 {
+        let index = k+if outer { 6 } else { 0 }
+        let .Some(id) = (a.model.parts.find_index { p => p.kind == PART_KINDS[index] }) else { continue }
+        let visible = a.model.parts[id].visible
+        let slot = slots[k]
+        let arm = k == 2 || k == 3
+        let width = if slim && arm { 3u32 } else { slot[2].to_u32() }
+        let height = slot[3].to_u32()
+        let x = center+scale*(slot[0]+if slim && k == 3 { 1 } else { 0 }).to_f32()
+        let r = rect(x,top+scale*slot[1].to_f32(),scale*width.to_f32(),scale*height.to_f32())
+        let hit = r
+        if k == 3 || k == 5 { hit.x -= 11.0; hit.w += 11.0 }
+        if k == 2 || k == 4 { hit.w += 11.0 }
+        let uv = if !outer { slot } else if k == 2 { slots[3] } else if k == 4 { slots[5] } else { slot }
+        let active = ui.over(hit)
+        ui.fill(r,t.line,if visible { 123 } else { 68 })
+        let img = if outer { a.parts.armor } else { a.image }
+        if img.w > 0 && img.h > 0 {
+            for py in 0..height {
+                for px in 0..width {
+                    let u = uv[4].to_u32()+if outer && (k == 2 || k == 4) { width-1-px } else { px }
+                    let v = uv[5].to_u32()+py
+                    let c = texel(img,(u*img.w)/64,(v*img.h)/if outer { 32 } else { 64 })
+                    if c[3] < 16 { continue }
+                    let tile = rect(r.x+scale*px.to_f32(),r.y+scale*py.to_f32(),scale,scale)
+                    ui.fill(tile,packed(c),if visible { 255 } else { 45 })
+                }
+            }
+        }
+        ui.border(r,if active { t.accent } else if visible { t.text } else { t.line })
+        if active { ui.border(r.inset(1.0),t.accent) }
+        if !visible { ui.line(r.x,r.bottom()-1.0,r.right()-1.0,r.y,t.muted) }
+        ui.action(hit,"part",id,PART_NAMES[index])
+    }
+}
+
+pub fn App.draw_parts(mut a: App, mut ui: Ui) needs { Native, std.sys.Fs } {
+    if !a.has_doc() { return }
+    let t = ui.colors
+    let player = a.model.player()
+    if player && a.parts.armor.w == 0 { a.parts.armor = armor_mask(a.paths.assets) }
+    let w = if player { 239.0f32 } else { 264.0f32 }
+    let length = a.model.parts.len()
+    let rows = std.num.min(length,std.num.min(14u64,((ui.h-205.0)/30.0).to_u64()))
+    let h = if player { 257.0f32 } else { 95.0+rows.to_f32()*30.0 }
+    let r = rect(a.parts.box.x.clamp(7.0,ui.w-w-7.0),a.parts.box.y.clamp(38.0,ui.h-h-33.0),w,h)
+    a.parts.box = r
+    ui.popup(r)
+    let y = r.y+7.0
+    ui.text("Visible parts",r.x+14.0,y+14.0,t.text,14,true)
+    ui.icon_button(rect(r.right()-70.0,y,28.0,28.0),"lock","parts-lock","Keep visible parts open",a.parts.locked)
+    ui.icon_button(rect(r.right()-38.0,y,28.0,28.0),"x","parts","Close")
+    if player {
+        for k in 0..2u64 {
+            let center = (r.x+w*(0.25+0.50*k.to_f32())).round()
+            ui.center(if k == 0 { "Base" } else { "Outer" },rect(center-48.0,y+31.0,96.0,25.0),t.muted,12,true)
+            a.figure(mut ui,center,y+62.0,k == 1)
+        }
+    } else {
+        a.parts.scroll = a.parts.scroll.clamp(0.0,(length-rows).to_f32())
+        let start = a.parts.scroll.to_u64()
+        for j in 0..rows {
+            let part = a.model.parts[start+j]
+            let row = rect(r.x+8.0,y+34.0+30.0*j.to_f32(),w-16.0,29.0)
+            ui.button(row,part.name,"part",start+j,part.visible)
+        }
+    }
+    let end = r.bottom()-39.0
+    ui.box_button(rect(r.x+10.0,end,90.0,29.0),"Show all","show-all")
+    ui.box_button(rect(r.x+108.0,end,r.w-118.0,29.0),"Hide outer","hide-outer")
+}

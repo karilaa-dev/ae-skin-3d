@@ -1,0 +1,83 @@
+namespace skin
+
+pub fn model_title(id: str) -> str {
+    match id {
+        "Players/Steve" => "Classic", "Players/Alex" => "Slim", "Players/Steve (Minimal)" => "Classic (legacy)",
+        "Players/Alex (Minimal)" => "Slim (legacy)", _ => basename(id),
+    }
+}
+
+pub fn App.gallery_model(a: App, j: u64) -> str needs { std.sys.Fs } fails { Error } {
+    let path = a.library[j].path.clone()
+    for doc in a.editor.docs { if doc.path == path { return doc.project.model.clone() } }
+    if !a.library[j].model.is_empty() { return a.library[j].model.clone() }
+    if a.library[j].kind == .Project {
+        let data = read_file(std.path.join(path,MANIFEST),16777216)?
+        let m = std.json.decode_bytes<Manifest>(data) ?? { fail problem("Invalid project manifest") }
+        return m.model.clone()
+    }
+    let data = read_file(path)?
+    if a.browser.index.lookup_str(path) is .Some(hint) {
+        if digest(data) == hint.encoded { return hint.model.clone() }
+    }
+    if legacy_choice(a.paths.cache,path,std.sys.Fs.stat(path) ?? { fail problem("Missing skin") }) is .Some(id) { return id.clone() }
+    detect_model(data,skin_png(data)?)
+}
+
+pub fn App.filter_models(mut a: App) needs { std.sys.Fs } {
+    let ids: Set<str> = []
+    for j in 0..a.library.len() {
+        if a.library[j].kind == .Folder { continue }
+        let id = a.gallery_model(j) ?? { continue }
+        if a.library[j].model.is_empty() { a.library[j].model = id.clone() }
+        let _ = ids.insert(move id)
+    }
+    a.browser.choices = []
+    for id in ids.items_view() { a.browser.choices.push(id.clone()) }
+    a.browser.choices.sort_by_key { id => basename(id).lower() }
+}
+
+pub fn App.change_gallery_model(mut a: App, arg: u64) needs { std.sys.Fs } fails { Error } {
+    if a.browser.official || arg >= a.catalog.len() || a.browser.selection.is_empty() { return }
+    let name = a.catalog[arg].id.clone()
+    let model = a.get_model(name)?
+    let path = a.browser.selection.clone()
+    let from = a.browser.selected_model.clone()
+    assign_model(mut a.editor,a.paths,path,from,name)?
+    if a.path() == path { a.sync_document()? }
+    else if a.pair.enabled { a.sync_pair()? }
+    if (a.library.find_index { item => item.path == path }) is .Some(j) {
+        a.library[j].model = name.clone()
+    }
+    a.browser.selected_model = name.clone()
+    a.browser.model = move model
+    a.browser.keys.clear()
+    a.browser.reset_view()
+    a.browser.index = indexed_models(a.paths.database) ?? []
+    a.redraw = true
+}
+
+pub fn App.model_filter_menu(a: App, mut m: Menu) {
+    let active = a.browser.filter.clone()
+    m.item("All models","gallery-filter",0,active.is_empty())
+    for i in 0..a.browser.choices.len() {
+        let id = a.browser.choices[i]
+        m.item(a.browser.filter_label(id),"gallery-filter",i+1,active == id)
+    }
+}
+
+pub fn card_model_title(id: str) -> str {
+    match id {
+        "Players/Steve (Minimal)" => "Classic",
+        "Players/Alex (Minimal)" => "Slim",
+        _ => model_title(id),
+    }
+}
+
+pub fn Gallery.filter_label(b: Gallery, id: str) -> str {
+    let name = basename(id)
+    for other in b.choices {
+        if other != id && basename(other) == name { return "$name · ${parent(id)}" }
+    }
+    name
+}

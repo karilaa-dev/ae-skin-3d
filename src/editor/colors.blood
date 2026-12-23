@@ -1,0 +1,84 @@
+namespace skin
+
+pub fn parse_hex(s: str) -> Option<[u8; 4]> {
+    let value = s.trim()
+    let digits = value.strip_prefix("#") ?? value.clone()
+    if digits.len() != 6 && digits.len() != 8 { return .None }
+    let .Some(c) = color.parse_hex("#$digits") else { return .None }
+    .Some([(c >> 24).to_u8(), ((c >> 16) & 255).to_u8(), ((c >> 8) & 255).to_u8(), (c & 255).to_u8()])
+}
+
+pub fn hsv(c: [u8; 4]) -> [f64; 3] {
+    let r = c[0].to_f64() / 255.0
+    let g = c[1].to_f64() / 255.0
+    let b = c[2].to_f64() / 255.0
+    let top = std.num.max(r, std.num.max(g, b))
+    let d = top - std.num.min(r, std.num.min(g, b))
+    if d == 0.0 { return [0.0, 0.0, top] }
+    let k = if top == r { (g - b) / d } else if top == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 }
+    [60.0 * (if k < 0.0 { k + 6.0 } else { k }), d / top, top]
+}
+
+pub fn channel(x: f64) -> u8 { (std.num.clamp(x, 0.0, 1.0) * 255.0).round().to_u8() }
+
+pub fn from_hsv(hue: f64, saturation: f64, value: f64, alpha: u8) -> [u8; 4] {
+    let h = (hue - (hue / 360.0).floor() * 360.0) / 60.0
+    let v = std.num.clamp(value, 0.0, 1.0)
+    let c = v * std.num.clamp(saturation, 0.0, 1.0)
+    let x = c * (1.0 - (h - (h / 2.0).floor() * 2.0 - 1.0).abs())
+    let rgb: [f64; 3] = match h.to_u32() {
+        0 => [c, x, 0.0], 1 => [x, c, 0.0], 2 => [0.0, c, x]
+        3 => [0.0, x, c], 4 => [x, 0.0, c], _ => [c, 0.0, x]
+    }
+    [channel(rgb[0] + v - c), channel(rgb[1] + v - c), channel(rgb[2] + v - c), alpha]
+}
+
+priv fn hundredths(n: f64) -> f64 { (n * 100.0).round_ties_even() / 100.0 }
+priv fn effect_channel(n: f64) -> u8 {
+    hundredths(255.0 * std.num.clamp(n, 0.0, 1.0)).round_ties_even().to_u8()
+}
+
+pub fn brightness(c: [u8; 4], amount: f64) -> [u8; 4] {
+    let top = std.num.max(c[0], std.num.max(c[1], c[2])).to_f64()
+    let value = std.num.clamp(top / 255.0 + amount, 0.0, 1.0)
+    let out = c
+    for i in 0..3u64 {
+        out[i] = effect_channel(if top == 0.0 { value } else { value * c[i].to_f64() / top })
+    }
+    out
+}
+
+/// Match the original HSL tool's two decimal intermediate precision.
+pub fn lightness(c: [u8; 4], amount: f32) -> [u8; 4] {
+    let components = hsv(c)
+    let d = components[1] * components[2]
+    let light = components[2] - d / 2.0
+    let l = std.num.clamp(hundredths(light) + amount.to_f64(), 0.0, 1.0)
+    let h = hundredths(components[0]) / 360.0
+    let s = if d == 0.0 { 0.0 } else { hundredths(d / (1.0 - (2.0 * light - 1.0).abs())) }
+    let high = l + s * std.num.min(l, 1.0 - l)
+    let low = 2.0 * l - high
+    let out = c
+    for i in 0..3u64 {
+        let angle = h + (1.0 - i.to_f64()) / 3.0
+        let t = 6.0 * (angle - angle.floor())
+        let ramp = std.num.clamp(std.num.min(t, 4.0 - t), 0.0, 1.0)
+        out[i] = effect_channel(low + (high - low) * ramp)
+    }
+    out
+}
+
+priv fn invert(c: u8) -> u8 { ((1.0 - c.to_f32() / 255.0) * 255.0).to_u8() }
+
+pub fn dodge_burn(c: [u8; 4], strength: f32, burn: bool) -> [u8; 4] {
+    let keep = ((1.0 - strength / 10.0) * 255.0).to_u32()
+    let out = c
+    for i in 0..4u64 {
+        if burn {
+            if i != 3 { out[i] = (c[i].to_u32() * keep / 255).to_u8() }
+        } else {
+            out[i] = invert((invert(c[i]).to_u32() * keep / 255).to_u8())
+        }
+    }
+    out
+}

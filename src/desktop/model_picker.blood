@@ -1,0 +1,148 @@
+namespace skin
+
+/// Folder paths are only for presentation. A selection always returns
+/// the original catalog index and leaves legacy model IDs untouched.
+pub struct ModelPicker {
+    pub folder: str = ""
+    pub query: str = ""
+    pub selection: Selection = Selection {}
+    pub listening: bool = false
+}
+
+pub fn picking_model(id: str) -> bool {
+    id == "model" || id == "new-model" || id == "gallery-choices"
+}
+
+priv fn presentation(id: str) -> str {
+    let parts: Vec<str> = []
+    for item in id.split("/") { if !item.is_empty() { parts.push(item.clone()) } }
+    let path = std.text.join(parts,"/")
+    let name = path.strip_prefix("Players/") ?? path.clone()
+    if name.is_empty() { return "(Unnamed model)" }
+    if (try name.strip_suffix(" (Minimal)")) is .Ok(base) { return "Minimal/$base" }
+    name
+}
+
+priv fn model_parent(path: str) -> str {
+    let pair = path.rsplit_once("/") ?? { return "" }
+    pair.before.clone()
+}
+
+priv fn model_icon(name: str) -> str {
+    match name {
+        "Players/Alex" | "Players/Alex (Minimal)" => "alex",
+        "Players/Steve" | "Players/Steve (Minimal)" => "steve",
+        "Players/Cape" => "capes",
+        _ => "model",
+    }
+}
+
+priv fn model_priority(row: MenuItem, catalog: Vec<ModelEntry>) -> str {
+    if row.id == "picker-folder" {
+        match row.label { "Minimal" => "3", "Mobs" => "4", "Blocks" => "5", _ => "6${row.label}" }
+    } else {
+        match catalog[row.arg].id {
+            "Players/Alex" => "0", "Players/Steve" => "1", "Players/Cape" => "2", _ => "6${row.label}",
+        }
+    }
+}
+
+priv fn ModelPicker.child(p: ModelPicker, id: str) -> str {
+    let prefix = if p.folder.is_empty() { "" } else { "${p.folder}/" }
+    let name = presentation(id).strip_prefix(prefix) ?? { return p.folder.clone() }
+    let child = name.split_once("/") ?? { return p.folder.clone() }
+    "$prefix${child.before}"
+}
+
+pub fn ModelPicker.rows(p: ModelPicker, mut menu: Menu, catalog: Vec<ModelEntry>, current: str, command: str) {
+    let seen: Set<str> = []
+    let query = p.query.trim().lower()
+    let prefix = if p.folder.is_empty() { "" } else { "${p.folder}/" }
+    let items = Menu {}
+    for j in 0..catalog.len() {
+        let id = catalog[j].id
+        if !query.is_empty() {
+            if id.lower().contains(query) { items.item(id,command,j,id == current,true,model_icon(id)) }
+            continue
+        }
+        let relative = presentation(id).strip_prefix(prefix) ?? { continue }
+        if (try relative.split_once("/")) is .Ok(part) {
+            if seen.insert(part.before.clone()) { items.item(part.before,"picker-folder",j,false,true,"folder") }
+        } else { items.item(relative,command,j,id == current,true,model_icon(id)) }
+    }
+    if query.is_empty() {
+        if !p.folder.is_empty() {
+            let up = model_parent(p.folder)
+            menu.item(if up.is_empty() { "All models" } else { up.clone() },"picker-up",0,false,true,"arrow-left")
+        }
+        items.rows.sort_by_key { row => model_priority(row,catalog) }
+    }
+    for row in items.rows { menu.rows.push(row.clone()) }
+    if items.rows.is_empty() { menu.item("No matching models","ignore",0,false,false) }
+    menu.rule()
+    menu.item("Import custom model…","import-model",0,false,true,"import")
+}
+
+pub fn App.picker_input(mut a: App, mut ui: Ui, area: Rect, trigger: str, index: u64, e: Event) needs { Native } {
+    match trigger {
+        "picker-find" => {
+            if e.clicks > 1 { a.picker.selection = Selection.all(a.picker.query) }
+            else {
+                a.picker.selection.point(mut ui,a.picker.query,area,e.shift)
+                a.drag = "picker-select"
+                a.drag_box = area
+            }
+        },
+        "picker-clear" => { a.picker.query = ""; a.picker.selection = Selection {} },
+        "picker-up" => { a.picker.folder = model_parent(a.picker.folder) },
+        "picker-folder" => { if index < a.catalog.len() { a.picker.folder = a.picker.child(a.catalog[index].id) } },
+        _ => {},
+    }
+    if trigger != "picker-find" { a.popup_scroll = 0.0 }
+}
+
+pub fn App.picker_done(mut a: App, ui: Ui) needs { Native } {
+    if a.picker.listening && a.field.is_empty() { let _ = Native.stop_text(ui.window) }
+    a.picker = ModelPicker {}
+    a.popup = ""
+}
+
+pub fn App.picker_key(mut a: App, mut ui: Ui, e: Event) needs { Native,std.sys.Host,ui.desktop.Host } fails { Error } {
+    if e.key == 27 { a.picker_done(ui); return }
+    if e.key == 8 && a.picker.query.is_empty() { a.picker.folder = model_parent(a.picker.folder); a.popup_scroll = 0.0; return }
+    if e.key == 13 || e.scancode == 88 {
+        let menu = a.menu()
+        for row in menu.rows {
+            if row.id != "change-model" && row.id != "template-model" && row.id != "gallery-assign" { continue }
+            a.picker_done(ui)
+            a.command(mut ui,row.id,row.arg)?
+            return
+        }
+    }
+    a.picker.selection.edit(mut a.picker.query,e)
+    a.popup_scroll = 0.0
+}
+
+test "grouped model picker keeps original ids and searches nested custom models" {
+    let catalog: Vec<ModelEntry> = []
+    for id in ["Items/Elytra","Blocks/Chest","Mobs/Pig","Players/Alex (Minimal)","Players/Steve",
+               "Players/Cape","Players/Alex","Custom///Beasts//Bébé/","Custom/Crate"] {
+        catalog.push(ModelEntry { id:id.clone(),path:"" })
+    }
+    let p = ModelPicker {}
+    let m = Menu {}
+    p.rows(mut m,catalog,STEVE,"change-model")
+    let labels = ["Alex","Steve","Cape","Minimal","Mobs","Blocks","Custom","Items"]
+    for i in 0..labels.len { assert m.rows[i].label == labels[i] }
+    assert m.rows[1].checked
+    p.folder = p.child(catalog[m.rows[3].arg].id)
+    let minimal = Menu {}
+    p.rows(mut minimal,catalog,ALEX,"template-model")
+    assert minimal.rows[0].id == "picker-up" && minimal.rows[1].label == "Alex"
+    assert minimal.rows[1].arg == 3 && !minimal.rows[1].checked
+    p.query = "BÉBÉ"
+    let found = Menu {}
+    p.rows(mut found,catalog,ALEX,"gallery-assign")
+    assert found.rows[0].id == "gallery-assign" && found.rows[0].arg == 7
+    assert presentation(catalog[7].id) == "Custom/Beasts/Bébé"
+}

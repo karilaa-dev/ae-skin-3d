@@ -1,0 +1,184 @@
+namespace skin
+
+@derive(Copy, Eq)
+pub enum Surface { Block, Prop, Entity, Mob, Sign, Fluid, Flat }
+
+@derive(Copy)
+pub struct WorldFace {
+    pub quad: Quad
+    pub tint: math.Vec3 = math.Vec3.ONE
+    pub light: u8 = 240
+    pub smooth: [CornerLight;4] = [CornerLight {};4]
+    pub kind: Surface = .Block
+    pub translucent: bool = false
+}
+
+pub struct Chunk {
+    pub center: math.Vec3
+    pub radius: f32 = 15.0
+    pub faces: Vec<WorldFace> = []
+}
+
+pub struct World {
+    pub map: Schematic
+    pub physics: Vec<BlockPhysics> = []
+    pub types: Vec<BlockType>
+    pub light: LightField
+    pub chunks: Vec<Chunk> = []
+    pub spawn: math.Vec3 = math.Vec3.ZERO
+    pub flat: bool = false
+    pub faces: u64 = 0
+}
+
+/// Jobs need the UV dimensions and model tables while the window thread
+/// needs the decoded textures. Keep both caches independent and immutable.
+pub struct WorldAssets {
+    pub root: str
+    pub blocks: Blocks
+    pub collision: CollisionRegistry
+    pub signs: math.Vec2
+    pub entities: math.Vec2
+}
+
+pub struct WorldTextures {
+    pub blocks: image.Image
+    pub sky: image.Image
+    pub signs: image.Image
+    pub entities: image.Image
+}
+
+pub struct WorldPack {
+    pub assets: WorldAssets
+    pub textures: WorldTextures
+}
+
+priv fn atlas_dimensions(img: image.Image) -> math.Vec2 { math.Vec2.new(img.w.to_f32(),img.h.to_f32()) }
+
+pub fn WorldPack.load(root: str) -> WorldPack needs { std.sys.Fs } fails { Error } {
+    let textures = WorldTextures {
+        sky:skin_png(read_file(std.path.join(root,"crates/renderer/assets/world-sky.png"))?)?
+        blocks:skin_png(world_asset(root,"blocks.png")?)?
+        signs:skin_png(world_asset(root,"signs.png")?)?
+        entities:skin_png(world_asset(root,"entities.png")?)?
+    }
+    let assets = WorldAssets {
+        root: root.clone(), blocks: Blocks.load(root,atlas_dimensions(textures.blocks))?
+        collision: CollisionRegistry.load(root)?
+        signs: atlas_dimensions(textures.signs),entities: atlas_dimensions(textures.entities)
+    }
+    WorldPack { assets:move assets,textures:move textures }
+}
+
+pub fn check_scene_load() fails { Error } {
+    if std.tasks.scope_cancelled() { fail problem("Scene loading cancelled") }
+}
+
+pub fn World.opaque(w: World, p: Pos) -> bool {
+    if w.flat { return p.y < 0 && p.y >= -4 }
+    w.types[w.map.block(p).to_u64()].opaque
+}
+
+priv fn draw_block(w: World, p: Pos, id: u64, mut chunk: Chunk, blocks: Blocks) {
+    let seed = position_seed(p)
+    let base = p.point()
+    let neighbors = [0u64;6]
+    for j in 0..6u64 { neighbors[j] = w.map.block(p.add(NEIGHBORS[j])).to_u64() }
+    let hidden = w.types[id].opaque
+    for neighbor in neighbors { if !w.types[neighbor].opaque { hidden = false; break } }
+    if hidden { return }
+    if w.types[id].liquid != 0 { w.draw_fluid(mut chunk,blocks,p,id,neighbors) }
+    let cache = [[CornerLight {};4];12]
+    let smooth = false
+    let first = true
+    for group in w.types[id].groups {
+        let choice = group.choice(seed)
+        if first {
+            smooth = w.types[id].emission == 0 && group.list[choice].ambient_occlusion
+            first = false
+        }
+        for face in group.list[choice].faces {
+            if face.cull < 6 {
+                let other = neighbors[face.cull]
+                if w.types[other].opaque || (w.types[id].merge && w.types[id].name == w.types[other].name) { continue }
+            }
+            let quad = face.quad
+            for i in 0..4u64 { quad.p[i] = quad.p[i].add(base) }
+            let cubic = face.boundary || (face.planar && w.types[id].full)
+            let surface = if face.cull < 6 { p.add(NEIGHBORS[face.cull]) }
+                          else if cubic { p.add(NEIGHBORS[face.dir]) } else { p }
+            let raw = if w.types[id].fullbright { 255u8 } else { w.light.at(surface) }
+            let block = std.num.max((raw&15).to_u32(),w.types[id].emission)+face.emissive
+            let light = (raw&240) | std.num.min(block,15).to_u8()
+            let corners = if smooth { w.smooth_face(p,face,cubic,mut cache) } else { [CornerLight {};4] }
+            chunk.faces.push(WorldFace { quad, light, smooth:corners, tint: face.tint.scale(face.shade), translucent: face.translucent })
+        }
+    }
+}
+
+priv fn flat_mesh(mut w: World) {
+    let piece = Chunk { center: math.Vec3.ZERO, radius: 8192.0 }
+    for layer in 1..4u64 {
+        if w.types[layer].groups.is_empty() { continue }
+        let y = if layer == 1 { -4.0f32 } else if layer == 2 { -3.0f32 } else { -1.0f32 }
+        for face in w.types[layer].groups[0].list[0].faces {
+            if (face.dir == 0 && layer != 1) || (face.dir == 1 && layer != 3) { continue }
+            let q = face.quad
+            let scale = math.Vec3.new(8192.0,if layer == 2 { 2.0 } else { 1.0 },8192.0)
+            for i in 0..4u64 { q.p[i] = q.p[i].mul(scale).add(math.Vec3.new(-4096.0,y,-4096.0)) }
+            piece.faces.push(WorldFace { quad: q, tint: face.tint.scale(face.shade), kind: .Flat, light: if face.dir == 0 { 0 } else { 240 } })
+        }
+    }
+    w.spawn = math.Vec3.new(0.5,0.0,0.5)
+    w.faces = piece.faces.len()
+    w.chunks.push(move piece)
+}
+
+pub fn World.build(move map: Schematic, assets: WorldAssets, flat: bool = false) -> World fails { Error } {
+    map.decorate_pots()?
+    let types: Vec<BlockType> = []
+    for state in map.states { types.push(assets.blocks.resolve(state)?) }
+    check_scene_load()?
+    let light = make_light(map,types,flat)?
+    let w = World { map: move map, types: move types, light: move light, flat }
+    for state in w.map.states { w.physics.push(assets.collision.physics(state)?) }
+    if flat { flat_mesh(mut w); return w }
+    let center = w.map.min.point().add(w.map.max.point()).add(math.Vec3.ONE).scale(0.5)
+    let closest = 1e30f32
+    w.spawn = math.Vec3.new(center.x,0.0,center.z)
+    for part in 0..w.map.sections.len() {
+        check_scene_load()?
+        let origin = w.map.sections[part].base.point()
+        let chunk = Chunk { center: origin.add(math.Vec3.splat(8.0)) }
+        for i in 0..4096u64 {
+            let id = w.map.sections[part].blocks[i].to_u64()
+            if id == 0 { continue }
+            let p = w.map.sections[part].position(i)
+            draw_block(w,p,id,mut chunk,assets.blocks)
+        }
+        for face in chunk.faces {
+            if face.translucent || face.quad.normal().y < 0.99 { continue }
+            let mid = face.quad.p[0].add(face.quad.p[2]).scale(0.5)
+            let d = mid.sub(center)
+            let distance = d.x*d.x + d.z*d.z
+            if distance < closest || (distance == closest && mid.y > w.spawn.y) {
+                w.spawn = mid
+                closest = distance
+            }
+        }
+        w.faces += chunk.faces.len()
+        if w.faces > 4000000 { fail problem("Scene exceeds the visible face limit") }
+        if !chunk.faces.is_empty() { w.chunks.push(move chunk) }
+    }
+    w
+}
+
+pub fn load_world(key: str, assets: WorldAssets) -> World needs { std.sys.Fs } fails { Error } {
+    if key == "superflat" { return World.build(flat_scene(),assets,true)? }
+    if key == "plains" { return World.build(plains()?,assets)? }
+    let w = World.build(litematic(read_file(key,268435456)?)?,assets)?
+    check_scene_load()?
+    add_objects(mut w,assets)?
+    add_signs(mut w,assets)?
+    add_entities(mut w,assets)?
+    w
+}

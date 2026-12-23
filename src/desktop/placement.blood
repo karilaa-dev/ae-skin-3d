@@ -1,0 +1,295 @@
+namespace skin
+
+@derive(Copy, Eq)
+pub enum PlacementTool { Surface, Move, Rotate }
+
+pub struct Placement {
+    pub active: bool = false
+    pub tool: PlacementTool = .Surface
+    pub anchor: math.Vec3 = math.Vec3.ZERO
+    pub start: math.Vec3 = math.Vec3.ZERO
+    pub origin: math.Vec2 = math.Vec2.ZERO
+    pub direction: math.Vec2 = math.Vec2.ZERO
+    pub axes: u64 = 0
+    pub edit: u64 = 0
+    pub terrain: Vec<f32> = []
+    pub view: Option<View> = .None
+}
+
+pub fn App.begin_placement(mut a: App) needs { Native } {
+    if a.world.is_none() || !a.has_doc() { return }
+    a.close_preview()
+    let _ = a.walk.paused.remove(a.s.scene_key())
+    a.gallery = false
+    a.editor.end()
+    a.placement = Placement { active: true,anchor: vector3(a.s.scene_position) }
+    a.camera = Camera { pitch: 0.28,distance: 106.0 }
+    a.hover = .None
+    a.invalidate()
+}
+
+@derive(Copy)
+priv struct Grip {
+    axis: u64
+    from: math.Vec2
+    to: math.Vec2
+    basis: math.Vec2
+    front: bool = true
+}
+
+priv const XYZ: [math.Vec3;3] = [math.Vec3.X,math.Vec3.Y,math.Vec3.Z]
+
+/// Differentiate the perspective projection at the pivot. Moving along an
+/// axis and drawing that axis use the same pixels-per-block conversion.
+priv fn Placement.grips(p: Placement, area: Rect, feet: math.Vec3) -> Vec<Grip> {
+    let segments: Vec<Grip> = []
+    if p.tool == .Surface { return segments }
+    let .Some(view) = p.view else { return segments }
+    let proj = view.world_projection
+    let center = view.world_eye.transform_point3(feet)
+    let .Some(pixel) = proj.project(center) else { return segments }
+    let scale = area.h/proj.height
+    let origin = math.Vec2.new(area.x,area.y).add(pixel.scale(scale))
+    let direction = center.neg().normalize_or_zero()
+    let unit = -center.z/(16.0*proj.focal*scale)
+    let basis = [math.Vec2.ZERO;3]
+    let dot = [0.0f32;3]
+    for i in 0..3u64 {
+        let d = view.world_eye.transform_vector3(XYZ[i])
+        basis[i] = math.Vec2.new(d.x-center.x*d.z/center.z, -d.y+center.y*d.z/center.z).scale(-proj.focal*scale/center.z)
+        dot[i] = direction.dot(d.normalize_or_zero())
+    }
+    for i in 0..3u64 {
+        let j = (i+1)%3
+        let k = (i+2)%3
+        if p.tool == .Move {
+            let dir = basis[i].normalize_or_zero()
+            let size = (100.0*basis[i].length()*unit).clamp(44.0,103.0)
+            let b = basis[i]
+            if b.length_sq() < 1.0 {
+                dir = math.Vec2.new(-0.7071,0.7071)
+                b = dir.scale(0.4/unit)
+            }
+            for other in [j,k] {
+                if dir.dot(basis[other].normalize_or_zero()) > 0.93 && dot[other].abs() < dot[i].abs() {
+                    size = (size-31.0).max(34.0)
+                }
+            }
+            let end = origin.add(dir.scale(size))
+            segments.push(Grip { axis: i,from: origin,to: end,basis: b })
+        } else {
+            let radius = 69.0*unit
+            let old = origin.add(basis[j].scale(radius))
+            for n in 1..73u64 {
+                let angle = n.to_f32()*std.f32.TAU/72.0
+                let (sin,cos) = angle.sin_cos()
+                let next = origin.add(basis[j].scale(radius*cos)).add(basis[k].scale(radius*sin))
+                let tangent = next.sub(old).scale(0.2)
+                let front = dot[i].abs() > 0.99 || dot[j]*cos+dot[k]*sin >= 0.0
+                segments.push(Grip { axis: i,from: old,to: next,basis: tangent,front })
+                old = next
+            }
+        }
+    }
+    segments
+}
+
+priv fn closest_grip(grips: Vec<Grip>, pointer: math.Vec2) -> Option<Grip> {
+    let score = 105.0f32
+    let choice: Option<Grip> = .None
+    for edge in grips {
+        let line = edge.to.sub(edge.from)
+        let d = line.length_sq()
+        if d < 0.05 { continue }
+        let t = (pointer.sub(edge.from).dot(line)/d).clamp(0.0,1.0)
+        let distance = pointer.distance_sq(edge.from.add(line.scale(t))) + if edge.front { 0.0 } else { 9.0 }
+        if distance < score { choice = .Some(edge); score = distance }
+    }
+    choice
+}
+
+priv fn Ui.draw_grips(mut ui: Ui, area: Rect, p: Placement, feet: math.Vec3) needs { Native } {
+    let grips = p.grips(area,feet)
+    let hover = closest_grip(grips,math.Vec2.new(ui.mx,ui.my))
+    ui.clip(area)
+    for front in [false,true] {
+        for g in grips {
+            if g.front != front { continue }
+            let ink = AXIS_COLORS[g.axis]
+            if hover is .Some(active) { if active.axis == g.axis { ink = 0xffcd3d } }
+            let alpha: u8 = if front { 255 } else { 111 }
+            let l = g.from
+            let r = g.to
+            let d = r.sub(l).normalize_or_zero()
+            let v = math.Vec2.new(d.y,-d.x)
+            for shift in [-1.0f32,0.0,1.0] {
+                let off = v.scale(shift)
+                ui.line(l.x+off.x,l.y+off.y,r.x+off.x,r.y+off.y,ink,alpha)
+            }
+            if p.tool == .Move {
+                let point = r.sub(d.scale(15.0))
+                for j in 0..15u32 {
+                    let q = point.add(v.scale(j.to_f32()-7.0))
+                    ui.line(r.x,r.y,q.x,q.y,ink)
+                }
+                let label = r.add(d.scale(14.0))
+                ui.rounded(rect(label.x-10.0,label.y-10.0,20.0,20.0),0x101623,10.0,207)
+                ui.center(AXES[g.axis],rect(label.x-10.0,label.y-10.0,20.0,20.0),ink,13,true)
+            }
+        }
+    }
+    ui.unclip()
+}
+
+pub fn App.placement_down(mut a: App, x: f32, y: f32) {
+    let mouse = math.Vec2.new(x,y)
+    let feet = vector3(a.s.scene_position)
+    if a.placement.tool == .Surface {
+        a.drag = "surface"
+        a.place_drag(x,y,false)
+        return
+    }
+    let .Some(g) = closest_grip(a.placement.grips(a.volume,feet),mouse) else { return }
+    a.placement.axes = g.axis
+    a.placement.origin = mouse
+    a.placement.direction = g.basis
+    a.placement.start = if a.placement.tool == .Move { feet } else { vector3(a.s.scene_rotation) }
+    a.drag = "axis"
+}
+
+pub fn App.place_drag(mut a: App, x: f32, y: f32, fine: bool) {
+    if !a.placement.active { return }
+    let p = a.placement
+    let i = p.axes
+    if p.tool == .Surface {
+        let .Some(view) = p.view else { return }
+        let px = (x-a.volume.x)*view.world_projection.width/a.volume.w
+        let py = (y-a.volume.y)*view.world_projection.height/a.volume.h
+        let .Some(hit) = terrain_surface(p.terrain,view,px.floor().to_i32(),py.floor().to_i32()) else { return }
+        a.s.scene_position = components(hit)
+        a.s.scene_position_set = true
+    } else {
+        let delta = math.Vec2.new(x,y).sub(p.origin)
+        let amount = delta.dot(p.direction)/p.direction.length_sq().max(0.16) * if fine { 0.1 } else { 1.0 }
+        if p.tool == .Move {
+            a.s.scene_position = components(p.start.add(XYZ[i].scale(amount)))
+            a.s.scene_position_set = true
+        } else { a.s.scene_rotation = components(rotate_axis(p.start,i.to_u32(),amount)) }
+    }
+    a.changed()
+}
+
+pub fn App.frame_skin(mut a: App) {
+    let front = orientation(vector3(a.s.scene_rotation)).transform_vector3(math.Vec3.Z)
+    a.placement.anchor = vector3(a.s.scene_position)
+    a.camera = Camera { yaw: -front.x.atan2(front.z),pitch: front.y.clamp(-1.0,1.0).asin() }
+    if a.placement.active { a.camera.distance = 106.0 }
+    a.invalidate()
+}
+
+pub fn App.finish_coordinate(mut a: App, ui: Ui) needs { Native } fails { Error } {
+    if a.field != "coordinate" { return }
+    let value = parse_coordinate(a.input)?
+    let axis = a.placement.edit
+    if axis < 3 {
+        a.s.scene_position[axis] = value
+        a.s.scene_position_set = true
+    } else { a.s.scene_rotation[axis-3] = value }
+    a.blur(ui)
+    a.frame_skin()
+    a.changed()
+}
+
+pub fn App.placement_action(mut a: App, ui: Ui, id: str, arg: u64) needs { Native } {
+    if !a.placement.active { return }
+    match id {
+        "place-tool" => {
+            a.placement.tool = match arg { 0 => .Surface,1 => .Move,_ => .Rotate }
+            a.placement.anchor = vector3(a.s.scene_position)
+        },
+        "place-value" => {
+            a.placement.edit = arg
+            let v = if arg < 3 { a.s.scene_position[arg] } else { a.s.scene_rotation[arg-3] }
+            a.focus(ui,"coordinate",compact_number(v))
+        },
+        "place-reset" | "place-axis" => {
+            let .Some(w) = a.world else { return }
+            let origin = components(w.spawn)
+            for i in 0..6u64 {
+                if (id == "place-axis" && i != arg) || (id != "place-axis" && i/3 != arg) { continue }
+                if i < 3 { a.s.scene_position[i] = origin[i]; a.s.scene_position_set = true }
+                else { a.s.scene_rotation[i-3] = 0.0 }
+            }
+            a.frame_skin()
+            a.changed()
+        },
+        "place-done" => {
+            a.placement = Placement {}
+            a.drag = ""
+            a.frame_skin()
+        },
+        _ => {},
+    }
+    a.invalidate()
+}
+
+pub fn App.placement_ui(a: App, mut ui: Ui) needs { Native } {
+    let t = ui.colors
+    let area = a.volume
+    let p = a.placement
+    if p.tool != .Surface { ui.draw_grips(area,p,vector3(a.s.scene_position)) }
+    let tools = rect(area.x+13.0,area.y+13.0,266.0,42.0)
+    ui.popup(tools)
+    let labels = ["Surface","Move","Rotate"]
+    let modes = [PlacementTool.Surface,.Move,.Rotate]
+    for i in 0..3u64 {
+        ui.button(rect(tools.x+6.0+i.to_f32()*85.0,tools.y+6.0,83.0,30.0),labels[i],"place-tool",i,p.tool == modes[i])
+    }
+    let panel = rect(area.right()-245.0,area.y+13.0,232.0,307.0)
+    ui.popup(panel)
+    ui.text("Transform",panel.x+14.0,panel.y+25.0,t.text,15,true)
+    let captions = ["Position","Rotation"]
+    for row in 0..2u64 {
+        let y = panel.y+57.0+row.to_f32()*93.0
+        ui.text(captions[row],panel.x+14.0,y,t.text,13,true)
+        ui.button(rect(panel.right()-74.0,y-13.0,62.0,26.0),"Reset","place-reset",row)
+        for j in 0..3u64 {
+            let i = row*3+j
+            let x = panel.x+12.0+j.to_f32()*70.0
+            let value = compact_number(if row == 0 { a.s.scene_position[j] } else { a.s.scene_rotation[j] })
+            let r = rect(x,y+36.0,66.0,30.0)
+            ui.center(AXES[j],rect(x,y+12.0,66.0,24.0),AXIS_COLORS[j],13,true)
+            if a.field == "coordinate" && p.edit == i { a.text_field(mut ui,r,"coordinate",value) }
+            else { ui.box_button(r,value,"place-value",false,true,i) }
+        }
+    }
+    ui.box_button(rect(panel.x+13.0,panel.bottom()-51.0,206.0,36.0),"Done","place-done",true)
+    let hint = if p.tool == .Surface { "Click or drag to place the skin on a surface." } else { "Drag a handle. Hold Shift for finer control." }
+    let footer = rect(area.x+13.0,area.bottom()-47.0,329.0,34.0)
+    ui.rounded(footer,0x10151d,6.0,194)
+    ui.center(hint,footer,0xffffff,12)
+}
+
+test "moving a skin around a fixed anchor leaves terrain under the same cursor" {
+    let model = Model {}
+    let cam = Camera { yaw: 0.52,pitch: 0.24,distance: 97.0 }
+    let start = math.Vec3.new(0.5,1.0,-1.0)
+    let point = math.Vec3.new(-0.7,1.0,0.6)
+    let opt = ViewOptions { world: true,feet: start,anchor: .Some(start) }
+    let before = View.new(model,cam,opt,760,490)
+    opt.feet = point
+    let after = View.new(model,cam,opt,760,490)
+    let a = before.world_eye.transform_point3(point)
+    let b = after.world_eye.transform_point3(point)
+    assert a.sub(b).length() < 0.0001
+    let area = rect(0.0,0.0,760.0,490.0)
+    let p = Placement { tool: .Move,view: .Some(before) }
+    let arrows = p.grips(area,start)
+    assert arrows.len() == 3
+    for i in 0..3u64 {
+        let grip = closest_grip(arrows,arrows[i].to) ?? { fail problem("Missing arrow") }
+        assert grip.axis == i
+    }
+    p.tool = .Rotate
+    assert p.grips(area,start).len() == 216
+}

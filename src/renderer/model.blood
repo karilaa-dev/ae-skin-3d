@@ -1,0 +1,275 @@
+namespace skin
+
+pub const DEGREE: f32 = 0.017453292519943295
+
+@derive(Copy)
+pub struct Quad {
+    pub p: [math.Vec3; 4]
+    pub uv: [math.Vec2; 4]
+}
+
+pub struct Part {
+    pub name: str
+    pub kind: str
+    pub visible: bool = true
+    pub overlay: bool
+    pub solid: bool
+    pub pose: math.Mat4
+    pub origin: math.Vec3
+    pub size: math.Vec3
+    pub faces: [Quad; 6]
+}
+
+pub struct Model {
+    pub id: str = ""
+    pub name: str = ""
+    pub parts: Vec<Part> = []
+    pub w: u32 = 64
+    pub h: u32 = 64
+    pub texture: Vec<u8> = []
+}
+
+pub fn Quad.bounds(q: Quad, w: u32, h: u32) -> Face {
+    let lo = q.uv[0].min(q.uv[2])
+    let hi = q.uv[0].max(q.uv[2])
+    let x = (lo.x.clamp(0.0, 1.0) * w.to_f32()).round().to_u32()
+    let y = (lo.y.clamp(0.0, 1.0) * h.to_f32()).round().to_u32()
+    let x1 = (hi.x.clamp(0.0, 1.0) * w.to_f32()).round().to_u32()
+    let y1 = (hi.y.clamp(0.0, 1.0) * h.to_f32()).round().to_u32()
+    Face { x, y, w: x1 - x, h: y1 - y }
+}
+
+pub fn Quad.normal(q: Quad) -> math.Vec3 {
+    q.p[1].sub(q.p[0]).cross(q.p[3].sub(q.p[0])).normalize_or_zero()
+}
+
+pub fn Quad.transformed(q: Quad, pose: math.Mat4) -> Quad {
+    let next = q
+    for i in 0..4u64 { next.p[i] = pose.transform_point3(q.p[i]) }
+    next
+}
+
+pub fn side_name(n: math.Vec3) -> str {
+    if n.y.abs() >= n.x.abs() && n.y.abs() >= n.z.abs() { return if n.y > 0.0 { "Bottom" } else { "Top" } }
+    if n.x.abs() >= n.z.abs() { return if n.x > 0.0 { "Right" } else { "Left" } }
+    if n.z > 0.0 { "Back" } else { "Front" }
+}
+
+pub fn Model.face(m: Model, x: u32, y: u32, w: u32, h: u32) -> Option<Face> {
+    for part in m.parts {
+        for q in part.faces {
+            let area = q.bounds(w, h)
+            if x >= area.x && y >= area.y && x < area.x + area.w && y < area.y + area.h { return .Some(area) }
+        }
+    }
+    .None
+}
+
+pub fn Model.player(m: Model) -> bool {
+    m.id == STEVE || m.id == ALEX || m.id == "Players/Steve (Minimal)" || m.id == "Players/Alex (Minimal)"
+}
+
+pub fn Model.supports_first_person(m: Model, w: u32, h: u32) -> bool {
+    m.player() && w != 0 && h != 0 && w.to_u64() * m.h.to_u64() == h.to_u64() * m.w.to_u64()
+}
+
+pub fn Part.walk_pose(p: Part, phase: f32, strength: f32) -> math.Mat4 {
+    let swing = 0.65f32 * strength.clamp(0.0, 1.0) * phase.sin()
+    let nod = 0.12f32 * strength.clamp(0.0, 1.0) * (phase * 0.5).sin()
+    match p.kind {
+        "RightArm" | "RightArmArmor" | "LeftLeg" | "LeftLegArmor" => p.pose.mul(math.Mat4.from_rotation_x(swing)),
+        "LeftArm" | "LeftArmArmor" | "RightLeg" | "RightLegArmor" => p.pose.mul(math.Mat4.from_rotation_x(-swing)),
+        "Head" | "Helmet" => p.pose.mul(math.Mat4.from_rotation_y(nod)),
+        _ => p.pose,
+    }
+}
+
+priv fn number(s: str) -> f32 fails { Error } {
+    let x = std.num.parse_f32(s.trim()) ?? { fail problem("Invalid model coordinate $s") }
+    if !x.is_finite() || x.abs() > 1000000.0 { fail problem("Model coordinate out of range") }
+    x
+}
+
+priv fn xyz(text: str) -> math.Vec3 fails { Error } {
+    let v = text.split(",")
+    if v.len() != 3 { fail problem("Expected three coordinates in $text") }
+    math.Vec3.new(number(v[0])?, number(v[1])?, number(v[2])?)
+}
+
+priv fn pair(text: str) -> math.Vec2 fails { Error } {
+    let v = text.split(",")
+    if v.len() != 2 { fail problem("Expected two coordinates in $text") }
+    math.Vec2.new(number(v[0])?, number(v[1])?)
+}
+
+/// Techne winds the mirrored boxes in reverse. Keep positions and UVs
+/// paired so lighting, picking and the texture editor use the same faces.
+@derive(Copy)
+priv struct BoxLayout {
+    corners: [math.Vec3; 8]
+    tex: math.Vec2
+    offset: math.Vec2
+    mirror: bool
+}
+
+priv fn BoxLayout.side(b: BoxLayout, indices: [u64; 4], u: f32, v: f32, right: f32, bottom: f32) -> Quad {
+    let p = [math.Vec3.ZERO; 4]
+    let uv = [math.Vec2.ZERO; 4]
+    for i in 0..4u64 {
+        let j = if b.mirror { 3 - i } else { i }
+        p[j] = b.corners[indices[i]]
+        let x = if i == 0 || i == 3 { right } else { u }
+        let y = if i < 2 { v } else { bottom }
+        uv[j] = math.Vec2.new((x + b.offset.x) / b.tex.x, (y + b.offset.y) / b.tex.y)
+    }
+    Quad { p, uv }
+}
+
+pub fn box_faces(origin: math.Vec3, size: math.Vec3, tex: math.Vec2, offset: math.Vec2, mirror: bool, scale: f32) -> [Quad; 6] {
+    let lo = origin.sub(math.Vec3.splat(scale))
+    let hi = origin.add(size).add(math.Vec3.splat(scale))
+    if mirror { let x = lo.x; lo.x = hi.x; hi.x = x }
+    let b = BoxLayout { tex, offset, mirror, corners: [
+        math.Vec3.new(lo.x, lo.y, lo.z), math.Vec3.new(hi.x, lo.y, lo.z),
+        math.Vec3.new(hi.x, hi.y, lo.z), math.Vec3.new(lo.x, hi.y, lo.z),
+        math.Vec3.new(lo.x, lo.y, hi.z), math.Vec3.new(hi.x, lo.y, hi.z),
+        math.Vec3.new(hi.x, hi.y, hi.z), math.Vec3.new(lo.x, hi.y, hi.z)
+    ] }
+    let w = size.x
+    let h = size.y
+    let d = size.z
+    [
+        b.side([5,1,2,6], d + w, d, 2.0 * d + w, d + h),
+        b.side([0,4,7,3], 0.0, d, d, d + h),
+        b.side([5,4,0,1], d, 0.0, d + w, d),
+        b.side([2,3,7,6], d + w, d, d + 2.0 * w, 0.0),
+        b.side([1,0,3,2], d, d, d + w, d + h),
+        b.side([4,5,6,7], 2.0 * d + w, d, 2.0 * d + 2.0 * w, d + h)
+    ]
+}
+
+priv fn parse_part(nodes: Vec<Element>, i: u64, tex: math.Vec2) -> Part fails { Error } {
+    let size = xyz(child_text(nodes, i, "size", "0,0,0"))?
+    let origin = xyz(child_text(nodes, i, "offset", "0,0,0"))?
+    let position = xyz(child_text(nodes, i, "position", "0,0,0"))?
+    let rot = xyz(child_text(nodes, i, "rotation", "0,0,0"))?.scale(DEGREE)
+    let pose = math.Mat4.from_translation(position).mul(math.Mat4.from_rotation_z(rot.z))
+        .mul(math.Mat4.from_rotation_y(rot.y)).mul(math.Mat4.from_rotation_x(rot.x))
+    let scale = number(child_text(nodes, i, "scale", "0"))?
+    let offset = pair(child_text(nodes, i, "textureoffset", "0,0"))?
+    let mirror = child_text(nodes, i, "ismirrored").lower() == "true"
+    if size.x < 0.0 || size.y < 0.0 || size.z < 0.0 { fail problem("Invalid box dimensions") }
+    Part {
+        name: nodes[i].attribute("name", "Box")
+        kind: child_text(nodes, i, "part", "None")
+        overlay: child_text(nodes, i, "isarmor").lower() == "true"
+        solid: child_text(nodes, i, "issolid").lower() == "true"
+        pose, origin, size, faces: box_faces(origin, size, tex, offset, mirror, scale)
+    }
+}
+
+pub fn parse_model(id: str, xml_bytes: [u8]) -> Model fails { Error } {
+    let nodes = xml_elements(xml_bytes)?
+    if nodes[0].tag != "techne" { fail problem("Expected a Techne model") }
+    let model = Model { id: id.clone(), name: child_text(nodes, 0, "name") }
+    if model.name.is_empty() { model.name = basename(id) }
+    let first = true
+    for i in 1..nodes.len() {
+        if nodes[i].tag != "model" { continue }
+        let tex = pair(child_text(nodes, i, "texturesize"))?
+        if tex.x < 1.0 || tex.x > 16384.0 || tex.y < 1.0 || tex.y > 16384.0 { fail problem("Invalid texture size") }
+        if first {
+            model.w = tex.x.to_u32()
+            model.h = tex.y.to_u32()
+            let raw = child_text(nodes, i, "defaulttexture")
+            if !raw.is_empty() {
+                let bytes: Vec<u8> = [raw.byte(k) for k in 0..raw.len() if raw.byte(k) > 32]
+                model.texture = std.enc.base64_decode_vec(bytes, .Standard) ?? { fail problem("Invalid default texture") }
+            }
+            first = false
+        }
+        for j in (i + 1)..nodes[i].end {
+            if nodes[j].tag != "shape" { continue }
+            let kind = nodes[j].attribute("type").lower()
+            if !kind.is_empty() && kind != "d9e621f7-957f-4b77-b1ae-20dcd0da7751" { continue }
+            if model.parts.len() >= 16384 { fail problem("Too many boxes") }
+            model.parts.push(parse_part(nodes, j, tex)?)
+        }
+    }
+    if model.parts.is_empty() { fail problem("Techne model has no boxes") }
+    model
+}
+
+pub fn load_model(path: str, id: str) -> Model needs { std.sys.Fs } fails { Error } {
+    let tcn = extension(path) == "tcn"
+    let data = read_file(path, if tcn { 67108864 } else { 33554432 })?
+    if !tcn { return parse_model(id, data)? }
+    let options = zip.Options { max_entries: 4096, max_entry_bytes: 33554432, max_inflated_bytes: 67108864 }
+    let archive = zip.Archive.from_bytes_with(data, options) ?? { fail problem("Invalid Techne archive") }
+    for entry in archive.entries() {
+        if extension(entry.path) != "xml" { continue }
+        let source = archive.bytes(entry.path, options) ?? { fail problem("Invalid Techne model entry") }
+        return parse_model(id, source)?
+    }
+    fail problem("Techne archive has no XML model")
+}
+
+pub struct ModelEntry { pub id: str, pub path: str }
+
+pub fn model_catalog(root: str) -> Vec<ModelEntry> needs { std.sys.Fs } {
+    let out: Vec<ModelEntry> = []
+    let dir = std.path.join(root, "crates/renderer/assets/Models")
+    let groups = std.sys.Fs.list(dir) ?? { return out }
+    for group in groups {
+        if group.kind != .Dir { continue }
+        let sub = std.path.join(dir, group.name)
+        let files = std.sys.Fs.list(sub) ?? { continue }
+        for file in files {
+            if file.kind != .File || extension(file.name) != "xml" { continue }
+            let name = file.name.strip_suffix(".xml") ?? { continue }
+            out.push(ModelEntry { id: "${group.name}/$name", path: std.path.join(sub, file.name) })
+        }
+    }
+    out
+}
+
+priv fn facing_color(n: math.Vec3, a: u8) -> [u8; 4] {
+    [(n.x.clamp(0.0, 1.0) * 255.0).to_u8(), (n.y.clamp(0.0, 1.0) * 255.0).to_u8(), (n.z.clamp(0.0, 1.0) * 255.0).to_u8(), a]
+}
+
+/// Some embedded templates are smaller (the 22x17 cape) or larger than
+/// their sheet. Paste at the origin without rescaling the UV coordinates.
+pub fn Model.base(m: Model, use_texture: bool = true) -> image.Image fails { Error } {
+    if m.w.to_u64() * m.h.to_u64() > image.DEFAULT_MAX_PIXELS { fail problem("Model atlas is too large") }
+    let sheet = blank(m.w, m.h)
+    for i in 0..(sheet.pixels.len() / 4) { put(mut sheet, i, [255,255,255,0]) }
+    if use_texture && !m.texture.is_empty() {
+        let texture = skin_png(m.texture)?
+        for y in 0..std.num.min(m.h, texture.h) {
+            for x in 0..std.num.min(m.w, texture.w) {
+                let c = texel(texture, x, y)
+                if c[3] != 0 { put(mut sheet, (y * m.w + x).to_u64(), c) }
+            }
+        }
+        return sheet
+    }
+    if use_texture { return sheet }
+    for part in m.parts {
+        for face in part.faces {
+            let rgb = part.pose.transform_vector3(face.normal()).scale(0.5).add(math.Vec3.splat(0.5))
+            let light = (rgb.x.max(rgb.y).max(rgb.z) + rgb.x.min(rgb.y).min(rgb.z)) * 0.5
+            let bright = (light + 0.1).min(1.0)
+            let ratio = if light <= 0.0 || light >= 1.0 { 0.0f32 } else { bright.min(1.0 - bright) / light.min(1.0 - light) }
+            let highlight = math.Vec3.splat(bright).add(rgb.sub(math.Vec3.splat(light)).scale(ratio))
+            let base = facing_color(rgb, if part.overlay { 127 } else { 255 })
+            let alt = if part.overlay { base } else { facing_color(highlight, 255) }
+            let b = face.bounds(m.w, m.h)
+            for y in b.y..(b.y + b.h) {
+                for x in b.x..(b.x + b.w) {
+                    put(mut sheet, (y * m.w + x).to_u64(), if (x + y) % 2 == 0 { base } else { alt })
+                }
+            }
+        }
+    }
+    sheet
+}

@@ -1,0 +1,218 @@
+namespace skin
+
+@derive(Copy)
+pub struct Rect { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect { Rect { x,y,w,h } }
+pub fn Rect.right(r: Rect) -> f32 { r.x + r.w }
+pub fn Rect.bottom(r: Rect) -> f32 { r.y + r.h }
+pub fn Rect.cx(r: Rect) -> f32 { r.x + r.w*0.5 }
+pub fn Rect.cy(r: Rect) -> f32 { r.y + r.h*0.5 }
+pub fn Rect.contains(r: Rect, x: f32, y: f32) -> bool { x >= r.x && y >= r.y && x < r.right() && y < r.bottom() }
+pub fn Rect.values(r: Rect) -> [f32;4] { [r.x,r.y,r.w,r.h] }
+pub fn Rect.inset(r: Rect, d: f32) -> Rect { rect(r.x+d,r.y+d,r.w-2.0*d,r.h-2.0*d) }
+
+pub fn packed(c: [u8;4]) -> u32 { (c[0].to_u32()<<16) | (c[1].to_u32()<<8) | c[2].to_u32() }
+pub fn rgba(c: u32, a: u8 = 255) -> [u8;4] { [((c>>16)&255).to_u8(),((c>>8)&255).to_u8(),(c&255).to_u8(),a] }
+pub fn setting_color(v: Vec<u8>, fallback: u32) -> [u8;4] {
+    if v.len() < 3 { return rgba(fallback) }
+    [v[0],v[1],v[2],if v.len() > 3 { v[3] } else { 255 }]
+}
+
+@derive(Copy)
+pub struct Theme {
+    pub panel: u32 = 0xffffff
+    pub surface: u32 = 0xf5f6f8
+    pub canvas: u32 = 0xe9edf2
+    pub line: u32 = 0xdce0e5
+    pub text: u32 = 0x20252d
+    pub muted: u32 = 0x5f6876
+    pub hover: u32 = 0xecf0f4
+    pub selected: u32 = 0xdceaff
+    pub accent: u32 = 0x205fcc
+    pub active: u32 = 0x164a9d
+    pub danger: u32 = 0xb32828
+}
+
+pub fn theme(s: Settings) -> Theme {
+    let t = Theme {}
+    if s.theme == "dark" || s.theme == "gray" || s.theme == "grey" {
+        t = Theme { panel: 0x23262c,surface: 0x1c1f24,canvas: 0x16191e,line: 0x393f48,text: 0xeff2f7,
+            muted: 0xabb3c0,hover: 0x323741,selected: 0x30496c,active: 0xbbd7ff,accent: 0x3575db,danger: 0xff9290 }
+        if s.theme != "dark" {
+            t.panel = 0x454545
+            t.surface = 0x383838
+            t.canvas = 0x303030
+            t.line = 0x585858
+            t.hover = 0x525252
+            t.text = 0xffffff
+            t.muted = 0xd0d0d0
+        }
+    }
+    if s.accent_color is .Some(v) {
+        t.accent = packed(setting_color(v,t.accent))
+        t.selected = packed(float_pixel(rgb_vec(t.panel).lerp(rgb_vec(t.accent),0.24)))
+        t.active = packed(float_pixel(rgb_vec(t.text).lerp(rgb_vec(t.accent),0.4)))
+    }
+    t
+}
+
+@derive(Copy)
+pub struct Sprite {
+    pub handle: u64 = 0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub monochrome: bool = false
+}
+
+pub struct Control {
+    pub box: Rect
+    pub id: str
+    pub arg: u64 = 0
+    pub tip: str = ""
+}
+
+pub struct Ui {
+    pub window: u64
+    pub id: u32
+    pub renderer: u64
+    pub root: str
+    pub classic: bool = false
+    pub language: str = ""
+    pub dictionary: Map<str,str> = Map.new<str,str>()
+    pub scale: f32 = 1.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub mx: f32 = -1.0
+    pub my: f32 = -1.0
+    pub colors: Theme = Theme {}
+    pub controls: Vec<Control> = []
+    pub sprites: Map<str,Sprite> = Map.new<str,Sprite>()
+    priv fonts: Map<u32,u64> = Map.new<u32,u64>()
+    priv labels: Map<str,Sprite> = Map.new<str,Sprite>()
+    priv regular: str
+    priv bold: str
+}
+
+priv fn system_font(bold: bool) -> str needs { std.sys.Fs } fails { Error } {
+    let weight = if bold { "Bold" } else { "Regular" }
+    let win = if bold { "segoeuib" } else { "segoeui" }
+    let suffix = if bold { " Bold" } else { "" }
+    let dejavu = if bold { "-Bold" } else { "" }
+    for path in [
+        "/usr/share/fonts/noto/NotoSans-$weight.ttf", "/usr/share/fonts/truetype/noto/NotoSans-$weight.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-$weight.ttf", "/usr/share/fonts/truetype/liberation2/LiberationSans-$weight.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans$dejavu.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans$dejavu.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans$dejavu.ttf", "/usr/share/fonts/google-noto-vf/NotoSans[wght].ttf",
+        "C:/Windows/Fonts/$win.ttf", "C:/Windows/Fonts/arial.ttf",
+        "/System/Library/Fonts/Supplemental/Arial$suffix.ttf", "/System/Library/Fonts/Helvetica.ttc"
+    ] { if exists(path) { return path.clone() } }
+    fail problem("No supported system font found. Install Noto Sans, Liberation Sans or DejaVu Sans.")
+}
+
+pub fn Ui.create(root: str, title: str, w: i32, h: i32, preview: bool = false) -> Ui needs { Native, std.sys.Fs } fails { Error } {
+    let regular = system_font(false)?
+    let bold = system_font(true) ?? regular.clone()
+    let window = Native.window(nul(title),w,h,40)
+    if window == 0 { fail native_error("Could not open the editor window") }
+    let renderer = Native.renderer(window,0)
+    if renderer == 0 {
+        Native.destroy_window(window)
+        fail native_error("Could not create the renderer")
+    }
+    let _ = Native.blend(renderer,1)
+    let _ = Native.min_size(window,if preview { 240 } else { 680 },if preview { 200 } else { 460 })
+    if (try read_file(std.path.join(root,"packaging/ae-skin-3d.png"))).ok() is .Some(bytes) {
+        if (try png(bytes)).ok() is .Some(img) {
+            let surface = Native.surface(img.w.to_i32(),img.h.to_i32(),RGBA32,img.pixels,img.w.to_i32()*4)
+            if surface != 0 { let _ = Native.set_icon(window,surface); Native.release_surface(surface) }
+        }
+    }
+    Ui { window,id: Native.window_id(window),renderer,regular: move regular,bold: move bold,root: root.clone(),w: w.to_f32(),h: h.to_f32() }
+}
+
+pub fn Ui.close(move ui: Ui) needs { Native } {
+    for font in ui.fonts.values_view() { Native.close_font(font) }
+    // DestroyRenderer owns and destroys the textures that remain cached.
+    Native.destroy_renderer(ui.renderer)
+    Native.destroy_window(ui.window)
+}
+
+pub fn Ui.resize(mut ui: Ui, scale: f32) needs { Native } {
+    let w = 0i32
+    let h = 0i32
+    let _ = Native.size(ui.window,mut w,mut h)
+    ui.scale = scale.min(w.to_f32()/680.0).min(h.to_f32()/460.0).max(0.5)
+    let _ = Native.set_scale(ui.renderer,ui.scale,ui.scale)
+    ui.w = (w.to_f32()/ui.scale).floor()
+    ui.h = (h.to_f32()/ui.scale).floor()
+}
+
+pub fn Ui.begin(mut ui: Ui, s: Settings) needs { Native } {
+    ui.controls.clear()
+    ui.colors = theme(s)
+    ui.classic = s.icons == "classic" || s.icons == "original"
+    if ui.labels.len() > 1536 {
+        for item in ui.labels.values_view() { Native.release(item.handle) }
+        ui.labels.clear()
+    }
+    ui.ink(ui.colors.panel)
+    let _ = Native.clear(ui.renderer)
+}
+
+pub fn Ui.end(ui: Ui) needs { Native } { let _ = Native.present(ui.renderer) }
+
+priv fn Ui.ink(ui: Ui, rgb: u32, alpha: u8 = 255) needs { Native } {
+    let c = rgba(rgb,alpha)
+    let _ = Native.color(ui.renderer,c[0],c[1],c[2],alpha)
+}
+
+pub fn Ui.fill(ui: Ui, r: Rect, rgb: u32, alpha: u8 = 255) needs { Native } {
+    if r.w <= 0.0 || r.h <= 0.0 { return }
+    ui.ink(rgb,alpha)
+    let _ = Native.fill(ui.renderer,r.values())
+}
+
+pub fn Ui.line(ui: Ui, x: f32, y: f32, x2: f32, y2: f32, rgb: u32, alpha: u8 = 255) needs { Native } {
+    ui.ink(rgb,alpha)
+    let _ = Native.line(ui.renderer,x,y,x2,y2)
+}
+
+pub fn Ui.border(ui: Ui, r: Rect, rgb: u32, alpha: u8 = 255) needs { Native } {
+    ui.ink(rgb,alpha)
+    let _ = Native.outline(ui.renderer,r.values())
+}
+
+pub fn Ui.rounded(ui: Ui, r: Rect, rgb: u32, radius: f32 = 5.0, alpha: u8 = 255) needs { Native } {
+    let d = radius.min(r.h*0.5).min(r.w*0.5).floor()
+    if d < 2.0 { ui.fill(r,rgb,alpha); return }
+    ui.fill(rect(r.x,r.y+d,r.w,r.h-2.0*d),rgb,alpha)
+    for k in 0..d.to_u32() {
+        let y = k.to_f32()
+        let t = d-y-0.5
+        let pad = (d-(d*d-t*t).sqrt()).round()
+        ui.fill(rect(r.x+pad,r.y+y,r.w-pad*2.0,1.0),rgb,alpha)
+        ui.fill(rect(r.x+pad,r.bottom()-y-1.0,r.w-pad*2.0,1.0),rgb,alpha)
+    }
+}
+
+pub fn Ui.clip(ui: Ui, r: Rect) needs { Native } {
+    let box = [r.x.to_i32(),r.y.to_i32(),r.w.max(0.0).to_i32(),r.h.max(0.0).to_i32()]
+    let _ = Native.clip(ui.renderer,.Some(box))
+}
+
+pub fn Ui.unclip(ui: Ui) needs { Native } { let _ = Native.clip(ui.renderer,.None) }
+pub fn Ui.over(ui: Ui, r: Rect) -> bool { r.contains(ui.mx,ui.my) }
+
+pub fn Ui.action(mut ui: Ui, r: Rect, id: str, arg: u64 = 0, tip: str = "") {
+    ui.controls.push(Control { box: r,id: id.clone(),arg,tip: tip.clone() })
+}
+
+pub fn Ui.target(ui: Ui, x: f32, y: f32) -> Option<Control> {
+    let i = ui.controls.len()
+    while i > 0 {
+        i -= 1
+        if ui.controls[i].box.contains(x,y) { return .Some(ui.controls[i].clone()) }
+    }
+    .None
+}

@@ -1,0 +1,66 @@
+namespace skin
+
+test "load every bundled Techne and verify player UVs, hit areas and mirroring" {
+    provide { std.sys.Host } {
+        let models = model_catalog(".")
+        assert models.len() == 48
+        for entry in models {
+            let m = load_model(entry.path, entry.id)?
+            assert !m.parts.is_empty()
+            let atlas = m.base()?
+            assert atlas.w == m.w && atlas.h == m.h
+            assert m.base(false)?.w == m.w
+            if m.id == STEVE || m.id == ALEX {
+                assert m.parts.len() == 12
+                assert m.supports_first_person(128, 128)
+                assert !m.supports_first_person(64, 32)
+                assert m.face(10, 11, 64, 64) == .Some(Face { x: 8, y: 8, w: 8, h: 8 })
+                assert m.parts[0].faces[4].normal().z < -0.99
+                let delta = 0.0f32
+                for p in m.parts {
+                    if p.kind == "LeftLeg" || p.kind == "RightLeg" {
+                        delta += p.walk_pose(1.57, 1.0).transform_vector3(math.Vec3.Y).z
+                    }
+                }
+                assert delta.abs() < 0.0001
+            }
+        }
+        assert (try parse_model("empty", "<Techne/>")).is_err()
+        assert (try parse_model("bad", "<Techne><Model></Techne>")).is_err()
+    }
+}
+
+test "Techne archive chooses the first XML entry without extracting into the library" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("box.TCN")?
+        let bundle = zip.Archive.new()
+        bundle.put("readme.txt", "example", .Stored)?
+        bundle.put("assets/model.XML", read_file("crates/renderer/assets/Models/Players/Alex.xml")?, .Deflated)?
+        create_file(file, bundle.to_bytes())?
+        let m = load_model(file, "Custom/Alex")?
+        assert m.id == "Custom/Alex" && m.w == 64 && m.parts.len() == 12
+        assert !exists(temp.join("assets")?)
+    }
+}
+
+test "camera orbit pan zoom hand transforms and texture zoom are independent" {
+    let c = Camera {}
+    c.orbit(930.0,130.0,48.0)
+    assert (c.yaw / DEGREE - 27.957).abs() < 0.001
+    c.turn(10.0, 800.0)
+    assert (c.look.y - std.f32.HALF_PI).abs() < 0.001
+    c.snap("Top")
+    assert (c.pitch - std.f32.HALF_PI).abs() < 0.001
+    c.zoom(-500.0)
+    assert c.distance == 504.0
+    let s = Sheet {}
+    let pixel = s.view(600.0,400.0,64,64).at(330.0,210.0)
+    s.zoom_about(math.Vec2.new(30.0,10.0), 2.0)
+    assert s.view(600.0,400.0,64,64).at(330.0,210.0) == pixel
+    let angles = math.Vec3.new(22.0, -33.0, 5.0)
+    let turned = orientation(rotate_axis(angles, 1, 42.0))
+    let expected = ry(42.0).mul(orientation(angles))
+    assert turned.transform_vector3(math.Vec3.X).sub(expected.transform_vector3(math.Vec3.X)).length() < 0.001
+}

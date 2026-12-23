@@ -1,0 +1,108 @@
+namespace skin
+
+/// A single explicit selection, scoped to the active picker. Neither path
+/// records the desktop. The native Apple sampler handles its own cancellation.
+pub struct ScreenPicker {
+    pub active: bool = false
+    secondary: bool = false
+    sampler: u64 = 0
+    block: u64 = 0
+}
+
+pub fn App.picked(mut a: App, color: [u8;4], secondary: bool) {
+    if secondary { a.paint.secondary = color } else { a.paint.primary = color }
+    a.hsv = hsv(a.current())
+    a.invalidate()
+}
+
+priv fn win_color(pixel: u32) -> [u8;4] fails { Error } {
+    if pixel == std.u32.MAX { fail problem("Could not read this screen color") }
+    [(pixel&255).to_u8(),((pixel>>8)&255).to_u8(),((pixel>>16)&255).to_u8(),255]
+}
+
+pub fn App.sampler_event(mut a: App, e: Event) -> bool needs { Native } fails { Error } {
+    if std.os.target_os() == 2u8 {
+        if !a.screen_picker.active { return false }
+        let cancel = e.kind == BLUR || (e.kind == KEY_DOWN && e.key == 27)
+        if !cancel && e.kind != DOWN { return true }
+        let _ = Native.capture_mouse(false)
+        a.screen_picker.active = false
+        a.notice = ""
+        a.redraw = true
+        if cancel || e.button != 1 { return true }
+        let pos = [0i32;2]
+        if Native.cursor_pos(mut pos) == 0 { fail problem("Could not locate the cursor") }
+        let dc = Native.get_dc(0)
+        if dc == 0 { fail problem("Cannot sample a screen color") }
+        let pixel = Native.pixel(dc,pos[0],pos[1])
+        let _ = Native.release_dc(0,dc)
+        a.picked(win_color(pixel)?,a.screen_picker.secondary)
+        return true
+    }
+    false
+}
+
+@target(os = "macos")
+@c_fn("skin_selected_color")
+pub fn sampler_reply(_block: u64, color: u64) {
+    provide { Native } {
+        let result = -2i64
+        if color != 0 {
+            let space = Native.send0(Native.objc_class(c"NSColorSpace"),Native.selector(c"sRGBColorSpace"))
+            let rgb = Native.send1(color,Native.selector(c"colorUsingColorSpace:"),space)
+            if rgb != 0 {
+                let r = channel(Native.component(rgb,Native.selector(c"redComponent")))
+                let g = channel(Native.component(rgb,Native.selector(c"greenComponent")))
+                let b = channel(Native.component(rgb,Native.selector(c"blueComponent")))
+                result = packed([r,g,b,255]).to_i64()
+            } else { result = -3 }
+        }
+        let _ = Native.set_number(Native.properties(),c"skin.sample",result)
+    }
+}
+
+pub fn App.poll_sampler(mut a: App) needs { Native } {
+    if std.os.target_os() == 1u8 {
+        if !a.screen_picker.active { return }
+        let result = Native.read_number(Native.properties(),c"skin.sample",-1)
+        if result == -1 { return }
+        let state = std.mem.replace(mut a.screen_picker,ScreenPicker {})
+        Native.release_object(state.sampler)
+        Native.free(state.block)
+        if result >= 0 { a.picked(rgba(result.to_u32()),state.secondary) }
+        if result == -3 { a.message("Could not read this screen color") }
+    }
+}
+
+pub fn App.pick_screen(mut a: App) needs { Native } fails { Error } {
+    if a.screen_picker.active { return }
+    let secondary = Native.mods()&3 != 0
+    if std.os.linux() {
+        a.gtk_pick(secondary)?
+    } else if std.os.target_os() == 2u8 {
+        if !Native.capture_mouse(true) { fail native_error("Cannot start screen picker") }
+        a.screen_picker = ScreenPicker { active:true,secondary }
+        a.message("Click a pixel · Esc to cancel")
+    } else if std.os.target_os() == 1u8 {
+        // Keep the four-word global block and its descriptor together until
+        // AppKit returns from the callback. The descriptor starts at byte 32.
+        let isa = Native.find_symbol(-2,c"_NSConcreteGlobalBlock")
+        let cls = Native.objc_class(c"NSColorSampler")
+        if isa == 0 || cls == 0 || !Native.set_number(Native.properties(),c"skin.sample",-1) {
+            fail problem("The system color sampler is unavailable")
+        }
+        let block = Native.allocate(64)
+        if block == 0 { fail native_error("Cannot create the color callback") }
+        let code = std.ffi.CFn.raw(Native.color_callback())
+        let _ = Native.copy_block(block,[isa,0x50000000,code,block+32,0,32,c"v16@?0@8".as_ptr(),0],64)
+        let sampler = Native.send0(cls,Native.selector(c"new"))
+        if sampler == 0 { Native.free(block); fail problem("Cannot start screen picker") }
+        a.screen_picker = ScreenPicker { active:true,secondary,sampler,block }
+        let _ = Native.send1(sampler,Native.selector(c"showSamplerWithSelectionHandler:"),block)
+    }
+}
+
+test "screen color selection converts Windows color order and rejects unreadable pixels" {
+    assert win_color(0x3a750f)? == [15,117,58,255]
+    assert (try win_color(0xffffffff)).is_err()
+}

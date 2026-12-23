@@ -1,0 +1,54 @@
+namespace skin
+
+pub fn App.import_legacy(mut a: App, ui: Ui) needs { Native, std.sys.Fs, std.sys.Env, ui.desktop.Host } fails { Error } {
+    let files = choose(Picker { folder: true,title: "Choose the MCSkin3D installation folder" })?
+    if files.is_empty() { return }
+    let imported = import_installation(a.paths,mut a.s,files[0])?
+    a.languages = move imported.languages
+    let catalog = model_catalog(a.paths.assets)
+    discover_models(mut catalog,std.path.join(a.paths.data,"Models"))
+    a.catalog = move catalog
+    a.template = a.s.use_texture_bases
+    a.load_guide()
+    a.refresh()
+    if imported.last is .Some(path) { a.open_file(path,true)? }
+    a.dismiss(ui)
+    let text = "Imported ${imported.files} assets and attached ${imported.attached} skin folders."
+    if imported.missing > 0 { text.push(" Could not locate ${imported.missing} old folders.") }
+    a.message(text)
+    a.changed()
+}
+
+pub fn App.overlays(a: App) -> Vec<AssetFile> needs { std.sys.Fs } {
+    let items = asset_files(std.path.join(a.paths.data,"Overlays"),["png"])
+    for file in asset_files(std.path.join(a.paths.assets,"assets/Overlays"),["png"]) {
+        if (items.find_index { item => item.label == file.label }).is_none() { items.push(file.clone()) }
+    }
+    items
+}
+
+pub fn App.brush_files(a: App) -> Vec<AssetFile> needs { std.sys.Fs } {
+    let files = asset_files(std.path.join(a.paths.data,"Brushes"),["png"])
+    if !a.brush_path.is_empty() && (files.find_index { item => item.path == a.brush_path }).is_none() {
+        files.push(AssetFile { label:stem(a.brush_path),relative:basename(a.brush_path),path:a.brush_path.clone() })
+    }
+    files
+}
+
+pub fn App.load_brush(mut a: App, path: str) needs { std.sys.Fs } fails { Error } {
+    let brush = Brush.from_png(read_file(path)?) ?? { fail problem("Invalid brush PNG") }
+    a.editor.end()
+    a.brush = move brush
+    a.brush_path = path.clone()
+    a.invalidate()
+}
+
+pub fn Ui.tr(ui: Ui, label: str) -> str {
+    if ui.dictionary.is_empty() || label.is_empty() { return label.clone() }
+    if ui.dictionary.lookup_str(lookup_label(label)) is .Some(text) { return text.clone() }
+    if label.ends_with(")") && label.len() > 4 && label.byte(label.len()-4) == ' ' && label.byte(label.len()-3) == '(' {
+        let at = label.len()-4
+        if ui.dictionary.lookup_str(lookup_label(label[0..at])) is .Some(text) { return "$text${label[at..label.len()]}" }
+    }
+    label.clone()
+}

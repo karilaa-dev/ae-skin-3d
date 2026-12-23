@@ -1,0 +1,217 @@
+namespace skin
+
+/// Build a shell in the part's rest pose. Faces meeting at a corner share a
+/// cell. Split its exposed walls diagonally so each side paints its own texel.
+priv const DIRS: [math.Vec3; 6] = [
+    math.Vec3.NEG_Y, math.Vec3.Y, math.Vec3.NEG_Z, math.Vec3.Z, math.Vec3.NEG_X, math.Vec3.X
+]
+
+pub fn raised_part(part: Part, opt: ViewOptions) -> bool {
+    if !opt.layers || part.solid { return false }
+    let bit: u32 = match part.kind {
+        "Helmet" => 1, "ChestArmor" => 2, "LeftArmArmor" => 4,
+        "RightArmArmor" => 8, "LeftLegArmor" => 16, "RightLegArmor" => 32,
+        _ => 0,
+    }
+    opt.layer_parts & bit != 0
+}
+
+@derive(Copy)
+pub struct Wall {
+    pub quad: Quad
+    pub normal: math.Vec3
+    pub face: u64
+}
+
+pub struct Shell {
+    pub faces: Vec<Wall> = []
+    priv alpha: Vec<u8> = []
+    priv scale: math.Vec3 = math.Vec3.ZERO
+    priv fast: bool = false
+    priv width: u32 = 0
+    priv height: u32 = 0
+}
+
+@derive(Copy)
+priv struct Grid {
+    dims: math.Vec3
+    scale: math.Vec3
+    center: math.Vec3
+    step: f32
+    head: bool
+    arm: bool
+}
+
+priv fn layer_grid(part: Part, width: u32, opt: ViewOptions) -> Grid {
+    let head = part.kind == "Helmet"
+    let step = 64.0f32 / width.to_f32()
+    let pixel = if opt.hand != .None { 1.1f32 } else { opt.pixel_scale.clamp(1.001,1.4) }
+    let scale = if head { math.Vec3.splat(opt.head_scale.clamp(1.001,1.25)) } else {
+        math.Vec3.new(if part.kind == "ChestArmor" { opt.body_width.clamp(1.001,1.4) } else { pixel }, 1.035, pixel)
+    }
+    Grid {
+        dims: part.size.scale(1.0 / step).round(), scale, center: part.origin.add(part.size.scale(0.5)),
+        step, head, arm: part.kind.ends_with("ArmArmor")
+    }
+}
+
+priv fn Grid.outside(g: Grid, k: math.Vec3) -> bool {
+    k.x < 0.0 || k.y < 0.0 || k.z < 0.0 || k.x >= g.dims.x || k.y >= g.dims.y || k.z >= g.dims.z
+}
+
+priv fn cell_key(k: math.Vec3, dir: u64) -> u64 {
+    (k.x.to_u64() << 36) | (k.y.to_u64() << 20) | (k.z.to_u64() << 4) | dir
+}
+
+priv fn density(cells: Map<u64,u8>, g: Grid, key: math.Vec3, dir: u64) -> u8 {
+    if g.outside(key) { return 0 }
+    cells.get(cell_key(key,dir)) ?? 0
+}
+
+priv fn Grid.adjust(g: Grid, p: math.Vec3) -> math.Vec3 {
+    let out = p
+    if g.head {
+        out.y += 0.6
+        out = out.mul(g.scale)
+        out.y += (-0.25 + 0.25 * g.scale.y - 0.04 * g.scale.y) * 16.0
+    } else {
+        if g.arm { out.x = out.x - g.center.x + g.center.x * 0.998 }
+        out.y -= if g.arm { 0.1 } else { 0.2 }
+        out = out.mul(g.scale)
+    }
+    out
+}
+
+priv fn Grid.original(g: Grid, p: math.Vec3) -> math.Vec3 {
+    let padding = if g.head { 0.5f32 } else { 0.25f32 }
+    let d = p.sub(g.center)
+    p.sub(math.Vec3.new(if d.x < 0.0 { -padding } else { padding },
+        if d.y < 0.0 { -padding } else { padding }, if d.z < 0.0 { -padding } else { padding }))
+}
+
+priv fn cross2(a: math.Vec2, b: math.Vec2) -> f32 { a.x * b.y - a.y * b.x }
+
+@derive(Copy)
+priv struct Cell {
+    key: math.Vec3
+    face: u64
+    dir: u64
+    x: u32
+    y: u32
+    alpha: u8
+}
+
+priv fn exposed(s: Cell, side: u64, cells: Map<u64,u8>, g: Grid, fast: bool) -> bool {
+    let n = DIRS[side]
+    let normal = DIRS[s.dir]
+    let alignment = normal.dot(n)
+    if alignment > 0.0 { return !fast }
+    if alignment < 0.0 {
+        let boundary = false
+        for e in 0..6u64 {
+            if DIRS[e].dot(normal) != 0.0 || !g.outside(s.key.add(DIRS[e])) { continue }
+            boundary = true
+            if density(cells,g,s.key,e) != 0 || density(cells,g,s.key.sub(normal),e) != 0 { return false }
+        }
+        return boundary
+    }
+    let next = s.key.add(n)
+    if g.outside(next) { return density(cells,g,s.key,side) == 0 }
+    let adjacent = density(cells,g,next,s.dir)
+    if adjacent == 0 && g.outside(next.add(n)) { adjacent = density(cells,g,next,side) }
+    adjacent == 0 || (s.alpha == 255 && adjacent != 255)
+}
+
+priv fn wall(s: Cell, side: u64, part: Part, atlas: math.Vec2, cells: Map<u64,u8>, g: Grid) -> Option<Wall> {
+    let n = DIRS[side]
+    let normal = DIRS[s.dir]
+    let u = if n.x != 0.0 { math.Vec3.Z.scale(-n.x) } else if n.y != 0.0 { math.Vec3.NEG_X } else { math.Vec3.X.scale(n.z) }
+    let v = n.cross(u)
+    let center = part.origin.add(s.key.add(math.Vec3.splat(0.5)).scale(g.step))
+    let point = center.add(n.scale(g.step * 0.5))
+    let p = [math.Vec3.ZERO; 4]
+    let count = 0u64
+    for d in [u.neg().sub(v), u.sub(v), u.add(v), v.sub(u)] {
+        let corner = point.add(d.scale(g.step * 0.5))
+        if normal.dot(n) == 0.0 {
+            let skip = for j in 0..6u64 {
+                if j != s.dir && DIRS[j].dot(n) == 0.0 && corner.sub(center).dot(normal.sub(DIRS[j])) < -0.000001 &&
+                    density(cells,g,s.key,j) != 0 { break true }
+            } else { false }
+            if skip { continue }
+        }
+        p[count] = g.adjust(corner)
+        count += 1
+    }
+    if count < 3 { return .None }
+    if count == 3 { p[3] = p[2] }
+    let uv = math.Vec2.new(s.x.to_f32() + 0.5, s.y.to_f32() + 0.5).div(atlas)
+    let light = if g.scale.x == g.scale.y && g.scale.y == g.scale.z { n } else { n.div(g.scale) }
+    .Some(Wall { quad: Quad { p, uv: [uv; 4] }, normal: light, face: s.face })
+}
+
+pub fn Shell.update(mut shell: Shell, part: Part, src: image.Image, opt: ViewOptions) {
+    let g = layer_grid(part,src.w,opt)
+    let alpha: Vec<u8> = []
+    for face in part.faces {
+        let b = face.bounds(src.w,src.h)
+        for y in b.y..(b.y+b.h) {
+            for x in b.x..(b.x+b.w) { alpha.push(texel(src,x,y)[3]) }
+        }
+    }
+    if shell.width == src.w && shell.height == src.h && shell.fast == opt.fast_layers &&
+        shell.scale.x == g.scale.x && shell.scale.y == g.scale.y && shell.scale.z == g.scale.z && shell.alpha == alpha { return }
+    shell.width = src.w
+    shell.height = src.h
+    shell.alpha = move alpha
+    shell.scale = g.scale
+    shell.fast = opt.fast_layers
+    shell.faces.clear()
+    let cells: Map<u64,u8> = []
+    let samples: Vec<Cell> = []
+    let exterior: Vec<Wall> = []
+    let atlas = math.Vec2.new(src.w.to_f32(),src.h.to_f32())
+    // Keep even very large HD models bounded. At this density the outer
+    // alpha-cut surface remains accurate without a wall per pixel.
+    let dense = shell.alpha.len() > 300000
+    for dir in 0..6u64 {
+        let normal = DIRS[dir]
+        for i in 0..6u64 {
+            let q = part.faces[i]
+            if q.normal().dot(normal) < 0.99 { continue }
+            let eu = q.uv[1].sub(q.uv[0])
+            let ev = q.uv[3].sub(q.uv[0])
+            let det = cross2(eu,ev)
+            if det.abs() < 0.0000000001 { continue }
+            let outer = q
+            for j in 0..4u64 {
+                q.p[j] = g.original(q.p[j])
+                outer.p[j] = g.adjust(q.p[j])
+            }
+            if opt.fast_layers || dense { exterior.push(Wall { quad: outer, normal, face: i }) }
+            if dense { continue }
+            let b = q.bounds(src.w,src.h)
+            for x in b.x..(b.x+b.w) {
+                for y in b.y..(b.y+b.h) {
+                    let a = texel(src,x,y)[3]
+                    if a == 0 { continue }
+                    let uv = math.Vec2.new(x.to_f32()+0.5,y.to_f32()+0.5).div(atlas).sub(q.uv[0])
+                    let surface = q.p[0].add(q.p[1].sub(q.p[0]).scale(cross2(uv,ev) / det))
+                        .add(q.p[3].sub(q.p[0]).scale(cross2(eu,uv) / det))
+                    let key = surface.sub(normal.scale(g.step*0.5)).sub(part.origin).scale(1.0 / g.step).sub(math.Vec3.splat(0.5)).round()
+                    if g.outside(key) { continue }
+                    cells.insert(cell_key(key,dir), a)
+                    samples.push(Cell { key, face: i, dir, x, y, alpha: a })
+                }
+            }
+        }
+    }
+    for sample in samples {
+        for side in 0..6u64 {
+            if !exposed(sample,side,cells,g,opt.fast_layers) { continue }
+            let face = wall(sample,side,part,atlas,cells,g) ?? { continue }
+            shell.faces.push(face)
+        }
+    }
+    for face in exterior { shell.faces.push(face) }
+}

@@ -1,0 +1,18 @@
+namespace skin
+
+test "legacy tags after IEND, HD arm detection and explicit choices" {
+    let img = blank(128, 128)
+    put(mut img, 40 * 128 + 81, [10, 30, 50, 255])
+    let bytes = encoded(img)?
+    assert detect_model(bytes, img) == ALEX
+    for field in ["Model\0Players/Steve", "ModelChecked\x001"] {
+        bytes.push_u32_be(field.len().to_u32())
+        bytes.push_str("tEXt")
+        bytes.push_str(field)
+        bytes.push_u32_be(0)
+    }
+    assert skin_png(bytes)?.pixels == img.pixels
+    assert detect_model(bytes, img) == STEVE
+    assert detect_model([], blank(64, 32)) == "Players/Steve (Minimal)"
+    assert detect_model([], blank(64, 64)) == STEVE
+}

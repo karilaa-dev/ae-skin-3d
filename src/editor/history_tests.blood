@@ -1,0 +1,75 @@
+namespace skin
+
+priv fn click(mut e: Editor, x: u32, y: u32, paint: Paint, brush: Brush) {
+    e.begin()
+    let _ = e.paint(x, y, paint, brush)
+    e.end()
+}
+
+test "cross-document history tracks saved revisions, repeated dabs and resize" {
+    let e = Editor {}
+    let a = e.open("a", Project.new("base", blank(8, 8)), false, false)
+    let settings = Paint { primary: [220, 180, 139, 64] }
+    e.begin()
+    e.line([0, 0], [7, 7], settings, Brush {})
+    e.line([7, 7], [0, 0], settings, Brush {})
+    e.saved(0)
+    assert e.undo.len() == 1 && e.undo[0].pixels == 8
+    assert e.docs[0].sample(4, 4) == .Some(settings.primary)
+    let b = e.open("cape", Project.new("base", blank(8, 4)), false, false)
+    click(mut e, 2, 2, Paint {}, Brush {})
+    e.select(0)
+    click(mut e, 3, 3, Paint {}, Brush {})
+    assert e.replay(false) == .Some(a) && !e.docs[0].dirty()
+    assert e.replay(false) == .Some(b)
+    assert !e.resize(8, 4, true) && !e.resize(0, 1, true)
+    assert e.replay(true) == .Some(b)
+    assert e.resize(16, 8, true)
+    assert e.redo.is_empty()
+    assert e.replay(false) == .Some(b) && e.docs[1].width() == 8
+    assert e.replay(false) == .Some(b)
+    assert e.replay(false) == .Some(a)
+    assert e.docs[0].dirty() && e.docs[0].sample(4, 4) == .Some([0, 0, 0, 0])
+    e.close(1)
+    assert e.redo.len() == 1
+}
+
+test "a stamp outlives its preview tab and a noise preview predicts the next stroke" {
+    let e = Editor {}
+    let source: [u8; 4] = [81, 101, 147, 159]
+    let _ = e.open("a", Project.new("base", solid(source)), false, false)
+    let brush = Brush.new(3, true)
+    click(mut e, 3, 3, Paint { tool: .Stamp, shift: true }, brush)
+    assert !e.docs[0].edited
+    e.close(0)
+    let _ = e.open("b", Project.new("base", solid([43, 36, 88, 255])), false, false)
+    for tool in [Tool.Stamp, Tool.Noise, Tool.DodgeBurn, Tool.DarkenLighten, Tool.Eraser] {
+        let before = e.docs[0].project.composite()
+        let paint = Paint { tool }
+        let .Some(preview) = e.preview(3, 3, paint, brush) else { assert false; return }
+        assert preview.pixels != before.pixels
+        assert texel(preview, 2, 2) == texel(before, 2, 2)
+        assert !e.docs[0].dirty()
+        click(mut e, 3, 3, paint, brush)
+        assert e.docs[0].project.composite().pixels == preview.pixels
+        assert e.replay(false).is_some()
+        assert e.docs[0].project.composite().pixels == before.pixels
+    }
+}
+
+test "hidden layers and read-only documents cannot be painted" {
+    let e = Editor {}
+    let _ = e.open("a", Project.new("base", blank(8, 8)), true, false)
+    let next = e.docs[0].project.clone()
+    assert next.add("hat", solid([2, 4, 8, 255]))
+    next.layers[1].visible = false
+    assert e.commit("New layer", move next)
+    click(mut e, 2, 2, Paint {}, Brush {})
+    assert e.undo.len() == 1 && e.docs[0].sample(2, 2) == .Some([0, 0, 0, 0])
+    assert e.replay(false).is_some() && e.docs[0].project.layers.len() == 1
+    assert e.replay(true).is_some() && e.docs[0].project.layers.len() == 2
+    let _ = e.open("cape", Project.new("base", blank(8, 4)), false, true)
+    click(mut e, 1, 1, Paint { tool: .Fill }, Brush {})
+    assert !e.resize(4, 2, false) && !e.model("Players/Alex")
+    assert !e.docs[1].dirty() && e.undo.len() == 1
+}

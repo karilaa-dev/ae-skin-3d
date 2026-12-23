@@ -1,0 +1,89 @@
+namespace skin
+
+@derive(Copy)
+pub struct SwatchPanel {
+    pub open: bool = false
+    pub locked: bool = false
+    pub box: Rect = rect(0.0,0.0,314.0,281.0)
+    pub scroll: f32 = 0.0
+}
+
+pub fn Palette.reorder(mut p: Palette, from: u64, to: u64) {
+    if from >= p.colors.len() || to >= p.colors.len() { return }
+    let at = from
+    while at != to {
+        let next = if to < at { at-1 } else { at+1 }
+        p.colors.swap(at,next)
+        at = next
+    }
+}
+
+pub fn App.swatch_grid(mut a: App, mut ui: Ui, area: Rect, panel: bool) needs { Native } {
+    let t = ui.colors
+    let c = a.current()
+    let cols = std.num.max(1u64,(area.w/a.s.swatch_size.to_f32()).floor().to_u64())
+    let size = area.w/cols.to_f32()
+    let rows = ((a.palette.colors.len()+cols-1)/cols).to_f32()
+    let offset = if panel { a.swatches.scroll } else { a.swatch_scroll }
+    offset = offset.clamp(0.0,(rows*size-area.h).max(0.0))
+    if panel { a.swatches.scroll = offset } else { a.swatch_scroll = offset }
+    ui.clip(area)
+    ui.action(area,"swatches")
+    let start = (offset/size).floor().to_u64()*cols
+    let end = std.num.min(a.palette.colors.len(),start+(area.h/size+2.0).to_u64()*cols)
+    for i in start..end {
+        let sw = rect(area.x+(i%cols).to_f32()*size,area.y+(i/cols).to_f32()*size-offset,size,size)
+        let color = a.palette.colors[i].color
+        if color[3] < 255 { ui.checker(sw.inset(1.0),5.0,0xffffff,0x999999) }
+        ui.fill(sw.inset(1.0),packed(color),color[3])
+        if c == color || ui.over(sw) { ui.border(sw,t.accent) }
+        if a.drag == "swatch" && ui.over(sw) { ui.border(sw.inset(2.0),t.text) }
+        let y = sw.y.max(area.y)
+        let hit = rect(sw.x,y,sw.w,sw.bottom().min(area.bottom())-y)
+        if hit.h > 0.0 { ui.action(hit,"swatch",i,"${a.palette.colors[i].name}  ${color_hex(color)}") }
+    }
+    ui.unclip()
+    if rows*size > area.h {
+        let step = area.h/(rows*size)
+        ui.rounded(rect(area.right()+3.0,area.y+step*offset,3.0,step*area.h),t.muted,1.5,159)
+    }
+}
+
+pub fn App.draw_swatches(mut a: App, mut ui: Ui) needs { Native, std.sys.Fs } {
+    let t = ui.colors
+    let r = a.swatches.box
+    r.x = if a.sidebar { a.left+7.0 } else { 11.0 }
+    r.w = r.w.clamp(252.0,(ui.w-r.x-12.0).min(771.0))
+    r.h = r.h.clamp(177.0,ui.h-91.0)
+    r.y = ui.h-34.0-r.h
+    a.swatches.box = r
+    ui.popup(r)
+    ui.action(r,"ignore")
+    let x = r.x+11.0
+    let y = r.y+8.0
+    ui.text("Saved colors",x+3.0,y+14.0,t.text,14,true,r.w-122.0)
+    ui.icon_button(rect(r.right()-98.0,y,28.0,28.0),"lock","swatch-lock","Keep saved colors open",a.swatches.locked)
+    ui.icon_button(rect(r.right()-69.0,y,28.0,28.0),"x","saved-colors","Close")
+    let grip = rect(r.right()-37.0,r.y+2.0,35.0,32.0)
+    for i in 0..3u64 {
+        let d = 5.0+4.0*i.to_f32()
+        ui.line(grip.right()-7.0-d,grip.y+7.0,grip.right()-7.0,grip.y+7.0+d,if ui.over(grip) { t.accent } else { t.muted })
+    }
+    ui.action(grip,"swatch-size",0,"Drag to resize")
+    ui.box_button(rect(x,y+35.0,r.w-59.0,29.0),a.palette.name,"palette")
+    ui.icon_button(rect(r.right()-41.0,y+35.0,30.0,29.0),"more","palette","Manage palettes")
+    let space = rect(x,y+74.0,r.w-22.0,r.h-135.0)
+    if a.palette.colors.is_empty() { ui.center("Add a color to start this palette.",space,t.muted,12) }
+    a.swatch_grid(mut ui,space,true)
+    let width = (r.w-30.0)*0.5
+    ui.box_button(rect(x,r.bottom()-41.0,width,30.0),"New palette","new-palette")
+    ui.box_button(rect(x+width+8.0,r.bottom()-41.0,width,30.0),"Add primary","add-primary",true)
+}
+
+test "dragging a swatch moves its name and alpha together in either direction" {
+    let p = Palette { colors: [Swatch { name: "Ink", color: [1,2,3,4] },Swatch { color: [0;4] },Swatch { color: [255;4] }] }
+    p.reorder(0,2)
+    assert p.colors[2].name == "Ink" && p.colors[2].color[3] == 4
+    p.reorder(2,0)
+    assert p.colors[0].name == "Ink"
+}

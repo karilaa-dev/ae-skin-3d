@@ -1,0 +1,308 @@
+namespace skin
+
+/// Thin SDL3 ABI boundary. The OS owns windows, input, the clipboard and
+/// system fonts. Layout, hit testing, texture editing and rendering are Blood.
+pub extern service Native {
+    fn init(flags: u32) -> bool = "SDL_Init"
+    fn quit() = "SDL_Quit"
+    fn length(address: u64) -> u64 = "SDL_strlen"
+    fn copy_bytes(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "SDL_memcpy"
+    fn error() -> u64 = "SDL_GetError"
+    fn base_path() -> u64 = "SDL_GetBasePath"
+    fn ticks_ns() -> u64 = "SDL_GetTicksNS"
+    fn ticks() -> u64 = "SDL_GetTicks"
+    fn window(@ptr title: [u8], width: i32, height: i32, flags: u64) -> u64 = "SDL_CreateWindow"
+    fn destroy_window(window: u64) = "SDL_DestroyWindow"
+    fn window_id(window: u64) -> u32 = "SDL_GetWindowID"
+    fn size(window: u64, mut w: i32, mut h: i32) -> bool = "SDL_GetWindowSize"
+    fn set_size(window: u64, width: i32, height: i32) -> bool = "SDL_SetWindowSize"
+    fn min_size(window: u64, width: i32, height: i32) -> bool = "SDL_SetWindowMinimumSize"
+    fn set_title(window: u64, @ptr text: [u8]) -> bool = "SDL_SetWindowTitle"
+    fn set_icon(window: u64, surface: u64) -> bool = "SDL_SetWindowIcon"
+    fn show(window: u64) -> bool = "SDL_ShowWindow"
+    fn raise_window(window: u64) -> bool = "SDL_RaiseWindow"
+    fn fullscreen(window: u64, enabled: bool) -> bool = "SDL_SetWindowFullscreen"
+    fn relative(window: u64, enabled: bool) -> bool = "SDL_SetWindowRelativeMouseMode"
+    fn start_text(window: u64) -> bool = "SDL_StartTextInput"
+    fn stop_text(window: u64) -> bool = "SDL_StopTextInput"
+    fn wait(@ptr mut event: [u64], timeout: i32) -> bool = "SDL_WaitEventTimeout"
+    fn poll(@ptr mut event: [u64]) -> bool = "SDL_PollEvent"
+    fn mods() -> u16 = "SDL_GetModState"
+    fn set_hint(name: std.ffi.CStr, value: std.ffi.CStr) -> bool = "SDL_SetHint"
+    fn reset_hint(name: std.ffi.CStr) -> bool = "SDL_ResetHint"
+    fn capture_mouse(active: bool) -> bool = "SDL_CaptureMouse"
+    fn video_driver() -> u64 = "SDL_GetCurrentVideoDriver"
+    fn global_mouse(mut x: f32, mut y: f32) -> u32 = "SDL_GetGlobalMouseState"
+    fn window_properties(window: u64) -> u32 = "SDL_GetWindowProperties"
+    fn read_pointer(properties: u32, key: std.ffi.CStr, fallback: u64) -> u64 = "SDL_GetPointerProperty"
+    fn get_mouse(mut x: f32, mut y: f32) -> u32 = "SDL_GetMouseState"
+    fn set_clipboard(@ptr text: [u8]) -> bool = "SDL_SetClipboardText"
+    fn get_clipboard() -> u64 = "SDL_GetClipboardText"
+    fn allocate(bytes: u64) -> u64 = "SDL_malloc"
+    fn free(address: u64) = "SDL_free"
+    fn open_url(@ptr url: [u8]) -> bool = "SDL_OpenURL"
+    fn renderer(window: u64, name: u64) -> u64 = "SDL_CreateRenderer"
+    fn destroy_renderer(renderer: u64) = "SDL_DestroyRenderer"
+    fn vsync(renderer: u64, interval: i32) -> bool = "SDL_SetRenderVSync"
+    fn set_scale(renderer: u64, x: f32, y: f32) -> bool = "SDL_SetRenderScale"
+    fn blend(renderer: u64, mode: u32) -> bool = "SDL_SetRenderDrawBlendMode"
+    fn color(renderer: u64, r: u8, g: u8, b: u8, a: u8) -> bool = "SDL_SetRenderDrawColor"
+    fn clear(renderer: u64) -> bool = "SDL_RenderClear"
+    fn fill(renderer: u64, @ptr rect: [f32]) -> bool = "SDL_RenderFillRect"
+    fn outline(renderer: u64, @ptr rect: [f32]) -> bool = "SDL_RenderRect"
+    fn line(renderer: u64, x: f32, y: f32, x2: f32, y2: f32) -> bool = "SDL_RenderLine"
+    fn clip(renderer: u64, @ptr bounds: Option<[i32]>) -> bool = "SDL_SetRenderClipRect"
+    fn present(renderer: u64) -> bool = "SDL_RenderPresent"
+    fn texture(renderer: u64, format: u32, access: i32, width: i32, height: i32) -> u64 = "SDL_CreateTexture"
+    fn texture_size(texture: u64, mut w: f32, mut h: f32) -> bool = "SDL_GetTextureSize"
+    fn pixel_mode(texture: u64, mode: i32) -> bool = "SDL_SetTextureScaleMode"
+    fn alpha(texture: u64, alpha: u8) -> bool = "SDL_SetTextureAlphaMod"
+    fn tint(texture: u64, red: u8, green: u8, blue: u8) -> bool = "SDL_SetTextureColorMod"
+    fn upload(texture: u64, area: u64, @ptr pixels: [u8], pitch: i32) -> bool = "SDL_UpdateTexture"
+    fn blit(renderer: u64, texture: u64, @ptr source: Option<[f32]>, @ptr dest: [f32]) -> bool = "SDL_RenderTexture"
+    fn release(texture: u64) = "SDL_DestroyTexture"
+    fn from_surface(renderer: u64, surface: u64) -> u64 = "SDL_CreateTextureFromSurface"
+    fn surface(w: i32,h: i32,format: u32,@ptr pixels: [u8],pitch: i32) -> u64 = "SDL_CreateSurfaceFrom"
+    fn release_surface(surface: u64) = "SDL_DestroySurface"
+    fn read_surface(renderer: u64, @ptr bounds: [i32]) -> u64 = "SDL_RenderReadPixels"
+    fn convert_pixels(w: i32,h: i32,src_format: u32,src: u64,pitch: i32,dst_format: u32,@ptr mut pixels: [u8],stride: i32) -> bool = "SDL_ConvertPixels"
+    @target(os = "linux")
+    fn gtk_clipboard(atom: u64) -> u64 = "gtk_clipboard_get"
+    @target(os = "linux")
+    fn gtk_set_image(clipboard: u64, image: u64) = "gtk_clipboard_set_image"
+    @target(os = "linux")
+    fn gdk_atom(@ptr name: [u8], exists: i32) -> u64 = "gdk_atom_intern"
+    @target(os = "linux")
+    fn gdk_pixbuf(bytes: u64, colorspace: i32, alpha: i32, depth: i32, w: i32, h: i32, stride: i32) -> u64 = "gdk_pixbuf_new_from_bytes"
+    @target(os = "linux")
+    fn gtk_bytes(@ptr data: [u8], n: u64) -> u64 = "g_bytes_new"
+    @target(os = "linux")
+    fn gtk_bytes_free(bytes: u64) = "g_bytes_unref"
+    @target(os = "linux")
+    fn gtk_colors(@ptr title: [u8], owner: u64) -> u64 = "gtk_color_chooser_dialog_new"
+    @target(os = "linux")
+    fn gtk_get_rgba(dialog: u64, @ptr mut values: [f64]) = "gtk_color_chooser_get_rgba"
+    @target(os = "linux")
+    fn gtk_set_rgba(dialog: u64, @ptr values: [f64]) = "gtk_color_chooser_set_rgba"
+    @target(os = "linux")
+    fn gtk_dialog_run(dialog: u64) -> i32 = "gtk_dialog_run"
+    @target(os = "linux")
+    fn gtk_destroy_widget(widget: u64) = "gtk_widget_destroy"
+    fn fonts_init() -> bool = "TTF_Init"
+    fn fonts_quit() = "TTF_Quit"
+    fn font(@ptr file: [u8], pt: f32) -> u64 = "TTF_OpenFont"
+    fn close_font(font: u64) = "TTF_CloseFont"
+    fn measure(font: u64, text: [u8], mut w: i32, mut h: i32) -> bool = "TTF_GetStringSize"
+    fn label(font: u64, text: [u8], color: u32) -> u64 = "TTF_RenderText_Blended"
+
+    @target(os = "windows")
+    fn ole_init(reserved: u64) -> i32 = "OleInitialize"
+    @target(os = "windows")
+    fn ole_exit() = "OleUninitialize"
+    @target(os = "windows")
+    fn shell_path(@ptr value: [u16]) -> u64 = "ILCreateFromPathW"
+    @target(os = "windows")
+    fn shell_last(item: u64) -> u64 = "ILFindLastID"
+    @target(os = "windows")
+    fn shell_clone(item: u64) -> u64 = "ILClone"
+    @target(os = "windows")
+    fn shell_up(item: u64) -> i32 = "ILRemoveLastID"
+    @target(os = "windows")
+    fn shell_free(item: u64) = "ILFree"
+    @target(os = "windows")
+    fn shell_data(folder: u64, count: u32, @ptr items: [u64], inner: u64, @ptr iid: [u64], mut data: u64) -> i32 = "SHCreateDataObject"
+    @target(os = "windows")
+    fn shell_drag(window: u64, data: u64, source: u64, effects: u32, mut result: u32) -> i32 = "SHDoDragDrop"
+    @target(os = "windows")
+    fn shell_release(mut object: u64) = "IUnknown_AtomicRelease"
+    @target(os = "windows")
+    fn wide_copy(dst: u64, @ptr text: [u16], bytes: u64) -> u64 = "SDL_memcpy"
+    @target(os = "windows")
+    fn shell_file_operation(@ptr mut operation: [u64]) -> i32 = "SHFileOperationW"
+    @target(os = "windows")
+    fn cursor_pos(@ptr mut xy: [i32]) -> i32 = "GetCursorPos"
+    @target(os = "windows")
+    fn get_dc(window: u64) -> u64 = "GetDC"
+    @target(os = "windows")
+    fn pixel(dc: u64, x: i32, y: i32) -> u32 = "GetPixel"
+    @target(os = "windows")
+    fn release_dc(window: u64, dc: u64) -> i32 = "ReleaseDC"
+
+    @target(os = "macos")
+    fn objc_class(name: std.ffi.CStr) -> u64 = "objc_getClass"
+    @target(os = "macos")
+    fn selector(name: std.ffi.CStr) -> u64 = "sel_registerName"
+    @target(os = "macos")
+    fn send0(receiver: u64, method: u64) -> u64 = "objc_msgSend"
+    @target(os = "macos")
+    fn send1(receiver: u64, method: u64, arg: u64) -> u64 = "objc_msgSend"
+    @target(os = "macos")
+    fn send_string(receiver: u64, method: u64, @ptr text: [u8]) -> u64 = "objc_msgSend"
+    @target(os = "macos")
+    fn send_trash(receiver: u64, method: u64, url: u64, result: u64, error: u64) -> bool = "objc_msgSend"
+    @target(os = "macos")
+    fn make_class(base: u64, name: std.ffi.CStr, extra: u64) -> u64 = "objc_allocateClassPair"
+    @target(os = "macos")
+    fn register_class(cls: u64) = "objc_registerClassPair"
+    @target(os = "macos")
+    fn discard_class(cls: u64) = "objc_disposeClassPair"
+    @target(os = "macos")
+    fn add_method(cls: u64, method: u64, imp: u64, types: std.ffi.CStr) -> bool = "class_addMethod"
+    @target(os = "macos")
+    @c_symbol("skin_copy_operation")
+    fn source_mask() -> std.ffi.CFn<fn(u64,u64,u64,i64)->u64>;
+    @target(os = "macos")
+    fn drag_frame(item: u64, method: u64, move frame: DragRect, image: u64) = "objc_msgSend"
+    @target(os = "macos")
+    fn drag_session(view: u64, method: u64, items: u64, event: u64, source: u64) -> u64 = "objc_msgSend"
+    @target(os = "macos")
+    fn component(color: u64, method: u64) -> f64 = "objc_msgSend"
+    @target(os = "macos")
+    fn release_object(receiver: u64) = "objc_release"
+    @target(os = "macos")
+    fn find_symbol(handle: i64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @target(os = "macos")
+    @c_symbol("skin_selected_color")
+    fn color_callback() -> std.ffi.CFn<fn(u64,u64)>;
+    @target(os = "macos")
+    fn copy_block(dst: u64, @ptr words: [u64], bytes: u64) -> u64 = "SDL_memcpy"
+    fn properties() -> u32 = "SDL_GetGlobalProperties"
+    fn read_number(props: u32, name: std.ffi.CStr, fallback: i64) -> i64 = "SDL_GetNumberProperty"
+    fn set_number(props: u32, name: std.ffi.CStr, value: i64) -> bool = "SDL_SetNumberProperty"
+
+    @target(os = "linux")
+    fn move_linux(dir1: i32, @ptr from: [u8], dir2: i32, @ptr to: [u8], flags: u32) -> i32 = "renameat2"
+    @target(os = "macos")
+    fn move_macos(@ptr from: [u8], @ptr to: [u8], flags: u32) -> i32 = "renamex_np"
+    @target(os = "windows")
+    fn move_windows(@ptr from: [u16], @ptr to: [u16]) -> i32 = "MoveFileW"
+    @target(os = "linux")
+    fn file_ref(@ptr path: [u8]) -> u64 = "g_file_new_for_path"
+    @target(os = "linux")
+    fn trash(file: u64, cancel: u64, error: u64) -> i32 = "g_file_trash"
+
+    // Only the Wayland drag source needs the implicit pointer grab serial.
+    @target(os = "linux")
+    fn wl_symbol(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @target(os = "linux")
+    fn wl_request(proxy: u64, op: u32, iface: u64, version: u32, flags: u32, @ptr args: [u64]) -> u64 = "wl_proxy_marshal_array_flags"
+    @target(os = "linux")
+    fn wl_destroy(proxy: u64) = "wl_proxy_destroy"
+    @target(os = "linux")
+    fn wl_dispatcher(proxy: u64, callback: u64, kind: u64, data: u64) -> i32 = "wl_proxy_add_dispatcher"
+    @target(os = "linux")
+    fn wl_queue(display: u64) -> u64 = "wl_display_create_queue"
+    @target(os = "linux")
+    fn wl_queue_free(queue: u64) = "wl_event_queue_destroy"
+    @target(os = "linux")
+    fn wl_set_queue(proxy: u64, queue: u64) = "wl_proxy_set_queue"
+    @target(os = "linux")
+    fn wl_roundtrip(display: u64, queue: u64) -> i32 = "wl_display_roundtrip_queue"
+    @target(os = "linux")
+    fn wl_pending(display: u64, queue: u64) -> i32 = "wl_display_dispatch_queue_pending"
+    @target(os = "linux")
+    fn wl_flush(display: u64) -> i32 = "wl_display_flush"
+    @target(os = "linux")
+    fn wl_copy(@ptr mut words: [u64], ptr: u64, bytes: u64) -> u64 = "SDL_memcpy"
+    @target(os = "linux")
+    fn wl_text(text: std.ffi.CStr) -> u64 = "SDL_strdup"
+    @target(os = "linux")
+    fn wl_write(fd: i32, data: [u8]) -> i64 = "write"
+    @target(os = "linux")
+    fn wl_close(fd: i32) -> i32 = "close"
+    @target(os = "linux")
+    @c_symbol("skin_wayland_event")
+    fn wl_callback() -> std.ffi.CFn<fn(u64,u64,u32,u64,u64)->i32>;
+    @target(os = "linux")
+    fn drag_widget() -> u64 = "gtk_invisible_new"
+    @target(os = "linux")
+    fn drag_targets(entries: u64, n: u32) -> u64 = "gtk_target_list_new"
+    @target(os = "linux")
+    fn uri_target(targets: u64, info: u32) = "gtk_target_list_add_uri_targets"
+    @target(os = "linux")
+    fn release_targets(targets: u64) = "gtk_target_list_unref"
+    @target(os = "linux")
+    fn start_drag(widget: u64, targets: u64, actions: u32, button: i32, event: u64, x: i32, y: i32) -> u64 = "gtk_drag_begin_with_coordinates"
+    @target(os = "linux")
+    fn drag_icon(context: u64) = "gtk_drag_set_icon_default"
+    @target(os = "linux")
+    fn file_uri(@ptr name: [u8], host: u64, error: u64) -> u64 = "g_filename_to_uri"
+    @target(os = "linux")
+    fn provide_uris(selection: u64, @ptr uris: [u64]) -> i32 = "gtk_selection_data_set_uris"
+    @target(os = "linux")
+    fn signal(widget: u64, event: std.ffi.CStr, callback: u64, data: u64, destroy: u64, flags: i32) -> u64 = "g_signal_connect_data"
+    @target(os = "linux")
+    @c_symbol("skin_drag_data")
+    fn provide_drag() -> std.ffi.CFn<fn(u64,u64,u64,u32,u32,u64)>;
+    @target(os = "linux")
+    @c_symbol("skin_drag_end")
+    fn finish_drag() -> std.ffi.CFn<fn(u64,u64,u64)>;
+
+    // Native file dialogs on platforms without a ui.desktop picker.
+    @target(os = "linux")
+    fn gtk_keep_locale() = "gtk_disable_setlocale"
+    @target(os = "linux")
+    fn gtk_init(argc: u64, argv: u64) -> i32 = "gtk_init_check"
+    @target(os = "linux")
+    fn gtk_chooser(@ptr title: [u8], parent: u64, action: i32, @ptr accept: [u8], @ptr cancel: [u8]) -> u64 = "gtk_file_chooser_native_new"
+    @target(os = "linux")
+    fn gtk_multiple(chooser: u64, allow: i32) = "gtk_file_chooser_set_select_multiple"
+    @target(os = "linux")
+    fn gtk_folder(chooser: u64, @ptr path: [u8]) -> i32 = "gtk_file_chooser_set_current_folder"
+    @target(os = "linux")
+    fn gtk_name(chooser: u64, @ptr path: [u8]) = "gtk_file_chooser_set_current_name"
+    @target(os = "linux")
+    fn gtk_confirm(chooser: u64, allow: i32) = "gtk_file_chooser_set_do_overwrite_confirmation"
+    @target(os = "linux")
+    fn gtk_run(dialog: u64) -> i32 = "gtk_native_dialog_run"
+    @target(os = "linux")
+    fn gtk_filenames(chooser: u64) -> u64 = "gtk_file_chooser_get_filenames"
+    @target(os = "linux")
+    fn gtk_filter_new() -> u64 = "gtk_file_filter_new"
+    @target(os = "linux")
+    fn gtk_pattern(filter: u64, @ptr glob: [u8]) = "gtk_file_filter_add_pattern"
+    @target(os = "linux")
+    fn gtk_add_filter(chooser: u64, filter: u64) = "gtk_file_chooser_add_filter"
+    @target(os = "linux")
+    fn gtk_destroy(dialog: u64) = "gtk_native_dialog_destroy"
+    @target(os = "linux")
+    fn gtk_unref(obj: u64) = "g_object_unref"
+    @target(os = "linux")
+    fn gtk_release(data: u64) = "g_free"
+    @target(os = "linux")
+    fn gtk_free_list(list: u64) = "g_slist_free"
+    @target(os = "linux")
+    fn gtk_events_pending() -> i32 = "gtk_events_pending"
+    @target(os = "linux")
+    fn gtk_iterate(block: i32) -> i32 = "gtk_main_iteration_do"
+}
+
+pub const RGBA32: u32 = 0x16762004
+
+pub fn nul(s: str) -> Vec<u8> {
+    let out = std.slice.to_vec<u8>(s)
+    out.push(0)
+    out
+}
+
+/// SDL and GTK return a borrowed, NUL-terminated UTF-8 pointer. Copy it
+/// before another native event can invalidate the source buffer.
+pub fn native_text(address: u64) -> str needs { Native } {
+    if address == 0 { return "" }
+    let n = Native.length(address)
+    if n == 0 || n > 1048576 { return "" }
+    let bytes = Vec.filled(n,0u8)
+    let _ = Native.copy_bytes(mut bytes,address,n)
+    std.text.from_utf8_lossy(bytes)
+}
+
+pub fn clipboard() -> str needs { Native } {
+    let p = Native.get_clipboard()
+    defer Native.free(p)
+    native_text(p)
+}
+
+pub fn native_error(action: str) -> Error needs { Native } {
+    let detail = native_text(Native.error())
+    problem("$action. $detail")
+}

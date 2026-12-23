@@ -1,0 +1,70 @@
+namespace skin
+
+/// Paint in viewport coordinates. Zooming a 4K skin must never allocate
+/// a guide texture the size of its off-screen, magnified atlas.
+priv fn guide_block(mut dst: image.Image, x: i32, y: i32, w: i32, h: i32, color: [u8;4]) {
+    let right = std.num.min(dst.w.to_i32(),x+w)
+    let bottom = std.num.min(dst.h.to_i32(),y+h)
+    for row in std.num.max(0i32,y)..bottom {
+        for col in std.num.max(0i32,x)..right {
+            let i = row.to_u64()*dst.w.to_u64()+col.to_u64()
+            put(mut dst,i,if color[3] == 255 { color } else { over(color,pixel_at(dst,i)) })
+        }
+    }
+}
+
+pub fn guide_label(mut dst: image.Image, font: image.Image, text: str, box: [i32;4], color: [u8;4], scale: i32) {
+    if font.w < 128 || font.h < 48 { return }
+    let left = box[0]+2*scale
+    let x = left
+    let y = box[1]
+    for ch in text.chars() {
+        if ch < 32 || ch > 126 { continue }
+        if x+6*scale >= box[2] { x = left; y += 6*scale }
+        if y+6*scale >= box[3] { break }
+        let cell = ch-32
+        let width = if cell == 0 { 4i32 } else { 0i32 }
+        for v in 0..8u32 {
+            for u in 0..8u32 {
+                if texel(font,(cell%16)*8+u,(cell/16)*8+v)[3] < 100 { continue }
+                width = std.num.max(width,u.to_i32()+1)
+                let px = x+u.to_i32()*scale
+                let py = y+v.to_i32()*scale
+                guide_block(mut dst,px+scale,py+scale,scale,scale,[0,0,0,color[3]])
+                guide_block(mut dst,px,py,scale,scale,color)
+            }
+        }
+        x += (width+1)*scale
+    }
+}
+
+pub fn dynamic_guides(model: Model, font: image.Image, s: Settings, view: SheetView, w: u32, h: u32) -> image.Image {
+    let dst = blank(w,h)
+    let line = setting_color(s.guide_line_color,0xffffff)
+    let text = setting_color(s.guide_text_color,0xffffff)
+    let size = s.guide_line_size.to_i32()
+    for part in model.parts {
+        for face in part.faces {
+            let uv = face.bounds(view.w,view.h)
+            if uv.w == 0 || uv.h == 0 { continue }
+            let x = (view.x+uv.x.to_f32()*view.pixel).round().to_i32()
+            let y = (view.y+uv.y.to_f32()*view.pixel).round().to_i32()
+            let r = (view.x+(uv.x+uv.w).to_f32()*view.pixel).round().to_i32()
+            let b = (view.y+(uv.y+uv.h).to_f32()*view.pixel).round().to_i32()
+            if r < 0 || b < 0 || x >= w.to_i32() || y >= h.to_i32() { continue }
+            let width = r-x+1
+            let height = b-y+1
+            let top = std.num.min(size,height)
+            let bottom = std.num.min(size,height-top)
+            guide_block(mut dst,x,y,width,top,line)
+            guide_block(mut dst,x,b+1-bottom,width,bottom,line)
+            let side = std.num.min(size,width)
+            let other = std.num.min(size,width-side)
+            guide_block(mut dst,x,y+top,side,height-top-bottom,line)
+            guide_block(mut dst,r+1-other,y+top,other,height-top-bottom,line)
+            let label = "${part.name} ${side_name(part.pose.transform_vector3(face.normal()))}"
+            guide_label(mut dst,font,label,[x,y,r,b],text,s.guide_text_size.to_i32())
+        }
+    }
+    dst
+}

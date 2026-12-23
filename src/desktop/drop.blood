@@ -1,0 +1,169 @@
+namespace skin
+
+pub fn App.drop_files(mut a: App, ui: Ui) needs { Native, std.sys.Fs } fails { Error } {
+    let files: Vec<str> = std.mem.replace(mut a.drops,[])
+    if a.placement.active || files.is_empty() || !a.dialog.is_empty() { return }
+    let canvas = a.volume.contains(a.drop_x,a.drop_y) || a.flat.contains(a.drop_x,a.drop_y)
+    let panel = a.sidebar && a.drop_x < a.left && a.drop_y > 133.0+a.library_height
+    let editing = !a.gallery && a.layered()
+    let references = editing && (canvas || panel) && a.pane == "notes"
+    let skins: Vec<str> = []
+    for file in files {
+        match extension(file) {
+            "xml" | "tcn" => a.import_model(ui,file)?,
+            "litematic" => a.request_scene(file),
+            "json" => a.open_file(file,true)?,
+            "png" => skins.push(file.clone()),
+            "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ppm" | "qoi" => {
+                if !references { fail problem("Use the Notes page to add this image as a reference") }
+                skins.push(file.clone())
+            },
+            "act" | "swtch" | "gpl" | "aco" => {
+                a.import_palette(file)?
+            },
+            _ => {
+                if project_folder(file) { a.open_file(file,true)? }
+                else if is_dir(file) {
+                    if !a.s.skin_directories.contains(file) { a.s.skin_directories.push(file.clone()); a.changed(); a.refresh() }
+                } else { fail problem("Unsupported file ${basename(file)}") }
+            },
+        }
+    }
+    if skins.is_empty() { return }
+    if references { a.add_references(skins)?; return }
+    let dir = a.folder.clone()
+    let project = editing && (canvas || (panel && a.pane == "layers"))
+    if ui.target(a.drop_x,a.drop_y) is .Some(target) {
+        if (target.id == "entry" || target.id == "card" || target.id == "gallery-node" || target.id == "gallery-parent") && target.arg < a.library.len() {
+            let idx = target.arg
+            let path = a.library[idx].path.clone()
+            if a.library[idx].kind == .Project { a.open_file(path,true)?; project = true }
+            else if a.library[idx].kind == .Folder { dir = path.clone() }
+            else { dir = parent(path) }
+        } else if target.id == "tab" && target.arg < a.editor.docs.len() && a.editor.docs[target.arg].layered {
+            a.editor.select(target.arg)
+            a.sync_document()?
+            project = true
+        }
+    }
+    if project { a.add_images(skins)?; a.gallery = false }
+    else if (a.sidebar && a.drop_x < a.left) || a.gallery { a.import_pngs(skins,dir)? }
+    else { for path in skins { a.open_file(path,true)? } }
+}
+
+pub fn App.pointer_entry(mut a: App, ui: Ui, e: Event, index: u64) needs { std.sys.Fs } fails { Error } {
+    if index >= a.library.len() { return }
+    let path = a.library[index].path.clone()
+    if e.button == 3 {
+        a.selected = path.clone()
+        a.folder = if a.library[index].kind == .Folder { path.clone() } else { parent(path) }
+        a.popup_at = rect(ui.mx,ui.my,0.0,0.0)
+        a.show_menu("context")
+        return
+    }
+    a.open_entry(index,e.clicks > 1)?
+    if a.library[index].depth > 0 {
+        a.drag_path = path.clone()
+        a.drag = "start-entry"
+        a.drag_box = rect(ui.mx,ui.my,1.0,1.0)
+    }
+}
+
+pub fn App.drag_entry(mut a: App, ui: Ui) needs { Native } {
+    if a.drag == "start-entry" || a.drag == "start-folder" {
+        if (ui.mx-a.drag_box.x).abs()+(ui.my-a.drag_box.y).abs() < 6.0 { return }
+        if a.s.skin_directories.contains(a.drag_path) { return }
+        a.drag = "entry"
+    }
+    let path = ""
+    if ui.target(ui.mx,ui.my) is .Some(item) {
+        if (item.id == "entry" || item.id == "card" || item.id == "gallery-node" || item.id == "gallery-parent" || item.id == "gallery-fold") && item.arg < a.library.len() {
+            if a.library[item.arg].kind == .Folder && !within(a.library[item.arg].path,a.drag_path) { path = a.library[item.arg].path.clone() }
+        }
+    }
+    if a.drag_over != path { a.drag_over = move path; a.hover_since = Native.ticks() }
+}
+
+pub fn App.end_drag(mut a: App, ui: Ui, e: Event) needs { Native, std.sys.Fs, ui.desktop.Host } fails { Error } {
+    if a.drag == "note-draw" || a.drag == "note-move" || a.drag == "note-resize" {
+        if (try a.finish_note(ui)) is .Err(err) { a.drag = ""; fail problem(err.message) }
+    }
+    let drag = std.mem.replace(mut a.drag,"")
+    a.editor.end()
+    a.last_texel = .None
+    if drag == "axis" && a.placement.tool == .Rotate { a.frame_skin() }
+    if drag == "swatch" {
+        if ui.target(ui.mx,ui.my) is .Some(target) {
+            if target.id == "swatch" && target.arg != a.drag_arg {
+                a.palette.reorder(a.drag_arg,target.arg)
+                a.selected_swatch = .Some(target.arg)
+                a.save_palette()
+            }
+        }
+    }
+    if drag == "layer" {
+        if ui.target(ui.mx,ui.my) is .Some(target) {
+            if target.id == "layer-select" || target.id == "layer-visible" {
+                a.layer_command(ui,"layer-move",target.arg)?
+            }
+        }
+    }
+    if drag == "start-folder" {
+        let folder = std.mem.replace(mut a.drag_path,"")
+        a.gallery_folder(folder)
+    }
+    if drag == "entry" {
+        let path = std.mem.replace(mut a.drag_path,"")
+        let dir = std.mem.replace(mut a.drag_over,"")
+        if !dir.is_empty() {
+            let copy = if std.os.macos() { e.alt } else { e.ctrl }
+            a.organize(path,dir,basename(path),copy)?
+        }
+    }
+    if ui.target(ui.mx,ui.my).is_none() { a.point(ui.mx,ui.my) }
+}
+
+test "canvas drops add layers or references as one undoable project edit" {
+    provide { std.sys.Host,Native } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let paths = Paths { config:"",data:"",database:"",cache:"",assets:"" }
+        let ui = Ui { window:0,id:0,renderer:0,root:"",regular:"",bold:"" }
+        let a = App { paths:move paths,s:Settings {},catalog:[],grass:blank(0,0) }
+        let project = Project.new("Base",blank(64,64))
+        project.notes.push(Note { kind:.Drawing,name:"Marks" })
+        let _ = a.editor.open(temp.path(),move project,true,false)
+        a.volume = rect(200.0,100.0,600.0,600.0)
+        a.drop_x = 500.0
+        a.drop_y = 220.0
+        let jacket = temp.join("Jacket.png")?
+        create_file(jacket,encoded(blank(64,64))?)?
+        let small = temp.join("Small.png")?
+        create_file(small,encoded(blank(8,8))?)?
+        a.drops = [jacket.clone(),small.clone()]
+        assert (try a.drop_files(ui)).is_err() && a.editor.docs[0].project.layers.len() == 1
+        a.drops = [jacket.clone(),jacket.clone()]
+        a.drop_files(ui)?
+        assert a.editor.docs.len() == 1 && a.editor.docs[0].project.layers.len() == 3
+        assert a.editor.replay(false).is_some() && a.editor.docs[0].project.layers.len() == 1
+        a.pane = "notes"
+        let reference = blank(12,16)
+        put(mut reference,4,[30,80,120,255])
+        let jpeg = temp.join("Sample.jpg")?
+        let webp = temp.join("Color.webp")?
+        let broken = temp.join("Broken.jpg")?
+        create_file(jpeg,image.jpeg_encode(reference,92)?)?
+        create_file(webp,image.webp_encode(reference)?)?
+        create_file(broken,[1u8,2,3])?
+        a.drops = [jpeg.clone(),broken.clone()]
+        assert (try a.drop_files(ui)).is_err() && a.editor.docs[0].project.notes.len() == 1
+        a.drops = [jpeg.clone(),webp.clone(),small.clone()]
+        a.drop_files(ui)?
+        assert a.editor.docs.len() == 1 && a.editor.docs[0].project.notes.len() == 4
+        assert a.editor.docs[0].project.notes[1].reference.w == 12
+        assert a.editor.docs[0].project.notes[1].position == [1.06,0.0]
+        assert pixel_at(a.editor.docs[0].project.notes[2].reference,4) == [30,80,120,255]
+        assert a.editor.docs[0].project.notes[3].reference.h == 8
+        assert a.editor.replay(false).is_some() && a.editor.docs[0].project.notes.len() == 1
+    }
+}

@@ -1,0 +1,229 @@
+namespace skin
+
+pub struct Catalog {
+    pub lang: Language = Language {}
+    pub stamp: str = ""
+    pub dirty: bool = false
+    pub pending: str = ""
+    pub key: str = "#Name"
+    pub query: str = ""
+    pub rows: Vec<str> = []
+    pub scroll: f32 = 0.0
+}
+
+pub fn Catalog.filter(mut c: Catalog, base: Language) {
+    let query = c.query.lower().trim()
+    c.rows.clear()
+    for key in base.strings.keys_view() {
+        if query.is_empty() || key.lower().contains(query) || base.text(key).lower().contains(query) ||
+           c.lang.text(key).lower().contains(query) { c.rows.push(key.clone()) }
+    }
+    for key in c.lang.strings.keys_view() {
+        if !base.strings.contains(key) && (query.is_empty() || key.lower().contains(query) ||
+            c.lang.text(key).lower().contains(query)) { c.rows.push(key.clone()) }
+    }
+    c.rows.sort_by_key { k => match k { "#Name" => "!0", "#Culture" => "!1", _ => k.clone() } }
+    c.scroll = 0.0
+}
+
+pub fn Catalog.value(c: Catalog) -> str {
+    c.lang.text(c.key).replace("\r","\\r").replace("\n","\\n")
+}
+
+priv fn App.begin_catalog(mut a: App, ui: Ui, path: str) needs { Native, std.sys.Fs } fails { Error } {
+    let c = Catalog {}
+    if path.is_empty() {
+        c.lang = a.languages.base.clone()
+        c.lang.strings.insert("#Name","New language")
+        c.lang.strings.insert("#Author","")
+        c.lang.strings.insert("#AuthorContact","")
+        c.dirty = true
+    } else {
+        let data = read_file(path,8388608)?
+        c.lang = Language.parse(data,path)?
+        c.stamp = digest(data)
+    }
+    c.filter(a.languages.base)
+    a.ask(ui,"catalog","Language editor","","")
+    a.catalog_editor = move c
+    a.focus(ui,"lang-value",a.catalog_editor.value())
+}
+
+priv fn App.write_catalog(mut a: App, mut ui: Ui, save_as: bool) -> bool needs { Native, std.sys.Fs, ui.desktop.Host } fails { Error } {
+    let name = a.catalog_editor.lang.text("#Name").trim()
+    let data = a.catalog_editor.lang.encode()?
+    let folder = std.path.join(a.paths.data,"Languages")
+    ensure_dir(folder)?
+    let path = a.catalog_editor.lang.file.clone()
+    let stamp = a.catalog_editor.stamp.clone()
+    let new_name = "${safe_stem(name,"Language")}.lang"
+    if save_as {
+        let .Some(file) = one_file("Save a language catalog",["lang"],folder,new_name)? else { return false }
+        let target = if extension(file) == "lang" { file.clone() } else { "$file.lang" }
+        if target != path { path = move target; stamp = "" }
+    } else if path.is_empty() {
+        path = available_path(folder,stem(new_name),".lang","Copy")?
+    }
+    let local = within(path,folder)
+    if local {
+        if name == "English" { fail problem("Use a new name for your translation.") }
+        if a.languages.catalogs.lookup_str(name) is .Some(existing) {
+            if existing.file != path { fail problem("A catalog already uses this name.") }
+        }
+    }
+    replace_file(path,data,stamp)?
+    a.catalog_editor.lang.file = move path
+    a.catalog_editor.stamp = digest(data)
+    a.catalog_editor.dirty = false
+    if local {
+        a.languages = Languages.load(a.paths)?
+        a.s.language = move name
+        ui.language = ""
+        a.changed()
+    }
+    a.message("Language catalog saved")
+    true
+}
+
+pub fn App.catalog_action(mut a: App, mut ui: Ui, id: str, arg: u64) needs { Native, std.sys.Fs, ui.desktop.Host } fails { Error } {
+    a.modal_error = ""
+    if id == "lang-editor" {
+        let file = if a.languages.catalogs.lookup_str(a.s.language) is .Some(lang) { lang.file.clone() } else { "" }
+        a.begin_catalog(ui,file)?
+        return
+    }
+    let action = id.clone()
+    if id == "lang-resume" || id == "cancel" && !a.catalog_editor.pending.is_empty() {
+        a.catalog_editor.pending = ""
+        a.focus(ui,"lang-value",a.catalog_editor.value())
+        return
+    }
+    if id == "lang-discard" || id == "lang-save-first" {
+        if id == "lang-save-first" && !a.write_catalog(mut ui,false)? { return }
+        action = std.mem.replace(mut a.catalog_editor.pending,"")
+    } else if a.catalog_editor.dirty && (id == "quit" || id == "cancel" || id == "lang-new" || id == "lang-open") {
+        a.catalog_editor.pending = id.clone()
+        a.blur(ui)
+        return
+    }
+    match action {
+        "quit" | "cancel" => {
+            a.catalog_editor = Catalog {}
+            a.dismiss(ui)
+            if action == "quit" { a.close_request(ui,"quit",0)? }
+        },
+        "lang-new" => a.begin_catalog(ui,"")?,
+        "lang-open" => {
+            if one_file("Open language catalog",["lang"],std.path.join(a.paths.data,"Languages"))? is .Some(path) {
+                a.begin_catalog(ui,path)?
+            }
+        },
+        "lang-save" | "lang-as" => { let _ = a.write_catalog(mut ui,action == "lang-as")? },
+        "lang-find" => a.focus(ui,"lang-find",a.catalog_editor.query),
+        "lang-value" => a.focus(ui,"lang-value",a.catalog_editor.value()),
+        "lang-row" => {
+            if arg >= a.catalog_editor.rows.len() { return }
+            a.catalog_editor.key = a.catalog_editor.rows[arg].clone()
+            a.focus(ui,"lang-value",a.catalog_editor.value())
+        },
+        _ => {},
+    }
+}
+
+pub fn App.catalog_key(mut a: App, mut ui: Ui, e: Event) needs { Native, std.sys.Host, ui.desktop.Host } fails { Error } {
+    if !a.catalog_editor.pending.is_empty() {
+        if e.key == 27 { a.command(mut ui,"lang-resume")? }
+        if e.key == 13 { a.command(mut ui,"lang-save-first")? }
+        return
+    }
+    if e.key == 27 { a.command(mut ui,"cancel")?; return }
+    if e.ctrl && e.key == 's' { a.command(mut ui,if e.shift { "lang-as" } else { "lang-save" })?; return }
+    if e.ctrl && e.key == 'f' { a.command(mut ui,"lang-find")?; return }
+    if e.scancode == 43 {
+        a.command(mut ui,if a.field == "lang-find" { "lang-value" } else { "lang-find" })?
+        return
+    }
+    if e.key == 13 || e.scancode == 88 || e.scancode == 82 || e.scancode == 81 {
+        if a.catalog_editor.rows.is_empty() { return }
+        let i = 0u64
+        if a.field != "lang-find" {
+            let key = a.catalog_editor.key.clone()
+            i = a.catalog_editor.rows.find_index { row => row == key } ?? 0
+            if e.scancode == 82 { if i > 0 { i -= 1 } }
+            else if i+1 < a.catalog_editor.rows.len() { i += 1 }
+        }
+        let h = (ui.h-36.0).min(640.0)
+        let visible = ((h-234.0)/30.0).floor()
+        a.catalog_editor.scroll = a.catalog_editor.scroll.clamp((i.to_f32()+1.0-visible).max(0.0),i.to_f32())
+        a.command(mut ui,"lang-row",i)?
+        return
+    }
+    if a.field.is_empty() { return }
+    a.edit_text(ui,e)
+    if a.field == "lang-find" && a.catalog_editor.query != a.input {
+        a.catalog_editor.query = a.input.clone()
+        a.catalog_editor.filter(a.languages.base)
+    } else if a.field == "lang-value" && a.catalog_editor.value() != a.input {
+        let text = a.input.replace("\\r","\r").replace("\\n","\n")
+        a.catalog_editor.lang.strings.insert(a.catalog_editor.key.clone(),move text)
+        a.catalog_editor.dirty = true
+    }
+}
+
+pub fn App.draw_catalog(mut a: App, mut ui: Ui) needs { Native, std.sys.Fs } {
+    let t = ui.colors
+    let c = a.catalog_editor
+    let name = c.lang.text("#Name")
+    let title = if c.dirty { "Language editor  ·  $name  *" } else { "Language editor  ·  $name" }
+    let box = ui.modal((ui.w-36.0).min(920.0),(ui.h-36.0).min(640.0),title)
+    let r = box.inset(20.0)
+    let y = box.y+57.0
+    a.text_field(mut ui,rect(r.x,y,r.w-323.0,32.0),"lang-find",c.query,"Find a key, source text or translation…")
+    ui.box_button(rect(r.right()-312.0,y,73.0,32.0),"New","lang-new")
+    ui.box_button(rect(r.right()-231.0,y,82.0,32.0),"Open…","lang-open")
+    ui.box_button(rect(r.right()-141.0,y,141.0,32.0),"Save a copy…","lang-as")
+    let top = y+73.0
+    let x = r.x+0.30*r.w
+    let tx = r.x+0.65*r.w
+    let width = tx-x-14.0
+    ui.text("Key",r.x+9.0,top-17.0,t.muted,12,true)
+    ui.text("English",x,top-17.0,t.muted,12,true)
+    ui.text("Translation",tx,top-17.0,t.muted,12,true)
+    ui.fill(rect(r.x,top-1.0,r.w,1.0),t.line)
+    let count = ((box.h-234.0)/30.0).floor().to_u64()
+    let start = std.num.min(c.scroll.to_u64(),c.rows.len()-std.num.min(c.rows.len(),count))
+    if c.rows.is_empty() { ui.center("No matching entries",rect(r.x,top+12.0,r.w,44.0),t.muted) }
+    for i in start..std.num.min(start+count,c.rows.len()) {
+        let row = rect(r.x,top+30.0*(i-start).to_f32(),r.w,30.0)
+        let key = c.rows[i]
+        let current = key == c.key
+        if current || ui.over(row) { ui.rounded(row,if current { t.selected } else { t.hover }) }
+        ui.text(key,row.x+9.0,row.cy(),if current { t.active } else { t.muted },12,current,x-row.x-21.0)
+        ui.text(a.languages.base.text(key).replace("\n"," "),x,row.cy(),t.text,13,false,width)
+        ui.text(c.lang.text(key).replace("\n"," "),tx,row.cy(),t.text,13,false,width)
+        ui.action(row,"lang-row",i)
+    }
+    if c.rows.len() > count {
+        let step = count.to_f32()*30.0/c.rows.len().to_f32()
+        ui.rounded(rect(r.right()-4.0,top+step*start.to_f32(),4.0,step*count.to_f32()),t.muted,2.0,149)
+    }
+    let by = r.bottom()-33.0
+    ui.text(c.key,r.x,by-27.0,t.active,12,true,r.w*0.35)
+    ui.text("Use \\n for a line break",r.x+r.w*0.4,by-27.0,t.muted,12)
+    a.text_field(mut ui,rect(r.x,by,r.w-199.0,33.0),"lang-value",c.value())
+    ui.box_button(rect(r.right()-188.0,by,88.0,33.0),"Close","cancel")
+    ui.box_button(rect(r.right()-92.0,by,92.0,33.0),"Save","lang-save",true)
+    if !c.pending.is_empty() {
+        let p = ui.modal(474.0,191.0,"Save this language before continuing?")
+        ui.text("Discarding will lose your changes.",p.x+22.0,p.y+76.0,t.text)
+        ui.box_button(rect(p.x+22.0,p.bottom()-52.0,150.0,32.0),"Keep editing","lang-resume")
+        ui.box_button(rect(p.right()-230.0,p.bottom()-52.0,99.0,32.0),"Discard","lang-discard")
+        ui.box_button(rect(p.right()-121.0,p.bottom()-52.0,99.0,32.0),"Save","lang-save-first",true)
+    }
+    if !a.modal_error.is_empty() {
+        let error = if c.pending.is_empty() { rect(r.x,by-42.0,r.w,28.0) } else { rect(ui.w*0.5-220.0,ui.h*0.5+5.0,440.0,27.0) }
+        ui.fill(error,t.panel)
+        ui.text(a.modal_error,error.x+2.0,error.cy(),t.danger,12,false,error.w-6.0)
+    }
+    a.catalog_editor.scroll = start.to_f32()
+}

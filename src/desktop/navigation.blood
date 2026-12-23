@@ -1,0 +1,51 @@
+namespace skin
+
+pub struct Navigation {
+    pub box: Rect = rect(0.0,0.0,0.0,0.0)
+    pub last: str = ""
+    pub labels: image.Image = blank(0,0)
+}
+
+pub fn Navigation.hit(n: Navigation, camera: Camera, x: f32, y: f32) -> Option<CubeHit> {
+    let r = n.box
+    if !r.contains(x,y) { return .None }
+    camera.cube().hit((x-r.cx())*4.0/r.w,(y-r.cy())*4.0/r.h)
+}
+
+pub fn App.navigation(mut a: App, mut ui: Ui, floating: bool) needs { Native, std.sys.Fs } {
+    let v = a.volume
+    a.nav.box = rect(0.0,0.0,0.0,0.0)
+    if !a.has_doc() || v.w < 144.0 || v.h < 129.0 { return }
+    let side = v.w.min(v.h).min(if floating && ui.w-a.left < 550.0 { 83.0 } else { 116.0 })
+    if !a.hand {
+        let box = rect(v.right()-side,v.y,side,side)
+        a.nav.box = box
+        if a.nav.labels.w == 0 {
+            let file = std.path.join(a.paths.assets,"assets/icons/original/cube_sides.png")
+            a.nav.labels = png(read_file(file) ?? []) ?? blank(1,1)
+        }
+        let hover = math.Vec3.ZERO
+        if a.dialog.is_empty() && a.popup.is_empty() && a.drag.is_empty() {
+            if a.nav.hit(a.camera,ui.mx,ui.my) is .Some(hit) { hover = hit.direction }
+        }
+        let size = (box.w*ui.scale).round().to_u32()
+        let key = "$size/${a.camera.yaw}/${a.camera.pitch}/${hover.x}/${hover.y}/${hover.z}/${ui.colors.accent}/${ui.colors.panel}"
+        if a.nav.last != key || !ui.sprites.contains("orientation") {
+            let img = a.camera.cube().paint(a.nav.labels,size,ui.colors,hover)
+            let _ = ui.upload("orientation",img)
+            a.nav.last = move key
+        }
+        ui.blit(ui.sprites.get("orientation") ?? Sprite {},box)
+        ui.action(box,"orientation",0,"Snap the camera to a face, edge or corner")
+    }
+    if floating || !a.toolbar || v.w < 245.0 { return }
+    let walk = a.world.is_some() && custom_scene(a.s.scene_key()) && a.model.player()
+    let width = if walk { 100.0f32 } else { 69.0f32 }
+    let r = rect(v.right()-width-10.0,v.y+if a.hand { 10.0 } else { side-4.0 },width,36.0)
+    if r.bottom() > v.bottom()-if a.pair.enabled { 48.0 } else { 5.0 } { return }
+    ui.popup(r)
+    let x = r.x+4.0
+    if walk { ui.icon_button(rect(x,r.y+3.0,30.0,30.0),"walk","walk","Walk around"); x += 31.0 }
+    ui.icon_button(rect(x,r.y+3.0,30.0,30.0),"reset-angle","reset-angle","Reset camera")
+    ui.icon_button(rect(x+31.0,r.y+3.0,30.0,30.0),"screenshot","copy-shot","Copy screenshot")
+}

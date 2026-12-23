@@ -1,2 +1,4 @@
 target/
 crates/*/Cargo.lock
+.blood/
+/ae-skin-3d
