@@ -16,7 +16,7 @@ if [[ "$GITHUB_REF" != refs/heads/main ]]; then
     if [[ "$AE_SKIN_BUILD_CHANNEL" == prerelease ]]; then
         flags+=(--prerelease --latest=false)
     fi
-    printf '<!-- ae-skin-build-run: %s -->\n' "$GITHUB_RUN_NUMBER" > "$RUNNER_TEMP/build-id.md"
+    printf '<!-- ae-skin-build-run: %s -->\n' "$AE_SKIN_BUILD_RUN" > "$RUNNER_TEMP/build-id.md"
     gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --notes-file "$RUNNER_TEMP/build-id.md" \
         "${flags[@]}" "${downloads[@]}" SHA256SUMS.txt
     exit
@@ -45,15 +45,15 @@ fi
 # Listing also finds an incomplete draft so a failed first publication can be retried.
 previous_title=$(gh api --paginate "$repo/releases" --jq '.[] | select(.tag_name == "nightly") | .name')
 if [[ $previous_title =~ ^Nightly\ ([0-9]+)\.([0-9]+)\  ]]; then
-    if (( BASH_REMATCH[1] > GITHUB_RUN_NUMBER || (BASH_REMATCH[1] == GITHUB_RUN_NUMBER && BASH_REMATCH[2] > GITHUB_RUN_ATTEMPT) )); then
+    if (( BASH_REMATCH[1] > AE_SKIN_BUILD_RUN || (BASH_REMATCH[1] == AE_SKIN_BUILD_RUN && BASH_REMATCH[2] > GITHUB_RUN_ATTEMPT) )); then
         echo "A newer nightly build is already published."
         exit 0
     fi
 fi
 
 # Stage a distinct set so the previous links keep working throughout the upload.
-build="-nightly-${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
-title="Nightly ${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT} · ${AE_SKIN_NIGHTLY_DATE:?nightly date is required}"
+build="-nightly-${AE_SKIN_BUILD_RUN}.${GITHUB_RUN_ATTEMPT}"
+title="Nightly ${AE_SKIN_BUILD_RUN}.${GITHUB_RUN_ATTEMPT} · ${AE_SKIN_NIGHTLY_DATE:?nightly date is required}"
 assets=()
 notes="$RUNNER_TEMP/nightly-notes.md"
 base_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
