@@ -2,7 +2,7 @@ namespace skin
 
 /// World geometry is independent of the editor texture. Keep one view
 /// per viewport, and discard its attachments whenever the target resizes.
-@derive(Copy,Eq)
+@derive(Eq)
 struct WorldViewKey {
     world: u64
     view: math.Mat4
@@ -67,7 +67,8 @@ fn Gpu.restore_world(mut gpu: Gpu, cmd: u64, g: Geometry, a: App, split: u64) ->
     let .Some(t) = g.terrain else { return false }
     if split == 0 || g.batches[0].slot != SKY_ATLAS || !gpu.backdrop.allocate(gpu.device,g.width,g.height) { return false }
     let key = g.world_view(t,a.world_revision)
-    if gpu.backdrop.key != .Some(key) {
+    let matches = if gpu.backdrop.key is .Some(old) { old == key } else { false }
+    if !matches {
         let c = rgb_float(g.background)
         let color = GpuTarget { texture:gpu.backdrop.color,r:c.x,g:c.y,b:c.z }
         let depth = GpuDepth { texture:gpu.backdrop.depth,store:0,cycle:0 }
@@ -76,7 +77,7 @@ fn Gpu.restore_world(mut gpu: Gpu, cmd: u64, g: Geometry, a: App, split: u64) ->
         Native.gpu_environment(cmd,0,g.environment,128)
         gpu.draw_world(cmd,pass,g,a,split)
         Native.gpu_end(pass)
-        gpu.backdrop.key = .Some(key)
+        gpu.backdrop.key = .Some(move key)
     }
     let copy = Native.gpu_copy(cmd)
     if copy == 0 { return false }

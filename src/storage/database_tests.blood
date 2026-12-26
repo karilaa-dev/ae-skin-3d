@@ -1,5 +1,9 @@
 namespace skin
 
+priv fn App.apply_batch(mut a: App, batch: LibraryBatch) needs { std.sys.Fs } fails { Error } {
+    a.finish_batch(batch,try index_batch(a.paths.database,batch.skins))?
+}
+
 test "SQLite metadata follows moves and distinguishes identical live siblings" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.new()?

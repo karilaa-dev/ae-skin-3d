@@ -1,5 +1,13 @@
 namespace skin
 
+priv fn Editor.preview(e: Editor, x: u32, y: u32, paint: Paint, brush: Brush) -> Option<image.Image> {
+    let patch = e.preview_patch(x,y,paint,brush)
+    let .Some(preview) = patch else { return .None }
+    let out = e.docs[e.active].project.composite()
+    e.docs[e.active].project.compose_area(mut out,preview.area,patch)
+    .Some(move out)
+}
+
 priv fn click(mut e: Editor, x: u32, y: u32, paint: Paint, brush: Brush) {
     e.begin()
     let _ = e.paint(x, y, paint, brush)
@@ -100,8 +108,9 @@ test "clipped previews equal a full layer dab for every brush tool and blend ord
                     let stroke = Stroke { seed:e.revision+1 }
                     let stamp = e.stamp.clone()
                     stroke.dab(mut expected.layers[i].texture,xy[0],xy[1],ink,brush,mut stamp,true)
-                    let result = e.preview(xy[0],xy[1],ink,brush) ?? before.clone()
-                    assert result.pixels == expected.flatten(expected.preset("").visible).pixels
+                    let full = expected.flatten(expected.preset("").visible)
+                    if e.preview(xy[0],xy[1],ink,brush) is .Some(result) { assert result.pixels == full.pixels }
+                    else { assert before.pixels == full.pixels }
                 }
             }
         }

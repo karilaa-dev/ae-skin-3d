@@ -133,14 +133,6 @@ pub fn Editor.line(mut e: Editor, from: [u32; 2], to: [u32; 2], paint: Paint, br
     }
 }
 
-pub fn Editor.preview(e: Editor, x: u32, y: u32, paint: Paint, brush: Brush) -> Option<image.Image> {
-    let patch = e.preview_patch(x,y,paint,brush)
-    let .Some(preview) = patch else { return .None }
-    let out = e.docs[e.active].project.composite()
-    e.docs[e.active].project.compose_area(mut out,preview.area,patch)
-    .Some(move out)
-}
-
 priv fn record(mut e: Editor, move change: Change, dirty: bool) {
     e.revision += 1
     if dirty { e.docs[e.active].revision = e.revision }

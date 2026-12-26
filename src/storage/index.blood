@@ -83,10 +83,6 @@ pub fn read_batch(targets: Vec<IndexTarget>, cache: str, byte_budget: u64 = 6710
     batch
 }
 
-pub fn App.apply_batch(mut a: App, batch: LibraryBatch) needs { std.sys.Fs } fails { Error } {
-    a.finish_batch(batch,try index_batch(a.paths.database,batch.skins))?
-}
-
 fn App.finish_batch(mut a: App, batch: LibraryBatch, result: Result<Vec<Identity>,bsqlite.Error>) needs { std.sys.Fs } fails { Error } {
     for i in batch.remaining { a.waiting.push(i) }
     if batch.changed { a.rescan = true }

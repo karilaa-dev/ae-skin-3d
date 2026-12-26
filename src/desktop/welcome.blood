@@ -180,6 +180,12 @@ priv fn Ui.layout_sample(mut host: Ui, r: Rect, floating: bool, selected: bool) 
     else { host.rounded(check.inset(1.0),t.panel,9.0) }
 }
 
+priv fn Ui.setup_focus(mut host: Ui, r: Rect) {
+    let radius = if r.h > 100.0 { 10.0f32 } else { 6.0f32 }
+    host.ops.insert(0,.Fill { box:r.inset(-4.0),color:host.colors.primary,radius:radius+4.0,alpha:122 }) ?? { return }
+    host.ops.insert(1,.Fill { box:r.inset(-2.0),color:host.colors.panel,radius:radius+2.0,alpha:255 }) ?? { return }
+}
+
 fn Ui.setup_page(mut host: Ui, s: Settings, page: Setup) needs { Native,std.sys.Fs } {
     host.begin(s)
     // The green on the app icon identifies the primary setup action.
@@ -219,12 +225,7 @@ fn Ui.setup_page(mut host: Ui, s: Settings, page: Setup) needs { Native,std.sys.
     }
     host.fill(rect(0.0,y-18.0,host.w,1.0),t.line)
     if page.focus is .Some(i) {
-        if i < host.controls.len() {
-            let r = host.controls[i].box
-            let radius = if r.h > 100.0 { 10.0f32 } else { 6.0f32 }
-            let _ = try host.ops.insert(0,.Fill { box:r.inset(-4.0),color:t.primary,radius:radius+4.0,alpha:122 })
-            let _ = try host.ops.insert(1,.Fill { box:r.inset(-2.0),color:t.panel,radius:radius+2.0,alpha:255 })
-        }
+        if i < host.controls.len() { host.setup_focus(host.controls[i].box) }
     }
     host.cursor(if host.target(host.mx,host.my).is_some() { 11 } else { 0 })
     host.end()

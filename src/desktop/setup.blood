@@ -166,8 +166,8 @@ pub fn setup(paths: Paths, mut s: Settings) -> bool needs { Native, ui.desktop.H
             else { page.include(mut s,[e.text.clone()]) }
         } else if !page.layout && e.kind == DROP_COMPLETE {
             page.dropping = false
-            let paths = std.mem.replace(mut page.drops,[])
-            page.include(mut s,paths)
+            let dropped = std.mem.replace(mut page.drops,[])
+            page.include(mut s,dropped)
         } else { continue }
         if command is .Some(item) {
             ui.cancel_pointer()
