@@ -196,12 +196,25 @@ pub struct SkinFingerprint {
 
 pub fn fingerprint(path: str, st: std.sys.Stat, data: [u8], img: image.Image, cache: str)
     -> SkinFingerprint needs { std.sys.Fs } {
-    let (stored,_) = legacy_tags(data)
+    fingerprint_hashed(path,st,data,img,cache,std.crypto.sha256(data))
+}
+
+fn fingerprint_hashed(path: str, st: std.sys.Stat, data: [u8], img: image.Image, cache: str, encoded: [u8;32])
+    -> SkinFingerprint needs { std.sys.Fs } {
+    let (stored,checked) = legacy_tags(data)
     let initial = if !stored.is_empty() { stored.clone() } else if img.w == img.h { STEVE.clone() } else { "Players/Steve (Minimal)" }
-    let model = detect_model(data,img)
+    let model = detect_tagged(img,stored,checked)
     let switched = initial != model
-    SkinFingerprint { path:path.clone(),stat:st,pixels:pixel_digest(img),encoded:std.crypto.sha256(data),
+    SkinFingerprint { path:path.clone(),stat:st,pixels:pixel_digest(img),encoded,
                       legacy:legacy_choice(cache,path,st),detected:move model,switched }
+}
+
+/// Copies can share the pixel digest and embedded tags. Database identity
+/// and legacy cache choices belong to an individual path and file ID.
+fn SkinFingerprint.at_path(source: SkinFingerprint, path: str, st: std.sys.Stat, cache: str)
+    -> SkinFingerprint needs { std.sys.Fs } {
+    SkinFingerprint { path:path.clone(),stat:st,pixels:source.pixels,encoded:source.encoded,
+                      legacy:legacy_choice(cache,path,st),detected:source.detected.clone(),switched:source.switched }
 }
 
 priv fn write_record(mut db: bsqlite.Database, record: SkinFingerprint, mut copies: Siblings, model: str = "", known: i64 = 0, expected: str = "")

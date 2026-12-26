@@ -307,6 +307,39 @@ test "a partial indexing batch resumes in order before later targets" {
     }
 }
 
+test "identical PNGs share decode work across a batch but have independent legacy choices" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("Skins")?
+        ensure_dir(root)?
+        let cache = temp.join("Cache")?
+        ensure_dir(cache)?
+        let a = App { paths:isolated_paths(temp.path()),s:Settings { skin_directories:[root.clone()] },
+                      catalog:[],grass:blank(0,0) }
+        let image = blank(64,64)
+        let first = encoded(image)?
+        put(mut image,15,[15,25,50,255])
+        let other = encoded(image)?
+        let third = std.path.join(root,"C.png")
+        create_file(std.path.join(root,"A.png"),first)?
+        create_file(std.path.join(root,"B.png"),other)?
+        create_file(third,first)?
+        create_file(std.path.join(root,"D.png"),first)?
+        let st = std.sys.Fs.stat(third)?
+        let ticks = 621355968000000000i64 + st.modified.ns / 100
+        let key = digest("${third.upper()}\n${st.len}\n$ticks").upper()
+        create_file(std.path.join(cache,key),"Mobs/Wolf")?
+        a.refresh()
+        let jobs = a.index_targets()
+        let batch = read_batch(jobs,cache,2*image.pixels.len()+first.len()*3+other.len())
+        assert batch.skins.len() == 4 && batch.remaining.is_empty()
+        assert batch.skins[0].encoded == batch.skins[2].encoded && batch.skins[1].pixels != batch.skins[2].pixels
+        assert batch.skins[2].path == third && batch.skins[0].stat.file_id() != batch.skins[2].stat.file_id()
+        assert batch.skins[0].legacy.is_none() && batch.skins[2].legacy == .Some("Mobs/Wolf") && batch.skins[3].legacy.is_none()
+    }
+}
+
 test "batching identical skins preserves individual IDs, conflicting assignments and moves" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?

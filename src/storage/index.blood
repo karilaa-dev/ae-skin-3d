@@ -48,6 +48,7 @@ pub fn read_batch(targets: Vec<IndexTarget>, cache: str, byte_budget: u64 = 6710
     // Amortize durable commits across many small skins, but publish HD
     // results promptly. Only one source image is retained at a time.
     let bytes = 0u64
+    let decoded: Map<str,u64> = Map.new<str,u64>()
     for item in targets {
         if std.tasks.scope_cancelled() { break }
         if bytes > 0 && bytes >= byte_budget { batch.remaining.push(item.index); continue }
@@ -64,9 +65,17 @@ pub fn read_batch(targets: Vec<IndexTarget>, cache: str, byte_budget: u64 = 6710
             let manifest = std.json.decode_bytes<Manifest>(data) ?? { batch.skipped.push(item.index); continue }
             batch.projects.insert(item.index,manifest.model.clone())
         } else {
-            let img = skin_png(data) ?? { batch.skipped.push(item.index); continue }
-            bytes += img.pixels.len()
-            batch.skins.push(fingerprint(path,st,data,img,cache))
+            let encoded = std.crypto.sha256(data)
+            let key = std.enc.hex_32(encoded)
+            if decoded.get_cloned(key) is .Some(i) {
+                let record = batch.skins[i].at_path(path,st,cache)
+                batch.skins.push(move record)
+            } else {
+                let img = skin_png(data) ?? { batch.skipped.push(item.index); continue }
+                bytes += img.pixels.len()
+                decoded.insert(move key,batch.skins.len())
+                batch.skins.push(fingerprint_hashed(path,st,data,img,cache,encoded))
+            }
             batch.indices.push(item.index)
         }
     }

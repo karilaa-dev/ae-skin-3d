@@ -72,6 +72,10 @@ priv fn same_rect(img: image.Image, x: u32, y: u32, w: u32, h: u32, c: [u8; 4]) 
 
 pub fn detect_model(bytes: [u8], img: image.Image) -> str {
     let (stored, checked) = legacy_tags(bytes)
+    detect_tagged(img,stored,checked)
+}
+
+fn detect_tagged(img: image.Image, stored: str, checked: bool) -> str {
     let legacy = img.w != img.h
     let classic = if legacy { "Players/Steve (Minimal)" } else { STEVE }
     let slim = if legacy { "Players/Alex (Minimal)" } else { ALEX }
