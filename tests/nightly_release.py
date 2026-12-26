@@ -18,7 +18,7 @@ case "$*" in
     "api "*/git/matching-refs/tags/nightly*) echo "$BASE" ;;
     "api "*/compare/*) cat "$RUNNER_TEMP/comparison" ;;
     "api "*/commits\?*) jq "${!#}" "$RUNNER_TEMP/recent" ;;
-    "api --paginate "*) if [[ -n "$BASE" ]]; then echo 'Nightly 20.1 · 2026-01-01'; fi ;;
+    "api --paginate "*) if [[ "$HAS_RELEASE" == 1 ]]; then echo 'Nightly 81.1 · 2026-01-01'; fi ;;
     "api --method PATCH "*|"release "*) ;;
     *) exit 1 ;;
 esac
@@ -26,7 +26,7 @@ esac
 
 
 class NightlyRelease(unittest.TestCase):
-    def publish(self, base, messages, status="ahead"):
+    def publish(self, base, messages, status="ahead", *, has_release=True):
         with tempfile.TemporaryDirectory() as path:
             tmp = Path(path)
             gh = tmp / "gh"
@@ -45,8 +45,10 @@ class NightlyRelease(unittest.TestCase):
                 stem, ext = target.split(".")
                 (tmp / f"ae-skin-3d-{stem}-2026-01-02.{ext}").touch()
             env = dict(os.environ, PATH=path + os.pathsep + os.environ["PATH"], BASE=base,
+                       HAS_RELEASE="1" if has_release else "0",
                        GITHUB_REF="refs/heads/main", GITHUB_SHA=HEAD, GITHUB_REPOSITORY="test/app",
-                       GITHUB_SERVER_URL="https://example.org", GITHUB_RUN_NUMBER="21",
+                       GITHUB_SERVER_URL="https://example.org", GITHUB_RUN_NUMBER="1",
+                       AE_SKIN_BUILD_RUN="82",
                        GITHUB_RUN_ATTEMPT="1", AE_SKIN_NIGHTLY_DATE="2026-01-02", RUNNER_TEMP=path)
             subprocess.run(["bash", ROOT / "packaging/publish-release.sh", tmp], check=True, env=env)
             calls = (tmp / "calls").read_text()
@@ -55,7 +57,8 @@ class NightlyRelease(unittest.TestCase):
                 self.assertNotIn("PATCH", calls)
                 return
             self.assertIn("release edit nightly", calls)
-            self.assertEqual("release create nightly" in calls, not base)
+            self.assertIn("--title Nightly 82.1 ", calls)
+            self.assertEqual("release create nightly" in calls, not has_release)
             self.assertEqual("PATCH" in calls, bool(base and base != HEAD))
             notes = (tmp / "nightly-notes.md").read_text()
             self.assertEqual(notes.count("/releases/download/nightly/"), 4)
@@ -73,10 +76,15 @@ class NightlyRelease(unittest.TestCase):
         self.assertIn(f"View all 10 commits](https://example.org/test/app/compare/{BASE}...{HEAD})", notes)
 
     def test_first_nightly_and_rebuild(self):
-        notes = self.publish("", ["First", "Second"])
+        notes = self.publish("", ["First", "Second"], has_release=False)
         self.assertLess(notes.index("Second"), notes.index("First"))
         self.assertIn("Recent commits", notes)
         self.assertIn("same commit", self.publish(HEAD, []))
+
+    def test_recreate_deleted_release_uses_existing_tag_for_comparison(self):
+        notes = self.publish(BASE, ["Continue nightly numbering"], has_release=False)
+        self.assertIn("Changes since the previous nightly", notes)
+        self.assertIn("-nightly-82.1-2026-01-02", notes)
 
     def test_small_push_uses_the_actual_commit_links(self):
         notes = self.publish(BASE, ["Update the preview", "Fix a crash"])

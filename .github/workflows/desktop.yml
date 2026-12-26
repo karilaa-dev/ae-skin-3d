@@ -29,6 +29,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       channel: ${{ steps.identity.outputs.channel }}
+      build_run: ${{ steps.identity.outputs.build_run }}
       utc: ${{ steps.identity.outputs.utc }}
       nightly_date: ${{ steps.identity.outputs.date }}
       nightly_suffix: ${{ steps.identity.outputs.date && format('-{0}', steps.identity.outputs.date) || '' }}
@@ -48,6 +49,9 @@ jobs:
             exit 0
           fi
           utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          # The last nightly before the SHA-1 migration was 81.1. Installed apps
+          # and the publisher both compare build numbers across repositories.
+          echo "build_run=$((81 + GITHUB_RUN_NUMBER))" >> "$GITHUB_OUTPUT"
           echo "channel=$channel" >> "$GITHUB_OUTPUT"
           echo "utc=$utc" >> "$GITHUB_OUTPUT"
           if [[ "$channel" == nightly ]]; then
@@ -75,7 +79,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/build-desktop
         env: &build_identity
-          AE_SKIN_BUILD_RUN: ${{ needs.identify.outputs.channel && github.run_number || '' }}
+          AE_SKIN_BUILD_RUN: ${{ needs.identify.outputs.build_run }}
           AE_SKIN_BUILD_CHANNEL: ${{ needs.identify.outputs.channel }}
           AE_SKIN_BUILD_UTC: ${{ needs.identify.outputs.utc }}
           AE_SKIN_BUILD_TAG: ${{ github.ref_type == 'tag' && needs.identify.outputs.channel && github.ref_name || '' }}
@@ -187,6 +191,7 @@ jobs:
       - name: Publish tested packages and SHA-256 checksums
         env:
           GH_TOKEN: ${{ github.token }}
+          AE_SKIN_BUILD_RUN: ${{ needs.identify.outputs.build_run }}
           AE_SKIN_BUILD_CHANNEL: ${{ needs.identify.outputs.channel }}
           AE_SKIN_NIGHTLY_DATE: ${{ needs.identify.outputs.nightly_date }}
         run: bash packaging/publish-release.sh dist
