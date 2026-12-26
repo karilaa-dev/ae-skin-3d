@@ -88,7 +88,7 @@ priv fn App.appearance(a: App, mut ui: Ui, r: Rect, row: u64) needs { Native, st
             } else { ui.press(rect(r.right()-w,r.cy()-13.0,w,26.0),s.language,"language-choices",.Segment,0,true) }
         },
         5 => {
-            let channel = s.update_channel.clone() ?? "stable"
+            let channel = s.channel()
             ui.choice(r,"Update channel",["Stable","Pre-release","Nightly"],"pref-channel-update",match channel { "prerelease" => 1, "nightly" => 2, _ => 0 })
         },
         6 => ui.flag(r,"Check for updates at startup","auto-update",s.auto_update),

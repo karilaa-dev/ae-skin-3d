@@ -57,7 +57,7 @@ priv fn get_player_data(url: str, deadline: u64) -> Vec<u8> needs { http.Client,
     if now >= deadline { fail problem("Minecraft skin download timed out") }
     let ms = std.num.max(1u64,(deadline-now)/1000000)
     let response = http.Client.get(url,http.RequestOptions {
-        headers: [("user-agent","ae-skin-3d/0.1.0")]
+        headers: [("user-agent","ae-skin-3d/$APP_VERSION")]
         timeout: .Some(http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms })
         max_response_bytes: .Some(1048576)
     }) ?? { fail problem("Cannot reach the Minecraft skin service") }
