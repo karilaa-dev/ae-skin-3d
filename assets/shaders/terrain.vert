@@ -27,10 +27,14 @@ vec3 cornerLight() {
 }
 
 void main() {
+    // Each quad shares its plane. Clip all four corners before lighting.
+    if (dot(normal.xyz,camera.xyz) < normal.w) {
+        gl_Position = vec4(0,0,2,1);
+        return;
+    }
     vec3 p = (view * vec4(position.xyz,1.0)).xyz;
     // Match the reciprocal depth used by the foreground, including its bias.
     gl_Position = vec4(p.xy * lens.xy, 0.125, -p.z);
-    if (dot(normal.xyz,camera.xyz) < normal.w) gl_Position = vec4(0,0,2,1);
     samplePoint = vec3(uvLight.xy, -p.z);
     vec3 lighting = (camera.w > 0.0 && color.a > 0.0)
         ? cornerLight() : lightmap[int(position.w)].xyz;
