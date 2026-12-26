@@ -127,9 +127,15 @@ priv fn App.poll_inputs(mut a: App, mut ui: Ui, idle: i32, writing: bool) -> Opt
         if writing && e.kind != MOTION && e.kind != WHEEL && e.kind != EXPOSED && e.kind != RESIZED {
             return .Some(move e)
         }
+        let menu_closed = a.popup.is_empty()
+        let dialog_closed = a.dialog.is_empty()
+        let menu_click = !menu_closed && (e.kind == DOWN || e.kind == UP)
         a.dispatch_event(mut ui,e)
         wait = 0
         if a.stopped { break }
+        // A popup replaces the controls beneath it. Let the next frame
+        // install its hit targets before consuming another queued click.
+        if a.redraw && (menu_click || menu_closed != a.popup.is_empty() || dialog_closed != a.dialog.is_empty()) { break }
     }
     .None
 }

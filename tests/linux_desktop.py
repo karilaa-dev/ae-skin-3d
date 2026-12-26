@@ -261,6 +261,15 @@ def verify_stamp_preview(binary, profile):
                 xdotool("mousemove", "--window", window, "20", "15")
                 wait_for(lambda: pixel(x, y) == blue, "unmodified skin after effect preview")
             assert target.read_bytes() == target_bytes
+            # Queue the context menu and its first item without a delay.
+            # The second click sits over Target in the underlying file list.
+            xdotool("mousemove", "--window", window, "68", "172",
+                    "mousedown", "3", "mouseup", "3",
+                    "mousemove", "--window", window, "152", "186",
+                    "mousedown", "1", "mouseup", "1")
+            manifest = library / "Source Project" / "skin-project.json"
+            wait_for(manifest.is_file, "the context menu to convert Source")
+            assert target.read_bytes() == target_bytes
         finally:
             app.terminate()
             app.wait(timeout=15)
