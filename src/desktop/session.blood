@@ -35,6 +35,11 @@ pub struct App {
     pub sheet: Sheet = Sheet {}
     pub image: image.Image = blank(0,0)
     pub image_dirty: bool = true
+    // None requests a complete rebuild. An empty patch only moves the
+    // preview. Each renderer can skip revisions while its pane is hidden.
+    dirty_area: Option<Face> = .None
+    preview_area: Face = EMPTY_FACE
+    image_area: Option<Face> = .None
     pub image_revision: u64 = 0
     pub split_drag: SplitDrag = SplitDrag {}
     pub sheet_revision: u64 = 0
@@ -211,7 +216,18 @@ pub fn App.message(mut a: App, text: str) needs { Native } {
 /// An editable stroke can change pixels before it receives a history ID.
 pub fn App.redraw_view(mut a: App) { a.redraw = true; a.render = true; a.preview.dirty = true }
 
-pub fn App.invalidate(mut a: App) { a.image_dirty = true; a.redraw_view() }
+pub fn App.invalidate(mut a: App) {
+    a.image_dirty = true
+    a.dirty_area = .None
+    a.redraw_view()
+}
+
+fn App.touch(mut a: App, area: Face = EMPTY_FACE) {
+    if !a.image_dirty { a.dirty_area = .Some(area) }
+    else if a.dirty_area is .Some(old) { a.dirty_area = .Some(old.union(area)) }
+    a.image_dirty = true
+    a.redraw_view()
+}
 
 pub fn App.changed(mut a: App) {
     a.config_dirty = true
@@ -411,7 +427,8 @@ pub fn App.current(a: App) -> [u8;4] { if a.picking_secondary { a.paint.secondar
 pub fn App.select_color(mut a: App, color: [u8;4]) {
     if a.picking_secondary { a.paint.secondary = color } else { a.paint.primary = color }
     a.hsv = remembered_hsv(color,a.hsv)
-    a.invalidate()
+    if a.hover.is_some() { a.refresh_hover() }
+    else { a.redraw = true }
 }
 
 pub fn App.ink(a: App) -> Paint {

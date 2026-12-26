@@ -132,7 +132,8 @@ priv fn Gpu.resize(mut gpu: Gpu, renderer: u64, w: u32, h: u32) -> bool needs { 
     gpu.target != 0
 }
 
-priv fn Atlas.write(mut source: Atlas, device: u64, pass: u64, image: image.Image, revision: Pixels) -> bool needs { Native } {
+priv fn Atlas.write(mut source: Atlas, device: u64, pass: u64, image: image.Image, revision: Pixels,
+                    patch: Option<Face> = .None) -> bool needs { Native } {
     let w = image.w
     let h = image.h
     if w == 0 || h == 0 { return false }
@@ -147,9 +148,26 @@ priv fn Atlas.write(mut source: Atlas, device: u64, pass: u64, image: image.Imag
     } else if source.revision == .Some(revision) { return true }
     let dst = Native.map_transfer(device,source.staging,true)
     if dst == 0 { return false }
-    let _ = Native.copy_shader(dst,image.pixels,bytes)
+    let area = Face { x:0,y:0,w,h }
+    if revision is .Editor(n) {
+        if n > 0 && source.revision == .Some(.Editor(n-1)) {
+            if patch is .Some(r) { if r.inside(w,h) { area = r } }
+        }
+    }
+    let full = area.w == w && area.h == h
+    if full { let _ = Native.copy_shader(dst,image.pixels,bytes) }
+    else {
+        let pitch = area.w.to_u64()*4
+        for row in 0..area.h.to_u64() {
+            let start = ((area.y.to_u64()+row)*w.to_u64()+area.x.to_u64())*4
+            let _ = Native.copy_shader(dst+row*pitch,image.pixels[start..start+pitch],pitch)
+        }
+    }
     Native.unmap_transfer(device,source.staging)
-    Native.gpu_write(pass,[source.staging,0,0],GpuRegion { texture: source.texture, width:w, height:h },true)
+    // A cycled destination has undefined previous contents. Only a full
+    // replacement can rotate to another texture in the SDL GPU pool.
+    Native.gpu_write(pass,[source.staging,0,0],GpuRegion { texture:source.texture,
+                     x:area.x,y:area.y,width:area.w,height:area.h },full)
     source.revision = .Some(revision)
     if revision == .Fixed { Native.release_transfer(device,source.staging); source.staging = 0 }
     true
@@ -206,7 +224,7 @@ priv fn Gpu.upload_scene(mut gpu: Gpu, cmd: u64, geometry: Geometry, a: App, gal
             SKIN_ATLAS | CAPE_ATLAS => {
                 if gallery { gpu.sources[slot].write(device,pass,a.browser.texture,.Gallery(a.gallery_revision)) }
                 else if (batch.slot == CAPE_ATLAS) == (a.paired() && a.pair.editing_cape) {
-                    gpu.sources[slot].write(device,pass,a.image,.Editor(a.image_revision))
+                    gpu.sources[slot].write(device,pass,a.image,.Editor(a.image_revision),a.image_area)
                 } else { gpu.sources[slot].write(device,pass,a.pair.texture,.Editor(a.image_revision)) }
             },
             GRASS_ATLAS => gpu.sources[slot].write(device,pass,a.grass,.Fixed),

@@ -134,20 +134,11 @@ pub fn Editor.line(mut e: Editor, from: [u32; 2], to: [u32; 2], paint: Paint, br
 }
 
 pub fn Editor.preview(e: Editor, x: u32, y: u32, paint: Paint, brush: Brush) -> Option<image.Image> {
-    if e.painting || e.docs.is_empty() || !e.docs[e.active].editable() || paint.tool is .Camera | .Dropper {
-        return .None
-    }
-    if x >= e.docs[e.active].width() || y >= e.docs[e.active].height() { return .None }
-    let index = e.docs[e.active].project.active
-    let stroke = Stroke { seed: e.revision + 1 }
-    let stamp = if paint.tool == .Stamp { e.stamp.clone() } else { Stamp {} }
-    let img = e.docs[e.active].project.layers[index].texture.clone()
-    stroke.dab(mut img, x, y, paint, brush, mut stamp, true)
-    if !stroke.changed() && paint.tool != .Fill && !(paint.tool == .Stamp && paint.shift) { return .None }
-    if e.docs[e.active].project.layers.len() == 1 { return .Some(move img) }
-    let out = e.docs[e.active].project.clone()
-    out.layers[index].texture = move img
-    .Some(out.composite())
+    let patch = e.preview_patch(x,y,paint,brush)
+    let .Some(preview) = patch else { return .None }
+    let out = e.docs[e.active].project.composite()
+    e.docs[e.active].project.compose_area(mut out,preview.area,patch)
+    .Some(move out)
 }
 
 priv fn record(mut e: Editor, move change: Change, dirty: bool) {

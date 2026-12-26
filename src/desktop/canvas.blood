@@ -158,8 +158,8 @@ pub fn App.hit_face(a: App, hit: Hit) -> Option<Face> {
 }
 
 pub fn App.refresh_hover(mut a: App) {
-    if a.paint.tool is .Dropper | .Camera { a.redraw = true }
-    else { a.invalidate() }
+    if a.paint.tool is .Dropper | .Camera && a.preview_area.empty() { a.redraw = true }
+    else { a.touch() }
 }
 
 pub fn App.point(mut a: App, x: f32, y: f32) {
@@ -187,13 +187,20 @@ pub fn App.apply_point(mut a: App, x: f32, y: f32) {
     let t = [hit.x,hit.y]
     if a.last_texel == .Some(t) { return }
     if ink.tool == .Fill { ink.face = if a.limit_face { a.hit_face(hit) } else { .None } }
+    let i = a.editor.active
+    let w = a.editor.docs[i].width()
+    let h = a.editor.docs[i].height()
+    let area = a.brush.footprint(hit.x,hit.y,w,h)
     if hit.part == std.u64.MAX && a.last_texel.is_some() && ink.tool != .Dropper {
-        a.editor.line(a.last_texel ?? t,t,ink,a.brush)
+        let start = a.last_texel ?? t
+        a.editor.line(start,t,ink,a.brush)
+        area = area.union(a.brush.footprint(start[0],start[1],w,h))
     } else if a.editor.paint(hit.x,hit.y,ink,a.brush) is .Some(c) {
         a.picked(c,ink.shift)
     }
     a.last_texel = .Some(t)
-    a.invalidate()
+    if ink.tool == .Fill { a.invalidate() }
+    else if ink.tool != .Dropper { a.touch(area) }
 }
 
 pub fn App.stroke(mut a: App, x: f32, y: f32) {
@@ -209,18 +216,32 @@ pub fn App.stroke(mut a: App, x: f32, y: f32) {
     a.apply_point(x,y)
 }
 
-pub fn App.presented(a: App) -> image.Image {
-    if a.hover is .Some(t) {
-        if a.editor.preview(t[0],t[1],a.ink(),a.brush) is .Some(img) { return move img }
-    }
-    a.editor.docs[a.editor.active].project.composite()
-}
-
 pub fn App.sync_texture(mut a: App) {
     if !a.image_dirty { return }
-    a.image = a.presented()
-    a.image_revision += 1
+    let doc = a.editor.docs[a.editor.active]
+    let update = a.dirty_area
+    if doc.width() != a.image.w || doc.height() != a.image.h { update = .None }
+    if update is .Some(area) {
+        // Restore the last hover before compositing the next one. The
+        // intervening pixels need no work, even when the pointer jumps.
+        let restore = area.union(a.preview_area)
+        doc.project.compose_area(mut a.image,restore)
+        update = .Some(restore)
+    } else { a.image = doc.project.composite() }
+    a.preview_area = EMPTY_FACE
+    if a.hover is .Some(t) {
+        let preview = a.editor.preview_patch(t[0],t[1],a.ink(),a.brush)
+        if preview is .Some(patch) {
+            a.preview_area = patch.area
+            doc.project.compose_area(mut a.image,a.preview_area,preview)
+            if update is .Some(area) { update = .Some(area.union(a.preview_area)) }
+        }
+    }
     a.image_dirty = false
+    a.dirty_area = .None
+    if update is .Some(r) { if r.empty() { return } }
+    a.image_area = update
+    a.image_revision += 1
 }
 
 pub fn App.options(a: App) -> ViewOptions {
@@ -371,7 +392,10 @@ priv fn App.draw_atlas(a: App, mut host: Ui, other: bool, stamp: str) -> str nee
     }
     let refresh = a.sheet_revision != a.image_revision
     if other { host.picture("paired",a.pair.texture,sample,refresh) }
-    else { host.picture("sheet",a.image,sample,refresh) }
+    else {
+        let patch: Option<Face> = if a.sheet_revision+1 == a.image_revision { a.image_area } else { .None }
+        host.picture("sheet",a.image,sample,refresh,255,patch)
+    }
     if a.s.grid { host.sheet_grid(area,box,v,setting_color(a.s.grid_color,0xffffff)) }
     let key = ""
     if a.s.texture_overlay {
@@ -501,4 +525,45 @@ test "resized skin maps the whole texture onto its model atlas" {
     assert v.at(202.0,212.0) == .Some([48,64])
     assert v.at(393.99,403.99) == .Some([95,127])
     assert v.at(202.0,404.0).is_none()
+}
+
+test "partial texture updates restore hover, include interpolated strokes and respect a full refresh" {
+    let paths = Paths { config:"",data:"",database:"",cache:"",assets:"." }
+    let a = App { paths:move paths,s:Settings { view_mode:"texture" },catalog:[],grass:blank(0,0) }
+    let base = blank(64,64)
+    put(mut base,0,[17,66,182,0])
+    let p = Project.new("Base",base.clone())
+    assert p.add("Top",blank(64,64))
+    let _ = a.editor.open("Test",move p,true,false)
+    let _ = a.layout_canvas(rect(0.0,0.0,800.0,600.0))
+    let v = a.local_sheet(false)
+    a.paint = Paint { primary:[101,43,209,176] }
+    a.brush = Brush.new(4,false)
+    a.sync_texture()
+    assert a.image.pixels == base.pixels && a.image_area.is_none()
+    a.point(v.x+v.pixel*0.5,v.y+v.row*0.5)
+    a.sync_texture()
+    assert a.image_area == .Some(Face { x:0,y:0,w:2,h:2 })
+    assert texel(a.image,0,0) == a.paint.primary
+    a.point(v.x+v.pixel*12.5,v.y+v.row*13.5)
+    a.sync_texture()
+    assert a.image_area == .Some(Face { x:0,y:0,w:14,h:15 })
+    assert texel(a.image,0,0) == [17,66,182,0]
+    a.point(-1.0,-1.0)
+    a.sync_texture()
+    assert a.image.pixels == base.pixels
+    a.editor.begin()
+    a.apply_point(v.x+v.pixel*30.5,v.y+v.row*26.5)
+    a.sync_texture()
+    a.apply_point(v.x+v.pixel*1.5,v.y+v.row*4.5)
+    a.apply_point(v.x+v.pixel*56.5,v.y+v.row*14.5)
+    a.sync_texture()
+    assert a.image_area == .Some(Face { x:0,y:2,w:58,h:26 })
+    assert a.image.pixels == a.editor.docs[0].project.composite().pixels
+    a.editor.end()
+    assert a.editor.replay(false).is_some()
+    a.invalidate()
+    a.touch(Face { x:2,y:3,w:1,h:1 })
+    a.sync_texture()
+    assert a.image.pixels == base.pixels && a.image_area.is_none()
 }

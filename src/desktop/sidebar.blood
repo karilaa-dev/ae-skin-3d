@@ -182,7 +182,10 @@ pub fn App.draw(mut a: App, mut ui: Ui) needs { Native, std.sys.Fs } {
         if a.pair.enabled { a.accessories(mut ui,w.accessories) }
         ui.unclip()
         if a.sidebar { a.sidebar_draw(mut ui,w.sidebar) }
-        if a.walk.active.is_some() || a.camera_drag() {
+        // The OpenGL fallback rounds thumbnail coordinates differently
+        // on a render target. Preserve its direct sampling during edits.
+        let brush_motion = ui.gpu.device != 0 && (a.drag == "paint" || a.hover.is_some())
+        if a.walk.active.is_some() || a.camera_drag() || brush_motion {
             ui.cache.end = ui.ops.len()
         }
         a.draw_canvas(mut ui,w.canvas)

@@ -54,7 +54,7 @@ priv fn Ui.copy_region(host: Ui, r: Rect) needs { Native } {
     let _ = Native.blit(host.renderer,host.cache.handle,.Some(src),r.values())
 }
 
-/// Retain the static header and sidebar while orbiting or panning. The
+/// Retain the header and sidebar during camera and brush motion. The
 /// viewport, cube, floating panels, status and dialogs remain independent.
 /// A failed allocation leaves the regular paint path in charge.
 pub fn Ui.paint_chrome(mut host: Ui) -> u64 needs { Native } {

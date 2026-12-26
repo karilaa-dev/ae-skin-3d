@@ -1,5 +1,7 @@
 namespace skin
 
+struct ClippedLabel { width: f32, text: str }
+
 priv fn Ui.font(mut ui: Ui, size: u32, bold: bool) -> u64 needs { Native } {
     let key = if bold { 1000+size } else { size }
     if ui.fonts.get_cloned(key) is .Some(font) { return font }
@@ -11,12 +13,21 @@ priv fn Ui.font(mut ui: Ui, size: u32, bold: bool) -> u64 needs { Native } {
 
 pub fn Ui.width(mut ui: Ui, text: str, size: u32 = 13, bold: bool = false) -> f32 needs { Native } {
     if text.is_empty() { return 0.0 }
+    let key = if text.len() <= 1024 { "$size/$bold/$text" } else { "" }
+    if !key.is_empty() {
+        if ui.widths.lookup_str(key) is .Some(width) { return width }
+    }
     let w = 0i32
     let h = 0i32
     let font = ui.font(size,bold)
     if font == 0 { return 0.0 }
-    let _ = Native.measure(font,text,mut w,mut h)
-    w.to_f32()/ui.pixel_scale
+    if !Native.measure(font,text,mut w,mut h) { return 0.0 }
+    let width = w.to_f32()/ui.pixel_scale
+    if !key.is_empty() {
+        if ui.widths.len() >= 2048 { ui.widths.clear() }
+        ui.widths.insert(move key,width)
+    }
+    width
 }
 
 fn Ui.label(mut ui: Ui, text: str, size: u32, bold: bool, italic: bool = false) -> Sprite needs { Native } {
@@ -72,10 +83,11 @@ pub fn Ui.drop_sprite(mut ui: Ui, key: str) needs { Native } {
     if ui.sprites.remove(key) is .Some(image) { Native.release(image.handle) }
 }
 
-pub fn Ui.upload(mut ui: Ui, key: str, img: image.Image, monochrome: bool = false) -> Sprite needs { Native } {
+pub fn Ui.upload(mut ui: Ui, key: str, img: image.Image, monochrome: bool = false, patch: Option<Face> = .None) -> Sprite needs { Native } {
     if img.w == 0 || img.h == 0 { return Sprite {} }
     let sprite = ui.sprites.get(key) ?? Sprite {}
-    if sprite.handle == 0 || sprite.w != img.w.to_f32() || sprite.h != img.h.to_f32() {
+    let replace = sprite.handle == 0 || sprite.w != img.w.to_f32() || sprite.h != img.h.to_f32()
+    if replace {
         ui.drop_sprite(key)
         let handle = Native.texture(ui.renderer,RGBA32,1,img.w.to_i32(),img.h.to_i32())
         if handle == 0 { return Sprite {} }
@@ -85,13 +97,21 @@ pub fn Ui.upload(mut ui: Ui, key: str, img: image.Image, monochrome: bool = fals
     ui.uploads += 1
     sprite.revision = ui.uploads
     ui.sprites.insert(key.clone(),sprite)
+    if !replace && patch is .Some(r) {
+        if r.inside(img.w,img.h) {
+            let from = (r.y.to_u64()*img.w.to_u64()+r.x.to_u64())*4
+            let bounds = [r.x.to_i32(),r.y.to_i32(),r.w.to_i32(),r.h.to_i32()]
+            if Native.upload_rect(sprite.handle,bounds,img.pixels[from..],img.w.to_i32()*4) { return sprite }
+        }
+    }
     let _ = Native.upload(sprite.handle,0,img.pixels,img.w.to_i32()*4)
     sprite
 }
 
-pub fn Ui.picture(mut ui: Ui, key: str, img: image.Image, r: Rect, refresh: bool = false, alpha: u8 = 255) needs { Native } {
+pub fn Ui.picture(mut ui: Ui, key: str, img: image.Image, r: Rect, refresh: bool = false, alpha: u8 = 255,
+                  patch: Option<Face> = .None) needs { Native } {
     let sprite = ui.sprites.get(key) ?? Sprite {}
-    if refresh || sprite.handle == 0 { sprite = ui.upload(key,img) }
+    if refresh || sprite.handle == 0 { sprite = ui.upload(key,img,false,patch) }
     ui.blit(sprite,r,0xffffff,alpha)
 }
 
@@ -177,6 +197,10 @@ pub fn Ui.popup(mut ui: Ui, r: Rect) needs { Native } {
 pub fn Ui.shortened(mut host: Ui, text: str, width: f32, size: u32 = 13) -> str needs { Native } {
     if width < 5.0 { return "" }
     if host.width(text,size) <= width { return text.clone() }
+    let key = if text.len() <= 1024 { "$size/$text" } else { "" }
+    if !key.is_empty() {
+        if host.clipped_labels.lookup_str(key) is .Some(item) { if item.width == width { return item.text.clone() } }
+    }
     let limit = width-host.width("…",size)
     let n = 0u64
     while n < text.len() {
@@ -184,7 +208,12 @@ pub fn Ui.shortened(mut host: Ui, text: str, width: f32, size: u32 = 13) -> str 
         if host.width(text[0..end].clone(),size) > limit { break }
         n = end
     }
-    "${text[0..n]}…"
+    let value = "${text[0..n]}…"
+    if !key.is_empty() {
+        if host.clipped_labels.len() >= 512 { host.clipped_labels.clear() }
+        host.clipped_labels.insert(move key,ClippedLabel { width,text:value.clone() })
+    }
+    value
 }
 
 pub fn Ui.divider(mut host: Ui, x: f32, cy: f32) needs { Native } {

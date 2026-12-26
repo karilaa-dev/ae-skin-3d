@@ -156,6 +156,8 @@ pub struct Ui {
     pub sprites: Map<str,Sprite> = Map.new<str,Sprite>()
     priv fonts: Map<u32,u64> = Map.new<u32,u64>()
     priv labels: Map<str,Sprite> = Map.new<str,Sprite>()
+    widths: Map<str,f32> = Map.new<str,f32>()
+    clipped_labels: Map<str,ClippedLabel> = Map.new<str,ClippedLabel>()
     priv regular: str
     priv bold: str
 }
@@ -242,6 +244,8 @@ pub fn Ui.resize(mut ui: Ui, scale: f32, preview: bool = false) needs { Native }
     let actual = ui.scale*pixels.to_f32()/w.to_f32()
     if ui.pixel_scale != actual {
         ui.pixel_scale = actual
+        ui.widths.clear()
+        ui.clipped_labels.clear()
         for item in ui.labels.values_view() { Native.release(item.handle) }
         ui.labels.clear()
         for font in ui.fonts.values_view() { Native.close_font(font) }

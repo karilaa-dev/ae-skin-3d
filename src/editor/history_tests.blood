@@ -73,3 +73,38 @@ test "hidden layers and read-only documents cannot be painted" {
     assert !e.resize(4, 2, false) && !e.model("Players/Alex")
     assert !e.docs[1].dirty() && e.undo.len() == 1
 }
+
+test "clipped previews equal a full layer dab for every brush tool and blend order" {
+    let src = blank(9,6)
+    for k in 0..54u64 {
+        put(mut src,k,[(k*4).to_u8(),(202-k).to_u8(),51,if k%4 == 0 { 0 } else { 151 }])
+    }
+    let brush = Brush { w:4,h:3,alpha:[255,162,0,33,44,51,255,0,240,250,200,83] }
+    let p = Project.new("base",src.clone())
+    assert p.add("ink",src.clone())
+    assert p.add("shade",src.clone())
+    p.active = 1
+    let e = Editor {}
+    let _ = e.open("a",move p,true,false)
+    click(mut e,5,3,Paint { tool:.Stamp,shift:true },brush)
+    let before = e.docs[0].project.composite()
+    for i in 0..3u64 {
+        e.docs[0].project.active = i
+        assert e.docs[0].project.composite().pixels == before.pixels
+        for tool in [Tool.Pencil,Tool.Stamp,Tool.Noise,Tool.DodgeBurn,Tool.DarkenLighten,Tool.Eraser,Tool.Fill] {
+            for shift in [false,true] {
+                let ink = Paint { tool,shift,primary:[24,53,88,150],secondary:[44,241,147,223] }
+                for xy in [[0u32,0],[8,5],[3,3],[8,1],[1,4]] {
+                    if tool == .Fill && shift { ink.face = .Some(Face { x:xy[0]/2,y:xy[1]/2,w:11,h:9 }) }
+                    let expected = e.docs[0].project.clone()
+                    let stroke = Stroke { seed:e.revision+1 }
+                    let stamp = e.stamp.clone()
+                    stroke.dab(mut expected.layers[i].texture,xy[0],xy[1],ink,brush,mut stamp,true)
+                    let result = e.preview(xy[0],xy[1],ink,brush) ?? before.clone()
+                    assert result.pixels == expected.flatten(expected.preset("").visible).pixels
+                }
+            }
+        }
+        assert e.docs[0].project.composite().pixels == before.pixels && !e.docs[0].dirty()
+    }
+}

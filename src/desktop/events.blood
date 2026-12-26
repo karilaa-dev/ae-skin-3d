@@ -407,6 +407,17 @@ priv fn App.scroll_view(mut a: App, ui: Ui, e: Event) {
     }
 }
 
+/// Moving between two unobstructed canvas points only changes the UI
+/// when the hit texel or fill face changes. Entering or leaving a control,
+/// divider, or the orientation cube still updates its hover and cursor.
+priv fn App.canvas_motion(a: App, ui: Ui, x: f32, y: f32) -> bool {
+    if !a.drag.is_empty() || a.gallery || a.placement.active || !a.popup.is_empty() || !a.dialog.is_empty() ||
+       !a.has_doc() || ui.kit.pressed.is_some() || ui.kit.hover.is_some() || !ui.hint.label.is_empty() { return false }
+    if !(ui.over(a.flat) && a.flat.contains(x,y)) && !(ui.over(a.volume) && a.volume.contains(x,y)) { return false }
+    if ui.over(a.nav.box) || a.nav.box.contains(x,y) { return false }
+    ui.target(ui.mx,ui.my).is_none() && ui.target(x,y).is_none()
+}
+
 pub fn App.handle(mut a: App, mut ui: Ui, e: Event) needs { Native, ui.desktop.Host, std.sys.Host } fails { Error } {
     if a.detached && e.window == a.preview.id {
         if e.kind == KEY_DOWN && e.ctrl && e.key == 'q' { a.command(mut ui,"quit")? }
@@ -431,7 +442,7 @@ pub fn App.handle(mut a: App, mut ui: Ui, e: Event) needs { Native, ui.desktop.H
         a.redraw = true
         return
     }
-    if e.kind == EXPOSED || e.kind == RESIZED { a.invalidate(); return }
+    if e.kind == EXPOSED || e.kind == RESIZED { a.redraw_view(); return }
     if e.kind == BLUR || e.kind == LEAVE {
         ui.cancel_pointer()
         if e.kind == BLUR { a.editor.end(); a.drag = ""; a.paint.shift = false; a.limit_face = false }
@@ -526,7 +537,7 @@ pub fn App.handle(mut a: App, mut ui: Ui, e: Event) needs { Native, ui.desktop.H
         a.shortcut(mut ui,e)?
     }
     if e.kind == MOTION || e.kind == DOWN || e.kind == UP || e.kind == WHEEL {
-        a.redraw = true
+        if e.kind != MOTION || !a.canvas_motion(ui,e.x/ui.scale,e.y/ui.scale) { a.redraw = true }
         ui.mx = e.x/ui.scale
         ui.my = e.y/ui.scale
         if e.kind == MOTION { ui.hover_tip(a.drag.is_empty()) }

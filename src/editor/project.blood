@@ -198,20 +198,36 @@ pub fn Project.apply(mut p: Project, index: u64) -> bool {
     true
 }
 
-pub fn Project.composite(p: Project) -> image.Image { p.flatten(p.preset("").visible) }
+fn composite_run(mut out: image.Image, dest: u64, src: image.Image, start: u64, count: u64) {
+    for k in 0..count {
+        let c = pixel_at(src,start+k)
+        if c[3] != 0 {
+            let result = over(c,pixel_at(out,dest+k))
+            put(mut out,dest+k,result)
+        }
+    }
+}
+
+priv fn composite_layer(mut out: image.Image, src: image.Image) {
+    if out.w == 0 { out = src.clone(); return }
+    let count = out.pixels.len()/4
+    composite_run(mut out,0,src,0,count)
+}
+
+pub fn Project.composite(p: Project) -> image.Image {
+    let out = blank(0,0)
+    for layer in p.layers {
+        if layer.visible { composite_layer(mut out,layer.texture) }
+    }
+    if out.w == 0 { return blank(p.layers[0].texture.w,p.layers[0].texture.h) }
+    out
+}
 
 pub fn Project.flatten(p: Project, order: Vec<u64>) -> image.Image {
     let out = blank(0, 0)
     for id in order {
         let .Some(i) = p.index(id) else { continue }
-        if out.w == 0 { out = p.layers[i].texture.clone(); continue }
-        for k in 0..(out.pixels.len() / 4) {
-            let c = pixel_at(p.layers[i].texture, k)
-            if c[3] != 0 {
-                let result = over(c, pixel_at(out, k))
-                put(mut out, k, result)
-            }
-        }
+        composite_layer(mut out,p.layers[i].texture)
     }
     if out.w == 0 { return blank(p.layers[0].texture.w, p.layers[0].texture.h) }
     out

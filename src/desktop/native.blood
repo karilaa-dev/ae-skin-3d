@@ -113,6 +113,7 @@ pub extern service Native {
     fn alpha(texture: u64, alpha: u8) -> bool = "SDL_SetTextureAlphaMod"
     fn tint(texture: u64, red: u8, green: u8, blue: u8) -> bool = "SDL_SetTextureColorMod"
     fn upload(texture: u64, area: u64, @ptr pixels: [u8], pitch: i32) -> bool = "SDL_UpdateTexture"
+    fn upload_rect(texture: u64, @ptr area: [i32], @ptr pixels: [u8], pitch: i32) -> bool = "SDL_UpdateTexture"
     fn blit(renderer: u64, texture: u64, @ptr source: Option<[f32]>, @ptr dest: [f32]) -> bool = "SDL_RenderTexture"
     fn nine(renderer: u64, texture: u64, src: u64, left: f32, right: f32, top: f32, bottom: f32, scale: f32, @ptr dest: [f32]) -> bool = "SDL_RenderTexture9Grid"
     fn release(texture: u64) = "SDL_DestroyTexture"
