@@ -123,7 +123,7 @@ priv fn App.poll_inputs(mut a: App, mut ui: Ui, idle: i32, writing: bool) -> Opt
     needs { Native,ui.desktop.Host,std.sys.Host } {
     let wait = idle
     for _ in 0..64u64 {
-        let e = event(wait) ?? { break }
+        let e = ui.event(wait) ?? { break }
         if writing && e.kind != MOTION && e.kind != WHEEL && e.kind != EXPOSED && e.kind != RESIZED {
             return .Some(move e)
         }

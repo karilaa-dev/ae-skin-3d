@@ -4,6 +4,7 @@ pub const QUIT: u32 = 0x100
 pub const EXPOSED: u32 = 0x204
 pub const RESIZED: u32 = 0x206
 pub const LEAVE: u32 = 0x20d
+priv const FOCUS: u32 = 0x20e
 pub const BLUR: u32 = 0x20f
 pub const CLOSE: u32 = 0x210
 pub const KEY_DOWN: u32 = 0x300
@@ -45,17 +46,22 @@ priv fn high(word: u64) -> u32 { (word >> 32).to_u32() }
 /// SDL3 fixes SDL_Event at 128 bytes. Use aligned words for the union and
 /// decode the variant by type. The supported desktop ABIs are little endian
 /// with 64-bit pointers. The timestamp occupies word 1 in every event.
-pub fn read_event(raw: [u64;16], mods: u16) -> Event needs { Native } {
+priv fn Ui.read_event(mut ui: Ui, raw: [u64;16]) -> Event needs { Native } {
     let kind = low(raw[0])
     // Moving a window to another display may only change the backing size.
     if kind == 0x207 || kind == 0x208 || kind == 0x214 { kind = RESIZED }
     let e = Event { kind, window: low(raw[2]) }
-    let flags = mods
     if kind == KEY_DOWN || kind == KEY_UP {
         e.key = high(raw[3])
         e.scancode = low(raw[3])
-        flags = (raw[4] & 65535).to_u16()
+        // SDL pumps a whole batch before returning its first event. The live
+        // keyboard state can already include a release after a queued click.
+        ui.held_mods = (raw[4] & 65535).to_u16()
         e.repeat = (raw[4] >> 40) & 255 != 0
+    } else if kind == BLUR {
+        ui.held_mods = 0
+    } else if kind == FOCUS {
+        ui.held_mods = Native.mods()
     } else if kind == TEXT_INPUT || kind == TEXT_EDITING {
         e.text = native_text(raw[3])
         if kind == TEXT_EDITING {
@@ -83,6 +89,7 @@ pub fn read_event(raw: [u64;16], mods: u16) -> Event needs { Native } {
         e.y = std.f32.from_bits(low(raw[3]))
         e.text = native_text(raw[5])
     }
+    let flags = ui.held_mods
     e.shift = flags & 3 != 0
     e.control_key = flags & 192 != 0
     e.ctrl = e.control_key || (std.os.macos() && flags & 3072 != 0)
@@ -91,9 +98,12 @@ pub fn read_event(raw: [u64;16], mods: u16) -> Event needs { Native } {
     e
 }
 
-pub fn event(timeout: i32 = 0) -> Option<Event> needs { Native } {
+pub fn Ui.event(mut ui: Ui, timeout: i32 = 0) -> Option<Event> needs { Native } {
     let raw = [0u64;16]
     let found = if timeout > 0 { Native.wait(mut raw,timeout) } else { Native.poll(mut raw) }
-    if !found { return .None }
-    .Some(read_event(raw,Native.mods()))
+    if !found {
+        ui.held_mods = Native.mods()
+        return .None
+    }
+    .Some(ui.read_event(raw))
 }

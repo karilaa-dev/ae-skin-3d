@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -228,8 +229,15 @@ def verify_stamp_preview(binary, profile):
                                                   int(geometry["Y"]) + py))[:3]
 
             wait_for(lambda: pixel(x, y) == red, "source texture for sampling")
-            xdotool("mousemove", "--window", window, str(x), str(y),
-                    "keydown", "Shift_L", "click", "1", "keyup", "Shift_L")
+            # Queue the whole Shift-click while the editor is busy. When SDL
+            # pumps the batch, the live Shift state already reflects key-up.
+            app.send_signal(signal.SIGSTOP)
+            try:
+                xdotool("mousemove", "--window", window, str(x), str(y),
+                        "keydown", "Shift_L", "mousedown", "1", "mouseup", "1",
+                        "keyup", "Shift_L")
+            finally:
+                app.send_signal(signal.SIGCONT)
             # The default tree shows the root at y=146, then the two skin rows.
             xdotool("mousemove", "--window", window, "78", "197", "click", "1")
             wait_for(lambda: pixel(x, y) == blue, "target texture before its first stroke")

@@ -126,6 +126,7 @@ pub struct Control {
 
 pub struct Ui {
     cursors: [u64;12] = [0;12]
+    held_mods: u16 = 0
     pub hint: Tooltip = Tooltip {}
     pub window: u64
     pub id: u32

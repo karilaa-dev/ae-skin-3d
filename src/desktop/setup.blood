@@ -141,7 +141,7 @@ pub fn setup(paths: Paths, mut s: Settings) -> bool needs { Native, ui.desktop.H
     ui.setup_page(s,page)
     let _ = Native.show(ui.window)
     loop {
-        let e = event(1000) ?? { continue }
+        let e = ui.event(1000) ?? { continue }
         if e.kind == QUIT || e.kind == CLOSE { return false }
         if e.window != 0 && e.window != ui.id { continue }
         let command: Option<Control> = .None
