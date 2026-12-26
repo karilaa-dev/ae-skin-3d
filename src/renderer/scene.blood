@@ -116,6 +116,7 @@ pub fn View.new(model: Model, cam: Camera, options: ViewOptions, w: u32, h: u32)
         world_eye = math.Mat4.from_scale(math.Vec3.splat(16.0)).mul(look).mul(math.Mat4.from_translation(head.neg()))
         normals = look.transpose()
     }
+    if !options.world { projection.far = 512.0; world_projection.far = 512.0 }
     View { options, projection, world_projection, eye, world_eye, placement, normals, bounds }
 }
 
@@ -131,7 +132,8 @@ pub fn Frame.grass(mut f: Frame, view: View, src: image.Image) {
     }
     let intensity = if view.options.lighting && view.options.surroundings { daylight(view.options.level) } else { 1.0f32 }
     let color = math.Vec3.splat(intensity)
-    f.quad(floor.transformed(view.world_eye), view.world_projection, src, Material { repeat: true, solid: true, front: color, back: color })
+    if !f.live && f.ground_rows(view,floor,src,color) { return }
+    f.quad(floor.transformed(view.world_eye), view.world_projection, src, Material { slot: GRASS_ATLAS, repeat: true, solid: true, front: color, back: color })
 }
 
 priv fn object_pose(part: Part, model: Model, options: ViewOptions, accessory: bool) -> Option<math.Mat4> {
@@ -162,7 +164,7 @@ pub fn Frame.model(mut f: Frame, view: View, model: Model, texture: image.Image,
             let transform = view.placement.mul(pose)
             let mv = view.eye.mul(transform)
             let solid = opt.transparency == .Off || (opt.transparency == .Helmet && part.solid)
-            let mat = Material { solid, ghost: !part.visible, editable: opt.edit_accessory == accessory, foreground: opt.hand != .None }
+            let mat = Material { slot: if accessory { CAPE_ATLAS } else { SKIN_ATLAS }, solid, ghost: !part.visible, editable: opt.edit_accessory == accessory, foreground: opt.hand != .None }
             if !accessory && aspect && model.player() && raised_part(part,opt) {
                 if shells.len() > i {
                     f.shell(shells[i],view,texture,mv,transform,mat,i,lit)

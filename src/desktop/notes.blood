@@ -58,8 +58,17 @@ pub fn App.note_command(mut a: App, ui: Ui, id: str, arg: u64) needs { Native, u
         "note-delete" | "note-rename" => {
             if selected >= count { return }
             let name = a.editor.docs[i].project.notes[selected].name.clone()
-            if id == "note-delete" { a.ask(ui,id,"Delete $name?","This item will be removed from the project.","Delete",.None,selected) }
-            else { a.ask(ui,id,"Edit annotation","Name or text","Apply",.Some(name.clone()),selected) }
+            let kind = a.editor.docs[i].project.notes[selected].kind
+            if id == "note-delete" {
+                let title = match kind {
+                    .Reference => "Remove this reference?",
+                    .Text => "Delete this text note?",
+                    .Drawing => "Delete this drawing and all its strokes?",
+                }
+                a.ask(ui,id,title,name,"Delete",.None,selected)
+            } else {
+                a.ask(ui,id,if kind == .Drawing { "Rename drawing layer" } else { "Edit text" },"","Apply",.Some(name.clone()),selected)
+            }
         },
         "note-import" => {
             let files = choose(Picker { title: "Add reference images", multiple: true,
@@ -84,53 +93,76 @@ pub fn App.note_command(mut a: App, ui: Ui, id: str, arg: u64) needs { Native, u
     }
 }
 
+pub fn note_icon(index: u64) -> str { ["note-ink","eraser","move-axis","rename","dropper"][index].clone() }
+pub fn note_tool(index: u64) -> str { ["Draw a note","Erase a stroke","Move note or reference","Text note","Sample reference color"][index].clone() }
+
 pub fn App.note_panel(mut a: App, mut ui: Ui, area: Rect) needs { Native, std.sys.Fs } {
     let i = a.editor.active
     let t = ui.colors
-    let x = area.x+6.0
-    let y = area.y+3.0
-    let unit = ((area.w-12.0)/7.0).min(36.0)
-    for k in 0..5u64 {
-        let icon = ["note-ink","eraser","move","rename","dropper"][k]
-        let name = ["Draw","Erase stroke","Move or resize","Text","Sample reference color"][k]
-        ui.icon_button(rect(x,y,unit,28.0),icon,"note-tool",name,a.notes.tool == k,k)
-        x += unit
-    }
-    ui.icon_button(rect(x,y,unit,28.0),"image","note-import","Add references")
-    ui.icon_button(rect(x+unit,y,unit,28.0),"eye","note-show","Show notes and references",a.editor.docs[i].project.show_overlays)
-    y += 35.0
-    ui.text("Annotations",area.x+10.0,y+12.0,t.muted,12,true)
-    ui.icon_button(rect(area.right()-38.0,y,30.0,25.0),"plus","note-add","Add a drawing layer")
-    y += 28.0
+    let x = area.x+4.0
+    let y = area.y+4.0
     let count = a.editor.docs[i].project.notes.len()
-    let r = rect(area.x+5.0,y,area.w-10.0,(area.bottom()-y-40.0).max(1.0))
-    a.notes.scroll = a.notes.scroll.clamp(0.0,(count.to_f32()*30.0-r.h).max(0.0))
-    ui.clip(r)
-    if count == 0 { ui.wrap("Draw on the sheet or drop a reference image.",r.x+9.0,r.y+20.0,r.w-18.0,t.muted,3) }
-    for k in 0..count {
-        let row = rect(r.x,r.y+k.to_f32()*30.0-a.notes.scroll,r.w,29.0)
-        if row.y < r.y-0.5 || row.bottom() > r.bottom()+0.5 { continue }
-        let active = a.notes.selected == .Some(k)
-        let show = a.editor.docs[i].project.notes[k].visible
-        if active || ui.over(row) { ui.rounded(row,if active { t.selected } else { t.hover }) }
-        ui.action(row,"note-select",k)
-        ui.icon_button(rect(row.x,row.y,27.0,28.0),if show { "eye" } else { "eye-off" },"note-visible","Toggle visibility",false,k)
-        let icon = match a.editor.docs[i].project.notes[k].kind { .Reference => "image",.Text => "rename",.Drawing => "note-ink" }
-        ui.icon(icon,rect(row.x+30.0,row.y,24.0,row.h),t.muted,15.0)
-        ui.text(a.editor.docs[i].project.notes[k].name,row.x+60.0,row.cy(),if show { t.text } else { t.muted },13,active,row.w-66.0)
+    let active = a.notes.selected ?? count
+    let tool = a.notes.tool
+    for k in [0u64,1,3,2] {
+        ui.icon_button(rect(x,y,30.0,30.0),note_icon(k),"note-tool",note_tool(k),tool == k,k)
+        x += 30.0
     }
+    if active < count && a.editor.docs[i].project.notes[active].kind != .Drawing {
+        let scale = (a.editor.docs[i].project.notes[active].scale*100.0).round().to_u32()
+        ui.icon_button(rect(x,y,24.0,30.0),"minus","note-shrink","Shrink")
+        ui.center("$scale%",rect(x+24.0,y,43.0,30.0),t.text,12)
+        ui.icon_button(rect(x+67.0,y,24.0,30.0),"plus","note-grow","Enlarge")
+    }
+    ui.icon_button(rect(area.right()-35.0,y,30.0,30.0),"reset","note-reset","Reset sheet view")
+    let list = rect(area.x+4.0,y+34.0,area.w-8.0,(area.h-38.0).max(0.0))
+    let references = 0u64
+    for note in a.editor.docs[i].project.notes { if note.kind == .Reference { references += 1 } }
+    let height = 130.0f32+count.to_f32()*32.0+if references == 0 { 31.0f32 } else { 0.0f32 }
+    a.notes.scroll = a.notes.scroll.clamp(0.0,(height-list.h).max(0.0))
+    ui.clip(list)
+    y = list.y-a.notes.scroll
+    for reference in [false,true] {
+        ui.fill(rect(list.x,y,list.w,1.0),t.line)
+        ui.text(ui.tr(if reference { "References" } else { "Annotations" }),list.x+8.0,y+19.0,t.text)
+        if reference {
+            ui.icon_button(rect(list.right()-30.0,y+4.0,30.0,30.0),"image","note-import","Add references")
+        } else {
+            ui.icon_button(rect(list.right()-30.0,y+4.0,30.0,30.0),"plus","note-add","Add a drawing layer")
+        }
+        y += 38.0
+        for k in 0..count {
+            let kind = a.editor.docs[i].project.notes[k].kind
+            if reference != (kind == .Reference) { continue }
+            let row = rect(list.x,y,list.w,31.0)
+            y += 32.0
+            if row.bottom() <= list.y || row.y >= list.bottom() { continue }
+            let show = a.editor.docs[i].project.notes[k].visible
+            if active == k || ui.over(row) { ui.rounded(row,if active == k { t.selected } else { t.hover }) }
+            ui.action(row,"note-select",k)
+            ui.icon_button(rect(row.x,row.y,27.0,30.0),if show { "eye" } else { "eye-off" },"note-visible","Toggle visibility",false,k)
+            if reference {
+                let tile = project_thumbnail(a.editor.docs[i].project.notes[k].reference)
+                ui.head("reference-thumb/$k",tile,rect(row.x+29.0,row.cy()-11.0,22.0,22.0))
+            } else { ui.icon(if kind == .Text { "rename" } else { "note-ink" },rect(row.x+29.0,row.y,20.0,row.h),t.muted,15.0) }
+            ui.text(a.editor.docs[i].project.notes[k].name,row.x+54.0,row.cy(),if show { t.text } else { t.muted },13,false,row.w-112.0)
+            if !reference { ui.icon_button(rect(row.right()-54.0,row.y,27.0,30.0),"rename","note-edit-item","Edit",false,k) }
+            ui.icon_button(rect(row.right()-27.0,row.y,27.0,30.0),"delete","note-delete-item","Remove item",false,k)
+        }
+        if reference && references == 0 {
+            ui.text(ui.tr("Drop a reference image here"),list.x+8.0,y+14.0,t.muted,12,false,list.w-16.0)
+            y += 31.0
+        }
+    }
+    let hint = if !a.editor.docs[i].project.show_overlays { "Notes and references are hidden" }
+               else if active < count && !a.editor.docs[i].project.notes[active].visible && tool <= 1 { "Show the selected drawing layer to edit it" }
+               else { ["Draw on the sheet. Each stroke can be undone separately.","Click a stroke on the selected drawing layer to erase it.",
+                       "Drag to move. Drag the lower-right corner of a selected reference to resize it.","Click the sheet to place text","Click a reference to sample its color."][tool] }
+    ui.wrap(ui.tr(hint),list.x+8.0,y+14.0,list.w-16.0,t.muted,3)
     ui.unclip()
-    let bottom = area.bottom()-34.0
-    let enabled = (a.notes.selected ?? count) < count
-    for k in 0..4u64 {
-        let id = ["note-shrink","note-grow","note-rename","note-delete"][k]
-        ui.icon_button(rect(8.0+k.to_f32()*30.0,bottom,28.0,27.0),["minus","plus","rename","delete"][k],id,
-                       ["Shrink","Enlarge","Edit","Delete"][k],false,0,enabled)
-    }
-    ui.button(rect(area.right()-76.0,bottom,70.0,27.0),"Layers","layers-pane")
 }
 
-priv fn Ui.ink_path(ui: Ui, ink: Ink, ox: f32, oy: f32, unit: f32) needs { Native } {
+priv fn Ui.ink_path(mut ui: Ui, ink: Ink, ox: f32, oy: f32, unit: f32) needs { Native } {
     if ink.points.is_empty() { return }
     let color = packed(ink.color)
     let width = (unit*ink.width*0.006).clamp(1.5,32.0).round().to_i32()
@@ -207,11 +239,11 @@ pub fn App.start_note(mut a: App, ui: Ui) needs { Native } fails { Error } {
     a.notes.revision = a.editor.docs[i].revision
     if a.notes.tool == 4 {
         if a.editor.docs[i].project.reference_color(v,ui.mx,ui.my) is .Some(color) { a.select_color(color) }
-        else if v.at(ui.mx,ui.my) is .Some(t) {
+        else if a.sheet_pixel(ui.mx,ui.my) is .Some(t) {
             if a.editor.docs[i].sample(t[0],t[1]) is .Some(color) { a.select_color(color) }
         }
     } else if a.notes.tool == 3 {
-        a.ask(ui,"note-text","New label","Text on the texture sheet","Add",.Some("Note"))
+        a.ask(ui,"note-text","Text note","","Apply",.Some(""))
     } else if a.notes.tool == 2 {
         if index < count && a.editor.docs[i].project.notes[index].kind == .Reference && a.editor.docs[i].project.notes[index].visible {
             let box = v.reference_box(a.editor.docs[i].project.notes[index])

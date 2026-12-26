@@ -1,77 +1,9 @@
 namespace skin
 
-/// Caret positions are UTF-8 byte offsets at extended grapheme boundaries.
-@derive(Copy, Eq)
-pub struct Selection {
-    pub anchor: u64 = 0
-    pub caret: u64 = 0
-}
-
-pub fn Selection.all(text: str) -> Selection { Selection { caret: text.len() } }
-pub fn Selection.left(s: Selection) -> u64 { if s.anchor < s.caret { s.anchor } else { s.caret } }
-pub fn Selection.right(s: Selection) -> u64 { if s.anchor > s.caret { s.anchor } else { s.caret } }
-pub fn Selection.place(mut s: Selection, to: u64, extend: bool) {
-    if !extend { s.anchor = to }
-    s.caret = to
-}
-
-priv fn word_class(text: str, offset: u64) -> u8 {
-    let c = std.text.decode_char(text,offset).c
-    if std.text.is_whitespace(c) { return 0 }
-    if text.byte(offset) == '_' || std.text.is_alphanumeric(c) { return 1 }
-    2
-}
-
-priv fn advance(text: str, offset: u64, right: bool, word: bool) -> u64 {
-    let p = offset
-    if right {
-        if p >= text.len() { return text.len() }
-        if !word { return text.next_grapheme(p) }
-        let kind = word_class(text,p)
-        while p < text.len() && word_class(text,p) == kind { p = text.next_grapheme(p) }
-        while p < text.len() && word_class(text,p) == 0 { p = text.next_grapheme(p) }
-    } else {
-        if p == 0 { return 0 }
-        p = text.prev_grapheme(p)
-        if !word { return p }
-        while p > 0 && word_class(text,p) == 0 { p = text.prev_grapheme(p) }
-        let kind = word_class(text,p)
-        while p > 0 && word_class(text,text.prev_grapheme(p)) == kind { p = text.prev_grapheme(p) }
-    }
-    p
-}
-
-pub fn Selection.navigate(mut s: Selection, text: str, right: bool, word: bool, extend: bool) {
-    if !extend && s.anchor != s.caret && !word {
-        s.place(if right { s.right() } else { s.left() },false)
-    } else { s.place(advance(text,s.caret,right,word),extend) }
-}
-
-pub fn Selection.insert(mut s: Selection, mut text: str, part: str) {
-    let left = s.left()
-    let right = s.right()
-    if text.len()-right+left+part.len() >= 65536 { return }
-    let updated = text[0..left].clone()
-    updated.push(part)
-    updated.push(text[right..text.len()])
-    text = move updated
-    let end = left+part.len()
-    // A combining mark on the right may have joined the preceding glyph.
-    let start = 0u64
-    if left > 0 { start = text.prev_grapheme(left) }
-    while start < end { start = text.next_grapheme(start) }
-    s.place(start,false)
-}
-
-pub fn Selection.delete(mut s: Selection, mut text: str, right: bool, word: bool) {
-    if s.caret == s.anchor { s.navigate(text,right,word,true) }
-    s.insert(mut text,"")
-}
-
 pub fn App.focus(mut a: App, ui: Ui, field: str, value: str) needs { Native } {
     a.field = field.clone()
-    a.input = value.clone()
-    a.selection = Selection.all(value)
+    a.input.set(value)
+    a.input.select_all()
     a.redraw = true
     let _ = Native.start_text(ui.window)
 }
@@ -80,62 +12,55 @@ pub fn App.blur(mut a: App, ui: Ui) needs { Native } {
     if a.field.is_empty() { return }
     let _ = Native.stop_text(ui.window)
     a.field = ""
-    a.selection = Selection {}
+    a.input.blur()
     a.redraw = true
 }
 
 pub fn App.edit_text(mut a: App, ui: Ui, e: Event) needs { Native } {
     if e.kind != TEXT_INPUT && (e.key == 27 || e.key == 13 || e.scancode == 88) {
         if e.key != 27 && a.field == "hex" {
-            if parse_hex(a.input.trim()) is .Some(c) { a.select_color(c) }
+            if parse_hex(a.input.value.trim()) is .Some(c) { a.select_color(c) }
             else { a.message("Enter #RRGGBB or #RRGGBBAA"); return }
         }
         a.blur(ui)
         return
     }
-    a.selection.edit(mut a.input,e)
-    if a.field == "search" { a.query = a.input.clone(); a.scroll = 0.0; a.gallery_scroll = 0.0; a.filter() }
+    edit_field(mut a.input,e,a.field == "hex")
+    if a.field == "hex" {
+        if parse_hex(a.input.value) is .Some(c) { a.select_color(c) }
+    }
+    if a.field == "edit-number" && a.number_id < 4 {
+        let n = std.num.parse_i32(a.input.value.trim()) ?? -1
+        if n >= 0 { a.set_value(a.number_id,std.num.min(n,a.value_range(a.number_id).high)) }
+    }
+    if a.field == "resize-width" { a.prompt.width = a.input.value.clone() }
+    if a.field == "resize-height" { a.prompt.height = a.input.value.clone() }
+    if a.field == "cape-search" { a.popup_scroll = 0.0 }
+    if a.field == "search" {
+        if a.gallery {
+            a.browser.query = a.input.value.clone()
+            a.gallery_scroll = 0.0
+            if !a.browser.filter.is_empty() { a.browser.select_first = true }
+        } else { a.query = a.input.value.clone(); a.scroll = 0.0; a.filter() }
+    }
     a.redraw = true
 }
 
-pub fn Selection.edit(mut s: Selection, mut value: str, e: Event) needs { Native } {
-    let data = ""
-    if e.kind == TEXT_INPUT { data = e.text.clone() }
-    else if e.ctrl && e.key == 'a' {
-        s = Selection.all(value)
-        return
-    } else if e.ctrl && e.key == 'v' { data = clipboard() }
-    else if e.ctrl && (e.key == 'c' || e.key == 'x') {
-        let left = s.left()
-        let right = s.right()
-        if left == right || !Native.set_clipboard(nul(value[left..right].clone())) || e.key == 'c' { return }
-        s.insert(mut value,"")
-    } else if e.key == 8 || e.scancode == 76 {
-        s.delete(mut value,e.scancode == 76,e.ctrl || e.alt)
-    } else if e.scancode == 79 || e.scancode == 80 {
-        s.navigate(value,e.scancode == 79,e.ctrl || e.alt,e.shift)
-        return
-    } else if e.scancode == 74 || e.scancode == 77 {
-        s.place(if e.scancode == 74 { 0 } else { value.len() },e.shift)
-        return
-    } else { return }
-    if !data.is_empty() {
-        let line = data.replace("\r\n"," ").replace("\n"," ").replace("\r"," ").replace("\t"," ")
-        s.insert(mut value,line)
-    }
-}
-
-pub fn Selection.origin(s: Selection, mut ui: Ui, text: str, r: Rect) -> f32 needs { Native } {
+pub fn field_origin(s: ui.FieldSelection, mut ui: Ui, text: str, r: Rect) -> f32 needs { Native } {
     let w = ui.width(text[0..s.caret].clone())
     (r.x+8.0).min(r.right()-w-8.0)
 }
 
-pub fn App.select_at(mut a: App, mut ui: Ui, extend: bool) needs { Native } {
-    a.selection.point(mut ui,a.input,a.drag_box,extend)
+pub fn App.select_at(mut a: App, mut ui: Ui, extend: bool, dragging: bool) needs { Native } {
+    let box = a.drag_box
+    if a.field == "search" || a.field == "cape-search" { box.x += 18.0; box.w -= 38.0 }
+    if a.field == "hex" { box.x += 14.0; box.w -= 14.0 }
+    point_field(mut a.input,mut ui,box,extend,dragging)
 }
 
-pub fn Selection.point(mut cursor: Selection, mut ui: Ui, text: str, box: Rect, extend: bool) needs { Native } {
-    let dx = ui.mx-cursor.origin(mut ui,text,box)
+pub fn point_field(mut field: ui.TextField, mut ui: Ui, box: Rect, extend: bool, dragging: bool) needs { Native } {
+    let text = field.value
+    let dx = ui.mx-field_origin(field.selection,mut ui,text,box)
     let lo = 0u64
     let hi = text.len()
     // Bisect by byte index, then snap to the nearer grapheme boundary.
@@ -147,26 +72,107 @@ pub fn Selection.point(mut cursor: Selection, mut ui: Ui, text: str, box: Rect, 
         if ui.width(text[0..mid].clone()) < dx { lo = mid } else { hi = mid }
     }
     let center = (ui.width(text[0..lo].clone())+ui.width(text[0..hi].clone()))*0.5
-    cursor.place(if dx < center { lo } else { hi },extend)
+    let offset = if dx < center { lo } else { hi }
+    if dragging { field.drag(offset) } else { field.press(offset,ui.mx,extend,Native.ticks_ns()) }
 }
 
-test "caret edits respect UTF-8 graphemes, selection direction, and word breaks" {
-    let text = "Skin e\u{301}🧑‍🎨!"
-    let s = Selection.all(text)
-    s.navigate(text,true,false,false)
-    s.navigate(text,false,false,false)
-    s.delete(mut text,false,false)
-    assert text == "Skin e\u{301}!"
-    s.navigate(text,false,false,true)
-    assert s.left() == 5
-    s.insert(mut text,"Étude")
-    assert text == "Skin Étude!"
-    s.delete(mut text,false,true)
-    assert text == "Skin !"
-    s.delete(mut text,true,false)
-    assert text == "Skin "
-    s.navigate(text,false,true,false)
-    assert s.caret == 0
-    s.delete(mut text,false,false)
-    assert text == "Skin "
+/// Marked text is visible in the field while only a committed value updates
+/// the document name, library filter, numerical controls or color selection.
+pub fn field_text(field: ui.TextField) -> str {
+    if field.marked_line.is_empty() { field.value.clone() } else { field.marked_line.clone() }
+}
+
+pub fn field_cursor(field: ui.TextField) -> ui.FieldSelection {
+    if field.marked_line.is_empty() { field.selection } else { field.clause }
+}
+
+priv fn ime_index(text: str, offset: u32) -> u64 {
+    let i = 0u64
+    let n = 0u32
+    while n < offset && i < text.len() {
+        i += std.text.decode_char(text,i).len
+        n += 1
+    }
+    i
+}
+
+pub fn compose_text(mut field: ui.TextField, e: Event) {
+    let start = ime_index(e.text,e.ime_start)
+    let end = ime_index(e.text,e.ime_start.saturating_add(e.ime_length))
+    field.preedit(e.text,start,end)
+}
+
+/// Match the logical key and modifier codes used by Blood's window hosts.
+/// Printable keys arrive as a separate SDL text event, including spaces.
+priv fn field_key(mut field: ui.TextField, e: Event, time: u64) -> ui.FieldAction {
+    let code = match e.scancode {
+        42 => 127i32,74 => 63273,76 => 63272,77 => 63275,79 => 63235,80 => 63234,
+        _ => if e.key == 8 { 127 } else if e.key > 32 && e.key <= 126 { e.key.to_i32() } else { return .Pass },
+    }
+    let mods = ui.engine.mac_mod_bits(ui.Mods { cmd:e.ctrl && !e.secondary_mod,shift:e.shift,opt:e.alt,ctrl:e.secondary_mod })
+    field.key(ui.engine.HostEvent { kind:ui.engine.EV_KEY,a:code,b:0,mods,t_ns:time })
+}
+
+priv fn field_accepts(field: ui.TextField, part: str, hex: bool) -> bool {
+    let left = field.selection.start()
+    let right = field.selection.end()
+    if field.value.len()-right+left+part.len() >= 65536 { return false }
+    if !hex { return true }
+    let updated = field.value[0..left].clone()
+    updated.push(part)
+    updated.push(field.value[right..field.value.len()])
+    valid_hex_edit(updated)
+}
+
+pub fn edit_field(mut field: ui.TextField, e: Event, hex: bool) needs { Native } {
+    let now = Native.ticks_ns()
+    if e.kind == TEXT_INPUT {
+        if field_accepts(field,e.text,hex) { let _ = field.commit(e.text,now) }
+        else { field.unmark() }
+        return
+    }
+    match field_key(mut field,e,now) {
+        .Paste => {
+            let text = clipboard()
+            if field_accepts(field,text,hex) { let _ = field.paste(text) }
+        },
+        .Copy => { let _ = Native.set_clipboard(nul(field.selected())) },
+        .Cut => { if Native.set_clipboard(nul(field.selected())) { let _ = field.cut() } },
+        _ => {},
+    }
+}
+
+test "caret edits respect UTF-8 graphemes, selection direction, word breaks and field history" {
+    let f = ui.TextField {}
+    f.set("Skin e\u{301}🧑‍🎨!")
+    f.select_all()
+    let _ = field_key(mut f,Event { kind:KEY_DOWN,window:0,scancode:79 },1)
+    let _ = field_key(mut f,Event { kind:KEY_DOWN,window:0,scancode:80 },2)
+    let _ = field_key(mut f,Event { kind:KEY_DOWN,window:0,scancode:42 },3)
+    assert f.value == "Skin e\u{301}!"
+    let _ = field_key(mut f,Event { kind:KEY_DOWN,window:0,scancode:80,shift:true },4)
+    assert f.selection.start() == 5
+    let _ = f.commit("Étude",5)
+    assert f.value == "Skin Étude!"
+    let _ = field_key(mut f,Event { kind:KEY_DOWN,window:0,scancode:42,alt:true },6)
+    assert f.value == "Skin !"
+    let _ = field_key(mut f,Event { kind:KEY_DOWN,window:0,scancode:76 },7)
+    assert f.value == "Skin "
+    let _ = field_key(mut f,Event { kind:KEY_DOWN,window:0,key:'z',ctrl:true },8)
+    assert f.value == "Skin !"
+    let _ = field_key(mut f,Event { kind:KEY_DOWN,window:0,key:'z',ctrl:true,shift:true },9)
+    assert f.value == "Skin "
+    let _ = field_key(mut f,Event { kind:KEY_DOWN,window:0,scancode:74 },10)
+    assert f.selection.caret == 0
+}
+
+test "IME composition changes the display without changing the committed skin name" {
+    let f = ui.TextField {}
+    f.set("Skin")
+    f.select_all()
+    compose_text(mut f,Event { kind:TEXT_EDITING,window:0,text:"英雄",ime_start:1,ime_length:1 })
+    assert f.value == "Skin" && field_text(f) == "英雄"
+    assert field_cursor(f).start() == 3 && field_cursor(f).end() == 6
+    let _ = f.commit("英雄",1)
+    assert f.value == "英雄" && f.marked_line.is_empty()
 }

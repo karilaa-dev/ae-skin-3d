@@ -18,11 +18,20 @@ pub fn discover_models(mut catalog: Vec<ModelEntry>, dir: str, prefix: str = "",
     }
 }
 
-pub fn App.convert_prompt(mut a: App, ui: Ui, path: str) needs { Native } {
+pub fn App.project_from_skin(mut a: App, path: str) needs { Native,std.sys.Fs } fails { Error } {
     if path.is_empty() || extension(path) != "png" { return }
-    a.ask(ui,"convert","Create project","Copy ${basename(path)} into a layered project and keep the original skin.",
-        "Create",.Some(stem(path)))
-    a.prompt.source = path.clone()
+    a.editor.end()
+    let project = a.project_source(path)?
+    let dir = checked_folder(a.s.skin_directories,parent(path)) ?? {
+        if a.s.skin_directories.is_empty() { fail problem("Choose a library folder first") }
+        a.s.skin_directories[0].clone()
+    }
+    let file = create_project(a.s.skin_directories,dir,"${stem(path)} Project",project)?
+    a.open_file(file,true)?
+    a.pane = "layers"
+    a.gallery = false
+    let _ = a.folded.remove(dir)
+    a.refresh()
 }
 
 /// Resolve the menu target by path. An open source contributes its unsaved
@@ -30,7 +39,7 @@ pub fn App.convert_prompt(mut a: App, ui: Ui, path: str) needs { Native } {
 pub fn App.project_source(a: App, path: str) -> Project needs { std.sys.Fs } fails { Error } {
     for doc in a.editor.docs {
         if doc.path == path && !doc.layered && !doc.read_only {
-            let p = Project.new("Base",doc.project.composite())
+            let p = Project.new(stem(path),doc.project.composite())
             p.model = doc.project.model.clone()
             return p
         }
@@ -38,7 +47,7 @@ pub fn App.project_source(a: App, path: str) -> Project needs { std.sys.Fs } fai
     let temp = Editor {}
     open_document(mut temp,a.paths,path)?
     if temp.docs[0].layered { fail problem("Select a PNG skin to convert") }
-    let p = Project.new("Base",temp.docs[0].project.composite())
+    let p = Project.new(stem(path),temp.docs[0].project.composite())
     p.model = temp.docs[0].project.model.clone()
     p
 }
@@ -46,15 +55,9 @@ pub fn App.project_source(a: App, path: str) -> Project needs { std.sys.Fs } fai
 pub fn App.create_new(mut a: App, kind: str, name: str) needs { Native, std.sys.Fs } fails { Error } {
     let id = a.chosen_model.clone()
     let dir = a.prompt.source.clone()
-    let p = if kind == "convert" {
-        dir = parent(a.prompt.source)
-        a.project_source(a.prompt.source)?
-    } else {
-        let model = a.get_model(id)?
-        let project = Project.new("Base",model.base(a.template)?)
-        project.model = id.clone()
-        move project
-    }
+    let model = a.get_model(id)?
+    let p = Project.new("Base",model.base(a.template)?)
+    p.model = id.clone()
     let file = ""
     if kind == "new" {
         let title = if extension(name) == "png" { stem(name) } else { name.clone() }
@@ -69,9 +72,14 @@ pub fn App.create_new(mut a: App, kind: str, name: str) needs { Native, std.sys.
         remember_model(mut a.editor.docs[i],a.paths)?
         a.sync_document()?
     } else { a.pane = "layers" }
-    a.gallery = false
+    a.s.use_texture_bases = a.template
+    a.changed()
     let _ = a.folded.remove(a.folder)
     a.refresh()
+    if a.gallery {
+        a.gallery_folder(dir)
+        if (a.library.find_index { entry => entry.path == file }) is .Some(index) { a.gallery_select(index)? }
+    }
 }
 
 pub fn App.set_model(mut a: App, ui: Ui, id: str) needs { std.sys.Fs, Native } fails { Error } {
@@ -82,7 +90,7 @@ pub fn App.set_model(mut a: App, ui: Ui, id: str) needs { std.sys.Fs, Native } f
     let w = a.editor.docs[i].width()
     let h = a.editor.docs[i].height()
     if (w.to_f64()/h.to_f64()-model.w.to_f64()/model.h.to_f64()).abs() > 0.01 {
-        a.ask(ui,"mismatch","Fit texture to ${model.name}?","The current texture is $w × $h. Choose the new dimensions and how to fit the pixels.","Apply",.Some("${model.w} × ${model.h}"))
+        a.begin_resize(ui,model.w,model.h,true)
         return
     }
     if a.editor.docs[i].layered {
@@ -191,12 +199,18 @@ pub fn App.file_command(mut a: App, ui: Ui, id: str) needs { Native, ui.desktop.
         "new" | "project" => {
             a.chosen_model = if a.model.id.is_empty() { STEVE.clone() } else { a.model.id.clone() }
             let title = if id == "new" { "New skin" } else { "New project" }
-            a.ask(ui,id,title,"Create in ${a.folder}","Create",.Some(title.clone()))
+            let model = a.chosen_model.clone()
+            let name = document_name(model,id == "project")
+            a.ask(ui,id,title,"",if id == "new" { "Create skin" } else { "Create project" },.Some(name))
+            a.picker = ModelPicker {}
+            a.popup_scroll = 0.0
+            a.template = a.s.use_texture_bases
             a.prompt.source = a.folder.clone()
+            a.creation_model(model)?
         },
-        "convert" => a.convert_prompt(ui,current),
+        "convert" => a.project_from_skin(current)?,
         "folder-plus" => {
-            a.ask(ui,id,"New folder","Create in ${a.folder}","Create",.Some("New folder"))
+            a.ask(ui,id,"New folder",a.folder,"Create folder",.Some(""))
             a.prompt.source = a.folder.clone()
         },
         "save-as" => a.save_as()?,
@@ -211,15 +225,19 @@ pub fn App.file_command(mut a: App, ui: Ui, id: str) needs { Native, ui.desktop.
         "clone" => a.organize(selected,parent(selected),basename(selected),true)?,
         "rename" | "delete" => {
             let stamp = item_stamp(selected)?
-            if id == "rename" { a.ask(ui,id,"Rename",basename(selected),"Rename",.Some(basename(selected))) }
-            else { a.ask(ui,id,"Move to trash?","Move ${basename(selected)} and its contents to the trash?","Move") }
+            let folder = is_dir(selected)
+            let name = if folder { basename(selected) } else { stem(selected) }
+            if id == "rename" {
+                a.ask(ui,id,"Rename $name","","Rename",.Some(name.clone()))
+                a.input.select(name.len(),name.len())
+            } else {
+                let detail = if folder { "The folder and its contents will be moved to the trash." } else { "The skin and its unsaved edits will be removed from the library." }
+                a.ask(ui,id,"Delete $name?",ui.tr(detail),"Move to trash")
+            }
             a.prompt.source = selected.clone()
             a.prompt.source_stamp = move stamp
         },
-        "move" => {
-            let dirs = choose(Picker { title: "Choose a library folder", folder: true, directory: a.folder.clone() })?
-            if !dirs.is_empty() { a.organize(selected,dirs[0],basename(selected),false)? }
-        },
+        "move" => a.begin_move(ui,[selected.clone()],a.folder)?,
         "unregister" => {
             a.ask(ui,id,"Remove library folder?","The files in $selected will stay on disk.","Remove")
             a.prompt.source = selected.clone()
@@ -233,8 +251,8 @@ pub fn App.file_command(mut a: App, ui: Ui, id: str) needs { Native, ui.desktop.
         "resize" => {
             if !a.has_doc() { return }
             let i = a.editor.active
-            let value = "${a.editor.docs[i].width()} × ${a.editor.docs[i].height()}"
-            a.ask(ui,id,"Resize texture","Enter width × height in pixels. PNG changes are saved immediately and can be undone.","Apply",.Some(move value))
+            if a.editor.docs[i].read_only { fail problem("Official capes are read-only") }
+            a.begin_resize(ui,a.editor.docs[i].width(),a.editor.docs[i].height(),false)
         },
         "brush-file" => {
             if one_file("Choose a brush",["png"])? is .Some(file) {
@@ -273,6 +291,7 @@ pub fn App.show_palette(mut a: App, move p: Palette, keep: bool) {
     if keep { a.s.park_palette(a.palette) }
     a.palette = move p
     a.selected_swatch = .None
+    a.swatches.secondary = .None
     a.swatches.scroll = 0.0
     a.swatches.open = true
     a.swatch_scroll = 0.0

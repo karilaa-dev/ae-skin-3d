@@ -4,7 +4,7 @@ pub fn App.drop_files(mut a: App, ui: Ui) needs { Native, std.sys.Fs } fails { E
     let files: Vec<str> = std.mem.replace(mut a.drops,[])
     if a.placement.active || files.is_empty() || !a.dialog.is_empty() { return }
     let canvas = a.volume.contains(a.drop_x,a.drop_y) || a.flat.contains(a.drop_x,a.drop_y)
-    let panel = a.sidebar && a.drop_x < a.left && a.drop_y > 133.0+a.library_height
+    let panel = a.sidebar && ui.workspace.library.contains(a.drop_x,a.drop_y)
     let editing = !a.gallery && a.layered()
     let references = editing && (canvas || panel) && a.pane == "notes"
     let skins: Vec<str> = []
@@ -89,12 +89,33 @@ pub fn App.end_drag(mut a: App, ui: Ui, e: Event) needs { Native, std.sys.Fs, ui
         if (try a.finish_note(ui)) is .Err(err) { a.drag = ""; fail problem(err.message) }
     }
     let drag = std.mem.replace(mut a.drag,"")
+    if drag == "select-text" { a.input.release() }
+    if drag == "picker-select" { a.picker.search.release() }
     a.editor.end()
     a.last_texel = .None
+    if drag == "view-divider" {
+        a.s.preview_fraction = a.split_drag.fraction_at(a.s.preview_side,ui.mx,ui.my,ui.workspace.canvas)
+        a.redraw_view()
+        a.config_dirty = true
+    }
+    if drag == "cube" && e.button == 1 {
+        if a.nav.hit(a.camera,ui.mx,ui.my) is .Some(hit) {
+            if hit.direction.sub(a.nav.target).length_sq() == 0.0 {
+                a.camera.snap_direction(hit.direction)
+                a.redraw_view()
+            }
+        }
+    }
+    if (drag == "surface" || drag == "axis") && (ui.mx != a.last_x || ui.my != a.last_y) {
+        if drag != "surface" || ui.over(a.volume) { a.place_drag(ui.mx,ui.my,e.shift) }
+    }
     if drag == "axis" && a.placement.tool == .Rotate { a.frame_skin() }
     if drag == "swatch" {
         if ui.target(ui.mx,ui.my) is .Some(target) {
             if target.id == "swatch" && target.arg != a.drag_arg {
+                if a.swatches.secondary is .Some(k) {
+                    a.swatches.secondary = .Some(moved_swatch_index(k,a.drag_arg,target.arg))
+                }
                 a.palette.reorder(a.drag_arg,target.arg)
                 a.selected_swatch = .Some(target.arg)
                 a.save_palette()
@@ -117,7 +138,10 @@ pub fn App.end_drag(mut a: App, ui: Ui, e: Event) needs { Native, std.sys.Fs, ui
         let dir = std.mem.replace(mut a.drag_over,"")
         if !dir.is_empty() {
             let copy = if std.os.macos() { e.alt } else { e.ctrl }
-            a.organize(path,dir,basename(path),copy)?
+            if a.gallery && a.browser.checked.contains(path) {
+                let files = a.browser.checked.clone()
+                a.transfer_checked(files,dir,copy)?
+            } else { a.organize(path,dir,basename(path),copy)? }
         }
     }
     if ui.target(ui.mx,ui.my).is_none() { a.point(ui.mx,ui.my) }

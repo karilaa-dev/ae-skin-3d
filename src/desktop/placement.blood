@@ -12,18 +12,17 @@ pub struct Placement {
     pub direction: math.Vec2 = math.Vec2.ZERO
     pub axes: u64 = 0
     pub edit: u64 = 0
-    pub terrain: Vec<f32> = []
     pub view: Option<View> = .None
 }
 
 pub fn App.begin_placement(mut a: App) needs { Native } {
-    if a.world.is_none() || !a.has_doc() { return }
+    if a.world.is_none() || !custom_scene(a.s.scene_key()) || !a.has_doc() { return }
     a.close_preview()
     let _ = a.walk.paused.remove(a.s.scene_key())
     a.gallery = false
     a.editor.end()
     a.placement = Placement { active: true,anchor: vector3(a.s.scene_position) }
-    a.camera = Camera { pitch: 0.28,distance: 106.0 }
+    a.frame_skin()
     a.hover = .None
     a.invalidate()
 }
@@ -165,7 +164,10 @@ pub fn App.place_drag(mut a: App, x: f32, y: f32, fine: bool) {
         let .Some(view) = p.view else { return }
         let px = (x-a.volume.x)*view.world_projection.width/a.volume.w
         let py = (y-a.volume.y)*view.world_projection.height/a.volume.h
-        let .Some(hit) = terrain_surface(p.terrain,view,px.floor().to_i32(),py.floor().to_i32()) else { return }
+        let .Some(t) = a.frame.geometry.terrain else { return }
+        let .Some(world) = a.world else { return }
+        let .Some(textures) = a.textures else { return }
+        let .Some(hit) = t.surface(world,textures,px,py) else { return }
         a.s.scene_position = components(hit)
         a.s.scene_position_set = true
     } else {
@@ -180,16 +182,25 @@ pub fn App.place_drag(mut a: App, x: f32, y: f32, fine: bool) {
 }
 
 pub fn App.frame_skin(mut a: App) {
-    let front = orientation(vector3(a.s.scene_rotation)).transform_vector3(math.Vec3.Z)
-    a.placement.anchor = vector3(a.s.scene_position)
-    a.camera = Camera { yaw: -front.x.atan2(front.z),pitch: front.y.clamp(-1.0,1.0).asin() }
-    if a.placement.active { a.camera.distance = 106.0 }
+    let rotation = orientation(vector3(a.s.scene_rotation))
+    let feet = vector3(a.s.scene_position)
+    let distance = if a.paired() { 100.0f32 } else { 80.0f32 }
+    a.placement.anchor = feet
+    a.camera = Camera { distance }
+    a.camera.face_from(rotation.transform_vector3(math.Vec3.Z),rotation.transform_vector3(math.Vec3.X))
+    if a.world is .Some(world) {
+        if a.textures is .Some(images) {
+            let bounds = if a.paired() && a.pair.editing_cape { a.pair.other.bounds() } else { a.model.bounds() }
+            a.camera = world.frame_player(images,bounds,feet,rotation,distance,a.s.scene_show_mobs)
+        }
+    }
+    if a.dialog == "scenes" { a.scenes.camera = a.camera }
     a.invalidate()
 }
 
 pub fn App.finish_coordinate(mut a: App, ui: Ui) needs { Native } fails { Error } {
     if a.field != "coordinate" { return }
-    let value = parse_coordinate(a.input)?
+    let value = parse_coordinate(a.input.value)?
     let axis = a.placement.edit
     if axis < 3 {
         a.s.scene_position[axis] = value
@@ -234,40 +245,61 @@ pub fn App.placement_action(mut a: App, ui: Ui, id: str, arg: u64) needs { Nativ
 }
 
 pub fn App.placement_ui(a: App, mut ui: Ui) needs { Native } {
-    let t = ui.colors
-    let area = a.volume
+    if a.placement.tool != .Surface { ui.draw_grips(a.volume,a.placement,vector3(a.s.scene_position)) }
+}
+
+pub fn App.transform_controls(a: App, mut host: Ui, panel: Rect, bar: Rect) needs { Native,std.sys.Fs } {
+    let t = host.colors
     let p = a.placement
-    if p.tool != .Surface { ui.draw_grips(area,p,vector3(a.s.scene_position)) }
-    let tools = rect(area.x+13.0,area.y+13.0,266.0,42.0)
-    ui.popup(tools)
-    let labels = ["Surface","Move","Rotate"]
-    let modes = [PlacementTool.Surface,.Move,.Rotate]
-    for i in 0..3u64 {
-        ui.button(rect(tools.x+6.0+i.to_f32()*85.0,tools.y+6.0,83.0,30.0),labels[i],"place-tool",i,p.tool == modes[i])
-    }
-    let panel = rect(area.right()-245.0,area.y+13.0,232.0,307.0)
-    ui.popup(panel)
-    ui.text("Transform",panel.x+14.0,panel.y+25.0,t.text,15,true)
-    let captions = ["Position","Rotation"]
-    for row in 0..2u64 {
-        let y = panel.y+57.0+row.to_f32()*93.0
-        ui.text(captions[row],panel.x+14.0,y,t.text,13,true)
-        ui.button(rect(panel.right()-74.0,y-13.0,62.0,26.0),"Reset","place-reset",row)
-        for j in 0..3u64 {
-            let i = row*3+j
-            let x = panel.x+12.0+j.to_f32()*70.0
-            let value = compact_number(if row == 0 { a.s.scene_position[j] } else { a.s.scene_rotation[j] })
-            let r = rect(x,y+36.0,66.0,30.0)
-            ui.center(AXES[j],rect(x,y+12.0,66.0,24.0),AXIS_COLORS[j],13,true)
-            if a.field == "coordinate" && p.edit == i { a.text_field(mut ui,r,"coordinate",value) }
-            else { ui.box_button(r,value,"place-value",false,true,i) }
+    host.fill(panel,t.sidebar)
+    host.fill(rect(panel.right()-1.0,panel.y,1.0,panel.h),t.line)
+    host.fill(bar,t.panel)
+    host.fill(rect(bar.x,bar.bottom()-1.0,bar.w,1.0),t.line)
+    let x = panel.x+12.0
+    let y = panel.y+26.0
+    host.text(host.tr("Transform"),x,y,t.text,18)
+    host.text(host.shortened(a.s.scene_title(a.s.scene_key()),panel.w-24.0),x,y+34.0,t.muted)
+    let width = (panel.w-54.0)*0.5
+    host.text(host.tr("Position (blocks)"),x+22.0,y+66.0,t.text,12,false,width)
+    host.text(host.tr("Rotation (°)"),x+30.0+width,y+66.0,t.text,12,false,width)
+    for axis in 0..3u64 {
+        let cy = y+95.0+axis.to_f32()*32.0
+        host.text(AXES[axis],x,cy,t.text)
+        for kind in 0..2u64 {
+            let i = kind*3+axis
+            let value = compact_number(if kind == 0 { a.s.scene_position[axis] } else { a.s.scene_rotation[axis] })
+            let r = rect(x+22.0+kind.to_f32()*(width+8.0),cy-12.0,width,24.0)
+            if a.field == "coordinate" && p.edit == i { a.text_field(mut host,r,"coordinate",value) }
+            else {
+                host.outline_input(r)
+                host.center(value,r,t.text)
+                host.action(r,"place-value",i)
+            }
         }
     }
-    ui.box_button(rect(panel.x+13.0,panel.bottom()-51.0,206.0,36.0),"Done","place-done",true)
-    let hint = if p.tool == .Surface { "Click or drag to place the skin on a surface." } else { "Drag a handle. Hold Shift for finer control." }
-    let footer = rect(area.x+13.0,area.bottom()-47.0,329.0,34.0)
-    ui.rounded(footer,0x10151d,6.0,194)
-    ui.center(hint,footer,0xffffff,12)
+    host.text(host.tr("Double-click a value to reset its axis."),x,y+192.0,t.muted,12,false,panel.w-24.0)
+    host.labeled(rect(x,y+218.0,panel.w-24.0,28.0),"rotate-axis","Reset orientation","place-reset",1)
+    host.labeled(rect(x,y+250.0,panel.w-24.0,28.0),"move-axis","Reset coordinates","place-reset",0)
+    host.action(rect(panel.right()-3.0,panel.y,6.0,panel.h),"sidebar-width")
+    let labels = ["Surface","Move","Rotate"]
+    let icons = ["surface","move-axis","rotate-axis"]
+    let hints = ["Click a surface to place the skin","Drag an axis to move the skin","Drag a ring to rotate the skin"]
+    let modes = [PlacementTool.Surface,.Move,.Rotate]
+    let compact = bar.w < 420.0
+    let left = bar.x+9.0
+    let top = bar.cy()-14.0
+    let hint = ""
+    for i in 0..3u64 {
+        let w = if compact { 29.0f32 } else { [85.0f32,72.0,81.0][i] }
+        let cell = rect(left,top,w,28.0)
+        let selected = p.tool == modes[i]
+        if selected { hint = host.tr(hints[i]) }
+        if compact { host.icon_button(cell,icons[i],"place-tool",hints[i],selected,i,true,15.0) }
+        else { host.labeled(cell,icons[i],labels[i],"place-tool",i,selected,.Action) }
+        left += w+2.0
+    }
+    host.labeled(rect(left+3.0,top,76.0,28.0),"check","Done","place-done")
+    if left+160.0 < bar.right() { host.text(hint,left+87.0,bar.cy(),t.muted,13,false,bar.right()-left-98.0) }
 }
 
 test "moving a skin around a fixed anchor leaves terrain under the same cursor" {

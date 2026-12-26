@@ -1,0 +1,203 @@
+namespace skin
+
+// AppKit calls a small, application-owned target on the UI thread. Keep
+// editor mutations in the SDL event pump rather than re-entering it while
+// Cocoa is tracking a menu or an SDL window is being destroyed.
+pub struct MacBar {
+    target: u64 = 0
+    unavailable: bool = false
+    entries: Vec<MenuItem> = []
+    sections: Vec<Menu> = []
+    language: str = ""
+    model: str = ""
+    models: u64 = 0
+    blocked: bool = false
+}
+
+@target(os = "macos")
+@c_fn("skin_menu_command")
+pub fn mac_menu_command(_receiver: u64, _method: u64, sender: u64) {
+    provide { Native } {
+        let index = Native.send0(sender,Native.selector(c"tag"))
+        let _ = Native.set_number(Native.properties(),c"skin.menu",index.to_i64())
+    }
+}
+
+priv fn menu_receiver() -> u64 needs { Native } {
+    if std.os.target_os() == 1u8 {
+        let cls = Native.objc_class(c"AESkinMenuTarget")
+        if cls == 0 {
+            cls = Native.make_class(Native.objc_class(c"NSObject"),c"AESkinMenuTarget",0)
+            if cls == 0 { return 0 }
+            if !Native.add_method(cls,Native.selector(c"performSkinCommand:"),Native.menu_callback().raw(),c"v@:@") {
+                Native.discard_class(cls)
+                return 0
+            }
+            Native.register_class(cls)
+        }
+        Native.send0(cls,Native.selector(c"new"))
+    } else { 0 }
+}
+
+priv fn cocoa_text(label: str) -> u64 needs { Native } {
+    if std.os.target_os() == 1u8 {
+        Native.send_string(Native.objc_class(c"NSString"),Native.selector(c"stringWithUTF8String:"),nul(label))
+    } else { 0 }
+}
+
+priv fn submenu_item(parent: u64, name: str) -> u64 needs { Native } {
+    if std.os.target_os() == 1u8 {
+        let title = cocoa_text(name)
+        let item = Native.menu_item(parent,Native.selector(c"addItemWithTitle:action:keyEquivalent:"),title,0,cocoa_text(""))
+        let allocated = Native.send0(Native.objc_class(c"NSMenu"),Native.selector(c"alloc"))
+        let menu = Native.send1(allocated,Native.selector(c"initWithTitle:"),title)
+        if menu == 0 { return 0 }
+        defer Native.release_object(menu)
+        let _ = Native.send1(menu,Native.selector(c"setAutoenablesItems:"),0)
+        let _ = Native.send1(item,Native.selector(c"setSubmenu:"),menu)
+        menu
+    } else { 0 }
+}
+
+// Ordinary editor bindings remain scoped to the document. Install only
+// window, application and zoom equivalents in the global macOS menu.
+pub fn system_key(chord: str) -> (str,u64) {
+    let flags = 0u64
+    let key = chord.clone()
+    while key.len() > 1 {
+        let .Ok(split) = try key.split_once("-") else { return ("",0) }
+        let bit = match split.before {
+            "mod" | "cmd" => 1u64 << 20, "ctrl" => 1u64 << 18,
+            "alt" => 1u64 << 19, "shift" => 1u64 << 17, _ => { return ("",0) },
+        }
+        flags |= bit
+        key = split.after.clone()
+    }
+    if key.is_empty() || flags & 0x1c0000 == 0 { return ("",0) }
+    (move key,flags)
+}
+
+priv fn MacBar.add_command(mut bar: MacBar, parent: u64, row: MenuItem, label: str) needs { Native } {
+    if std.os.target_os() == 1u8 {
+        if row.id.is_empty() {
+            let rule = Native.send0(Native.objc_class(c"NSMenuItem"),Native.selector(c"separatorItem"))
+            let _ = Native.send1(parent,Native.selector(c"addItem:"),rule)
+            return
+        }
+        let (key,mods) = system_key(row.detail)
+        let item = Native.menu_item(parent,Native.selector(c"addItemWithTitle:action:keyEquivalent:"),
+                                    cocoa_text(label),Native.selector(c"performSkinCommand:"),cocoa_text(key))
+        bar.entries.push(row.clone())
+        let _ = Native.send1(item,Native.selector(c"setTag:"),bar.entries.len())
+        let _ = Native.send1(item,Native.selector(c"setTarget:"),bar.target)
+        let _ = Native.send1(item,Native.selector(c"setEnabled:"),if row.enabled && !bar.blocked { 1 } else { 0 })
+        if row.checked { let _ = Native.send1(item,Native.selector(c"setState:"),1) }
+        if mods != 0 { let _ = Native.send1(item,Native.selector(c"setKeyEquivalentModifierMask:"),mods) }
+    }
+}
+
+priv fn MacBar.model_items(mut bar: MacBar, parent: u64, picker: ModelPicker, catalog: Vec<ModelEntry>, enabled: bool) needs { Native } {
+    let list = Menu {}
+    picker.rows(mut list,catalog,bar.model,"change-model",false)
+    for row in list.rows {
+        if row.id == "picker-folder" {
+            let sub = submenu_item(parent,row.label)
+            let next = picker.child(catalog[row.arg].id)
+            if sub != 0 && next != picker.folder { bar.model_items(sub,ModelPicker { folder:move next },catalog,enabled) }
+        } else if row.id == "change-model" {
+            let item = row.clone()
+            item.enabled = enabled
+            bar.add_command(parent,item,row.label)
+        }
+    }
+}
+
+priv fn MacBar.install(mut bar: MacBar, host: Ui, catalog: Vec<ModelEntry>) -> bool needs { Native } {
+    if std.os.target_os() == 1u8 {
+        let pool = Native.send0(Native.objc_class(c"NSAutoreleasePool"),Native.selector(c"new"))
+        defer Native.release_object(pool)
+        let app = Native.send0(Native.objc_class(c"NSApplication"),Native.selector(c"sharedApplication"))
+        if app == 0 { return false }
+        if bar.target == 0 { bar.target = menu_receiver() }
+        if bar.target == 0 { return false }
+        let root = Native.send0(Native.objc_class(c"NSMenu"),Native.selector(c"new"))
+        if root == 0 { return false }
+        defer Native.release_object(root)
+        bar.entries.clear()
+        for j in 0..bar.sections.len() {
+            let title = ["AE Skin 3D","File","Edit","Skin","Scenes","View","Tools","Help"][j]
+            let parent = submenu_item(root,host.tr(title))
+            if parent == 0 { return false }
+            let rows = bar.sections[j].rows.clone()
+            for row in rows {
+                if row.id == "model" {
+                    let sub = submenu_item(parent,host.tr(row.label))
+                    if sub != 0 { bar.model_items(sub,ModelPicker {},catalog,row.enabled) }
+                } else { bar.add_command(parent,row,host.tr(row.label)) }
+            }
+        }
+        let _ = Native.send1(app,Native.selector(c"setMainMenu:"),root)
+        return Native.send0(app,Native.selector(c"mainMenu")) == root
+    }
+    false
+}
+
+pub fn App.mac_menu(mut a: App, host: Ui) -> bool needs { Native } {
+    if !std.os.macos() || a.mac.unavailable { return false }
+    if !a.drag.is_empty() && a.mac.target != 0 { return true }
+    let sections: Vec<Menu> = [a.bar_items("application")]
+    for name in BAR_MENUS { sections.push(a.bar_items(name)) }
+    let bindings = shortcuts()
+    for section in mut sections {
+        for row in mut section.rows {
+            if row.id == "settings" || row.id == "quit" || row.id == "close-window" || row.id.starts_with("zoom-") {
+                for key in bindings { if key.id == row.id { row.detail = key.binding(a.s); break } }
+            }
+        }
+    }
+    let blocked = !a.dialog.is_empty() || a.walk.active.is_some()
+    if a.mac.sections == sections && a.mac.model == a.model.id && a.mac.models == a.catalog.len()
+            && a.mac.language == host.language && a.mac.blocked == blocked { return true }
+    a.mac.sections = move sections
+    a.mac.model = a.model.id.clone()
+    a.mac.models = a.catalog.len()
+    a.mac.language = host.language.clone()
+    a.mac.blocked = blocked
+    if a.mac.install(host,a.catalog) { return true }
+    a.mac.unavailable = true
+    false
+}
+
+pub fn App.poll_menu(mut a: App, mut host: Ui) needs { Native,ui.desktop.Host,std.sys.Host } {
+    if !std.os.macos() || a.mac.target == 0 { return }
+    let props = Native.properties()
+    let index = Native.read_number(props,c"skin.menu",0)
+    if index <= 0 { return }
+    let _ = Native.set_number(props,c"skin.menu",0)
+    if index.to_u64() > a.mac.entries.len() || !a.dialog.is_empty() || a.walk.active.is_some() { return }
+    let row = a.mac.entries[index.to_u64()-1].clone()
+    if !row.enabled { return }
+    a.popup = ""
+    a.blur(host)
+    a.popup_at = rect(12.0,0.0,0.0,0.0)
+    if (try a.command(mut host,row.id,row.arg)) is .Err(err) { a.message(err.message) }
+}
+
+pub fn MacBar.close(bar: MacBar) needs { Native } {
+    if std.os.target_os() == 1u8 {
+        if bar.target != 0 {
+            let app = Native.send0(Native.objc_class(c"NSApplication"),Native.selector(c"sharedApplication"))
+            let _ = Native.send1(app,Native.selector(c"setMainMenu:"),0)
+            Native.release_object(bar.target)
+        }
+    }
+}
+
+test "macOS system menu shortcuts keep punctuation separate from modifiers" {
+    let (key,flags) = system_key("mod--")
+    assert key == "-" && flags == 0x100000
+    let (combo,mask) = system_key("mod-alt-shift-,")
+    assert combo == "," && mask == 0x1a0000
+    let (local,_) = system_key("p")
+    assert local.is_empty()
+}

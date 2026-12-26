@@ -160,11 +160,11 @@ pub fn App.catalog_key(mut a: App, mut ui: Ui, e: Event) needs { Native, std.sys
     }
     if a.field.is_empty() { return }
     a.edit_text(ui,e)
-    if a.field == "lang-find" && a.catalog_editor.query != a.input {
-        a.catalog_editor.query = a.input.clone()
+    if a.field == "lang-find" && a.catalog_editor.query != a.input.value {
+        a.catalog_editor.query = a.input.value.clone()
         a.catalog_editor.filter(a.languages.base)
-    } else if a.field == "lang-value" && a.catalog_editor.value() != a.input {
-        let text = a.input.replace("\\r","\r").replace("\\n","\n")
+    } else if a.field == "lang-value" && a.catalog_editor.value() != a.input.value {
+        let text = a.input.value.replace("\\r","\r").replace("\\n","\n")
         a.catalog_editor.lang.strings.insert(a.catalog_editor.key.clone(),move text)
         a.catalog_editor.dirty = true
     }

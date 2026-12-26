@@ -48,9 +48,9 @@ pub fn dynamic_guides(model: Model, font: image.Image, s: Settings, view: SheetV
             let uv = face.bounds(view.w,view.h)
             if uv.w == 0 || uv.h == 0 { continue }
             let x = (view.x+uv.x.to_f32()*view.pixel).round().to_i32()
-            let y = (view.y+uv.y.to_f32()*view.pixel).round().to_i32()
+            let y = (view.y+uv.y.to_f32()*view.row).round().to_i32()
             let r = (view.x+(uv.x+uv.w).to_f32()*view.pixel).round().to_i32()
-            let b = (view.y+(uv.y+uv.h).to_f32()*view.pixel).round().to_i32()
+            let b = (view.y+(uv.y+uv.h).to_f32()*view.row).round().to_i32()
             if r < 0 || b < 0 || x >= w.to_i32() || y >= h.to_i32() { continue }
             let width = r-x+1
             let height = b-y+1

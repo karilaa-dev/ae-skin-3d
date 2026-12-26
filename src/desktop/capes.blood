@@ -19,8 +19,13 @@ pub fn official_capes(root: str) -> Vec<Cape> needs { std.sys.Fs } fails { Error
         items.push(Cape { name: row.attribute("name"), path: std.path.join(dir,"$id.png"),
                           release: row.attribute("released"), reference: row.attribute("reference"), hash: row.attribute("sha256") })
     }
-    items.sort_by_key { c => c.release.clone() }
-    items.reverse()
+    // Descending release day, then ascending display name. A bare year
+    // denotes January 1, as it does in the original asset catalog.
+    items.sort_by_key { c =>
+        let day = if c.release.len() == 4 { "${c.release}-01-01" } else { c.release.clone() }
+        let digits = std.num.parse_u32(day.replace("-","")) ?? 0
+        "${200000000-digits}/${c.name}"
+    }
     items
 }
 
@@ -35,6 +40,8 @@ pub struct Pair {
     pub player: u64 = 0
     pub cape: u64 = 0
     pub editing_cape: bool = false
+    pub elytra: bool = false
+    pub accessory: Model = Model {}
     pub other: Model = Model {}
     pub texture: image.Image = blank(0,0)
 }
@@ -67,6 +74,8 @@ pub fn App.sync_pair(mut a: App) needs { std.sys.Fs } fails { Error } {
         a.pair.enabled = false
         return
     }
+    let display = if a.pair.elytra { ELYTRA.clone() } else { CAPE.clone() }
+    if a.pair.accessory.id != display { a.pair.accessory = a.get_model(display)? }
     if a.pair.other.id != id { a.pair.other = a.get_model(id)? }
     a.editor.docs[i].temporary = false
     a.editor.docs[j].temporary = false
@@ -114,7 +123,7 @@ pub fn App.combine(mut a: App) needs { std.sys.Fs } fails { Error } {
     a.edit_slot(false)?
 }
 
-pub fn App.use_official(mut a: App, index: u64) needs { std.sys.Fs } fails { Error } {
+pub fn App.use_official(mut a: App, index: u64) needs { Native, std.sys.Fs } fails { Error } {
     if index >= a.capes.len() { return }
     let img = a.capes[index].image()?
     a.combine()?
@@ -127,9 +136,7 @@ pub fn App.use_official(mut a: App, index: u64) needs { std.sys.Fs } fails { Err
         a.pair.cape = a.editor.open(path,move p,false,true)
     }
     a.edit_slot(false)?
-    a.camera.snap("back")
-    if a.s.view_mode == "texture" { a.set_mode(2) }
-    a.gallery = false
+    a.message(a.capes[index].name)
     a.invalidate()
 }
 
@@ -148,14 +155,23 @@ pub fn App.slot_menu(a: App, mut m: Menu) {
         }
     } else {
         let cape = a.popup == "cape-slot"
-        let selected = if cape { a.pair.cape } else { a.pair.player }
-        for doc in a.editor.docs {
-            if (cape && is_accessory(doc.project.model)) || (!cape && is_player(doc.project.model)) {
-                m.item(basename(doc.path),"select-slot",doc.id,doc.id == selected)
-            }
+        m.width = 250.0
+        if cape {
+            m.item("Clear accessory","clear-cape")
+            m.item("Official capes…","capes")
         }
-        m.item("Open file…",if cape { "browse-cape" } else { "browse-skin" })
-        if cape { m.item("Official capes…","capes") }
+        for j in 0..a.library.len() {
+            let entry = a.library[j]
+            if entry.kind == .Folder { continue }
+            let id = entry.model.clone()
+            if (a.editor.docs.find_index { doc => doc.path == entry.path }) is .Some(k) { id = a.editor.docs[k].project.model.clone() }
+            if !(if cape { is_accessory(id) } else { is_player(id) }) { continue }
+            let title = entry.name.clone()
+            for root in a.s.skin_directories {
+                if (try entry.path.strip_prefix("$root/")) is .Ok(relative) { title = relative.clone(); break }
+            }
+            m.item(title,"select-slot",j)
+        }
     }
 }
 
@@ -165,13 +181,29 @@ pub fn App.pair_command(mut a: App, id: str, arg: u64) needs { std.sys.Fs, Nativ
             if a.pair.enabled { a.pair.enabled = false; a.pair.editing_cape = false; a.invalidate() }
             else { a.combine()? }
         },
+        "skin-slot" | "cape-slot" => {
+            a.browser.index = indexed_models(a.paths.database) ?? []
+            a.filter_models()
+            a.show_menu(id)
+        },
+        "accessory-mode" => {
+            a.pair.elytra = arg == 1
+            a.sync_pair()?
+            a.invalidate()
+        },
         "select-slot" => {
-            let .Some(j) = a.editor.index_of(arg) else { return }
-            if is_accessory(a.editor.docs[j].project.model) { a.pair.cape = arg }
-            else { a.pair.player = arg }
+            if arg >= a.library.len() { return }
+            let path = a.library[arg].path.clone()
+            let edit = a.pair.editing_cape
+            open_document(mut a.editor,a.paths,path)?
+            let i = a.editor.active
+            let model = a.editor.docs[i].project.model.clone()
+            if is_accessory(model) { a.pair.cape = a.editor.docs[i].id }
+            else if is_player(model) { a.pair.player = a.editor.docs[i].id }
+            else { a.sync_document()?; fail problem("Incompatible model for this slot") }
             if a.editor.index_of(a.pair.player).is_none() { a.combine()? }
             a.pair.enabled = true
-            a.edit_slot(false)?
+            a.edit_slot(edit)?
         },
         "browse-cape" | "browse-skin" => {
             if one_file("Choose a texture",["png","json"],a.folder)? is .Some(file) {
@@ -199,6 +231,9 @@ test "bundled official cape catalog references 51 unchanged images" {
     provide { std.sys.Host } {
         let capes = official_capes(".")?
         assert capes.len() == 51
+        for i in 1..capes.len() {
+            if capes[i].release == capes[i-1].release { assert capes[i-1].name < capes[i].name }
+        }
         for item in capes {
             let img = item.image()?
             assert img.w == 2*img.h && img.w >= 64

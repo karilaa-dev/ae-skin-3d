@@ -11,8 +11,9 @@ pub struct ScreenPicker {
 
 pub fn App.picked(mut a: App, color: [u8;4], secondary: bool) {
     if secondary { a.paint.secondary = color } else { a.paint.primary = color }
-    a.hsv = hsv(a.current())
-    a.invalidate()
+    if secondary == a.picking_secondary { a.hsv = remembered_hsv(color,a.hsv) }
+    else { a.other_hsv = remembered_hsv(color,a.other_hsv) }
+    a.refresh_hover()
 }
 
 priv fn win_color(pixel: u32) -> [u8;4] fails { Error } {

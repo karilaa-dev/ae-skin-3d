@@ -6,6 +6,7 @@ pub const BRIGHTNESS: u64 = 5
 pub const ANGLE: u64 = 6
 pub const FOV: u64 = 7
 pub const TIME_OF_DAY: u64 = 8
+pub const SPREAD: u64 = 9
 
 pub fn RangeSetting.number(r: RangeSetting, text: str) -> i32 fails { Error } {
     let raw = text.trim()
@@ -29,6 +30,7 @@ pub fn App.value_range(a: App, id: u64, defaults: bool = false) -> RangeSetting 
         if id == 0 { return range_setting("H",0,360,components[0].round().to_i32(),"°") }
         return range_setting(if id == 1 { "S" } else { "V" },0,100,(components[id]*100.0).round().to_i32(),"%")
     }
+    if id == SPREAD { return range_setting("Spread",0,100,if defaults { 0 } else { (a.spread*100.0).round().to_i32() },"%") }
     if id == EFFECT {
         let (label,amount) = match a.paint.tool {
             .Fill => ("Threshold",if defaults { 0.0f32 } else { a.s.flood_fill_threshold }),
@@ -70,6 +72,7 @@ pub fn App.set_value(mut a: App, id: u64, x: i32) {
         },
         BRIGHTNESS => { a.s.light_level = x.to_u32() },
         ANGLE => { a.s.light_angle = x },
+        SPREAD => { a.spread = x.to_f32()/100.0; a.invalidate(); return },
         FOV => { a.s.first_person_fov = x.to_u32() },
         TIME_OF_DAY => { a.s.scene_time = x.to_u32() },
         _ => { return },
@@ -85,7 +88,7 @@ pub fn App.value_slider(a: App, mut ui: Ui, r: Rect, id: u64, title_width: f32) 
     let field = rect(r.right()-48.0,r.y+1.0,48.0,r.h-2.0)
     let scale = rect(r.x+title_width,r.y,r.w-title_width-53.0,r.h)
     if scale.w > 12.0 { ui.slider(scale,(v.value-v.low).to_f32()/(v.high-v.low).to_f32(),"slider",id) }
-    if a.field == "edit-number" && a.number_id == id { a.text_field(mut ui,field,"edit-number",a.input) }
+    if a.field == "edit-number" && a.number_id == id { a.text_field(mut ui,field,"edit-number",a.input.value) }
     else {
         ui.rounded(field,if ui.over(field) { t.hover } else { t.surface },4.0)
         ui.center("${v.value}${v.unit}",field,t.text,12)
@@ -102,15 +105,15 @@ pub fn App.input_value(mut a: App, ui: Ui, id: u64) needs { Native } {
 pub fn App.finish_value(mut a: App, ui: Ui) -> bool needs { Native } {
     let k = a.number_id
     let v = a.value_range(k)
-    match (try v.number(a.input)) {
+    match (try v.number(a.input.value)) {
         .Ok(x) => { a.set_value(k,x); a.blur(ui); true },
-        .Err(err) => { a.message(err.message); a.selection = Selection.all(a.input); false },
+        .Err(err) => { a.message(err.message); a.input.select_all(); false },
     }
 }
 
 pub fn App.reset_slider(mut a: App, id: str, key: u64) {
     match id {
-        "slider" => { let v = a.value_range(key,true); a.set_value(key,v.value); return },
+        "slider" | "channel" => { let v = a.value_range(key,true); a.set_value(key,v.value); return },
         "pref-range" => { a.s.set_range(key,Settings {}.range(key).value); a.guide_stamp = "" },
         "pref-channel" => {
             if a.prefs.color is .Some(i) {

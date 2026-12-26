@@ -49,7 +49,10 @@ pub fn App.shortcut(mut a: App, mut ui: Ui, e: Event) needs { Native, ui.desktop
         }
     }
     for cmd in shortcuts() {
-        if cmd.binding(a.s) != key { continue }
+        if (cmd.id == "swatch-larger" || cmd.id == "swatch-smaller") && !a.swatches.open { continue }
+        let bound = cmd.binding(a.s)
+        let grow = cmd.id == "swatch-larger" && bound == "=" && (key == "+" || key == "shift-+" || key == "shift-=")
+        if bound != key && !grow { continue }
         if !e.repeat || cmd.id == "larger" || cmd.id == "smaller" { a.command(mut ui,cmd.id,cmd.arg)? }
         return
     }
@@ -63,7 +66,7 @@ pub const PART_KINDS: [str;12] = [
 
 pub fn shortcuts() -> Vec<Shortcut> {
     [
-        Shortcut { name: "New skin", key: "mod-shift-m", id: "new" },
+        Shortcut { name: "New skin", key: "mod-shift-m", id: "quick-new" },
         Shortcut { name: "Open PNG", key: "", id: "open" },
         Shortcut { name: "Import skins", key: "mod-i", id: "import" },
         Shortcut { name: "Save", key: "mod-s", id: "save" },
@@ -106,7 +109,7 @@ pub fn shortcuts() -> Vec<Shortcut> {
         Shortcut { name: "Remove swatch", key: "shift-r", id: "remove-swatch" },
         Shortcut { name: "Double resolution", key: "mod-shift-i", id: "double" },
         Shortcut { name: "Halve resolution", key: "mod-shift-d", id: "halve" },
-        Shortcut { name: "Close window", key: "mod-w", id: "quit" },
+        Shortcut { name: "Close window", key: "mod-w", id: "close-window" },
         Shortcut { name: "Quit AE Skin 3D", key: "mod-q", id: "quit" },
         Shortcut { name: "Settings", key: "mod-,", id: "settings" },
         Shortcut { name: "Smaller brush", key: "[", id: "smaller" },

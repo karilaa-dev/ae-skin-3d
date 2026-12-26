@@ -1,0 +1,177 @@
+namespace skin
+
+// The renderer uploads immutable atlases once per window and the edited skin
+// independently. The same slots identify the CPU images for pointer queries.
+pub const SKIN_ATLAS: u32 = 0
+pub const CAPE_ATLAS: u32 = 1
+pub const GRASS_ATLAS: u32 = 2
+pub const BLOCKS_ATLAS: u32 = 3
+pub const ENTITY_ATLAS: u32 = 4
+pub const SIGN_ATLAS: u32 = 5
+pub const SKY_ATLAS: u32 = 6
+
+@derive(Copy)
+pub struct DrawBatch {
+    slot: u32, first: u32, count: u32, ghost: bool
+}
+
+@derive(Copy)
+struct PickFace {
+    id: u64, first: u32, slot: u32
+    left: f32, right: f32, top: f32, bottom: f32
+    editable: bool, masked: bool, pick_only: bool
+}
+
+pub struct Geometry {
+    vertices: Vec<GpuVertex> = []
+    batches: Vec<DrawBatch> = []
+    faces: Vec<PickFace> = []
+    terrain: Option<TerrainPass> = .None
+    environment: [f32;32] = [0.0;32]
+    width: u32 = 0
+    height: u32 = 0
+    background: [u8;4] = [0;4]
+}
+
+pub fn Geometry.cached_world(g: Geometry) -> bool {
+    if g.terrain is .Some(t) { return t.cached }
+    false
+}
+
+pub fn Geometry.reset(mut g: Geometry, width: u32, height: u32, color: [u8;4]) {
+    g.terrain = .None
+    g.vertices.clear()
+    g.batches.clear()
+    g.faces.clear()
+    g.width = width
+    g.height = height
+    g.background = color
+}
+
+priv fn Geometry.batch(mut g: Geometry, slot: u32, ghost: bool, first: u32, count: u32) {
+    let n = g.batches.len()
+    if n > 0 {
+        let last = g.batches[n-1]
+        if last.slot == slot && last.ghost == ghost && last.first + last.count == first {
+            g.batches[n-1].count += count
+            return
+        }
+    }
+    g.batches.push(DrawBatch { slot, first, count, ghost })
+}
+
+pub fn Geometry.triangle(mut g: Geometry, a: Vertex, b: Vertex, c: Vertex, m: Material, light: math.Vec3) {
+    let first = g.vertices.len().to_u32()
+    if !m.pick_only { g.batch(m.slot,m.ghost,first,3) }
+    if !m.ghost && !m.distance_fog {
+        g.faces.push(PickFace {
+            id: m.id, first, slot: m.slot
+            left: a.x.min(b.x).min(c.x), right: a.x.max(b.x).max(c.x)
+            top: a.y.min(b.y).min(c.y), bottom: a.y.max(b.y).max(c.y)
+            editable: m.editable, masked: m.masked, pick_only: m.pick_only
+        })
+    }
+    let flags: u32 = 0
+    if m.solid { flags |= 1 }
+    if m.ghost { flags |= 2 }
+    if m.foreground { flags |= 4 }
+    if m.repeat { flags |= 8 }
+    if m.tiled { flags |= 16 }
+    if m.distance_fog { flags |= 32 }
+    for p in [a,b,c] {
+        let color = if m.gradient { p.tint } else { light.scale(p.z) }
+        g.vertices.push(GpuVertex {
+            x: p.x, y: p.y, z: p.z, flags: flags.to_f32(), u: p.u, v: p.v
+            red: color.x, green: color.y, blue: color.z
+            ox: m.tile_origin.x, oy: m.tile_origin.y
+            ux: m.tile_x.x, uy: m.tile_x.y, vx: m.tile_y.x, vy: m.tile_y.y
+        })
+    }
+}
+
+pub fn Geometry.sky(mut g: Geometry, view: View, inverse: math.Mat4, eye: math.Vec3, fog: math.Vec3, day: Day) {
+    let p = view.world_projection
+    let base = inverse.transform_vector3(p.ray(0.0,0.0))
+    let dx = inverse.transform_vector3(math.Vec3.X).scale(1.0/p.focal)
+    let dy = inverse.transform_vector3(math.Vec3.NEG_Y).scale(1.0/p.focal)
+    g.environment = [
+        base.x,base.y,base.z,p.near, dx.x,dx.y,dx.z,p.far, dy.x,dy.y,dy.z,0.0,
+        eye.x,eye.y,eye.z,0.0, fog.x,fog.y,fog.z,0.0, day.sky.x,day.sky.y,day.sky.z,0.0,
+        day.sunset.x,day.sunset.y,day.sunset.z,day.opacity, day.sun.x,day.sun.y,day.sun.z,day.stars
+    ]
+    g.batch(SKY_ATLAS,false,g.vertices.len().to_u32(),3)
+    let v = GpuVertex { x:0.0, y:0.0, z:0.0000001, flags:64.0 }
+    g.vertices.push(v)
+    v.x = p.width*2.0
+    g.vertices.push(v)
+    v.x = 0.0
+    v.y = p.height*2.0
+    g.vertices.push(v)
+}
+
+@derive(Copy)
+pub struct Probe {
+    pub depth: f32 = 0.0
+    pub paint_depth: f32 = 0.0
+    pub paint: u64 = 0
+    pub sample: u64 = 0
+}
+
+priv fn Probe.cover(mut p: Probe, a: GpuVertex, b: GpuVertex, c: GpuVertex, face: PickFace, x: f32, y: f32, src: image.Image) {
+    if src.w == 0 || src.h == 0 { return }
+    let bx = b.x - a.x
+    let by = b.y - a.y
+    let cx = c.x - a.x
+    let cy = c.y - a.y
+    let inv = 1.0f32 / (bx*cy - by*cx)
+    let wb = ((x-a.x)*cy - (y-a.y)*cx)*inv
+    let wc = ((y-a.y)*bx - (x-a.x)*by)*inv
+    if wb < -0.0000005 || wc < -0.0000005 || wb + wc > 1.0000005 { return }
+    let z = a.z + (b.z-a.z)*wb + (c.z-a.z)*wc
+    let flags = a.flags.to_u32()
+    let d = z + if flags & 4 != 0 { 4.0f32 } else { 0.0f32 }
+    if d <= p.depth && d <= p.paint_depth { return }
+    let u = (a.u + (b.u-a.u)*wb + (c.u-a.u)*wc)/z
+    let v = (a.v + (b.v-a.v)*wb + (c.v-a.v)*wc)/z
+    let tw = src.w.to_f32()
+    let th = src.h.to_f32()
+    if flags & 16 != 0 {
+        let s = u/tw - (u/tw).floor()
+        let t = v/th - (v/th).floor()
+        u = (a.ox+a.ux*s+a.vx*t)*tw
+        v = (a.oy+a.uy*s+a.vy*t)*th
+    }
+    let tx = u.clamp(0.0,tw-1.0).to_u64()
+    let ty = v.clamp(0.0,th-1.0).to_u64()
+    let opaque = flags & 1 != 0 || pixel_at(src,ty*src.w.to_u64()+tx)[3] > (if flags & 32 != 0 { 2u8 } else { 0u8 })
+    let id = if face.id == 0 { 0u64 } else { face.id | (ty << 16) | tx }
+    if d > p.paint_depth && !(face.pick_only && (p.paint >> 35) == (id >> 35)) && ((face.editable && !face.masked) || opaque) {
+        p.paint_depth = d
+        p.paint = if face.editable { id } else { 0 }
+    }
+    if !face.pick_only && opaque && d > p.depth { p.depth = d; p.sample = id }
+}
+
+/// Test only the requested pixel. Empty editable layers can win the paint
+/// test without hiding the visible texel from the eyedropper. No GPU readback
+/// or per-pixel ID textures are needed, even on a Retina display.
+pub fn Geometry.probe(g: Geometry, ix: i32, iy: i32, player: image.Image, cape: image.Image, grass: image.Image, initial: Probe = Probe {}) -> Probe {
+    let p = initial
+    if ix < 0 || iy < 0 || ix.to_u32() >= g.width || iy.to_u32() >= g.height { return p }
+    let x = ix.to_f32()+0.5
+    let y = iy.to_f32()+0.5
+    for face in g.faces {
+        if x < face.left || x > face.right || y < face.top || y > face.bottom { continue }
+        let i = face.first.to_u64()
+        let a = g.vertices[i]
+        let b = g.vertices[i+1]
+        let c = g.vertices[i+2]
+        match face.slot {
+            SKIN_ATLAS => p.cover(a,b,c,face,x,y,player),
+            CAPE_ATLAS => p.cover(a,b,c,face,x,y,cape),
+            GRASS_ATLAS => p.cover(a,b,c,face,x,y,grass),
+            _ => {},
+        }
+    }
+    p
+}

@@ -4,10 +4,35 @@ namespace skin
 /// may win the paint test while leaving both the display and sampler alone.
 pub struct Frame {
     pub pixels: image.Image
+    pub live: bool = false
+    pub crosshair: bool = false
+    pub geometry: Geometry = Geometry {}
     priv depth: Vec<f32>
     priv paint_depth: Vec<f32>
     priv paint_id: Vec<u64>
     priv sample_id: Vec<u64>
+}
+
+pub fn Frame.width(f: Frame) -> u32 { if f.live { f.geometry.width } else { f.pixels.w } }
+pub fn Frame.height(f: Frame) -> u32 { if f.live { f.geometry.height } else { f.pixels.h } }
+
+pub fn Frame.begin(mut f: Frame, live: bool, width: u32, height: u32, background: [u8;4]) {
+    if live {
+        if !f.live && f.pixels.w > 0 { f = Frame.new(0,0,[0;4]) }
+        f.live = true
+        f.geometry.reset(width,height,background)
+    } else if f.live || width != f.pixels.w || height != f.pixels.h {
+        f = Frame.new(width,height,background)
+    } else {
+        f.geometry.reset(width,height,background)
+        for i in 0..f.depth.len() {
+            f.depth[i] = 0.0
+            f.paint_depth[i] = 0.0
+            f.paint_id[i] = 0
+            f.sample_id[i] = 0
+            put(mut f.pixels,i,background)
+        }
+    }
 }
 
 pub fn Frame.new(w: u32, h: u32, background: [u8; 4]) -> Frame {
@@ -15,6 +40,7 @@ pub fn Frame.new(w: u32, h: u32, background: [u8; 4]) -> Frame {
     let pixels = blank(w,h)
     for i in 0..n { put(mut pixels, i, background) }
     Frame {
+        geometry: Geometry { width:w,height:h,background },
         pixels: move pixels, depth: Vec.filled(n, 0.0), paint_depth: Vec.filled(n, 0.0)
         paint_id: Vec.filled(n, 0), sample_id: Vec.filled(n, 0)
     }
@@ -39,6 +65,10 @@ pub fn Frame.hit(f: Frame, x: i32, y: i32, sample: bool = false) -> Option<Hit> 
     if x < 0 || y < 0 || x.to_u32() >= f.pixels.w || y.to_u32() >= f.pixels.h { return .None }
     let i = y.to_u64() * f.pixels.w.to_u64() + x.to_u64()
     let id = if sample { f.sample_id[i] } else { f.paint_id[i] }
+    decode_hit(id)
+}
+
+pub fn decode_hit(id: u64) -> Option<Hit> {
     if id == 0 { return .None }
     .Some(Hit {
         x: (id & 65535).to_u32(), y: ((id >> 16) & 65535).to_u32()
@@ -52,6 +82,7 @@ pub struct Projection {
     pub height: f32
     pub focal: f32
     pub near: f32
+    pub far: f32 = 2560.0
 }
 
 pub fn Projection.new(w: u32, h: u32, fov: f32, near: f32) -> Projection {
@@ -59,7 +90,7 @@ pub fn Projection.new(w: u32, h: u32, fov: f32, near: f32) -> Projection {
 }
 
 pub fn Projection.project(p: Projection, point: math.Vec3) -> Option<math.Vec2> {
-    if point.z > -p.near { return .None }
+    if point.z > -p.near || point.z < -p.far { return .None }
     let distance = p.focal / -point.z
     .Some(math.Vec2.new(p.width * 0.5 + point.x * distance, p.height * 0.5 - point.y * distance))
 }
@@ -70,6 +101,7 @@ pub fn Projection.ray(p: Projection, x: f32, y: f32) -> math.Vec3 {
 
 @derive(Copy)
 pub struct Material {
+    pub slot: u32 = SKIN_ATLAS
     pub id: u64 = 0
     pub front: math.Vec3 = math.Vec3.ONE
     pub back: math.Vec3 = math.Vec3.ONE
@@ -92,7 +124,7 @@ pub struct Material {
 }
 
 @derive(Copy)
-priv struct Vertex {
+struct Vertex {
     x: f32 = 0.0
     y: f32 = 0.0
     z: f32 = 0.0
@@ -119,9 +151,57 @@ priv fn shade(c: [u8; 4], light: math.Vec3, alpha: u8) -> [u8; 4] {
     ]
 }
 
+/// Without camera roll a horizontal plane has constant depth across each
+/// scanline. Intersect it once per row and sample relative to the center.
+/// This avoids subtracting huge near-plane vertex coordinates at the horizon.
+pub fn Frame.ground_rows(mut f: Frame, view: View, floor: Quad, src: image.Image, light: math.Vec3) -> bool {
+    if src.w == 0 || src.h == 0 { return true }
+    let p = view.world_projection
+    let inv = view.world_eye.try_inverse() ?? { return false }
+    let step = inv.transform_vector3(math.Vec3.X).scale(1.0/p.focal)
+    if step.y != 0.0 { return false }
+    let origin = inv.transform_point3(math.Vec3.ZERO).sub(floor.p[0])
+    let width = floor.p[1].x-floor.p[0].x
+    let height = floor.p[0].z-floor.p[3].z
+    let du = (floor.uv[1].x-floor.uv[0].x)/width
+    let dv = (floor.uv[3].y-floor.uv[0].y)/height
+    let center = p.width*0.5
+    for y in 0..f.pixels.h {
+        let ray = inv.transform_vector3(p.ray(center,y.to_f32()+0.5))
+        if ray.y == 0.0 { continue }
+        let depth = -origin.y/ray.y
+        if depth < p.near || depth > p.far { continue }
+        let middle = origin.add(ray.scale(depth))
+        let delta = step.scale(depth)
+        let z = 1.0/depth
+        let row = y.to_u64()*f.pixels.w.to_u64()
+        for x in 0..f.pixels.w {
+            let offset = x.to_f32()+0.5-center
+            let s = middle.x+delta.x*offset
+            let t = -middle.z-delta.z*offset
+            if s < 0.0 || s >= width || t < 0.0 || t >= height { continue }
+            let i = row+x.to_u64()
+            let u = floor.uv[0].x+s*du
+            let v = floor.uv[0].y+t*dv
+            // A small negative coordinate can round up to one when wrapped.
+            let tx = std.num.min(((u-u.floor())*src.w.to_f32()).to_u32(),src.w-1)
+            let ty = std.num.min(((v-v.floor())*src.h.to_f32()).to_u32(),src.h-1)
+            if z > f.paint_depth[i] { f.paint_depth[i] = z; f.paint_id[i] = 0 }
+            if z <= f.depth[i] { continue }
+            let color = texel(src,tx,ty)
+            color[3] = 255
+            if light != math.Vec3.ONE { color = shade(color,light,255) }
+            put(mut f.pixels,i,color)
+            f.depth[i] = z
+            f.sample_id[i] = 0
+        }
+    }
+    true
+}
+
 priv fn triangle(mut f: Frame, a: Vertex, b: Vertex, c: Vertex, src: image.Image, mat: Material) {
-    let w = f.pixels.w.to_f32()
-    let h = f.pixels.h.to_f32()
+    let w = if f.live { f.geometry.width.to_f32() } else { f.pixels.w.to_f32() }
+    let h = if f.live { f.geometry.height.to_f32() } else { f.pixels.h.to_f32() }
     let bx = b.x - a.x
     let by = b.y - a.y
     let cx = c.x - a.x
@@ -135,6 +215,10 @@ priv fn triangle(mut f: Frame, a: Vertex, b: Vertex, c: Vertex, src: image.Image
     if min_x >= max_x || min_y >= max_y { return }
     let inv = 1.0f32 / area
     let light = if area < 0.0 { mat.front } else { mat.back }
+    // Terrain alpha can have different visual and picking thresholds.
+    // Even the software preview keeps model triangles for those queries.
+    if f.live || f.geometry.terrain.is_some() { f.geometry.triangle(a,b,c,mat,light) }
+    if f.live { return }
     let tw = src.w.to_f32()
     let th = src.h.to_f32()
     let bias = if mat.foreground { 4.0f32 } else { 0.0f32 }
@@ -189,7 +273,7 @@ priv fn triangle(mut f: Frame, a: Vertex, b: Vertex, c: Vertex, src: image.Image
     }
 }
 
-/// Clip the whole polygon against the near plane before triangulation. This
+/// Clip the whole polygon to the camera depth range before triangulation. This
 /// also handles a hand crossing the camera and looking down a long floor.
 pub fn Frame.quad(mut f: Frame, q: Quad, proj: Projection, src: image.Image, mat: Material) {
     if src.w == 0 || src.h == 0 { return }
@@ -199,13 +283,22 @@ pub fn Frame.quad(mut f: Frame, q: Quad, proj: Projection, src: image.Image, mat
     for i in 0..4u64 {
         let prev = q.p[last]
         let pt = q.p[i]
-        let inside = pt.z <= -proj.near
-        if inside != (prev.z <= -proj.near) {
-            let t = (-proj.near - prev.z) / (pt.z - prev.z)
-            points[n] = vertex(proj, prev.lerp(pt, t), q.uv[last].lerp(q.uv[i], t), src, mat.colors[last].lerp(mat.colors[i], t))
+        // A single long edge may cross both clipping planes. Visit the
+        // intersections in edge order so the resulting fan stays convex.
+        if prev.z > -proj.near || pt.z > -proj.near || prev.z < -proj.far || pt.z < -proj.far {
+            let planes = if prev.z > pt.z { [-proj.near,-proj.far] } else { [-proj.far,-proj.near] }
+            for plane in planes {
+                if prev.z.min(pt.z) < plane && prev.z.max(pt.z) > plane {
+                    let t = (plane-prev.z)/(pt.z-prev.z)
+                    points[n] = vertex(proj,prev.lerp(pt,t),q.uv[last].lerp(q.uv[i],t),src,mat.colors[last].lerp(mat.colors[i],t))
+                    n += 1
+                }
+            }
+        }
+        if pt.z <= -proj.near && pt.z >= -proj.far {
+            points[n] = vertex(proj,pt,q.uv[i],src,mat.colors[i])
             n += 1
         }
-        if inside { points[n] = vertex(proj, pt, q.uv[i], src, mat.colors[i]); n += 1 }
         last = i
     }
     if n < 3 { return }

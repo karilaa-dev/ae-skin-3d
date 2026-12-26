@@ -31,7 +31,13 @@ pub fn choose(options: Picker) -> Vec<str> needs { Native, ui.desktop.Host } fai
             Native.gtk_add_filter(dialog,filter)
         }
         let paths: Vec<str> = []
-        if Native.gtk_run(dialog) == -3 {
+        let response = Native.gtk_run(dialog)
+        // GTK has run a nested event loop while the editor was modal.
+        // A second click can still be queued on the SDL window underneath.
+        // Leave pending close, resize, drop and keyboard events intact.
+        Native.pump_events()
+        Native.flush_events(DOWN,UP)
+        if response == -3 {
             let list = Native.gtk_filenames(dialog)
             defer Native.gtk_free_list(list)
             let node = list

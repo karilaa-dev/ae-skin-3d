@@ -3,6 +3,8 @@ namespace skin
 /// All open skins, including a paired cape, share a single edit history.
 /// Widgets refer to library rows by index and documents by stable ID.
 pub struct App {
+    pub mac: MacBar = MacBar {}
+    pub updates: Updates = Updates {}
     pub paths: Paths
     pub catalog_editor: Catalog = Catalog {}
     pub languages: Languages = Languages {}
@@ -10,6 +12,7 @@ pub struct App {
     pub editor: Editor = Editor {}
     pub library: Vec<Entry> = []
     pub waiting: Vec<u64> = []
+    pub reverse_sort: bool = false
     pub library_epoch: u64 = 0
     pub visible: Vec<u64> = []
     pub folded: Set<str> = Set.new<str>()
@@ -25,29 +28,41 @@ pub struct App {
     pub catalog: Vec<ModelEntry>
     pub model: Model = Model {}
     pub pair: Pair = Pair {}
+    pub cape_choice: Option<u64> = .None
     pub capes: Vec<Cape> = []
     pub nav: Navigation = Navigation {}
     pub camera: Camera = Camera {}
     pub sheet: Sheet = Sheet {}
     pub image: image.Image = blank(0,0)
+    pub image_dirty: bool = true
+    pub image_revision: u64 = 0
+    pub split_drag: SplitDrag = SplitDrag {}
+    pub sheet_revision: u64 = 0
+    pub shell_revision: u64 = 0
+    pub gallery_revision: u64 = 0
     pub dpi: f32 = 1.0
     pub frame: Frame = Frame.new(0,0,[0,0,0,0])
     pub shells: Vec<Shell> = []
     pub grass: image.Image
     pub guide: image.Image = blank(0,0)
     pub guide_stamp: str = ""
+    pub pair_guide_stamp: str = ""
     pub tiny: image.Image = blank(0,0)
     pub placement: Placement = Placement {}
     pub scenes: SceneBrowser = SceneBrowser {}
+    pub world_revision: u64 = 0
     pub world: Option<World> = .None
     pub assets: Option<WorldAssets> = .None
     pub textures: Option<WorldTextures> = .None
     pub pending_scene: str = ""
-    pub paint: Paint = Paint {}
+    pub paint: Paint = Paint { tool:.Camera }
     pub brush: Brush = Brush {}
     pub brush_path: str = ""
     pub picking_secondary: bool = false
     pub hsv: [f64;3] = [0.0,0.0,1.0]
+    pub other_hsv: [f64;3] = [0.0,0.0,0.0]
+    pub ramps: Option<RampKey> = .None
+    pub strip_color: u32 = std.u32.MAX
     pub cached_hue: f64 = -1.0
     pub wheel: bool = false
     pub library_height: f32 = 0.0
@@ -66,9 +81,16 @@ pub struct App {
     pub swatch_scroll: f32 = 0.0
     pub pane: str = "colors"
     pub notes: NoteState = NoteState {}
+    pub presets_scroll: f32 = 0.0
     pub layers_scroll: f32 = 0.0
     pub left: f32 = 260.0
-    pub split: f32 = 0.50
+    pub requested_sidebar: f32 = 260.0
+    pub rows_scroll: f32 = 0.0
+    pub docks: FloatingScroll = FloatingScroll {}
+    pub tools_scroll: f32 = 0.0
+    pub options_scroll: f32 = 0.0
+    pub split: f32 = 0.0
+    pub color_scroll: f32 = 0.0
     pub sidebar: bool = true
     pub toolbar: bool = true
     pub full: bool = false
@@ -83,9 +105,10 @@ pub struct App {
     pub picker: ModelPicker = ModelPicker {}
     pub popup_at: Rect = rect(0.0,0.0,0.0,0.0)
     pub popup_scroll: f32 = 0.0
+    pub popup_index: Option<u64> = .None
     pub popup_arg: u64 = 0
     pub popup_bounds: Rect = rect(0.0,0.0,0.0,0.0)
-    pub selected_layers: Vec<u64> = []
+    pub layers: LayerSelection = LayerSelection {}
     pub selected_swatch: Option<u64> = .None
     pub chosen_model: str = "Players/Steve"
     pub template: bool = true
@@ -99,18 +122,17 @@ pub struct App {
     pub dialog: str = ""
     pub answer: str = ""
     pub field: str = ""
-    pub input: str = ""
+    pub input: ui.TextField = ui.TextField {}
     pub player: str = ""
     pub hsv_channels: bool = false
     pub number_id: u64 = 0
-    pub selection: Selection = Selection {}
-    pub relative: bool = false
     pub render_micros: u64 = 0
     pub drag: str = ""
     pub drag_arg: u64 = 0
     pub drag_box: Rect = rect(0.0,0.0,0.0,0.0)
     pub last_x: f32 = 0.0
     pub last_y: f32 = 0.0
+    pub limit_face: bool = false
     pub last_texel: Option<[u32;2]> = .None
     pub hover: Option<[u32;2]> = .None
     pub face: Option<Face> = .None
@@ -185,7 +207,11 @@ pub fn App.message(mut a: App, text: str) needs { Native } {
     a.redraw = true
 }
 
-pub fn App.invalidate(mut a: App) { a.redraw = true; a.render = true; a.preview.dirty = true }
+/// Camera motion never changes the flattened pixels or raised-layer mesh.
+/// An editable stroke can change pixels before it receives a history ID.
+pub fn App.redraw_view(mut a: App) { a.redraw = true; a.render = true; a.preview.dirty = true }
+
+pub fn App.invalidate(mut a: App) { a.image_dirty = true; a.redraw_view() }
 
 pub fn App.changed(mut a: App) {
     a.config_dirty = true
@@ -216,7 +242,7 @@ pub fn App.filter(mut a: App) {
 
 pub fn App.refresh(mut a: App) needs { std.sys.Fs } {
     let old = a.path()
-    let items = scan(a.s.skin_directories)
+    let items = scan(a.s.skin_directories,a.reverse_sort)
     let known: Map<str,ModelHint> = []
     if a.library_epoch == 0 && exists(a.paths.database) {
         known = indexed_models(a.paths.database) ?? []
@@ -253,6 +279,10 @@ pub fn App.refresh(mut a: App) needs { std.sys.Fs } {
     }
     a.waiting.reverse()
     a.library = move items
+    if !a.browser.checked.is_empty() {
+        let current_items = a.library
+        a.browser.checked.retain { path => (current_items.find_index { e => e.path == path && e.kind != .Folder }).is_some() }
+    }
     refresh_paths(mut a.editor,a.library)
     let current = a.path()
     if current != old {
@@ -285,7 +315,11 @@ pub fn App.get_model(a: App, id: str) -> Model needs { std.sys.Fs } fails { Erro
 
 pub fn App.sync_document(mut a: App) needs { std.sys.Fs } fails { Error } {
     a.hover = .None
-    a.selected_layers.clear()
+    if !a.layered() || a.layers.document != a.editor.docs[a.editor.active].id { a.layers = LayerSelection {} }
+    if a.layered() {
+        a.layers.document = a.editor.docs[a.editor.active].id
+        a.layers.sync(a.editor.docs[a.editor.active].project)
+    }
     a.face = .None
     a.drag = ""
     a.invalidate()
@@ -311,7 +345,8 @@ pub fn App.sync_document(mut a: App) needs { std.sys.Fs } fails { Error } {
     a.sync_pair()?
     a.hand = a.s.view_mode == "first_person" && a.model.supports_first_person(a.editor.docs[i].width(),a.editor.docs[i].height())
     if a.notes.document != a.editor.docs[i].id || (a.notes.selected ?? 0) >= a.editor.docs[i].project.notes.len() { a.notes.selected = .None }
-    if !a.editor.docs[i].layered && (a.pane == "layers" || a.pane == "notes") { a.pane = "colors" }
+    if !a.editor.docs[i].layered { a.pane = "colors" }
+    else if a.pane == "colors" || a.pane == "explorer" { a.pane = "layers" }
 }
 
 pub fn App.open_file(mut a: App, path: str, permanent: bool) needs { std.sys.Fs } fails { Error } {
@@ -341,6 +376,7 @@ pub fn App.request_scene(mut a: App, key: str) {
     if key == "studio" {
         a.world = .None
         a.s.activate(key)
+        a.frame_skin()
         a.changed()
     } else if key != a.s.scene_key() || a.world.is_none() {
         a.pending_scene = key.clone()
@@ -356,12 +392,14 @@ pub fn App.cancel_scene(mut a: App) {
 
 pub fn App.install_scene(mut a: App, key: str, move world: World) {
     let spawn = world.spawn
+    a.world_revision += 1
     a.world = .Some(move world)
     a.pending_scene = ""
     a.s.activate(key)
     if !a.s.scene_position_set && vector3(a.s.scene_position) == math.Vec3.ZERO {
         a.s.scene_position = [spawn.x,spawn.y,spawn.z]
     }
+    a.frame_skin()
     a.changed()
 }
 
@@ -369,7 +407,7 @@ pub fn App.current(a: App) -> [u8;4] { if a.picking_secondary { a.paint.secondar
 
 pub fn App.select_color(mut a: App, color: [u8;4]) {
     if a.picking_secondary { a.paint.secondary = color } else { a.paint.primary = color }
-    a.hsv = hsv(color)
+    a.hsv = remembered_hsv(color,a.hsv)
     a.invalidate()
 }
 

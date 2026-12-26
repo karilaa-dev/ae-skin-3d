@@ -8,21 +8,27 @@ pub fn color_hex(c: [u8;4]) -> str {
 
 pub fn App.text_field(a: App, mut ui: Ui, r: Rect, id: str, value: str, hint: str = "") needs { Native } {
     let active = a.field == id
-    if active { ui.input_line(r,id,a.input,hint,a.selection,true) }
-    else { ui.input_line(r,id,value,hint,Selection {},false) }
+    if active { ui.input_line(r,id,field_text(a.input),hint,field_cursor(a.input),true) }
+    else { ui.input_line(r,id,value,hint,ui.FieldSelection {},false) }
 }
 
-pub fn Ui.input_line(mut ui: Ui, r: Rect, id: str, text: str, hint: str, cursor: Selection, active: bool) needs { Native } {
+pub fn Ui.input_line(mut ui: Ui, r: Rect, id: str, text: str, hint: str, cursor: ui.FieldSelection, active: bool) needs { Native } {
+    ui.widget(Widget { kind:.Field,bounds:r,label:hint.clone(),active },id)
+    ui.input_contents(r,text,hint,cursor,active)
+}
+
+pub fn Ui.input_contents(mut ui: Ui, r: Rect, text: str, hint: str, cursor: ui.FieldSelection, active: bool) needs { Native } {
     let t = ui.colors
-    ui.rounded(r,if active { t.accent } else { t.line })
-    ui.rounded(r.inset(1.0),t.panel,4.0)
-    if text.is_empty() && !active { ui.text(hint,r.x+8.0,r.cy(),t.muted,13,false,r.w-16.0) }
+    if text.is_empty() {
+        ui.text(hint,r.x+8.0,r.cy(),t.muted,13,false,r.w-16.0)
+        if active { ui.fill(rect(r.x+8.0,r.y+5.0,1.0,r.h-10.0),t.text) }
+    }
     else {
-        let x = if active { cursor.origin(mut ui,text,r) } else { r.x+8.0 }
+        let x = if active { field_origin(cursor,mut ui,text,r) } else { r.x+8.0 }
         ui.clip(r.inset(3.0))
         if active {
-            let left = ui.width(text[0..cursor.left()].clone())
-            let right = ui.width(text[0..cursor.right()].clone())
+            let left = ui.width(text[0..cursor.start()].clone())
+            let right = ui.width(text[0..cursor.end()].clone())
             if right > left { ui.fill(rect(x+left,r.y+4.0,right-left,r.h-8.0),t.selected) }
             let caret = ui.width(text[0..cursor.caret].clone())
             ui.fill(rect(x+caret,r.y+6.0,1.0,r.h-12.0),t.text)
@@ -30,223 +36,105 @@ pub fn Ui.input_line(mut ui: Ui, r: Rect, id: str, text: str, hint: str, cursor:
         ui.text(text,x,r.cy(),t.text)
         ui.unclip()
     }
-    ui.action(r,id)
+
 }
 
-priv fn App.explorer(mut a: App, mut ui: Ui, area: Rect) needs { Native, std.sys.Fs } {
+pub fn App.explorer(mut a: App, mut ui: Ui, area: Rect) needs { Native, std.sys.Fs } {
     let t = ui.colors
     let w = area.w
-    ui.fill(area,t.panel)
-    ui.text("Skins",12.0,46.0,t.text,14,true)
-    ui.icon_button(rect(w-63.0,33.0,26.0,25.0),"refresh","refresh","Refresh library")
-    ui.icon_button(rect(w-34.0,33.0,26.0,25.0),"more","library-menu","Library options")
-    let x = 6.0f32
-    for id in ["new","folder-plus","import","download","project","folder-open","gallery"] {
-        let tip = match id {
-            "new" => "New skin", "folder-plus" => "New folder", "import" => "Import skins",
-            "download" => "Import Minecraft player", "project" => "New project",
-            "folder-open" => "Add library folder", _ => "Skin gallery",
-        }
-        let step = ((w-12.0)/7.0).min(35.0)
-        ui.icon_button(rect(x,61.0,step,29.0),id,id,tip,id == "gallery" && a.gallery)
-        x += step
+    ui.fill(area,t.sidebar)
+    ui.clip(area)
+    let top = area.y
+    let title = ui.shortened(ui.tr("Skin explorer"),w-112.0)
+    ui.text(title,12.0,top+18.0,t.text)
+    ui.icon_button(rect(w-94.0,top+4.0,28.0,28.0),"gallery","gallery","Skin gallery")
+    ui.icon_button(rect(w-64.0,top+4.0,28.0,28.0),"refresh","refresh","Refresh library")
+    ui.icon_button(rect(w-34.0,top+4.0,28.0,28.0),if a.reverse_sort { "sort-desc" } else { "sort-asc" },"reverse-sort","Reverse sort order")
+    let search = rect(12.0,top+38.0,w-24.0,24.0)
+    let focused = a.field == "search"
+    ui.widget(Widget { bounds:search,kind:.Field,active:focused,label:"Filter skins…" },"search")
+    ui.icon("search",rect(20.0,search.y,15.0,24.0),t.muted,14.0)
+    if focused {
+        ui.input_contents(rect(search.x+18.0,search.y,search.w-38.0,24.0),field_text(a.input),"",field_cursor(a.input),true)
+    } else {
+        let empty = a.query.is_empty()
+        ui.text(if empty { ui.tr("Filter skins…") } else { a.query.clone() },39.0,search.cy(),if empty { t.muted } else { t.text },13,false,search.w-46.0)
     }
-    a.text_field(mut ui,rect(9.0,95.0,w-18.0,29.0),"search",a.query,"Search skins…")
-    if !a.query.is_empty() { ui.icon_button(rect(w-36.0,97.0,24.0,24.0),"x","clear-search","Clear search") }
-    let r = rect(0.0,133.0,w,area.bottom()-133.0)
-    let total = a.visible.len().to_f32()*a.s.explorer_row_height.to_f32()
+    if !a.query.is_empty() { ui.icon_button(rect(w-36.0,search.y+2.0,20.0,20.0),"x","clear-search","Clear search",false,0,true,12.0) }
+    let step = ((w-14.0)/7.0).min(30.0)
+    let y = top+82.0
+    for j in 0..7u64 {
+        let x = if j < 4 { 7.0f32+j.to_f32()*step } else { w-7.0-(7-j).to_f32()*step }
+        let id = ["new","folder-plus","import","download","row-smaller","row-larger","library-menu"][j]
+        let icon = ["new","folder-plus","import","download","zoom-out","zoom-in","more"][j]
+        let label = ["New skin","New folder","Import skins","Import Minecraft player","Smaller rows","Larger rows","More options"][j]
+        ui.icon_button(rect(x+1.0,y-14.0,step-2.0,28.0),icon,id,label,false,0,true,15.0)
+    }
+    let r = rect(area.x,top+102.0,w,(area.h-102.0).max(0.0))
+    let size = a.s.explorer_row_height.to_f32()
+    let total = a.visible.len().to_f32()*size
     a.scroll = a.scroll.clamp(0.0,(total-r.h).max(0.0))
     a.library_height = r.h
+    if r.h <= 0.0 { ui.unclip(); return }
     ui.clip(r)
     ui.action(r,"library-area")
-    let start = (a.scroll/a.s.explorer_row_height.to_f32()).floor().to_u64()
-    let end = std.num.min(a.visible.len(),start+(r.h/a.s.explorer_row_height.to_f32()).ceil().to_u64()+1)
-    let current = a.path()
+    let start = (a.scroll/size).floor().to_u64()
+    let end = std.num.min(a.visible.len(),start+(r.h/size).ceil().to_u64()+1)
     for j in start..end {
         let i = a.visible[j]
-        let row = rect(5.0,r.y+j.to_f32()*a.s.explorer_row_height.to_f32()-a.scroll,w-10.0,a.s.explorer_row_height.to_f32())
+        let row = rect(6.0,r.y+j.to_f32()*size-a.scroll,w-12.0,size)
         let selected = a.selected == a.library[i].path || a.drag_over == a.library[i].path
-        if selected || ui.over(row) { ui.rounded(row.inset(0.5),if selected { t.selected } else { t.hover },4.0) }
-        let color = if selected { t.active } else { t.text }
-        let icon = rect(23.0+a.library[i].depth.to_f32()*17.0,row.cy()-10.5,21.0,21.0)
+        if selected || ui.over(row) { ui.rounded(row,if selected { t.selected } else { t.hover },6.0) }
         let folder = a.library[i].kind == .Folder
+        let left = 27.0f32+a.library[i].depth.to_f32()*12.0
+        let side = if folder { 15.0f32 } else { (size-4.0).min(256.0) }
+        let icon = rect(left,(row.cy()-side*0.5).floor(),side,side)
         if folder {
             let closed = a.folded.contains(a.library[i].path)
-            ui.icon(if closed { "chevron-right" } else { "chevron-down" },rect(icon.x-18.0,icon.y,18.0,21.0),t.muted,14.0)
-            ui.icon(if closed { "folder" } else { "folder-open" },icon,color,17.0)
+            ui.icon(if closed { "chevron-right" } else { "chevron-down" },rect(left-16.0,row.cy()-7.0,12.0,14.0),t.muted,12.0)
+            ui.icon(if closed { "folder" } else { "folder-open" },icon,t.text,15.0)
         } else {
-            let side = a.s.explorer_row_height.to_f32()-8.0
-            a.library_head(mut ui,i,"entry/${j-start}",rect(icon.x+2.0,row.y+4.0,side,side))
-            if a.library[i].kind == .Project { ui.icon("project",rect(row.right()-22.0,icon.y,20.0,21.0),t.muted,14.0) }
+            a.library_head(mut ui,i,"entry/${j-start}",icon)
+            if a.library[i].kind == .Project { ui.icon("project",rect(row.right()-22.0,row.cy()-10.0,20.0,20.0),t.muted,14.0) }
         }
-        let text_x = icon.right()+5.0+if folder { 0.0 } else { a.s.explorer_row_height.to_f32()-25.0 }
+        let text_x = icon.right()+5.0
         if text_x < w-12.0 {
-            ui.text(a.library[i].name,text_x,row.cy(),color,13,folder || current == a.library[i].path,w-text_x-13.0)
+            let name = if a.library[i].kind == .Skin { stem(a.library[i].name) } else { a.library[i].name.clone() }
+            ui.text(name,text_x,row.cy(),t.text,13,false,w-text_x-13.0)
         }
-        let top = r.y.max(row.y)
-        ui.action(rect(row.x,top,row.w,row.bottom().min(r.bottom())-top),"entry",i,a.library[i].path)
+        ui.action(row,"entry",i,a.library[i].path)
     }
     if a.visible.is_empty() { ui.center("No matching skins",rect(0.0,r.y,w,46.0),t.muted) }
-    if total > r.h {
-        ui.rounded(rect(w-5.0,r.y+a.scroll*r.h/total,3.0,r.h*r.h/total),t.muted,1.0,128)
+    if total > r.h && ui.over(r) {
+        ui.rounded(rect(w-10.0,r.y+a.scroll*r.h/total,6.0,(r.h*r.h/total).max(10.0)),t.muted,3.0,112)
     }
     ui.unclip()
-}
-
-priv fn color_plane(hue: f64, wheel: bool) -> image.Image {
-    let img = blank(192,128)
-    for y in 0..128u64 {
-        let v = y.to_f64()/127.0
-        for x in 0..192u64 {
-            let u = x.to_f64()/191.0
-            let c = from_hsv(hue,u,1.0-v,255)
-            if wheel {
-                let dx = u*2.0-1.0
-                let dy = v*2.0-1.0
-                let d = (dx*dx+dy*dy).sqrt()
-                if d > 1.0 { continue }
-                c = from_hsv(dy.atan2(dx)*180.0/std.f64.PI,d,1.0,255)
-            }
-            put(mut img,y*192+x,c)
-        }
-    }
-    img
-}
-
-priv fn hue_strip() -> image.Image {
-    let img = blank(1,256)
-    for y in 0..256u64 { put(mut img,y,from_hsv(y.to_f64()/255.0*359.99,1.0,1.0,255)) }
-    img
-}
-
-priv fn App.colors(mut a: App, mut ui: Ui, area: Rect) needs { Native, std.sys.Fs } {
-    let t = ui.colors
-    let x = area.x+10.0
-    let y = area.y+5.0
-    let c = a.current()
-    let wheel = !a.s.square_color_picker
-    let line = if area.h < 213.0 { 21.0f32 } else { 25.0f32 }
-    let h = (area.h-58.0-line*4.0).clamp(30.0,171.0)
-    let w = area.w-48.0
-    let box = rect(x,y,w,h)
-    let strip = rect(x+w+8.0,y,20.0,h)
-    if wheel {
-        box.w = h.min(w)
-        box.x += (w-box.w)*0.5
-    }
-    if a.cached_hue != a.hsv[0] || a.wheel != wheel {
-        if !wheel || a.wheel != wheel || a.cached_hue < 0.0 { let _ = ui.upload("colors",color_plane(a.hsv[0],wheel)) }
-        a.cached_hue = a.hsv[0]
-        a.wheel = wheel
-    }
-    ui.blit(ui.sprites.get("colors") ?? Sprite {},box)
-    ui.action(box,"color-plane")
-    let cx = box.x+box.w*a.hsv[1].to_f32()
-    let cy = box.y+box.h*(1.0-a.hsv[2].to_f32())
-    let sy = strip.y+strip.h*(a.hsv[0]/360.0).to_f32()
-    if wheel {
-        let angle = a.hsv[0].to_f32()*DEGREE
-        cx = box.cx()+angle.cos()*a.hsv[1].to_f32()*box.w*0.5
-        cy = box.cy()+angle.sin()*a.hsv[1].to_f32()*box.h*0.5
-        sy = strip.bottom()-strip.h*a.hsv[2].to_f32()
-        for row in 0..h.ceil().to_u32() {
-            let rgb = packed(from_hsv(a.hsv[0],a.hsv[1],1.0-row.to_f64()/h.to_f64(),255))
-            ui.fill(rect(strip.x,strip.y+row.to_f32(),strip.w,1.0),rgb)
-        }
-    } else {
-        if !ui.sprites.contains("hue") { let _ = ui.upload("hue",hue_strip()) }
-        ui.blit(ui.sprites.get("hue") ?? Sprite {},strip)
-    }
-    ui.action(strip,"hue")
-    ui.border(rect(strip.x-2.0,sy-2.0,strip.w+4.0,5.0),0x000000)
-    ui.border(rect(strip.x-1.0,sy-1.0,strip.w+2.0,3.0),0xffffff)
-    ui.border(rect(cx-4.0,cy-4.0,9.0,9.0),0x000000)
-    ui.border(rect(cx-3.0,cy-3.0,7.0,7.0),0xffffff)
-    y += h+9.0
-    for j in 0..2u64 {
-        let ink = if j == 0 { a.paint.primary } else { a.paint.secondary }
-        let r = rect(x+31.0*j.to_f32(),y,29.0,27.0)
-        ui.checker(r.inset(2.0),6.0,0xffffff,0x999999)
-        ui.fill(r.inset(2.0),packed(ink),ink[3])
-        ui.border(r,if a.picking_secondary == (j == 1) { t.accent } else { t.line })
-        ui.action(r,"ink",j)
-    }
-    ui.icon_button(rect(x+62.0,y,27.0,27.0),"swap","swap","Swap colors  (S)")
-    a.text_field(mut ui,rect(x+92.0,y,area.w-143.0,27.0),"hex",color_hex(c))
-    ui.icon_button(rect(area.right()-38.0,y,28.0,27.0),"plus","add-swatch","Add swatch")
-    y += 31.0
-    let label = if a.hsv_channels { "HSV" } else { "RGB" }
-    ui.button(rect(x,y,41.0,line*3.0),label,"channels",0,a.hsv_channels)
-    for i in 0..4u64 {
-        let inset = if i == 3 { 0.0f32 } else { 47.0f32 }
-        a.value_slider(mut ui,rect(x+inset,y,area.w-20.0-inset,line),i,if i == 3 { 23.0 } else { 16.0 })
-        y += line
-    }
-    y += 4.0
-    if area.bottom()-y < 23.0 { return }
-    a.swatch_grid(mut ui,rect(x,y,area.w-20.0,area.bottom()-y-6.0),false)
-}
-
-priv fn App.layers(mut a: App, mut ui: Ui, area: Rect) needs { Native, std.sys.Fs } {
-    let t = ui.colors
-    let i = a.editor.active
-    let x = area.x+6.0
-    for icon in ["plus","clone","arrow-up","arrow-down","delete","more"] {
-        let tip = match icon {
-            "plus" => "New layer", "clone" => "Duplicate layer", "arrow-up" => "Move up",
-            "arrow-down" => "Move down", "delete" => "Delete layer", _ => "Project options",
-        }
-        ui.icon_button(rect(x,area.y+3.0,32.0,27.0),icon,"layer-$icon",tip)
-        x += 33.0
-    }
-    let count = a.editor.docs[i].project.layers.len()
-    let r = rect(area.x+5.0,area.y+34.0,area.w-10.0,area.h-69.0)
-    a.layers_scroll = a.layers_scroll.clamp(0.0,(count.to_f32()*35.0-r.h).max(0.0))
-    ui.clip(r)
-    for j in 0..count {
-        let k = count-1-j
-        let row = rect(r.x,r.y+j.to_f32()*35.0-a.layers_scroll,r.w,34.0)
-        if row.bottom() <= r.y || row.y >= r.bottom() { continue }
-        let active = k == a.editor.docs[i].project.active || a.selected_layers.contains(a.editor.docs[i].project.layers[k].id)
-        let visible = a.editor.docs[i].project.layers[k].visible
-        if active || ui.over(row) { ui.rounded(row,if active { t.selected } else { t.hover }) }
-        ui.action(row,"layer-select",k)
-        ui.icon_button(rect(row.x+3.0,row.y+3.0,26.0,28.0),if visible { "eye" } else { "eye-off" },"layer-visible","Toggle visibility",false,k)
-        let box = rect(row.x+34.0,row.y+4.0,26.0,26.0)
-        ui.checker(box,5.0,0xcccccc,0xffffff)
-        ui.picture("layer-$j",a.editor.docs[i].project.layers[k].texture,box,true)
-        ui.text(a.editor.docs[i].project.layers[k].name,box.right()+8.0,row.cy(),if visible { t.text } else { t.muted },13,active,r.w-78.0)
-    }
     ui.unclip()
-    ui.button(rect(r.x,r.bottom()+4.0,r.w*0.5,26.0),"Presets","presets")
-    ui.button(rect(r.cx(),r.bottom()+4.0,r.w*0.5,26.0),"Notes","notes")
 }
 
 priv fn App.sidebar_draw(mut a: App, mut ui: Ui, bounds: Rect) needs { Native, std.sys.Fs } {
     let t = ui.colors
-    let y = (ui.h*a.split).round().clamp(194.0,ui.h-230.0)
+    let y = ui.workspace.colors.y
     let w = bounds.w
     ui.fill(bounds,t.panel)
-    a.explorer(mut ui,rect(0.0,bounds.y,w,y-bounds.y-3.0))
+    let upper = rect(0.0,bounds.y,w,y-bounds.y-3.0)
+    if a.layered() { a.project_panel(mut ui,upper) } else { a.explorer(mut ui,upper) }
     let split = rect(0.0,y-3.0,w,6.0)
     ui.fill(rect(0.0,y,w,1.0),t.line)
     if ui.over(split) { ui.fill(split,t.selected) }
     ui.action(split,"sidebar-split")
-    let layers = a.has_doc() && a.editor.docs[a.editor.active].layered
-    ui.button(rect(7.0,y+5.0,69.0,26.0),"Colors","colors-pane",0,a.pane == "colors")
-    if layers { ui.button(rect(78.0,y+5.0,65.0,26.0),"Layers","layers-pane",0,a.pane == "layers") }
-    if layers && w >= 258.0 { ui.button(rect(143.0,y+5.0,53.0,26.0),"Notes","notes",0,a.pane == "notes") }
-    ui.icon_button(rect(w-64.0,y+5.0,27.0,26.0),"palette","saved-colors","Saved colors",a.swatches.open)
-    ui.icon_button(rect(w-35.0,y+5.0,27.0,26.0),"controls","color-options","Color settings")
-    let area = rect(0.0,y+34.0,w,bounds.bottom()-y-34.0)
-    if layers && a.pane == "layers" { a.layers(mut ui,area) }
-    else if layers && a.pane == "notes" { a.note_panel(mut ui,area) }
-    else { a.colors(mut ui,area) }
+    ui.text(ui.tr("Color"),12.0,y+18.0,t.text)
+    let button = ui.width(ui.tr("Saved colors"))+41.0
+    if button <= w-80.0 { ui.labeled(rect(w-button-13.0,y+4.0,button,28.0),"palette","Saved colors","saved-colors",0,a.swatches.open) }
+    else { ui.icon_button(rect(w-37.0,y+4.0,28.0,28.0),"palette","saved-colors","Saved colors",a.swatches.open) }
+    let area = rect(0.0,y+36.0,w-1.0,bounds.bottom()-y-36.0)
+    a.colors(mut ui,area)
     ui.fill(rect(w-1.0,bounds.y,1.0,bounds.h),t.line)
     ui.action(rect(w-3.0,bounds.y,6.0,bounds.h),"sidebar-width")
 }
 
 pub fn App.draw(mut a: App, mut ui: Ui) needs { Native, std.sys.Fs } {
+    a.sync_swatches()
     let title = a.caption()
     if title != a.title { let _ = Native.set_title(ui.window,nul(title)); a.title = move title }
     ui.resize(a.s.interface_zoom.to_f32()/100.0)
@@ -255,58 +143,78 @@ pub fn App.draw(mut a: App, mut ui: Ui) needs { Native, std.sys.Fs } {
         ui.dictionary = a.languages.translations(ui.language)
     }
     ui.begin(a.s)
-    a.left = a.left.clamp(210.0,ui.w-350.0)
-    let x = if a.sidebar { a.left } else { 0.0f32 }
-    let w = ui.w-x
-    let bottom = ui.h-25.0
-    if a.walk.active.is_some() {
-        a.draw_canvas(mut ui,rect(0.0,0.0,ui.w,ui.h))
-        a.walk_overlay(mut ui)
-        ui.end()
-        a.redraw = false
-        return
+    a.left = sidebar_width(ui.w,a.requested_sidebar,a.layered())
+    let sidebar = if a.sidebar || a.placement.active { a.left } else { 0.0f32 }
+    let floating = a.s.layout == "floating"
+    let native_menu = a.mac_menu(ui)
+    let options = a.parameters(ui.w-sidebar)
+    let rows = if a.toolbar && !floating && !a.placement.active && !a.gallery && a.dialog != "scenes" {
+        a.option_rows(mut ui,ui.w-sidebar-20.0,options)
+    } else { OptionRows {} }
+    let spec = WorkspaceSpec {
+        menus:!native_menu
+        width:ui.w, height:ui.h, sidebar, color_height:a.split, floating
+        placement:a.placement.active,project:a.layered(), tools:a.toolbar, gallery:a.gallery || a.dialog == "scenes", paired:a.pair.enabled
+        parameters:rows.height
     }
-    if !a.placement.active { a.menubar(mut ui) }
+    ui.workspace.update(spec)
+    let w = ui.workspace
+    if w.menus.h > 0.0 { a.menubar(mut ui) }
     if a.placement.active {
-        a.draw_canvas(mut ui,rect(0.0,0.0,ui.w,bottom))
+        a.draw_canvas(mut ui,w.canvas)
+        a.transform_controls(mut ui,w.sidebar,w.toolbar)
+    } else if a.dialog == "scenes" {
+        a.draw_scenes(mut ui,w.body)
     } else if a.gallery {
-        a.draw_gallery(mut ui,rect(0.0,30.0,ui.w,bottom-30.0))
+        a.draw_gallery(mut ui,w.body)
     } else {
-        a.tabs(mut ui,rect(x,30.0,w,32.0))
-        let y = 62.0f32
-        let floating = a.s.layout == "floating"
+        a.rows_scroll = a.rows_scroll.clamp(0.0,w.header_limit)
+        w.tabs.y -= a.rows_scroll
+        w.toolbar.y -= a.rows_scroll
+        w.parameters.y -= a.rows_scroll
+        w.accessories.y -= a.rows_scroll
+        ui.clip(w.header)
+        a.tabs(mut ui,w.tabs)
         if a.toolbar && !floating {
-            a.tools_row(mut ui,rect(x,y,w,37.0))
-            a.detail_row(mut ui,rect(x,y+37.0,w,33.0))
-            y += 70.0
+            a.tools_row(mut ui,w.toolbar)
+            a.detail_row(mut ui,w.parameters,options,rows)
         }
-        let canvas = rect(x,y,w,bottom-y)
-        a.draw_canvas(mut ui,canvas)
+        if a.pair.enabled { a.accessories(mut ui,w.accessories) }
+        ui.unclip()
+        if a.sidebar { a.sidebar_draw(mut ui,w.sidebar) }
+        if a.walk.active.is_some() || a.camera_drag() {
+            ui.cache.end = ui.ops.len()
+        }
+        a.draw_canvas(mut ui,w.canvas)
         a.navigation(mut ui,floating)
-        if a.toolbar && floating { a.floating_controls(mut ui,canvas) }
-        if a.sidebar { a.sidebar_draw(mut ui,rect(0.0,30.0,x,bottom-30.0)) }
+        if a.toolbar && floating { a.floating_controls(mut ui,w.canvas) }
         if a.parts.open { a.draw_parts(mut ui) }
         if a.swatches.open { a.draw_swatches(mut ui) }
     }
-    a.status(mut ui,rect(0.0,bottom,ui.w,25.0))
-    if a.dialog == "scenes" { a.draw_scenes(mut ui) }
+    a.status(mut ui,w.status)
+    if a.dialog == "scenes" { a.scene_overlay(mut ui) }
     else if a.dialog == "settings" { a.draw_preferences(mut ui) }
+    else if a.dialog == "capes" { a.cape_catalog(mut ui) }
     else if a.dialog == "catalog" { a.draw_catalog(mut ui) }
     else if !a.dialog.is_empty() { a.draw_prompt(mut ui) }
     if !a.popup.is_empty() { a.draw_menu(mut ui) }
+    if a.walk.active.is_some() { a.walk_overlay(mut ui) }
+    else if a.drag.is_empty() { ui.tooltip() }
+    ui.cursor(a.cursor_kind(ui))
     ui.end()
+    if !a.capture.is_empty() { a.snapshot = std.mem.replace(mut ui.shot,blank(0,0)) }
     a.redraw = false
 }
 
 pub fn App.library_head(mut a: App, mut ui: Ui, i: u64, key: str, box: Rect) needs { Native, std.sys.Fs } {
     for doc in a.editor.docs {
         if doc.path == a.library[i].path {
-            ui.picture(key,head_image(doc.project.layers[0].texture),box,true)
+            ui.head(key,library_icon(doc.project.layers[0].texture,doc.layered),box)
             return
         }
     }
     if a.library[i].thumbnail.w == 0 {
         a.library[i].thumbnail = thumbnail(a.library[i].path,a.library[i].kind) ?? blank(1,1)
     }
-    ui.picture(key,a.library[i].thumbnail,box,true)
+    ui.head(key,a.library[i].thumbnail,box)
 }

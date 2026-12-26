@@ -1,0 +1,50 @@
+namespace skin
+
+pub fn App.begin_resize(mut a: App, ui: Ui, width: u32, height: u32, fit: bool) needs { Native } {
+    a.ask(ui,if fit { "mismatch" } else { "resize" },"Resize texture","","Resize and save")
+    a.resize_scale = true
+    a.prompt.width = "$width"
+    a.prompt.height = "$height"
+    if !fit { a.resize_field(ui,true) }
+}
+
+pub fn App.resize_field(mut a: App, ui: Ui, width: bool) needs { Native } {
+    let value = if width { a.prompt.width.clone() } else { a.prompt.height.clone() }
+    a.focus(ui,if width { "resize-width" } else { "resize-height" },value)
+    a.input.select(0,0)
+}
+
+pub fn App.resize_dialog(a: App, mut host: Ui) needs { Native,std.sys.Fs } {
+    let t = host.colors
+    let extra = if a.modal_error.is_empty() { 0.0f32 } else { 26.0f32 }
+    let doc = a.editor.docs[a.editor.active]
+    if a.dialog == "mismatch" {
+        let r = host.modal(464.0,205.0+extra,"Fit texture to the selected model?")
+        let effect = if doc.layered { "Both resize every layer in this project." } else { "Both save the PNG." }
+        let detail = "${basename(doc.path)} uses another texture shape. Scale resamples to ${a.prompt.width} × ${a.prompt.height}. Canvas crops or pads at the top left. $effect You can undo the resize."
+        host.wrap(detail,r.x+17.0,r.y+64.0,r.w-34.0,t.text,4)
+        if extra > 0.0 { host.text(a.modal_error,r.x+17.0,r.bottom()-63.0,t.danger,13,false,r.w-34.0) }
+        let y = r.bottom()-45.0
+        host.box_button(rect(r.right()-248.0,y,68.0,28.0),"Cancel","cancel")
+        host.box_button(rect(r.right()-172.0,y,78.0,28.0),"Canvas","fit-canvas")
+        host.box_button(rect(r.right()-86.0,y,69.0,28.0),"Scale","accept",true)
+        return
+    }
+    let r = host.modal(400.0,255.0+extra,"Resize texture")
+    let x = r.x+17.0
+    host.text("Current texture · ${doc.width()} × ${doc.height()} pixels",x,r.y+68.0,t.text)
+    host.text(host.tr("Width"),x,r.y+96.0,t.text)
+    host.text(host.tr("Height"),x+187.0,r.y+96.0,t.text)
+    a.text_field(mut host,rect(x,r.y+111.0,179.0,27.0),"resize-width",a.prompt.width)
+    a.text_field(mut host,rect(x+187.0,r.y+111.0,179.0,27.0),"resize-height",a.prompt.height)
+    host.text(host.tr("Method"),x,r.y+157.0,t.text)
+    host.rounded(rect(x+130.0,r.y+143.0,236.0,28.0),t.hover)
+    host.press(rect(x+132.0,r.y+145.0,91.0,24.0),"Scale pixels","scale",.Segment,0,a.resize_scale)
+    host.press(rect(x+223.0,r.y+145.0,141.0,24.0),"Crop or pad canvas","scale",.Segment,1,!a.resize_scale)
+    let help = if doc.layered { "Resizing affects every layer. You can undo the resize." } else { "Resizing saves the texture. You can undo the resize." }
+    host.text(host.tr(help),x,r.y+190.0,t.muted,12,false,r.w-34.0)
+    if extra > 0.0 { host.text(a.modal_error,x,r.y+214.0,t.danger,13,false,r.w-34.0) }
+    let y = r.bottom()-45.0
+    host.box_button(rect(x+170.0,y,66.0,28.0),"Cancel","cancel")
+    host.box_button(rect(x+244.0,y,122.0,28.0),if doc.layered { "Resize layers" } else { "Resize and save" },"accept",true)
+}

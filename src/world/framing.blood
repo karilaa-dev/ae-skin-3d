@@ -1,0 +1,151 @@
+namespace skin
+
+@derive(Copy, Eq)
+pub enum RayPurpose { Framing, Painting, Placement }
+
+/// Framing sees both sides of walls. Glass and water provide placement
+/// surfaces while allowing painting through their transparent regions.
+pub fn WorldFace.obscures(face: WorldFace, src: image.Image, from: math.Vec3, ray: math.Vec3, limit: f32, purpose: RayPurpose = .Framing, near: f32 = 0.0) -> f32 {
+    if src.w == 0 || src.h == 0 { return limit }
+    if purpose == .Placement && (face.kind == .Entity || face.kind == .Mob) { return limit }
+    let q = face.quad
+    let origin = from.sub(q.p[0])
+    for j in 1..3u64 {
+        let a = q.p[j].sub(q.p[0])
+        let b = q.p[j+1].sub(q.p[0])
+        let cross = ray.cross(b)
+        let det = a.dot(cross)
+        if det.abs() < 0.000000001 || (purpose != .Framing && det < 0.0) { continue }
+        let u = origin.dot(cross)/det
+        if u < 0.0 || u > 1.0 { continue }
+        let h = origin.cross(a)
+        let v = ray.dot(h)/det
+        if v < 0.0 || u+v > 1.0 { continue }
+        let distance = b.dot(h)/det
+        if distance < near || distance >= limit { continue }
+        let uv = q.uv[0].scale(1.0-u-v).add(q.uv[j].scale(u)).add(q.uv[j+1].scale(v))
+        if face.kind == .Flat {
+            let x = (if j == 1 { v } else { u+v })*q.p[3].sub(q.p[0]).length()
+            let y = (if j == 1 { u+v } else { u })*q.p[1].sub(q.p[0]).length()
+            uv = q.uv[0].add(q.uv[3].sub(q.uv[0]).scale(x-x.floor())).add(q.uv[1].sub(q.uv[0]).scale(y-y.floor()))
+        }
+        let x = (uv.x*src.w.to_f32()).clamp(0.0,(src.w-1).to_f32()).to_u32()
+        let y = (uv.y*src.h.to_f32()).clamp(0.0,(src.h-1).to_f32()).to_u32()
+        if texel(src,x,y)[3] >= (if face.translucent && purpose != .Placement { 250u8 } else { 3u8 }) { return distance }
+    }
+    limit
+}
+
+priv fn World.clear_segment(w: World, images: WorldTextures, from: math.Vec3, to: math.Vec3, mobs: bool) -> f32 {
+    let ray = to.sub(from)
+    let inv = 1.0f32/ray.length_sq().max(0.000001)
+    let limit = 1.0f32
+    for chunk in w.chunks {
+        let along = chunk.center.sub(from).dot(ray)*inv
+        let closest = from.add(ray.scale(along.clamp(0.0,limit)))
+        if chunk.center.sub(closest).length_sq() > chunk.radius*chunk.radius { continue }
+        limit = chunk.trace(images,from,ray,0.0,limit,.Framing,mobs)
+    }
+    limit
+}
+
+/// Test the eight camera corners against the visible scene. A collision
+/// volume can be solid across a window or a transparent texture.
+pub fn World.camera_clearance(w: World, v: WalkView, images: WorldTextures, mobs: bool) -> f32 {
+    if v.perspective == .Eyes { return 0.0 }
+    let front = v.perspective == .Front
+    let yaw = if front { v.heading.x+std.f32.PI } else { v.heading.x }
+    let pitch = if front { -v.heading.y } else { v.heading.y }
+    let (sy,cy) = yaw.sin_cos()
+    let (sp,cp) = pitch.sin_cos()
+    let dir = math.Vec3.new(sy*cp,sp,-cy*cp)
+    let eye = world_point(v.feet).add(math.Vec3.Y.scale(v.eye))
+    let distance = 4.0f32
+    for i in 0..8u32 {
+        let offset = math.Vec3.new((i&1).to_f32(),((i>>1)&1).to_f32(),((i>>2)&1).to_f32())
+            .scale(0.2).sub(math.Vec3.splat(0.1))
+        let start = eye.add(offset)
+        let delta = dir.scale(distance)
+        let fraction = w.clear_segment(images,start,start.add(delta),mobs)
+        if fraction < 1.0 { distance = distance.min(delta.scale(fraction).add(offset).length()) }
+    }
+    distance
+}
+
+pub fn Camera.face_from(mut camera: Camera, dir: math.Vec3, right: math.Vec3) {
+    let length = (dir.x*dir.x+dir.z*dir.z).sqrt()
+    camera.pitch = dir.y.atan2(length)
+    camera.yaw = if length < 0.00001 { right.z.atan2(right.x) } else { (-dir.x).atan2(dir.z) }
+}
+
+/// Try the player's forward direction first. If a wall or floor would be
+/// between the camera and the model, search the cone around that direction.
+/// A clear center is insufficient when a corner of the near plane is buried.
+pub fn World.frame_player(w: World, images: WorldTextures, bounds: Bounds, feet: math.Vec3, rotation: math.Mat4, distance: f32, mobs: bool) -> Camera {
+    let desired = distance/16.0
+    let reach = desired+0.2
+    let offset = bounds.center.sub(math.Vec3.Y.scale(bounds.ground)).mul(math.Vec3.new(1.0,-1.0,-1.0)).scale(0.0625)
+    let target = feet.add(rotation.transform_vector3(offset))
+    let height = ((bounds.ground-bounds.center.y)/16.0).max(0.0)
+    let fit = (height/0.41421356+0.6).min(desired)
+    let sample = rotation.transform_vector3(math.Vec3.new(0.24,0.6,0.0)).scale(height.min(1.0))
+    let front = rotation.transform_vector3(math.Vec3.Z)
+    let right = math.Vec3.Y.cross(front)
+    right = if right.length_sq() < 0.0000000001 { rotation.transform_vector3(math.Vec3.X) } else { right.normalize_or_zero() }
+    let up = front.cross(right)
+    let camera = Camera { distance }
+    let best = -1.0f32
+    let d = 0.70710678f32
+    let rings = [up,right.neg(),right,up.neg(),up.sub(right).scale(d),up.add(right).scale(d),right.add(up).scale(-d),right.sub(up).scale(d)]
+    for angle in [0.0f32,15.0,30.0,45.0,55.0,65.0] {
+        let (sin,cos) = (angle*DEGREE).sin_cos()
+        for axis in rings {
+            let dir = front.scale(cos).add(axis.scale(sin))
+            let eye = target.add(dir.scale(reach))
+            let horizontal = math.Vec3.Y.cross(dir).normalize_or_zero()
+            if horizontal == math.Vec3.ZERO { horizontal = right }
+            let side = horizontal.scale(0.4)
+            let top = dir.cross(horizontal).scale(0.3)
+            let clearance = desired
+            for i in 0..7u64 {
+                let start = match i { 1 => target.add(sample),2 => target.sub(sample),_ => target }
+                let end = match i {
+                    3 => eye.add(side).add(top), 4 => eye.add(side).sub(top),
+                    5 => eye.sub(side).add(top), 6 => eye.sub(side).sub(top), _ => eye,
+                }
+                let t = w.clear_segment(images,start,end,mobs)
+                if t < 1.0 { clearance = clearance.min((t*reach-0.2).max(0.0)) }
+                if clearance <= best { break }
+            }
+            if clearance > best {
+                best = clearance
+                camera.face_from(dir,right)
+                camera.distance = (best*16.0).max(2.0)
+                if best >= fit { return camera }
+            }
+            if angle == 0.0 { break }
+        }
+    }
+    camera
+}
+
+test "camera framing sees either wall face but ignores alpha cutouts and transparent fluid" {
+    let q = Quad { p:[math.Vec3.ZERO,math.Vec3.Y,math.Vec3.new(1.0,1.0,0.0),math.Vec3.X],uv:[math.Vec2.ZERO;4] }
+    let wall = WorldFace { quad:q }
+    let texture = blank(1,1)
+    let p = math.Vec3.new(0.3,0.6,-1.0)
+    let ray = math.Vec3.Z.scale(2.0)
+    assert wall.obscures(texture,p,ray,1.0) == 1.0
+    put(mut texture,0,[20,30,40,255])
+    assert wall.obscures(texture,p,ray,1.0) == 0.5
+    assert wall.obscures(texture,p.add(ray),ray.neg(),1.0) == 0.5
+    assert wall.obscures(texture,p.add(math.Vec3.X),ray,1.0) == 1.0
+    wall.translucent = true
+    put(mut texture,0,[20,30,40,144])
+    assert wall.obscures(texture,p,ray,1.0) == 1.0
+    assert wall.obscures(texture,p,ray,1.0,.Painting) == 1.0
+    assert wall.obscures(texture,p,ray,1.0,.Placement) == 0.5
+    assert wall.obscures(texture,p.add(ray),ray.neg(),1.0,.Placement) == 1.0
+    wall.kind = .Entity
+    assert wall.obscures(texture,p,ray,1.0,.Placement) == 1.0
+}

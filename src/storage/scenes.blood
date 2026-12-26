@@ -158,3 +158,15 @@ test "old scene catalogs recover schematic placement and only upgrade rotations 
     s.remove_scene("House.litematic")
     assert s.litematic_path.is_none() && s.scene_key() == "studio"
 }
+
+/// Wire order varies between preferences saved by different app versions.
+pub fn Settings.scene_order(s: Settings) -> Vec<u64> {
+    let result: Vec<u64> = []
+    for key in ["studio","superflat","plains"] {
+        if s.scene_index(key) is .Some(i) { result.push(i) }
+    }
+    for i in 0..s.scene_catalog.len() {
+        if custom_scene(s.scene_catalog[i].key()) { result.push(i) }
+    }
+    result
+}

@@ -79,6 +79,7 @@ pub fn Frame.sky(mut f: Frame, view: View, src: image.Image, day: Day) {
     let eye = inverse.transform_point3(math.Vec3.ZERO)
     let forward = inverse.transform_vector3(math.Vec3.NEG_Z).normalize_or_zero()
     let fog = day.fog(forward.x)
+    if f.live { f.geometry.sky(view,inverse,eye,fog,day); return }
     let step = inverse.transform_vector3(math.Vec3.X).scale(1.0 / view.world_projection.focal)
     for y in 0..f.pixels.h {
         let base = inverse.transform_vector3(view.world_projection.ray(0.5,y.to_f32()+0.5))

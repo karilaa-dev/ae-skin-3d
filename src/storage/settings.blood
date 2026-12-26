@@ -129,7 +129,8 @@ pub struct Settings {
     pub swatch_palette: str = ""
     pub shortcuts: Map<str, str> = Map.new<str, str>()
     pub auto_update: bool = true
-    pub update_channel: Option<str> = .None
+    @std.Json(omit_empty: true) pub update_channel: Option<str> = .None
+    pub skipped_update_version: Option<str> = .None
 }
 
 pub fn Settings.scene_key(s: Settings) -> str {
@@ -232,6 +233,9 @@ pub fn save_settings(path: str, settings: Settings) needs { std.sys.Fs } fails {
     }
     let known = std.json.decode<Map<str, std.json.Value>>(std.json.encode(settings)) ?? { fail problem("Cannot encode settings") }
     retain_native_paths(fields,mut known)?
+    // An absent channel inherits the build's default. Clear an old explicit
+    // choice before merging, since the encoder omits the inherited value.
+    let _ = fields.remove("update_channel")
     let _ = fields.remove("layer_distance")
     let _ = fields.remove("multisamples")
     for (key, value) in move known.into_entries() { fields.insert(move key, move value) }

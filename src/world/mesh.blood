@@ -17,6 +17,7 @@ pub struct Chunk {
     pub center: math.Vec3
     pub radius: f32 = 15.0
     pub faces: Vec<WorldFace> = []
+    pub groups: Vec<FaceGroup> = []
 }
 
 pub struct World {
@@ -172,7 +173,7 @@ pub fn World.build(move map: Schematic, assets: WorldAssets, flat: bool = false)
     w
 }
 
-pub fn load_world(key: str, assets: WorldAssets) -> World needs { std.sys.Fs } fails { Error } {
+priv fn build_scene(key: str, assets: WorldAssets) -> World needs { std.sys.Fs } fails { Error } {
     if key == "superflat" { return World.build(flat_scene(),assets,true)? }
     if key == "plains" { return World.build(plains()?,assets)? }
     let w = World.build(litematic(read_file(key,268435456)?)?,assets)?
@@ -181,4 +182,13 @@ pub fn load_world(key: str, assets: WorldAssets) -> World needs { std.sys.Fs } f
     add_signs(mut w,assets)?
     add_entities(mut w,assets)?
     w
+}
+
+pub fn load_world(key: str, assets: WorldAssets) -> World needs { std.sys.Fs } fails { Error } {
+    let w = build_scene(key,assets)?
+    for i in 0..w.chunks.len() {
+        check_scene_load()?
+        w.chunks[i].group_faces()
+    }
+    move w
 }

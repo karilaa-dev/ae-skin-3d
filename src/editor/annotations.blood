@@ -84,7 +84,7 @@ pub fn Project.note_at(p: Project, sheet: SheetView, x: f32, y: f32) -> Option<u
 }
 
 test "annotation picking respects transparent references and continuous strokes" {
-    let v = SheetView { x: 40.0, y: 20.0, w: 64, h: 32, pixel: 10.0 }
+    let v = SheetView { x: 40.0, y: 20.0, w: 64, h: 32, pixel: 10.0, row: 10.0 }
     let p = Project.new("Base",blank(64,32))
     let img = blank(2,1)
     put(mut img,0,[45,55,61,255])

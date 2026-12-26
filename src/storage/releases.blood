@@ -1,0 +1,209 @@
+namespace skin
+
+// Development builds have the package version and no CI run number or tag.
+pub const APP_VERSION: str = "0.1.0"
+pub const RELEASES_PAGE: str = "https://github.com/karilaa-dev/ae-skin-3d/releases"
+priv const RELEASES_API: str = "https://api.github.com/repos/karilaa-dev/ae-skin-3d/releases"
+
+pub struct Release {
+    pub title: str, version: str, tag: str, notes: str, channel: str
+    pub run: u64 = 0, published: str = ""
+    pub assets: Vec<ReleaseFile> = []
+}
+
+@derive(std.Json)
+priv struct ReleaseData {
+    tag_name: str
+    prerelease: bool
+    draft: bool
+    name: Option<str> = .None
+    body: Option<str> = .None
+    published_at: Option<str> = .None
+    assets: Vec<ReleaseFile> = []
+}
+
+pub fn Release.skip_id(r: Release) -> str {
+    if r.channel == "nightly" { "nightly:${r.run}" } else { "${r.channel}:${r.tag}" }
+}
+
+pub fn Release.skipped(r: Release, value: Option<str>) -> bool {
+    let id = value ?? { return false }
+    id == r.skip_id() || (r.channel == "stable" && id == r.version)
+}
+
+pub fn Settings.channel(s: Settings) -> str {
+    if s.update_channel is .Some(id) {
+        if id == "prerelease" || id == "nightly" { return id.clone() }
+    }
+    "stable"
+}
+
+priv fn version_number(tag: str) -> Option<(semver.Version,u64)> {
+    let raw = if tag.starts_with("v") || tag.starts_with("V") { tag[1..tag.len()].clone() } else { tag.clone() }
+    if (try semver.Version.parse(raw)).ok() is .Some(version) { return .Some((version,0)) }
+    // Early releases used four numeric parts instead of a SemVer patch.
+    let parts = raw.split(".")
+    if parts.is_empty() || parts.len() > 4 { return .None }
+    let n = [0u64;4]
+    for i in 0..parts.len() {
+        let word = parts[i]
+        if word.is_empty() { return .None }
+        for j in 0..word.len() { if !std.text.is_ascii_digit(word.byte(j)) { return .None } }
+        n[i] = std.num.parse_u64(word) ?? { return .None }
+    }
+    .Some((semver.Version.new(n[0],n[1],n[2]),n[3]))
+}
+
+priv fn newer_version(remote: str, installed: str) -> bool {
+    let .Some((a,x)) = version_number(remote) else { return true }
+    let .Some((b,y)) = version_number(installed) else { return true }
+    match a.cmp_precedence(b) { .Greater => true, .Less => false, _ => x > y }
+}
+
+pub fn release_tag(tag: str) -> bool {
+    if tag.is_empty() || !std.text.is_ascii_alnum(tag.byte(0)) || tag.len() > 255 { return false }
+    for i in 1..tag.len() {
+        let c = tag.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '.' && c != '+' && c != '-' && c != '_' { return false }
+    }
+    true
+}
+
+priv fn nightly_title(name: str) -> bool {
+    let label = name.trim().lower()
+    label.starts_with("nightly") && (label.len() == 7 || !std.text.is_ascii_alnum(label.byte(7)))
+}
+
+priv fn nightly_identity(title: str, notes: str) -> Option<(u64,str)> {
+    if title == "Nightly" {
+        let prefix = "- [SHA256SUMS.txt]($RELEASES_PAGE/download/nightly/nightly-"
+        for line in notes.split("\n") {
+            let file = line.trim().strip_prefix(prefix) ?? { continue }
+            let identity = file.strip_suffix("-SHA256SUMS.txt)") ?? { continue }
+            let parts = identity.split("-")
+            if parts.len() != 2 || (std.num.parse_u64(parts[1]) ?? 0) == 0 { return .None }
+            let run = std.num.parse_u64(parts[0]) ?? 0
+            if run > 0 { return .Some((run,"Nightly $run")) }
+        }
+        return .None
+    }
+    let identity = title.strip_prefix("Nightly ") ?? { return .None }
+    let dates = identity.split(" · ")
+    if dates.len() != 2 { return .None }
+    let pair = dates[0].split(".")
+    if pair.len() != 2 { return .None }
+    let run = std.num.parse_u64(pair[0]) ?? 0
+    if run == 0 || (std.num.parse_u64(pair[1]) ?? 0) == 0 { return .None }
+    let date = dates[1]
+    if (try std.time.parse_date(date)).is_err() { return .None }
+    .Some((run,"Nightly $run · $date"))
+}
+
+priv fn ReleaseData.candidate(data: ReleaseData, channel: str, installed: str) -> Option<Release> {
+    let tag = data.tag_name
+    if data.draft || !release_tag(tag) { return .None }
+    let title = data.name.clone() ?? tag.clone()
+    if title.is_empty() { title = tag.clone() }
+    let body = data.body.clone() ?? ""
+    if channel == "nightly" {
+        if !data.prerelease || tag != "nightly" { return .None }
+        let .Some((run,version)) = nightly_identity(title,body) else { return .None }
+        let notes = ""
+        if (try body.split_once("<!-- ae-skin-nightly-changelog -->")) is .Ok(start) {
+            if (try start.after.split_once("<!-- /ae-skin-nightly-changelog -->")) is .Ok(end) { notes = end.before.trim() }
+        }
+        return .Some(Release { title,version,tag:tag.clone(),notes,channel:channel.clone(),run,assets:data.assets.clone() })
+    }
+    if data.prerelease != (channel == "prerelease") || nightly_title(title) { return .None }
+    for word in tag.lower().replace("-",".").replace("_",".").replace("+",".").split(".") {
+        if word == "nightly" { return .None }
+    }
+    let version = tag.clone()
+    if version_number(tag) is .Some((v,_)) {
+        if channel == "stable" && v.is_prerelease() { return .None }
+        if tag.starts_with("v") || tag.starts_with("V") { version = tag[1..tag.len()].clone() }
+    } else if channel == "stable" { return .None }
+    if !newer_version(tag,installed) { return .None }
+    let run = 0u64
+    let notes = ""
+    for line in body.split("\n") {
+        if (try line.trim().strip_prefix("<!-- ae-skin-build-run: ")) is .Ok(id) {
+            let marker = std.num.parse_u64(id.strip_suffix(" -->") ?? "") ?? 0
+            if marker != 0 { run = marker; continue }
+        }
+        if !notes.is_empty() { notes.push("\n") }
+        notes.push(line)
+    }
+    let published = data.published_at.clone() ?? ""
+    .Some(Release { title,version,tag:tag.clone(),notes:notes.trim(),channel:channel.clone(),run,published,assets:data.assets.clone() })
+}
+
+priv fn fetch_feed(path: str, deadline: u64) -> Vec<u8> needs { http.Client,std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail problem("Update check timed out") }
+    let ms = std.num.max(1u64,(deadline-now)/1000000)
+    let data = http.Client.get("$RELEASES_API$path",http.RequestOptions {
+        headers:[("user-agent","ae-skin-3d/$APP_VERSION"),("accept","application/vnd.github+json")]
+        max_response_bytes:.Some(4194304)
+        timeout:.Some(http.ClientTimeout { connect_ms:ms,headers_ms:ms,idle_ms:ms,total_ms:ms })
+    }) ?? { fail problem("Could not load releases on GitHub") }
+    if data.status == 404 { return [] }
+    if data.status != 200 { fail problem("GitHub returned HTTP ${data.status}") }
+    move data.body
+}
+
+/// Prereleases are ordered by publication time, regardless of tag sorting.
+/// Build every request and release link from the fixed project address.
+pub fn latest_release(channel: str) -> Option<Release> needs { http.Client,std.sys.Clock } fails { Error } {
+    let deadline = std.sys.Clock.now().saturating_add(15000000000)
+    if channel != "prerelease" {
+        let body = fetch_feed(if channel == "nightly" { "/tags/nightly" } else { "/latest" },deadline)?
+        if body.is_empty() { return .None }
+        let row = std.json.decode_bytes<ReleaseData>(body) ?? { fail problem("Invalid release metadata") }
+        return row.candidate(channel,APP_VERSION)
+    }
+    let latest: Option<Release> = .None
+    for page in 1..21u64 {
+        let body = fetch_feed("?per_page=100&page=$page",deadline)?
+        if body.is_empty() { break }
+        let entries = std.json.decode_bytes<Vec<ReleaseData>>(body) ?? { fail problem("Invalid release list") }
+        for item in entries {
+            let .Some(row) = item.candidate(channel,APP_VERSION) else { continue }
+            if latest is .Some(previous) {
+                if row.published < previous.published || row.published == previous.published && row.run <= previous.run { continue }
+            }
+            latest = .Some(move row)
+        }
+        if entries.len() < 100 { break }
+    }
+    move latest
+}
+
+test "version checks separate stable releases, release candidates and historical revisions" {
+    assert newer_version("V2.1.0.5","2.1.0")
+    assert !newer_version("1.2.3-beta.12","v1.2.3")
+    assert newer_version("1.2.3-beta.10","1.2.3-beta.2")
+    assert !newer_version("v0.1.0+mac","0.1.0")
+    let data = ReleaseData { tag_name:"v0.2.0",draft:false,prerelease:false,body:.Some("<!-- ae-skin-build-run: 4 -->\n\nNotes") }
+    let .Some(stable) = data.candidate("stable","0.1.0") else { assert false; return }
+    assert stable.version == "0.2.0" && stable.notes == "Notes" && stable.run == 4
+    assert stable.skipped(.Some("0.2.0")) && stable.skipped(.Some("stable:v0.2.0"))
+    assert !stable.skipped(.Some("prerelease:v0.2.0"))
+    assert data.candidate("prerelease","0.1.0").is_none()
+    data.tag_name = "../../another-release"
+    assert data.candidate("stable","0.1.0").is_none()
+    data.tag_name = "nightly-49"
+    data.prerelease = true
+    assert data.candidate("prerelease","0.1.0").is_none()
+}
+
+test "nightly selection uses the published run, filters download links and rejects invalid dates" {
+    let data = ReleaseData { tag_name:"nightly",draft:false,prerelease:true,name:.Some("Nightly 53.2 · 2026-02-18"),
+        body:.Some("Other links\n<!-- ae-skin-nightly-changelog -->\nChanges\n<!-- /ae-skin-nightly-changelog -->") }
+    let .Some(nightly) = data.candidate("nightly",APP_VERSION) else { assert false; return }
+    assert nightly.notes == "Changes" && nightly.skip_id() == "nightly:53"
+    assert data.candidate("stable",APP_VERSION).is_none()
+    assert data.candidate("prerelease",APP_VERSION).is_none()
+    data.name = .Some("Nightly 53.2 · 2026-02-30")
+    assert data.candidate("nightly",APP_VERSION).is_none()
+}

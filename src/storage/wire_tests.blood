@@ -62,3 +62,23 @@ test "project save restores layers and notes and preserves edited preset files" 
         assert file_matches(file, digest("external change"))
     }
 }
+
+test "a missing project reference does not block gallery thumbnails or preset previews" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("Gallery Project")?
+        let p = Project.new("Base",solid([123,45,67,255]))
+        let outfit = p.preset("Base outfit")
+        p.presets.push(move outfit)
+        p.notes.push(Note { kind:.Reference,id:2,name:"sprite.png",reference:solid([1,2,3,4]) })
+        let _ = save_project(dir,p,"")?
+        let original = load_project(dir)?
+        let path = std.path.join(dir,original.manifest.files.get("2")?)
+        std.sys.Fs.remove(path)?
+        let preview = project_preview(dir)?
+        assert preview.composite().pixels == p.composite().pixels
+        assert preview.notes.is_empty() && preview.presets[0].name == "Base outfit"
+        assert (try load_project(dir)).is_err()
+    }
+}

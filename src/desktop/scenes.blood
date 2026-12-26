@@ -1,61 +1,36 @@
 namespace skin
 
-/// The browser can edit and orbit another scene without changing the canvas.
-/// Only the selected, inactive scene needs a second terrain mesh.
+/// The page shares the active scene with the editor. Its camera is independent,
+/// and the settings gear can target a different catalog entry without loading it.
 pub struct SceneBrowser {
     pub key: str = "studio"
     pub title: str = ""
     pub options: SceneOptions = SceneOptions {}
-    pub world: Option<World> = .None
     pub spawn: math.Vec3 = math.Vec3.ZERO
     pub camera: Camera = Camera {}
     pub settings: bool = false
     pub scroll: f32 = 0.0
     pub dirty: bool = true
-    pub failed: str = ""
-    pub loading: bool = false
     pub removing: bool = false
     pub field: u64 = 0
     pub area: Rect = rect(0.0,0.0,0.0,0.0)
 }
 
-priv fn App.browse_scene(mut a: App, key: str) needs { std.sys.Fs } {
-    let scroll = a.scenes.scroll
-    let settings = a.scenes.settings && key != "studio"
-    let title = a.s.scene_title(key)
-    let options = a.s.scene_options(key)
-    a.scenes = SceneBrowser { key: key.clone(),title: move title,options: move options,scroll,settings }
-    if key == "studio" { return }
+priv fn App.edit_scene(mut a: App, key: str) {
+    a.scenes.key = key.clone()
+    a.scenes.title = a.s.scene_title(key)
+    a.scenes.options = a.s.scene_options(key)
+    a.scenes.spawn = math.Vec3.ZERO
     if key == a.s.scene_key() {
-        if a.world is .Some(w) { a.scenes.spawn = w.spawn }
-    } else {
-        a.scenes.loading = true
-        return
+        if a.world is .Some(terrain) { a.scenes.spawn = terrain.spawn }
     }
-    a.scenes.use_spawn()
-}
-
-priv fn SceneBrowser.use_spawn(mut b: SceneBrowser) {
-    if !b.options.position_set && vector3(b.options.position) == math.Vec3.ZERO { b.options.position = components(b.spawn) }
-}
-
-pub fn App.preview_scene(mut a: App, move world: World) {
-    a.scenes.spawn = world.spawn
-    a.scenes.use_spawn()
-    a.scenes.world = .Some(move world)
-    a.scenes.loading = false
-    a.scenes.dirty = true
-    a.redraw = true
-    if a.s.scene_index(a.scenes.key).is_none() {
-        a.s.register(a.scenes.key)
-        a.config_dirty = true
-        a.scenes.scroll = a.s.scene_catalog.len().to_f32()
-    }
+    a.scenes.settings = true
+    a.scenes.field = 0
 }
 
 priv fn App.store_scene(mut a: App) {
     let key = a.scenes.key.clone()
-    if a.scenes.loading || !a.scenes.failed.is_empty() || key == "studio" { return }
+    if key == "studio" { return }
     if custom_scene(key) && a.scenes.title != a.s.scene_title(key) {
         if a.s.scene_index(key) is .Some(i) { a.s.scene_catalog[i].display_name = .Some(a.scenes.title.clone()) }
     }
@@ -64,6 +39,7 @@ priv fn App.store_scene(mut a: App) {
         let _ = a.walk.paused.remove(key)
     }
     a.s.set_scene_options(key,a.scenes.options)
+    if key == a.s.scene_key() && (old.position != a.scenes.options.position || old.rotation != a.scenes.options.rotation) { a.frame_skin() }
     a.changed()
 }
 
@@ -76,7 +52,7 @@ priv fn SceneBrowser.input(b: SceneBrowser, index: u64) -> str {
 
 pub fn App.finish_scene_input(mut a: App, ui: Ui) needs { Native } fails { Error } {
     if a.field != "scene-input" { return }
-    let text = a.input.trim()
+    let text = a.input.value.trim()
     let index = a.scenes.field
     if index == 0 {
         if text.is_empty() || text.len() > 256 { fail problem("Enter a scene name up to 256 bytes long") }
@@ -94,15 +70,15 @@ pub fn App.finish_scene_input(mut a: App, ui: Ui) needs { Native } fails { Error
     a.blur(ui)
 }
 
-pub fn App.scene_action(mut a: App, ui: Ui, id: str, arg: u64) needs { Native, ui.desktop.Host, std.sys.Fs } fails { Error } {
+pub fn App.scene_action(mut a: App, ui: Ui, id: str, arg: u64) needs { Native, ui.desktop.Host } fails { Error } {
     a.modal_error = ""
     if id == "scene-browser" || id == "scene-settings" || id == "clock" {
-        a.cancel_scene()
         a.ask(ui,"scenes","Scenes","","Done")
-        a.scenes = SceneBrowser { settings: id != "scene-browser" }
-        let key = a.s.scene_key()
-        a.browse_scene(key)
-        if a.s.scene_index(key) is .Some(k) { a.scenes.scroll = k.to_f32() }
+        a.scenes = SceneBrowser { camera:a.camera }
+        if id != "scene-browser" {
+            let key = a.s.scene_key()
+            a.edit_scene(key)
+        }
         if id == "clock" { a.scenes.field = 1; a.focus(ui,"scene-input",a.scenes.input(1)) }
         return
     }
@@ -110,52 +86,58 @@ pub fn App.scene_action(mut a: App, ui: Ui, id: str, arg: u64) needs { Native, u
     let key = a.scenes.key.clone()
     a.finish_scene_input(ui)?
     match id {
-        "sc-pick" => {
+        "sc-pick" | "sc-edit" => {
             if arg >= a.s.scene_catalog.len() { return }
-            a.store_scene()
             let next = a.s.scene_catalog[arg].key()
-            a.browse_scene(next)
+            if id == "sc-pick" { a.request_scene(next) }
+            else { a.edit_scene(next) }
         },
         "sc-import" => {
-            if one_file("Load a Litematica scene",["litematic"])? is .Some(path) {
-                a.store_scene()
-                a.browse_scene(path)
-                a.scenes.settings = false
-            }
+            if one_file("Load a Litematica scene",["litematic"])? is .Some(path) { a.request_scene(path) }
         },
-        "sc-settings" => { a.scenes.settings = arg != 0 },
-        "sc-use" | "sc-place" | "sc-done" => {
-            a.store_scene()
-            if id != "sc-done" {
-                if a.scenes.loading { return }
-                if !a.scenes.failed.is_empty() { fail problem(a.scenes.failed) }
-                if key != a.s.scene_key() {
-                    a.world = std.mem.replace(mut a.scenes.world,.None)
-                    a.s.activate(key)
-                    a.camera = Camera {}
-                    a.changed()
-                }
+        "sc-settings" => { let active = a.s.scene_key(); a.edit_scene(active) },
+        "sc-place" => { a.dismiss(ui); a.begin_placement() },
+        "sc-close" | "sc-done" => {
+            if a.scenes.settings {
+                a.store_scene()
+                a.scenes.settings = false
+            } else { a.dismiss(ui) }
+        },
+        "sc-add" | "sc-sub" | "sc-reset" => {
+            let reset = id == "sc-reset"
+            let change = if id == "sc-add" { 1.0f32 } else { -1.0f32 }
+            if arg == 1 {
+                let t = a.scenes.options.time.to_f32()+change
+                a.scenes.options.time = if reset { 6000 } else { t.clamp(0.0,23999.0).to_u32() }
+            } else if arg >= 2 && arg < 5 {
+                let old = a.scenes.options.position[arg-2]
+                a.scenes.options.position[arg-2] = if reset { components(a.scenes.spawn)[arg-2] } else { old+change }
+                a.scenes.options.position_set = true
+            } else if arg >= 5 && arg < 8 {
+                let old = a.scenes.options.rotation[arg-5]
+                a.scenes.options.rotation[arg-5] = if reset { 0.0 } else { old+change }
             }
-            a.dismiss(ui)
-            if id == "sc-place" { a.begin_placement() }
         },
         "sc-input" => { a.scenes.field = arg; a.focus(ui,"scene-input",a.scenes.input(arg)) },
         "sc-time" => { a.scenes.options.time = arg.to_u32() },
         "sc-lock" => { a.scenes.options.light_locked = !a.scenes.options.light_locked },
         "sc-mobs" => { a.scenes.options.show_mobs = !a.scenes.options.show_mobs },
-        "sc-zero" => {
-            if arg == 0 { a.scenes.options.position = components(a.scenes.spawn); a.scenes.options.position_set = true }
-            else { a.scenes.options.rotation = [0.0,0.0,0.0] }
+        "sc-remove" => {
+            if arg >= a.s.scene_catalog.len() { return }
+            let target = a.s.scene_catalog[arg].key()
+            if custom_scene(target) {
+                a.scenes.key = target.clone()
+                a.scenes.title = a.s.scene_title(target)
+                a.scenes.removing = true
+            }
         },
-        "sc-remove" => { if custom_scene(key) { a.scenes.removing = true } },
         "sc-back" => { a.scenes.removing = false },
         "sc-confirm" => {
             if !a.scenes.removing || !custom_scene(key) { return }
             if key == a.s.scene_key() { a.world = .None }
             let _ = a.walk.paused.remove(key)
             a.s.remove_scene(key)
-            let current = a.s.scene_key()
-            a.browse_scene(current)
+            a.scenes.removing = false
             a.changed()
         },
         _ => {},
@@ -164,159 +146,211 @@ pub fn App.scene_action(mut a: App, ui: Ui, id: str, arg: u64) needs { Native, u
     a.redraw = true
 }
 
-priv fn App.scene_preview(a: App, w: u32, h: u32) -> image.Image {
-    let b = a.scenes
-    let opt = view_options(a.s)
-    opt.rotation = vector3(b.options.rotation)
-    opt.feet = vector3(b.options.position)
-    opt.world = b.key != "studio"
-    let day = Day.at(b.options.time)
-    let f = Frame.new(w,h,setting_color(a.s.background_color,0x87ceeb))
-    if b.key == "studio" {
-        if a.s.grass { f.grass(View.new(a.model,b.camera,opt,w,h),a.grass) }
-    } else if a.textures is .Some(assets) {
-        let world = if b.key == a.s.scene_key() { a.world } else { b.world }
-        if world is .Some(terrain) {
-            terrain.illuminate(mut opt,day,b.options.light_locked)
-            let view = View.new(a.model,b.camera,opt,w,h)
-            f.sky(view,assets.sky,day)
-            f.terrain(view,terrain,assets,day,b.options.show_mobs)
-        }
-    }
-    if a.has_doc() {
-        let view = View.new(a.model,b.camera,opt,w,h)
-        f.model(view,a.model,a.editor.docs[a.editor.active].project.composite())
-        if a.paired() { f.model(view,a.pair.other,a.pair.texture,true) }
-    }
-    move f.pixels
-}
-
-priv fn App.scene_field(a: App, mut ui: Ui, r: Rect, key: u64) needs { Native } {
-    let value = a.scenes.input(key)
-    if a.field == "scene-input" && a.scenes.field == key {
-        a.text_field(mut ui,r,"scene-input",value)
-    } else { ui.box_button(r,value,"sc-input",false,true,key) }
-}
-
 pub fn Ui.time_choices(mut ui: Ui, r: Rect, time: u32, id: str) needs { Native } {
     let ticks = [0u32,6000,13000,18000]
     let labels = ["Day","Noon","Night","Midnight"]
     let w = r.w*0.25
-    for i in 0..4u64 { ui.button(rect(r.x+i.to_f32()*w,r.y,w-3.0,r.h),labels[i],id,ticks[i].to_u64(),time == ticks[i]) }
+    ui.rounded(r,ui.colors.hover,6.0)
+    for i in 0..4u64 {
+        let cell = rect(r.x+i.to_f32()*w+1.0,r.y+2.0,w-2.0,r.h-4.0)
+        ui.press(cell,labels[i],id,.Segment,ticks[i].to_u64(),time == ticks[i])
+    }
 }
 
 pub const AXES: [str;3] = ["X","Y","Z"]
 pub const AXIS_COLORS: [u32;3] = [0xe34c41,0x29ab63,0x3287eb]
 
-priv fn App.scene_form(a: App, mut ui: Ui, area: Rect) needs { Native } {
-    let t = ui.colors
-    let b = a.scenes
-    let time = b.options.time
-    let x = area.x
-    let y = area.y
-    let step = (area.h/8.0).min(47.0)
-    let h = (step-4.0).min(32.0)
-    if custom_scene(b.key) {
-        ui.text("Scene name",x,y+h*0.5,t.text)
-        a.scene_field(mut ui,rect(x+118.0,y,area.w-118.0,h),0)
-        y += step
-    }
-    ui.text("Time of day",x,y+h*0.5,t.text)
-    let box = rect(area.right()-91.0,y,91.0,h)
-    ui.slider(rect(x+118.0,y,area.w-286.0,h),time.to_f32()/23999.0,"scene-time")
-    ui.text(day_clock(time),box.x-61.0,y+h*0.5,t.muted)
-    a.scene_field(mut ui,box,1)
-    y += step
-    ui.time_choices(rect(x,y,area.w,h),time,"sc-time")
-    y += step
-    ui.toggle(rect(x,y,area.w,h),"Lock lighting to scene","sc-lock",b.options.light_locked)
-    y += step
-    ui.toggle(rect(x,y,area.w,h),"Show mobs","sc-mobs",b.options.show_mobs)
-    y += step
-    let span = (area.w-174.0)/3.0
-    for row in 0..2u64 {
-        if row == 0 && !custom_scene(b.key) { continue }
-        ui.text(if row == 0 { "Position" } else { "Rotation" },x,y+h*0.5,t.text)
-        for i in 0..3u64 {
-            let lx = x+86.0+span*i.to_f32()
-            ui.text(AXES[i],lx,y+h*0.5,AXIS_COLORS[i],13,true)
-            a.scene_field(mut ui,rect(lx+17.0,y,span-23.0,h),2+row*3+i)
-        }
-        ui.button(rect(area.right()-75.0,y,75.0,h),"Reset","sc-zero",row)
-        y += step
-    }
-    ui.text("Position in blocks  ·  Rotation in degrees",x,y+h*0.5,t.muted,12)
+priv fn App.scene_row(a: App, mut host: Ui, area: Rect, i: u64, current: str) needs { Native,std.sys.Fs } {
+    let t = host.colors
+    let key = a.s.scene_catalog[i].key()
+    if key.is_empty() { return }
+    let title = a.s.scene_title(key)
+    let selected = key == current
+    let custom = custom_scene(key)
+    let icon = match key { "studio" => "view-3d","superflat" => "grid","plains" => "grass",_ => "file" }
+    let w = area.w-if custom { 66.0 } else { 32.0 }
+    let row = rect(area.x,area.y,w,28.0)
+    host.widget(Widget { bounds:row,label:title.clone(),kind:.Action,active:selected },"sc-pick",i,title)
+    host.icon(icon,rect(row.x+6.0,row.y,18.0,row.h),t.text,14.0)
+    host.text(host.shortened(title,(w-58.0).max(12.0)),row.x+29.0,row.cy(),t.text)
+    if selected { host.icon("check",rect(row.right()-24.0,row.y,18.0,row.h),t.text,14.0) }
+    host.icon_button(rect(row.right()+4.0,row.y,28.0,row.h),"settings","sc-edit","Scene settings · $title",false,i,true,14.0)
+    if custom { host.icon_button(rect(row.right()+36.0,row.y,28.0,row.h),"delete","sc-remove","Remove scene",false,i,true,14.0) }
 }
 
-pub fn App.draw_scenes(mut a: App, mut ui: Ui) needs { Native, std.sys.Fs } {
-    let t = ui.colors
-    let r = ui.modal(940.0f32.min(ui.w-20.0),644.0f32.min(ui.h-20.0),"Scenes")
-    if a.scenes.removing {
-        ui.center("Remove ${a.scenes.title} from Scenes?",rect(r.x+22.0,r.cy()-63.0,r.w-44.0,40.0),t.text,16,true)
-        ui.center("The original schematic will stay on disk.",rect(r.x+22.0,r.cy()-25.0,r.w-44.0,32.0),t.muted)
-        ui.box_button(rect(r.cx()-126.0,r.cy()+29.0,118.0,35.0),"Cancel","sc-back")
-        ui.box_button(rect(r.cx()+7.0,r.cy()+29.0,118.0,35.0),"Remove","sc-confirm",true)
+priv fn App.scene_list(mut a: App, mut host: Ui, area: Rect, current: str) needs { Native,std.sys.Fs } {
+    let t = host.colors
+    host.fill(area,t.surface)
+    host.fill(rect(area.right()-1.0,area.y,1.0,area.h),t.line)
+    let count = a.s.scene_catalog.len()
+    let h = 118.0+count.to_f32()*32.0
+    a.scenes.scroll = a.scenes.scroll.clamp(0.0,(h-area.h).max(0.0))
+    let y = area.y+26.0-a.scenes.scroll
+    let x = area.x+12.0
+    let width = area.w-24.0
+    host.clip(area)
+    for kind in 0..2u64 {
+        if kind == 1 { y += 13.0 }
+        let label = if kind == 0 { "Built-in scenes" } else { "Custom scenes" }
+        host.text(host.tr(label),x+8.0,y,t.muted,12)
+        y += 16.0
+        for i in a.s.scene_order() {
+            if custom_scene(a.s.scene_catalog[i].key()) != (kind == 1) { continue }
+            if y < area.bottom() && y+28.0 > area.y { a.scene_row(mut host,rect(x,y,width,28.0),i,current) }
+            y += 32.0
+        }
+    }
+    host.labeled(rect(x,y,width,28.0),"import","Load Litematica…","sc-import",0,false,.Action)
+    host.unclip()
+    if h > area.h { host.rounded(rect(area.right()-6.0,area.y+area.h*a.scenes.scroll/h,4.0,area.h*area.h/h),t.muted,2.0,122) }
+}
+
+priv fn App.scene_view(mut a: App, mut host: Ui, area: Rect) needs { Native } {
+    if !a.has_doc() { host.center(host.tr("Open a skin to preview"),area,host.colors.muted); return }
+    let scale = host.preview_scale(area.w,area.h,a.s.preview_resolution)
+    let width = (area.w*scale).round().max(1.0).to_u32()
+    let height = (area.h*scale).round().max(1.0).to_u32()
+    let dirty = a.render || a.scenes.dirty || a.frame.width() != width || a.frame.height() != height
+    a.scenes.area = area
+    if dirty {
+        a.sync_texture()
+        a.render_frame(mut host,width,height)
+        a.render = false
+        a.scenes.dirty = false
+    }
+    a.show_frame(mut host,area,dirty)
+    host.action(area,"sc-orbit")
+}
+
+pub fn App.draw_scenes(mut a: App, mut host: Ui, r: Rect) needs { Native,std.sys.Fs } {
+    let t = host.colors
+    let current = a.s.scene_key()
+    let custom = custom_scene(current)
+    let compact = r.w < 590.0
+    let width = if compact { 0.0f32 } else { 254.0f32 }
+    let top = r.y+57.0
+    host.fill(r,t.panel)
+    host.text(host.tr("Scenes"),r.x+16.0,r.y+28.0,t.text,20)
+    host.labeled(rect(r.right()-146.0,r.y+14.0,130.0,28.0),"arrow-left","Back to editor","sc-done")
+    host.fill(rect(r.x,top-1.0,r.w,1.0),t.line)
+    let pane = if compact { 134.0f32 } else { 0.0f32 }
+    let list = if compact { rect(r.x,top,r.w,pane) } else { rect(r.x,top,width,r.bottom()-top) }
+    a.scene_list(mut host,list,current)
+    let y = top+pane+16.0
+    let w = (r.w-width-32.0).min(1100.0)
+    let x = r.x+width+(r.w-width-w)*0.5
+    let title = a.s.scene_title(current)
+    let narrow = w < 462.0
+    let actions = if narrow { y+if custom { 50.0 } else { 32.0 } } else { y }
+    let right = x+w-if custom { 110.0 } else { 0.0 }
+    let title_width = if narrow { w } else { right-x-128.0 }
+    host.text(host.shortened(title,title_width,20),x,y+14.0,t.text,20)
+    if custom { host.text(host.shortened(current,w,12),x,y+38.0,t.muted,12) }
+    host.box_button(rect(right-112.0,actions,112.0,28.0),"Scene settings","sc-settings")
+    if custom { host.box_button(rect(x+w-102.0,actions,102.0,28.0),"Place skin…","sc-place",true,a.has_doc() && a.world.is_some()) }
+    let start = actions+44.0+if custom && !narrow { 20.0 } else { 0.0 }
+    let height = (w*0.5625).min(480.0).min((r.bottom()-start-if current == "studio" { 16.0 } else { 78.0 }).max(46.0))
+    let area = rect(x,start,w,height)
+    a.scene_view(mut host,area)
+    if current == "studio" { return }
+    let labels = area.bottom()+22.0
+    host.icon("brightness",rect(x,labels-7.0,15.0,14.0),t.muted,14.0)
+    host.text(host.tr("Time of day"),x+19.0,labels,t.muted,12)
+    host.text(day_clock(a.s.scene_time),x,labels+24.0,t.text)
+    let left = x+112.0
+    if custom {
+        let pos = a.s.scene_position
+        host.icon("move-axis",rect(left,labels-7.0,15.0,14.0),t.muted,14.0)
+        host.text(host.tr("Position (blocks)"),left+19.0,labels,t.muted,12)
+        host.text("${compact_number(pos[0])}, ${compact_number(pos[1])}, ${compact_number(pos[2])}",left,labels+24.0,t.text)
+        left += 138.0
+    }
+    host.icon("rotate-axis",rect(left,labels-7.0,15.0,14.0),t.muted,14.0)
+    host.text(host.tr("Rotation (°)"),left+19.0,labels,t.muted,12)
+    let rot = a.s.scene_rotation
+    host.text("${compact_number(rot[0])}, ${compact_number(rot[1])}, ${compact_number(rot[2])}",left,labels+24.0,t.text)
+}
+
+priv fn App.scene_spin(a: App, mut host: Ui, r: Rect, index: u64) needs { Native,std.sys.Fs } {
+    if a.field == "scene-input" && a.scenes.field == index {
+        a.text_field(mut host,r,"scene-input",a.input.value)
         return
     }
-    let top = r.y+57.0
-    let bottom = r.bottom()-64.0
-    let width = (r.w*0.26).clamp(188.0,245.0)
-    let x = r.x+width+17.0
-    let w = r.right()-x-18.0
-    let area = rect(x,top+52.0,w,bottom-top-62.0)
-    let title = a.scenes.title.clone()
+    host.outline_input(r)
+    host.icon_button(rect(r.x+1.0,r.y+1.0,23.0,r.h-2.0),"minus","sc-sub","Decrease",false,index,true,12.0)
+    host.icon_button(rect(r.right()-24.0,r.y+1.0,23.0,r.h-2.0),"plus","sc-add","Increase",false,index,true,12.0)
+    let box = rect(r.x+24.0,r.y+1.0,r.w-48.0,r.h-2.0)
+    host.center(a.scenes.input(index),box,host.colors.text)
+    host.action(box,"sc-input",index)
+}
+
+priv fn App.scene_vectors(a: App, mut host: Ui, x: f32, y: f32, width: f32, position: bool) needs { Native,std.sys.Fs } {
+    let t = host.colors
+    let w = (width-16.0)/3.0
+    host.text(host.tr(if position { "Position (blocks)" } else { "Rotation (°)" }),x,y+10.0,t.text)
+    for i in 0..3u64 {
+        let left = x+i.to_f32()*(w+8.0)
+        host.text(AXES[i],left,y+37.0,t.muted,12)
+        a.scene_spin(mut host,rect(left,y+50.0,w,28.0),i+if position { 2 } else { 5 })
+    }
+}
+
+pub fn App.scene_overlay(mut a: App, mut host: Ui) needs { Native,std.sys.Fs } {
+    let t = host.colors
+    if a.scenes.removing {
+        let r = host.modal(444.0,168.0,"Remove ${a.scenes.title} from Scenes?","sc-back")
+        host.text("The original schematic will stay on disk.",r.x+17.0,r.y+72.0,t.muted)
+        host.box_button(rect(r.right()-176.0,r.bottom()-45.0,72.0,28.0),"Cancel","sc-back")
+        host.box_button(rect(r.right()-96.0,r.bottom()-45.0,79.0,28.0),"Remove","sc-confirm",true)
+        return
+    }
+    if !a.scenes.settings { return }
     let classic = a.scenes.key == "studio"
     let custom = custom_scene(a.scenes.key)
-    let available = !a.scenes.loading && a.scenes.failed.is_empty()
-    ui.fill(rect(r.x+1.0,top,width-1.0,bottom-top),t.surface)
-    ui.fill(rect(r.x+width,top,1.0,bottom-top),t.line)
-    ui.fill(rect(r.x+1.0,top,r.w-2.0,1.0),t.line)
-    ui.fill(rect(r.x+1.0,bottom,r.w-2.0,1.0),t.line)
-    ui.box_button(rect(r.x+9.0,top+11.0,width-18.0,32.0),"Load Litematica…","sc-import")
-    let n = a.s.scene_catalog.len()
-    let visible = std.num.min(n,((bottom-top-57.0)/43.0).floor().to_u64())
-    a.scenes.scroll = a.scenes.scroll.clamp(0.0,(n-visible).to_f32())
-    let start = a.scenes.scroll.floor().to_u64()
-    for i in start..(start+visible) {
-        let key = a.s.scene_catalog[i].key()
-        let row = rect(r.x+9.0,top+52.0+(i-start).to_f32()*43.0,width-18.0,38.0)
-        if key.is_empty() {
-            let title = a.s.scene_catalog[i].display_name.clone() ?? "Unavailable file name"
-            ui.text(title,row.x+23.0,row.cy(),t.muted,13,false,row.w-28.0)
-            continue
-        }
-        let selected = key == a.scenes.key
-        if selected || ui.over(row) { ui.rounded(row,if selected { t.selected } else { t.hover }) }
-        if key == a.s.scene_key() { ui.rounded(rect(row.x+8.0,row.cy()-3.0,6.0,6.0),t.accent,3.0) }
-        ui.text(a.s.scene_title(key),row.x+23.0,row.cy(),if selected { t.active } else { t.text },13,selected,row.w-28.0)
-        ui.action(row,"sc-pick",i,key)
-    }
-    let settings = a.scenes.settings
-    ui.text(title,x,top+24.0,t.text,15,true,w-190.0)
-    ui.button(rect(r.right()-203.0,top+8.0,84.0,32.0),"Preview","sc-settings",0,!settings)
-    ui.button(rect(r.right()-115.0,top+8.0,97.0,32.0),"Settings","sc-settings",1,settings,!classic && available)
-    if a.scenes.loading { ui.center("Loading scene…",area,t.muted,15) }
-    else if !available { ui.wrap(a.scenes.failed,area.x,area.y+35.0,area.w,t.danger) }
-    else if settings { a.scene_form(mut ui,area) }
+    let lighting = a.s.minecraft_lighting
+    let extra = if !a.modal_error.is_empty() { 29.0f32 } else { 0.0f32 }
+    let h = if classic { 134.0f32 } else { 342.0+extra+if custom { 175.0 } else { 0.0 }-if lighting { 0.0 } else { 100.0 } }
+    let r = host.modal(500.0,h,"Scene settings · ${a.scenes.title}","sc-close")
+    let x = r.x+17.0
+    let w = r.w-34.0
+    let y = r.y+58.0
+    if classic { host.text(host.tr("This scene uses your viewport settings."),x,y+9.0,t.text) }
     else {
-        let dirty = a.scenes.dirty || a.scenes.area.values() != area.values()
-        a.scenes.area = area
-        if dirty {
-            let img = a.scene_preview(area.w.to_u32(),area.h.to_u32())
-            let _ = ui.upload("scene-preview",img)
-            a.scenes.dirty = false
+        if custom {
+            host.text(host.tr("Scene name"),x,y+14.0,t.text)
+            let field = rect(x+112.0,y,w-112.0,28.0)
+            if a.field == "scene-input" && a.scenes.field == 0 { a.text_field(mut host,field,"scene-input",a.input.value) }
+            else {
+                host.outline_input(field)
+                host.text(host.shortened(a.scenes.title,field.w-16.0),field.x+8.0,field.cy(),t.text)
+                host.action(field,"sc-input",0)
+            }
+            y += 42.0
         }
-        ui.blit(ui.sprites.get("scene-preview") ?? Sprite {},area)
-        ui.action(area,"sc-orbit")
-    }
-    let y = bottom+14.0
-    if custom && a.s.scene_index(a.scenes.key).is_some() { ui.button(rect(r.x+10.0,y,width-20.0,34.0),"Remove scene…","sc-remove") }
-    if !a.modal_error.is_empty() { ui.wrap(a.modal_error,x,y+5.0,w-113.0,t.danger,2) }
-    else {
-        if custom && a.has_doc() && available { ui.box_button(rect(x,y,110.0,34.0),"Place skin…","sc-place") }
-        if a.scenes.key != a.s.scene_key() && available {
-            ui.box_button(rect(r.right()-269.0,y,139.0,34.0),"Use scene","sc-use",true)
+        if lighting {
+            let time = a.scenes.options.time
+            host.text(host.tr("Time of day (ticks)"),x,y+8.0,t.text)
+            let clock = day_clock(time)
+            host.text(clock,x+w-host.width(clock),y+8.0,t.text)
+            host.slider(rect(x,y+25.0,w-120.0,28.0),time.to_f32()/23999.0,"scene-time")
+            a.scene_spin(mut host,rect(x+w-104.0,y+25.0,104.0,28.0),1)
+            host.time_choices(rect(x,y+60.0,w,28.0),time,"sc-time")
+            host.toggle(rect(x,y+100.0,w,28.0),"Lock lighting to scene","sc-lock",a.scenes.options.light_locked)
+            y += 140.0
+        } else {
+            host.text(host.tr("Minecraft lighting is off."),x,y+13.0,t.muted)
+            y += 40.0
         }
+        if custom {
+            host.toggle(rect(x,y,w,28.0),"Show mobs","sc-mobs",a.scenes.options.show_mobs)
+            y += 40.0
+        }
+        host.fill(rect(x,y,w,1.0),t.line)
+        y += 13.0
+        if custom { a.scene_vectors(mut host,x,y,w,true); y += 93.0 }
+        a.scene_vectors(mut host,x,y,w,false)
+        host.text(host.tr("Double-click a value to reset its axis."),x,r.bottom()-31.0,t.muted,12,false,w-70.0)
+        if extra > 0.0 { host.text(a.modal_error,x,r.bottom()-60.0,t.danger,13,false,w) }
     }
-    ui.box_button(rect(r.right()-118.0,y,100.0,34.0),"Done","sc-done",a.scenes.key == a.s.scene_key())
+    host.box_button(rect(r.right()-72.0,r.bottom()-45.0,55.0,28.0),"Done","sc-close",true)
 }

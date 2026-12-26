@@ -1,13 +1,13 @@
 namespace skin
 
 pub fn Gallery.has_head(b: Gallery) -> bool {
-    b.model.parts.any { part => part.kind == "Head" }
+    b.model.parts.any { part => part.kind == "Head" || part.kind == "Helmet" }
 }
 
 pub fn Gallery.reset_view(mut b: Gallery) {
     if !b.has_head() { b.head = false }
     b.camera = if is_accessory(b.model.id) { Camera { distance: 30.0, yaw: std.f32.PI+0.21 } }
-               else { Camera { distance: if b.head { 25.0 } else { 54.0 }, yaw: -0.36,pitch: 0.13 } }
+               else { Camera { distance: if b.head { 32.0 } else { 72.0 }, yaw:-0.32, pitch:0.14 } }
     b.sheet = Sheet {}
     b.playing = false
     b.phase = 0.0
@@ -17,9 +17,10 @@ pub fn Gallery.reset_view(mut b: Gallery) {
 pub fn App.animate_gallery(mut a: App) -> bool needs { Native } {
     if !a.gallery || !a.browser.playing || !a.dialog.is_empty() { return false }
     let now = Native.ticks()
-    if now > a.browser.tick+24 {
+    if now >= a.browser.tick+16 {
         let seconds = ((now-a.browser.tick).to_f32()*0.001).min(0.1)
-        a.browser.phase = (a.browser.phase+seconds*6.0).rem_euclid(std.f32.TAU*2.0)
+        let speed = if a.browser.model.player() { 5.2f32 } else { 0.4f32 }
+        a.browser.phase = (a.browser.phase+seconds*speed).rem_euclid(std.f32.TAU*2.0)
         a.browser.tick = now
         a.browser.refresh = true
         a.redraw = true
@@ -30,18 +31,18 @@ pub fn App.animate_gallery(mut a: App) -> bool needs { Native } {
 priv fn App.gallery_map(a: App, mut ui: Ui, well: Rect) needs { Native } {
     let b = a.browser
     let local = b.sheet.view(well.w,well.h,b.texture.w,b.texture.h)
-    let target = rect(well.x+local.x,well.y+local.y,local.pixel*b.texture.w.to_f32(),local.pixel*b.texture.h.to_f32())
+    let target = rect(well.x+local.x,well.y+local.y,local.pixel*b.texture.w.to_f32(),local.row*b.texture.h.to_f32())
     ui.clip(well)
     if a.s.checkerboard && a.s.checkerboard_colors.len() >= 2 {
         let first = setting_color(a.s.checkerboard_colors[0],0x7f7f7f)
         let second = setting_color(a.s.checkerboard_colors[1],0x505050)
-        ui.checker(well,10.0,packed(first),packed(second))
+        ui.checker_sheet(well,packed(first),packed(second))
     }
-    ui.picture("gallery-texture",b.texture,target,b.refresh)
+    ui.picture("gallery-texture",b.texture,target.point_sampled(),b.refresh)
     if b.guides {
         ui.sheet_grid(well,target,local,setting_color(a.s.grid_color,0xffffff))
         if a.s.overlay.is_some() && a.guide.w > 0 {
-            ui.picture("gallery-guide",a.guide,target,b.refresh)
+            ui.picture("gallery-guide",a.guide,target.point_sampled(),b.refresh)
         } else if well.w <= 4096.0 && well.h <= 4096.0 {
             if b.refresh || !ui.sprites.contains("gallery-guides") {
                 let surface = dynamic_guides(b.model,a.tiny,a.s,local,well.w.to_u32(),well.h.to_u32())
@@ -53,75 +54,136 @@ priv fn App.gallery_map(a: App, mut ui: Ui, well: Rect) needs { Native } {
     ui.unclip()
 }
 
-priv fn Gallery.draw_body(b: Gallery, mut ui: Ui, well: Rect) needs { Native } {
-    if b.refresh || !ui.sprites.contains("gallery-model") {
-        let model = b.model.clone()
-        if b.head {
-            for part in mut model.parts { part.visible = part.kind == "Head" || part.kind == "Helmet" }
+// The gallery and the editor are mutually exclusive views of this window.
+// Both submit to its existing depth attachment and reuse the same buffers.
+priv fn App.gallery_body(mut a: App, mut host: Ui, well: Rect) needs { Native } {
+    if a.browser.refresh || (host.gpu.device == 0 && !host.sprites.contains("gallery-model")) {
+        let model = a.browser.model.clone()
+        for part in mut model.parts {
+            if a.browser.head && part.kind != "Head" && part.kind != "Helmet" { part.visible = false }
+            if part.overlay && !a.browser.outer { part.visible = false }
         }
-        let cam = b.camera
-        let scale = (well.w/well.h).min(1.0)
-        if cam.distance >= 24.0 { cam.distance /= scale.max(0.63) }
-        let w = std.num.min(1536u32,well.w.to_u32())
-        let h = std.num.min(1536u32,well.h.to_u32())
-        let f = Frame.new(w,h,[0;4])
-        let opt = ViewOptions {
-            transparency: .All,lighting: b.light,phase: b.phase,stride: if b.playing { 1.0 } else { 0.0 }
+        let cam = a.browser.camera
+        let opt = view_options(a.s)
+        opt.lighting = a.browser.light
+        opt.ghost = false
+        opt.level = 15
+        opt.surroundings = false
+        if a.browser.playing {
+            if model.player() { opt.phase = a.browser.phase; opt.stride = 1.0 }
+            else { cam.yaw += a.browser.phase }
         }
-        f.model(View.new(model,cam,opt,w,h),model,b.texture)
-        let _ = ui.upload("gallery-model",f.pixels)
+        let w = (well.w*host.pixel_scale).round().clamp(1.0,4096.0).to_u32()
+        let h = (well.h*host.pixel_scale).round().clamp(1.0,4096.0).to_u32()
+        let frame = Frame.new(0,0,[0;4])
+        let clear = rgba(host.colors.surface)
+        let view = View.new(model,cam,opt,w,h)
+        if opt.layers { prepare_shells(mut a.browser.shells,model,a.browser.texture,opt) }
+        frame.begin(host.gpu.device != 0,w,h,clear)
+        frame.model(view,model,a.browser.texture,false,a.browser.shells)
+        if frame.live && !host.gpu.draw(host.renderer,frame.geometry,a,true) {
+            host.gpu.close()
+            frame.begin(false,w,h,clear)
+            frame.model(view,model,a.browser.texture,false,a.browser.shells)
+        }
+        if !frame.live { let _ = host.upload("gallery-model",frame.pixels) }
     }
-    ui.blit(ui.sprites.get("gallery-model") ?? Sprite {},well)
+    if host.gpu.device != 0 { host.blit(host.gpu.surface,well) }
+    else { host.blit(host.sprites.get("gallery-model") ?? Sprite {},well) }
 }
 
-pub fn App.gallery_detail(mut a: App, mut ui: Ui, r: Rect) needs { Native, std.sys.Fs } {
-    let t = ui.colors
-    ui.fill(r,t.panel)
-    ui.fill(rect(r.x,r.y,1.0,r.h),t.line)
+pub fn gallery_modes_height(width: f32, maps: bool) -> f32 {
+    if width < (if maps { 349.0f32 } else { 323.0f32 }) { 55.0f32 } else { 28.0f32 }
+}
+
+priv fn App.gallery_modes(a: App, mut host: Ui, box: Rect) needs { Native } {
+    let mode = if a.browser.maps { 2u64 } else if a.browser.head { 1u64 } else { 0u64 }
+    let value = if a.browser.maps { a.browser.guides } else { a.browser.outer }
+    let label = if a.browser.maps { "Grid and guides" } else { "Outer layers" }
+    let id = if a.browser.maps { "gallery-guides" } else { "gallery-outer" }
+    let x = box.x+2.0
+    host.rounded(rect(box.x,box.y,209.0,28.0),host.colors.canvas,6.0)
+    for i in 0..3u64 {
+        let width = [76.0f32,53.0,78.0][i]
+        let title = ["Full body","Head","Skin map"][i]
+        host.press(rect(x,box.y+2.0,width-1.0,24.0),title,"gallery-shape",.Segment,i,mode == i,i != 1 || a.browser.has_head())
+        x += width
+    }
+    let sw = host.width(host.tr(label))+52.0
+    host.toggle(rect(if box.h > 28.0 { box.x } else { box.right()-sw+8.0 },box.bottom()-28.0,sw,28.0),label,id,value)
+}
+
+priv fn App.gallery_facts(a: App, mut host: Ui, r: Rect) needs { Native,std.sys.Fs } {
+    let t = host.colors
+    let width = (r.w+12.0)/3.0
+    let x = r.x
+    let model = a.browser.selected_model.clone()
+    let caption = ["Texture","Model","Folder"]
+    let labels = ["${a.browser.texture.w} × ${a.browser.texture.h}",basename(model),
+                  basename(parent(a.browser.selection))]
+    for j in 0..3u64 {
+        if j != 1 { host.icon(if j == 0 { "image" } else { "folder" },rect(x,r.y+9.0,13.0,16.0),t.muted,12.0) }
+        host.text(host.tr(caption[j]),x+if j == 1 { 0.0f32 } else { 17.0f32 },r.y+17.0,t.muted,11)
+        if j == 1 {
+            let line = rect(x-4.0,r.y+25.0,width-5.0,28.0)
+            host.widget(Widget { bounds:line,label:labels[j].clone() },"gallery-model")
+            let icon = if model == STEVE { "steve" } else if model == ALEX { "alex" } else { "model" }
+            host.icon(icon,rect(x,line.y,15.0,28.0),t.text,14.0)
+            let name = host.shortened(labels[j],width-45.0)
+            host.text(name,x+19.0,line.cy(),t.text,14)
+            host.icon("chevron-down",rect(x+24.0+host.width(name,14),line.y,12.0,28.0),t.muted,11.0)
+        } else { host.text(labels[j],x,r.y+38.0,t.text,13,false,width-8.0) }
+        x += width
+    }
+}
+
+pub fn App.gallery_detail(mut a: App, mut host: Ui, r: Rect) needs { Native, std.sys.Fs } {
+    let t = host.colors
+    host.fill(r,t.panel)
+    if a.browser.stacked { host.fill(rect(r.x,r.y,r.w,1.0),t.line) }
+    else { host.fill(rect(r.x,r.y,1.0,r.h),t.line) }
     if a.browser.texture.w == 0 {
-        ui.center("Select a skin to preview",r,t.muted)
+        host.center("Select a skin to preview",r,t.muted)
         return
     }
-    let title = if a.browser.official { a.browser.selection.clone() } else { basename(a.browser.selection) }
-    ui.text(title,r.x+15.0,r.y+22.0,t.text,15,true,r.w-55.0)
-    ui.icon_button(rect(r.right()-41.0,r.y+7.0,30.0,30.0),"reset-angle","gallery-reset","Reset preview")
-    let compact = r.h < 428.0
-    let width = r.w-28.0
-    let top = r.y+43.0
-    let mode = if a.browser.maps { 2u64 } else if a.browser.head { 1u64 } else { 0u64 }
-    let span = (width-58.0)/3.0
-    for i in 0..3u64 {
-        let label = if span < 67.0 { ["Body","Head","Map"][i] } else { ["Full body","Head","Skin map"][i] }
-        ui.button(rect(r.x+14.0+span*i.to_f32(),top,span,29.0),label,"gallery-shape",i,mode == i,i != 1 || a.browser.has_head())
+    let x = r.x+16.0
+    let width = r.w-32.0
+    let title = stem(a.browser.selection)
+    host.text(title,x,r.y+30.0,t.text,18,false,width-40.0)
+    host.icon_button(rect(r.right()-44.0,r.y+15.0,30.0,30.0),"more","gallery-item","More actions")
+    let path = a.browser.selection.clone()
+    for root in a.s.skin_directories {
+        if within(path,root) { path = path.strip_prefix(parent(root)) ?? path.clone(); break }
     }
-    if a.browser.maps {
-        ui.icon_button(rect(r.right()-44.0,top,29.0,29.0),"grid","gallery-guides","Grid and guides",a.browser.guides)
-    } else {
-        if !a.browser.head && a.browser.model.player() {
-            ui.icon_button(rect(r.right()-73.0,top,29.0,29.0),if a.browser.playing { "pause" } else { "play" },"gallery-play",
-                           if a.browser.playing { "Pause walk cycle" } else { "Play walk cycle" },a.browser.playing)
-        }
-        ui.icon_button(rect(r.right()-44.0,top,29.0,29.0),"lighting","gallery-light","Minecraft lighting",a.browser.light)
-    }
-    let well = rect(r.x+14.0,top+37.0,width,r.h-if compact { 175.0 } else { 213.0 })
-    ui.rounded(well,t.canvas,8.0)
+    let display = (path.strip_prefix("/") ?? path.clone()).replace("/"," / ")
+    host.text(display,x,r.y+57.0,t.muted,12,false,width)
+    let modes = gallery_modes_height(width,a.browser.maps)
+    let y = r.bottom()-109.0
+    let well = rect(x,r.y+78.0,width,(y-r.y-102.0-modes).max(96.0))
+    host.rounded(well,t.line,6.0)
+    host.rounded(well.inset(1.0),t.surface,5.0)
     if a.browser.preview.values() != well.values() { a.browser.preview = well; a.browser.refresh = true }
-    ui.action(well,"gallery-orbit")
-    if a.browser.maps { a.gallery_map(mut ui,well) } else { a.browser.draw_body(mut ui,well) }
+    host.action(well,"gallery-orbit")
+    if a.browser.maps { a.gallery_map(mut host,well.inset(1.0)) } else { a.gallery_body(mut host,well.inset(2.0)) }
     a.browser.refresh = false
+    host.labeled(rect(well.right()-87.0,well.y+9.0,78.0,28.0),"reset","Reset","gallery-reset")
+    if !a.browser.maps {
+        if !a.browser.head {
+            host.icon_button(rect(well.x+9.0,well.bottom()-38.0,30.0,30.0),if a.browser.playing { "pause" } else { "play" },"gallery-play",
+                             if a.browser.playing { "Pause animation" } else { "Play animation" },a.browser.playing)
+        }
+        host.icon_button(rect(well.right()-38.0,well.bottom()-38.0,30.0,30.0),"brightness","gallery-light","Minecraft lighting",!a.browser.light)
+    }
     if a.browser.project is .Some(p) {
         if !p.presets.is_empty() {
             let k = a.browser.preset ?? p.presets.len()
             let label = if k < p.presets.len() { p.presets[k].name.clone() } else { "Current layers" }
-            ui.box_button(rect(well.x+8.0,well.y+8.0,(well.w-16.0).min(186.0),29.0),label,"gallery-presets")
+            host.box_button(rect(well.x+8.0,well.y+8.0,(well.w-108.0).min(186.0),29.0),label,"gallery-presets")
         }
     }
-    let meta = if a.browser.official { "Released ${a.capes[a.browser.cape].release}" }
-               else { "${a.browser.texture.w} × ${a.browser.texture.h} pixels" }
-    if !compact { ui.center(meta,rect(r.x,well.bottom()+6.0,r.w,23.0),t.muted,12) }
-    let y = well.bottom()+if compact { 4.0 } else { 32.0 }
-    if !a.browser.official {
-        ui.button(rect(well.x,y,width,29.0),"Model  ·  ${model_title(a.browser.selected_model)}","gallery-model")
-    } else { ui.center("Read-only reference",rect(r.x,y,r.w,26.0),t.muted,12) }
-    ui.box_button(rect(well.x,r.bottom()-55.0,width,38.0),if a.browser.official { "Use cape" } else { "Open in editor" },"gallery-open",true)
+    a.gallery_modes(mut host,rect(x,well.bottom()+12.0,width,modes))
+    host.fill(rect(x,y,width,1.0),t.line)
+    a.gallery_facts(mut host,rect(x,y,width,64.0))
+    host.box_button(rect(x,r.bottom()-44.0,83.0,28.0),"Move to…","move")
+    host.box_button(rect(x+91.0,r.bottom()-44.0,width-91.0,28.0),"Open in editor","gallery-open",true)
 }

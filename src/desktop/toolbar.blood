@@ -2,34 +2,40 @@ namespace skin
 
 pub const TOOLS: [Tool;9] = [.Camera,.Pencil,.Eraser,.Dropper,.DodgeBurn,.DarkenLighten,.Fill,.Noise,.Stamp]
 pub const TOOL_ICONS: [str;9] = ["camera","pencil","eraser","dropper","dodge-burn","darken-lighten","fill","noise","stamp"]
-pub const TOOL_NAMES: [str;9] = ["Camera","Pencil","Eraser","Eyedropper","Dodge & Burn","Darken & Lighten","Flood fill","Noise","Stamp"]
+pub const TOOL_NAMES: [str;9] = ["Camera","Pencil","Eraser","Eyedropper","Dodge / Burn","Darken / Lighten","Fill","Noise","Stamp"]
 pub const TOOL_KEYS: [str;9] = ["c","p","e","d","b","l","f","n","m"]
 pub const MODES: [str;3] = ["perspective","texture","hybrid"]
+pub const MODE_ICONS: [str;4] = ["view-3d","view-2d","hybrid","first-person"]
+pub const MODE_NAMES: [str;4] = ["3D","2D","Hybrid","First person"]
+pub const DISPLAY_ICONS: [str;4] = ["skin-layers","lighting","skin-cape","capes"]
+pub const DISPLAY_ACTIONS: [str;4] = ["skin-layers","lighting","combine","capes"]
+pub const DISPLAY_NAMES: [str;4] = ["Raised outer layer","Minecraft lighting","Skin + Cape","Official capes"]
 
 pub fn tool_index(tool: Tool) -> u64 {
     for i in 0..9u64 { if tool == TOOLS[i] { return i } }
     0
 }
 
-pub fn App.menubar(a: App, mut ui: Ui) needs { Native, std.sys.Fs } {
+pub fn App.menubar(a: App, mut ui: Ui) needs { Native } {
     let t = ui.colors
-    ui.fill(rect(0.0,0.0,ui.w,30.0),t.panel)
-    let x = 5.0f32
-    for text in ["File","Edit","View","Skin","Scenes","Tools","Options","Help"] {
-        let w = ui.width(ui.tr(text))+21.0
+    let r = ui.workspace.menus
+    ui.fill(r,t.panel)
+    let x = 6.0f32
+    let pad = if r.w < 620.0 { 12.0f32 } else { 20.0f32 }
+    for text in ["File","Edit","Skin","Scenes","View","Tools","Settings","Help"] {
+        let w = ui.width(ui.tr(text))+pad
         let id = text.lower()
-        ui.button(rect(x,2.0,w,26.0),text,id,0,a.popup == id)
-        x += w
+        ui.button(rect(x,r.y+3.0,w,26.0),text,id,0,a.popup == id || id == "settings" && a.dialog == "settings")
+        x += w+2.0
     }
-    ui.icon_button(rect(ui.w-93.0,2.0,28.0,26.0),"sidebar","sidebar","Toggle sidebar",a.sidebar)
-    ui.icon_button(rect(ui.w-63.0,2.0,28.0,26.0),"gallery","gallery","Skin gallery",a.gallery)
-    ui.icon_button(rect(ui.w-33.0,2.0,28.0,26.0),"settings","settings","Settings")
-    ui.fill(rect(0.0,29.0,ui.w,1.0),t.line)
+    ui.fill(rect(r.x,r.bottom()-1.0,r.w,1.0),t.line)
 }
 
 pub fn App.tabs(mut a: App, mut ui: Ui, r: Rect) needs { Native, std.sys.Fs } {
     let t = ui.colors
-    ui.fill(r,t.surface)
+    ui.fill(r,t.panel)
+    ui.fill(rect(r.x,r.bottom()-1.0,r.w,1.0),t.line)
+    let floating = a.toolbar && a.s.layout == "floating"
     let order = a.editor.tabs()
     let widths: Vec<f32> = []
     let total = 0.0f32
@@ -37,12 +43,13 @@ pub fn App.tabs(mut a: App, mut ui: Ui, r: Rect) needs { Native, std.sys.Fs } {
     for i in order {
         let doc = a.editor.docs[i]
         if i == a.editor.active { active_left = total }
-        let width = (ui.width(basename(doc.path),13,true)+65.0).clamp(113.0,223.0)
+        let width = (ui.width(basename(doc.path))+45.0).clamp(76.0,244.0)
         widths.push(width)
         total += width
     }
-    let clipped = total > r.w-32.0
-    let area = rect(r.x,r.y,r.w-if clipped { 90.0 } else { 32.0 },r.h)
+    let room = r.w-if floating { 183.0f32 } else { 0.0f32 }
+    let clipped = total > room
+    let area = rect(r.x,r.y,room-if clipped { 56.0f32 } else { 0.0f32 },r.h)
     if a.has_doc() && a.shown_tab != a.editor.docs[a.editor.active].id {
         a.shown_tab = a.editor.docs[a.editor.active].id
         let k = order.find_index { i => i == a.editor.active } ?? 0
@@ -53,204 +60,162 @@ pub fn App.tabs(mut a: App, mut ui: Ui, r: Rect) needs { Native, std.sys.Fs } {
     let x = r.x-a.tab_scroll
     for slot in 0..order.len() {
         let i = order[slot]
+        let doc = a.editor.docs[i]
         let w = widths[slot]
         let active = i == a.editor.active
         let tab = rect(x,r.y,w,r.h)
         if tab.right() > area.x && x < area.right() {
-            let title = basename(a.editor.docs[i].path)
-            let live = !a.editor.docs[i].temporary
-            if active || ui.over(tab) { ui.fill(tab,if active { t.panel } else { t.hover }) }
-            if active { ui.fill(rect(x,r.y,w,2.0),t.accent) }
-            let base = a.editor.docs[i].project.layers[0].texture
-            ui.picture("tab-head/$i",head_image(base),rect(x+8.0,tab.cy()-9.0,18.0,18.0),true)
-            if a.editor.docs[i].layered { ui.icon("project",rect(x+17.0,tab.cy(),14.0,14.0),t.active,12.0) }
-            ui.text(title,x+33.0,tab.cy()+1.0,if live { t.text } else { t.active },13,active && live,w-59.0)
-            ui.fill(rect(tab.right()-1.0,r.y+7.0,1.0,r.h-14.0),t.line)
+            if ui.over(tab) { ui.fill(tab.inset(1.0),t.hover) }
+            ui.fill(rect(tab.right()-1.0,r.y,1.0,r.h),t.line)
+            if active { ui.fill(rect(x,r.bottom()-2.0,w-1.0,2.0),t.accent) }
+            let title = ui.shortened(basename(doc.path),w-42.0)
+            let label = ui.label(title,13,false,doc.temporary)
+            ui.blit(label,rect(x+11.0,(tab.cy()-label.h*0.5).round(),label.w,label.h),if active { t.text } else { t.muted })
             let hit = rect(x.max(area.x),r.y,tab.right().min(area.right())-x.max(area.x),r.h)
-            ui.action(hit,"tab",i,a.editor.docs[i].path)
-            let close = rect(tab.right()-25.0,tab.cy()-10.0,20.0,20.0)
-            if a.editor.docs[i].dirty() && !ui.over(close) {
-                ui.rounded(close.inset(6.0),t.active,4.0)
+            ui.action(hit,"tab",i,doc.path)
+            let close = rect(tab.right()-27.0,tab.cy()-10.0,20.0,20.0)
+            if doc.dirty() && !ui.over(close) {
+                ui.rounded(close.inset(6.0),t.accent,4.0)
+                ui.action(close,"close-tab",i,"Close tab")
             } else if close.x >= area.x && close.right() <= area.right() {
-                if a.editor.docs[i].pinned { ui.icon_button(close,"pin","pin","Unpin tab",true,i) }
-                else { ui.icon_button(close,"x","close-tab","Close tab",false,i) }
+                if doc.pinned { ui.icon_button(close,"pin","pin","Unpin tab",false,i,true,12.0) }
+                else { ui.icon_button(close,"x","close-tab","Close tab",false,i,true,12.0) }
             }
         }
         x += w
     }
     ui.unclip()
     if clipped {
-        ui.icon_button(rect(area.right()+2.0,r.y+3.0,26.0,26.0),"arrow-left","tabs-back","Previous tabs")
-        ui.icon_button(rect(area.right()+30.0,r.y+3.0,26.0,26.0),"arrow-right","tabs-next","Next tabs")
+        ui.icon_button(rect(area.right()+2.0,r.y+5.0,26.0,26.0),"arrow-left","tabs-back","Previous tabs")
+        ui.icon_button(rect(area.right()+28.0,r.y+5.0,26.0,26.0),"arrow-right","tabs-next","Next tabs")
     }
-    ui.icon_button(rect(if clipped { r.right()-30.0 } else { x+2.0 },r.y+3.0,26.0,26.0),"plus","new","New skin")
-    ui.fill(rect(r.x,r.bottom()-1.0,r.w,1.0),t.line)
+    if floating { a.history_strip(mut ui,r.right()-185.0,r.cy()-15.0) }
+}
+
+pub fn App.history_strip(a: App, mut ui: Ui, x: f32, y: f32) needs { Native, std.sys.Fs } {
+    let ready = a.has_doc() && !a.editor.docs[a.editor.active].read_only
+    let dirty = a.editor.docs.any { d => d.dirty() && !d.read_only }
+    ui.icon_button(rect(x,y,30.0,30.0),"save","save","Save",false,0,ready)
+    ui.icon_button(rect(x+32.0,y,30.0,30.0),"save-all","save-all","Save all",false,0,dirty)
+    ui.divider(x+70.0,y+15.0)
+    for i in 0..2u64 {
+        let bx = x+79.0+i.to_f32()*48.0
+        let enabled = if i == 0 { !a.editor.undo.is_empty() } else { !a.editor.redo.is_empty() }
+        let key = if i == 0 { "undo" } else { "redo" }
+        let title = if i == 0 { "Undo" } else { "Redo" }
+        ui.icon_button(rect(bx,y,30.0,30.0),key,key,title,false,0,enabled)
+        ui.icon_button(rect(bx+30.0,y,16.0,30.0),"chevron-down",if i == 0 { "undo-list" } else { "redo-list" },"$title history",false,0,enabled,12.0)
+    }
 }
 
 pub fn Ui.tool_strip(mut ui: Ui, a: App, x: f32, y: f32, size: f32, vertical: bool) needs { Native, std.sys.Fs } {
     for i in 0..9u64 {
         let offset = size*i.to_f32()
-        let r = if vertical { rect(x,y+offset,size,size) } else { rect(x+offset,y,size,size) }
-        ui.icon_button(r.inset(1.0),TOOL_ICONS[i],"tool","${TOOL_NAMES[i]}  (${TOOL_KEYS[i].upper()})",a.paint.tool == TOOLS[i],i)
+        let r = if vertical { rect(x,y+offset,size-2.0,size-2.0) } else { rect(x+offset,y,size-2.0,size-2.0) }
+        let shortcut = Shortcut { name:TOOL_NAMES[i].clone(),key:TOOL_KEYS[i].clone(),id:"tool",arg:i }
+        let key = display_chord(shortcut.binding(a.s))
+        let hint = if key.is_empty() { TOOL_NAMES[i].clone() } else { "${TOOL_NAMES[i]} ($key)" }
+        ui.icon_button(r,TOOL_ICONS[i],"tool",hint,a.paint.tool == TOOLS[i],i)
     }
+}
+
+pub fn App.supports_hands(a: App) -> bool {
+    a.has_doc() && a.model.supports_first_person(a.editor.docs[a.editor.active].width(),a.editor.docs[a.editor.active].height())
+}
+
+pub fn App.current_view(a: App) -> u64 {
+    if a.detached { return 1 }
+    if a.hand { return 3 }
+    match a.s.view_mode { "texture" => 1, "hybrid" => 2, _ => 0 }
+}
+
+pub fn App.display_on(a: App, i: u64) -> bool {
+    match i { 0 => a.s.skin_layers_3d, 1 => a.s.minecraft_lighting, 2 => a.pair.enabled, _ => false }
+}
+
+pub fn App.modes(a: App, mut ui: Ui, x: f32, cy: f32, compact: bool) -> f32 needs { Native, std.sys.Fs } {
+    let selected = a.current_view()
+    let width = (if compact { 30.0f32 } else { 130.0f32 }) + if selected == 2 { if compact { 20.0f32 } else { 16.0f32 } } else { 0.0f32 }
+    ui.rounded(rect(x,cy-14.0,width,28.0),ui.colors.canvas,6.0)
+    let left = x+2.0
+    for i in 0..4u64 {
+        if compact && selected != i { continue }
+        let w = if compact { 26.0f32 } else { 30.0f32 }
+        let id = if compact { "view-modes" } else if i == 3 { "hand" } else { "mode" }
+        ui.icon_button(rect(left,cy-12.0,w,24.0),MODE_ICONS[i],id,MODE_NAMES[i],selected == i,i,i != 3 || a.supports_hands(),15.0,true)
+        left += w
+        if i == 2 && selected == i {
+            let arrow = if compact { 20.0f32 } else { 16.0f32 }
+            ui.icon_button(rect(left,cy-12.0,arrow,24.0),"chevron-down","layout","Preview layout",false,0,true,12.0)
+            left += arrow
+        }
+        if !compact { left += 2.0 }
+    }
+    width
 }
 
 pub fn App.tools_row(a: App, mut ui: Ui, r: Rect) needs { Native, std.sys.Fs } {
     let t = ui.colors
     ui.fill(r,t.panel)
-    let count = 23.0f32
-    let step = ((r.w-32.0)/count).clamp(23.0,34.0)
-    let x = r.x+4.0
-    let y = r.cy()-step*0.5
-    let enabled = a.has_doc()
-    for icon in ["save","save-all","undo","redo"] {
-        let available = match icon {
-            "save" => enabled && !a.editor.docs[a.editor.active].read_only,
-            "undo" => !a.editor.undo.is_empty(), "redo" => !a.editor.redo.is_empty(),
-            _ => enabled,
-        }
-        ui.icon_button(rect(x+1.0,y+1.0,step-2.0,step-2.0),icon,icon,match icon {
-            "save" => "Save  (Ctrl+S)", "save-all" => "Save all  (Ctrl+Shift+A)",
-            "undo" => "Undo  (Ctrl+Z)", _ => "Redo  (Ctrl+Y)",
-        },false,0,available)
-        x += step
-    }
-    {
-        ui.fill(rect(x+3.0,r.y+8.0,1.0,r.h-16.0),t.line)
-        x += 8.0
-        ui.tool_strip(a,x,y,step,false)
-        x += step*9.0
-    }
-    ui.fill(rect(x+3.0,r.y+8.0,1.0,r.h-16.0),t.line)
-    x += 8.0
-    for i in 0..3u64 {
-        let icon = ["view-3d","view-2d","hybrid"][i]
-        ui.icon_button(rect(x+1.0,y+1.0,step-2.0,step-2.0),icon,"mode",["3D view","2D texture","Hybrid view"][i],if a.detached { i == 1 } else { a.s.view_mode == MODES[i] },i)
-        x += step
-    }
-    let hands = enabled && a.model.supports_first_person(a.editor.docs[a.editor.active].width(),a.editor.docs[a.editor.active].height())
-    ui.icon_button(rect(x+1.0,y+1.0,step-2.0,step-2.0),"first-person","hand","First-person preview",a.hand,0,hands)
-    x += step
-    ui.fill(rect(x+3.0,r.y+8.0,1.0,r.h-16.0),t.line)
-    x += 8.0
-    for icon in ["reset-angle","walk","screenshot","skin-layers","lighting","skin-cape","capes"] {
-        if icon == "skin-layers" && !a.s.skin_layers_mod { continue }
-        if icon == "walk" && (!custom_scene(a.s.scene_key()) || !hands) { continue }
-        if x+step > r.right() { break }
-        let active = match icon {
-            "lighting" => a.s.minecraft_lighting, "skin-layers" => a.s.skin_layers_3d, "skin-cape" => a.pair.enabled, _ => false,
-        }
-        let tip = match icon {
-            "walk" => "Walk around", "reset-angle" => "Reset camera", "screenshot" => "Save screenshot…",
-            "skin-layers" => "3D skin layers", "lighting" => "Minecraft lighting",
-            "skin-cape" => "Pair a skin and cape", _ => "Capes",
-        }
-        ui.icon_button(rect(x+1.0,y+1.0,step-2.0,step-2.0),icon,icon,tip,active)
-        x += step
-    }
-    ui.fill(rect(r.x,r.bottom()-1.0,r.w,1.0),t.line)
-}
-
-pub fn App.detail_row(a: App, mut ui: Ui, r: Rect) needs { Native, std.sys.Fs } {
-    let t = ui.colors
-    ui.fill(r,t.panel)
-    let name = if a.model.name.is_empty() { "Model" } else { a.model.name.clone() }
-    let width = (ui.width(name)+18.0).clamp(58.0,131.0)
-    let y = r.y+3.0
-    let x = r.x+4.0
-    ui.button(rect(x,y,width,26.0),name,"model")
-    x += width
-    ui.button(rect(x,y,49.0,26.0),"Parts","parts",0,a.parts.open,a.has_doc())
-    x += 51.0
-    if !(a.paint.tool is .Camera | .Dropper | .Fill) {
-        let shape = if !a.brush_path.is_empty() { "Custom" } else if a.s.brush_circle { "Circle" } else { "Square" }
-        ui.button(rect(x,y,62.0,26.0),shape,"brush")
-        x += 63.0
-        ui.icon_button(rect(x,y,25.0,26.0),"minus","smaller","Smaller brush  ([)")
-        ui.button(rect(x+25.0,y,53.0,26.0),"${a.brush.w} px","brush-size")
-        ui.icon_button(rect(x+78.0,y,25.0,26.0),"plus","larger","Larger brush  (])")
-        x += 107.0
-        if a.paint.tool is .Pencil | .DodgeBurn | .DarkenLighten && x+100.0 < r.right() {
-            ui.button(rect(x,y,96.0,26.0),"Incremental","incremental",0,a.ink().incremental)
-            x += 100.0
+    let offset = a.tools_scroll.min((306.0-r.w).max(0.0))
+    let x = r.x+10.0-offset
+    let y = r.y+6.0
+    ui.clip(r)
+    a.history_strip(mut ui,x,y)
+    ui.divider(x+181.0,y+15.0)
+    let separate = r.w < 496.0
+    if separate { y += 30.0 }
+    ui.tool_strip(a,if separate { x } else { x+193.0 },y,32.0,false)
+    let wrap = wrap_tools(r.w)
+    let room = r.w-if wrap { 10.0f32 } else { 486.0f32 }
+    let compact = room < 211.0
+    let toggle_width = if a.s.skin_layers_mod { 126.0f32 } else { 94.0f32 }
+    if wrap { y += 30.0 } else { x += 487.0 }
+    if wrap { x += 7.0 }
+    let w = a.modes(mut ui,x,y+15.0,compact)
+    x += w+8.0
+    ui.divider(x,y+15.0)
+    x += 9.0
+    if r.w < 486.0+146.0+35.0+toggle_width {
+        ui.icon_button(rect(x,y,30.0,30.0),"more","display","More view options")
+    } else {
+        for i in 0..4u64 {
+            if i == 0 && !a.s.skin_layers_mod { continue }
+            ui.icon_button(rect(x,y,30.0,30.0),DISPLAY_ICONS[i],DISPLAY_ACTIONS[i],DISPLAY_NAMES[i],a.display_on(i))
+            x += 32.0
         }
     }
-    if a.paint.tool is .Dropper && x+139.0 < r.right() {
-        ui.button(rect(x,y,135.0,26.0),"Pick from screen","screen-color")
-        x += 140.0
-    }
-    if a.paint.tool is .DodgeBurn | .DarkenLighten && x+78.0 < r.right() {
-        let label = if a.paint.tool == .DodgeBurn { if a.paint.inverted { "Burn" } else { "Dodge" } }
-                    else if a.paint.inverted { "Darken" } else { "Lighten" }
-        ui.button(rect(x,y,72.0,26.0),label,"inverse",0,a.paint.inverted)
-        x += 80.0
-    }
-    if a.paint.tool is .DodgeBurn | .DarkenLighten | .Fill | .Noise && x+165.0 < r.right() {
-        let w = (r.right()-x-5.0).min(203.0)
-        a.value_slider(mut ui,rect(x,y,w,26.0),EFFECT,77.0)
-        x += w+11.0
-    }
-    if a.hand && x+227.0 < r.right() {
-        ui.button(rect(x,y,89.0,26.0),if a.s.first_person_left_hand { "Left hand" } else { "Right hand" },"pref-hand")
-        a.value_slider(mut ui,rect(x+97.0,y,128.0,26.0),FOV,33.0)
-        x += 237.0
-    }
-    if a.world.is_some() && a.s.minecraft_lighting && x+145.0 < r.right() {
-        a.value_slider(mut ui,rect(x,y,(r.right()-x-6.0).min(225.0),26.0),TIME_OF_DAY,81.0)
-        x += 231.0
-        if x+76.0 < r.right() {
-            ui.button(rect(x,y,72.0,26.0),"Lighting","quick-light")
-            x += 77.0
-        }
-    }
-    if a.s.minecraft_lighting && (a.world.is_none() || !a.s.scene_light_locked) && x+187.0 < r.right() {
-        a.value_slider(mut ui,rect(x+3.0,y,181.0,26.0),BRIGHTNESS,77.0)
-        x += 196.0
-        if x+147.0 < r.right() {
-            a.value_slider(mut ui,rect(x,y,140.0,26.0),ANGLE,44.0)
-            x += 150.0
-        }
-        if x+112.0 < r.right() { ui.button(rect(x,y,110.0,26.0),"Surroundings","surroundings",0,a.s.light_surroundings) }
-    }
+    ui.unclip()
     ui.fill(rect(r.x,r.bottom()-1.0,r.w,1.0),t.line)
 }
 
 pub fn App.status(a: App, mut ui: Ui, r: Rect) needs { Native } {
     let t = ui.colors
-    ui.fill(r,t.surface)
+    ui.fill(r,t.status)
     ui.fill(rect(r.x,r.y,r.w,1.0),t.line)
-    let x = r.x+10.0
+    let x = r.x+12.0
     if !a.pending_scene.is_empty() {
         ui.text("Loading ${a.s.scene_title(a.pending_scene)}…",x,r.cy(),t.active,12,true,r.w-118.0)
         ui.button(rect(r.right()-94.0,r.y+1.0,90.0,r.h-2.0),"Cancel","cancel-loading")
         return
     }
-    if !a.notice.is_empty() {
-        ui.text(a.notice,x,r.cy(),t.active,12,false,r.w-22.0)
-        return
-    }
+    if !a.notice.is_empty() { ui.text(a.notice,x,r.cy(),t.text,12,false,r.w-22.0); return }
     if a.has_doc() {
-        let i = a.editor.active
-        let info = "${a.editor.docs[i].width()} × ${a.editor.docs[i].height()}"
-        ui.text(info,x,r.cy(),t.muted,12)
-        x += ui.width(info,12)+20.0
+        let doc = a.editor.docs[a.editor.active]
+        let info = "${doc.width()} × ${doc.height()}"
+        let width = ui.width(info,12)
+        ui.text(info,r.right()-width-12.0,r.cy(),t.muted,12)
+        let title = basename(doc.path)
+        ui.text(title,x,r.cy(),t.muted,12,false,r.w-width-40.0)
+        x += ui.width(title,12)+20.0
         if a.hover is .Some(txy) {
-            ui.text("${txy[0]}, ${txy[1]}",x,r.cy(),t.text,12)
+            ui.text("${txy[0]}, ${txy[1]}",x,r.cy(),t.muted,12)
             x += 77.0
         }
     }
     if a.s.render_benchmark && a.render_micros > 0 && a.volume.w > 0.0 {
         let micros = a.render_micros
-        let stats = "${a.frame.pixels.w} × ${a.frame.pixels.h}  ·  ${micros/1000}.${(micros/100)%10} ms"
-        ui.text(stats,x,r.cy(),t.active,12)
-        x += ui.width(stats,12)+18.0
+        let stats = "${a.frame.width()} × ${a.frame.height()}  ·  ${micros/1000}.${(micros/100)%10} ms"
+        ui.text(stats,x,r.cy(),t.muted,12)
     }
-    let control = ui.target(ui.mx,ui.my) ?? Control { box: r, id: "" }
-    let hint = if !control.tip.is_empty() { control.tip.clone() } else { match a.paint.tool {
-        .Stamp => "Shift-click to sample · Click to stamp", .Camera => "Drag to orbit · Middle-drag to pan · Scroll to zoom",
-        .DodgeBurn | .DarkenLighten => "Hold Shift to invert the effect", .Fill => "Shift-click to restrict fill to a face",
-        _ => "Right-drag to orbit · Middle-drag to pan · Scroll to zoom",
-    } }
-    ui.text(hint,x,r.cy(),t.muted,12,false,r.right()-x-110.0)
-    ui.center(TOOL_NAMES[tool_index(a.paint.tool)],rect(r.right()-110.0,r.y,110.0,r.h),t.text,12,true)
 }

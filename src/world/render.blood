@@ -27,6 +27,7 @@ priv fn draw_surface(mut frame: Frame, face: WorldFace, view: View, assets: Worl
         mat.tile_y = q.uv[1].sub(q.uv[0])
         q.uv = [math.Vec2.ZERO, math.Vec2.new(0.0,h), math.Vec2.new(w,h), math.Vec2.new(w,0.0)]
     }
+    mat.slot = face.atlas()
     match face.kind {
         .Block | .Prop | .Flat | .Fluid => frame.quad(q,view.world_projection,assets.blocks,mat),
         .Sign => frame.quad(q,view.world_projection,assets.signs,mat),
@@ -34,20 +35,28 @@ priv fn draw_surface(mut frame: Frame, face: WorldFace, view: View, assets: Worl
     }
 }
 
-pub fn Frame.terrain(mut frame: Frame, view: View, world: World, assets: WorldTextures, day: Day, show_mobs: bool) {
+pub fn Frame.terrain(mut frame: Frame, view: View, world: World, assets: WorldTextures, day: Day, show_mobs: bool, resident: bool = false) {
     let inverse = view.world_eye.try_inverse() ?? { return }
     let eye = inverse.transform_point3(math.Vec3.ZERO)
-    let fog = day.fog(inverse.transform_vector3(math.Vec3.NEG_Z).normalize_or_zero().x)
-    let lightmap = [math.Vec3.ONE;256]
-    for i in 0..256u64 { lightmap[i] = day.lightmap((i>>4).to_u32(),(i&15).to_u32()) }
     let visible_chunks: Vec<u64> = []
     for i in 0..world.chunks.len() {
         if visible(world.chunks[i],view) { visible_chunks.push(i) }
     }
-    // Far-to-near translucent pieces are composited over the opaque pass.
+    // Transparent pieces composite far-to-near. Probes traverse in reverse.
     visible_chunks.sort_by_key { i => -world.chunks[i].center.sub(eye).length_sq() }
+    let pass = TerrainPass {
+        projection:view.world_projection,view:view.world_eye,inverse,eye,chunks:move visible_chunks,
+        cached:frame.live && resident && world.resident(),day,smooth:view.options.smooth,mobs:show_mobs
+    }
+    if pass.cached {
+        frame.geometry.terrain = .Some(move pass)
+        return
+    }
+    let fog = day.fog(inverse.transform_vector3(math.Vec3.NEG_Z).normalize_or_zero().x)
+    let lightmap = [math.Vec3.ONE;256]
+    for i in 0..256u64 { lightmap[i] = day.lightmap((i>>4).to_u32(),(i&15).to_u32()) }
     for translucent in [false,true] {
-        for i in visible_chunks {
+        for i in pass.chunks {
             for face in world.chunks[i].faces {
                 if face.translucent != translucent || (!show_mobs && face.kind == .Mob) { continue }
                 if face.kind == .Block && face.quad.normal().dot(eye.sub(face.quad.p[0])) < 0.0 { continue }
@@ -55,20 +64,7 @@ pub fn Frame.terrain(mut frame: Frame, view: View, world: World, assets: WorldTe
             }
         }
     }
-}
-
-/// Unproject the same reciprocal depth used for the preview. Placement is
-/// evaluated on the terrain pass, before the skin hides the target surface.
-pub fn terrain_surface(depth: [f32], view: View, x: i32, y: i32) -> Option<math.Vec3> {
-    let p = view.world_projection
-    if x < 0 || y < 0 || x.to_f32() >= p.width || y.to_f32() >= p.height { return .None }
-    let i = y.to_u64()*p.width.to_u64()+x.to_u64()
-    if i >= depth.len { return .None }
-    let z = depth[i]
-    if z <= 0.0 { return .None }
-    let eye = view.world_projection.ray(x.to_f32()+0.5,y.to_f32()+0.5).scale(1.0/z)
-    let inverse = view.world_eye.try_inverse() ?? { return .None }
-    .Some(inverse.transform_point3(eye))
+    frame.geometry.terrain = .Some(move pass)
 }
 
 pub fn World.illuminate(world: World, mut opt: ViewOptions, day: Day, lock: bool) {

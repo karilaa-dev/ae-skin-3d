@@ -81,18 +81,50 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
     match id {
         "tool" => a.set_tool(arg),
         "mode" => { if arg != 1 { a.close_preview() }; a.set_mode(arg) },
-        "preview" => a.toggle_preview()?,
-        "cycle" => a.set_mode(match a.s.view_mode { "texture" => 2, "hybrid" => 0, _ => 1 }),
+        "preview" => a.toggle_preview(ui)?,
+        "cycle" => {
+            let next = match a.current_view() { 0 => 1u64, 1 => 2, _ => 0 }
+            if next != 1 { a.close_preview() }
+            a.set_mode(next)
+        },
         "walk" => a.start_walk(ui)?,
         "hand" => {
             if a.has_doc() && a.model.supports_first_person(a.editor.docs[a.editor.active].width(),a.editor.docs[a.editor.active].height()) {
                 a.close_preview()
-                a.hand = !a.hand
+                a.hand = true
                 a.s.view_mode = if a.hand { "first_person" } else { "perspective" }
                 a.changed()
             }
         },
         "refresh" => a.refresh(),
+        "quick-new" => {
+            a.chosen_model = if a.has_doc() { a.model.id.clone() } else { STEVE.clone() }
+            a.prompt.source = a.folder.clone()
+            a.template = a.s.use_texture_bases
+            let name = "New Skin ${basename(a.chosen_model)}"
+            a.create_new("new",name)?
+        },
+        "close-window" => a.close_request(ui,"quit",0)?,
+        "show-mobs" => { a.s.scene_show_mobs = !a.s.scene_show_mobs; a.changed() },
+        "auto-update" => { a.s.auto_update = !a.s.auto_update; a.changed() },
+        "updates" => {
+            a.updates.manual = true
+            a.message("Checking for updates…")
+        },
+        "skip-update" => {
+            if a.dialog == "release" {
+                a.s.skipped_update_version = .Some(a.prompt.skip.clone())
+                a.changed()
+                a.dismiss(ui)
+            }
+        },
+        "github" | "planet" => {
+            let url = match id {
+                "planet" => "https://www.planetminecraft.com/mod/mcskin3d/",
+                _ => "https://github.com/karilaa-dev/ae-skin-3d",
+            }
+            if !Native.open_url(nul(url)) { fail problem("Could not open the web browser") }
+        },
         "entry" => a.open_entry(arg,false)?,
         "tab" => { a.editor.select(arg); a.sync_document()? },
         "tabs-back" => { a.tab_scroll -= 146.0 },
@@ -107,13 +139,21 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
         "open" => {
             if one_file("Open skin or project",["png","json"],a.folder)? is .Some(file) { a.open_file(file,true)? }
         },
-        "download" => a.ask(ui,id,"Import Minecraft player","Enter the Minecraft username. The skin will be saved in your selected folder.","Download",.Some("")),
+        "download" => a.ask(ui,id,"Download player skin","","Download skin",.Some("")),
         "folder-open" => {
             if add_folders(mut a.s)? { a.changed(); a.refresh() }
         },
         "double" | "halve" => a.resize_texture(id == "double")?,
         "larger" => a.set_brush(a.brush.w+1,a.s.brush_circle),
         "smaller" => a.set_brush(a.brush.w-1,a.s.brush_circle),
+        "set-hand" => { a.s.first_person_left_hand = arg == 0; a.changed() },
+        "shading" => { a.paint.inverted = arg == 1; a.invalidate() },
+        "brush-shape" => a.set_brush(a.brush.w,arg == 1),
+        "set-channels" => { a.hsv_channels = arg == 1 },
+        "increment" | "decrement" => {
+            let range = a.value_range(arg)
+            a.set_value(arg,std.num.max(range.low,std.num.min(range.high,range.value+if id == "increment" { 1i32 } else { -1i32 })))
+        },
         "brush" => a.set_brush(a.brush.w,!a.s.brush_circle),
         "incremental" => {
             match a.paint.tool {
@@ -127,16 +167,16 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
             if a.has_doc() && !a.gallery { a.hover = .None; a.capture = id.clone(); a.invalidate() }
         },
         "screen-color" => a.pick_screen()?,
-        "reset-angle" => { a.camera = Camera {}; a.sheet = Sheet {}; a.invalidate() },
-        "ink" => { a.picking_secondary = arg == 1; a.hsv = hsv(a.current()) },
+        "reset-angle" => { a.frame_skin(); a.sheet = Sheet {} },
+        "ink" => { a.choose_ink(arg == 1) },
         "swap" => {
             let c = a.paint.primary
             a.paint.primary = a.paint.secondary
             a.paint.secondary = c
-            a.hsv = hsv(a.current())
+            std.mem.swap(mut a.hsv,mut a.other_hsv)
             a.invalidate()
         },
-        "swatch" => { if arg < a.palette.colors.len() { a.selected_swatch = .Some(arg); a.select_color(a.palette.colors[arg].color) } },
+        "swatch" => a.pick_swatch(arg,false),
         "swatch-lock" => { a.swatches.locked = !a.swatches.locked },
         "saved-colors" => { a.swatches.open = !a.swatches.open },
         "add-swatch" | "add-primary" => {
@@ -148,9 +188,22 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
         },
         "channels" => { a.hsv_channels = !a.hsv_channels },
         "color-options" => { a.s.square_color_picker = !a.s.square_color_picker; a.changed() },
-        "colors-pane" => { a.pane = "colors" },
+        "project-explorer" => { a.pane = if a.pane == "explorer" { "layers" } else { "explorer" } },
+        "presets-pane" => { a.pane = "presets" },
+        "note-edit-item" | "note-delete-item" => {
+            a.notes.selected = .Some(arg)
+            a.note_command(ui,if id == "note-edit-item" { "note-rename" } else { "note-delete" },arg)?
+        },
+        "note-reset" => { a.sheet = Sheet {}; a.invalidate() },
+        "layer-edit" => {
+            a.select_layer(arg,false,false)
+            a.layer_command(ui,"layer-rename",arg)?
+        },
         "layers-pane" => { a.sidebar = true; a.pane = "layers" },
-        "clear-search" => { a.query = ""; a.filter() },
+        "clear-search" => {
+            if a.gallery { a.browser.query = ""; a.gallery_scroll = 0.0; a.browser.select_first = true }
+            else { a.query = ""; a.filter() }
+        },
         "sidebar" => { a.sidebar = !a.sidebar; a.invalidate() },
         "toolbar" => { a.toolbar = !a.toolbar; a.invalidate() },
         "fullscreen" => { a.full = !a.full; let _ = Native.fullscreen(ui.window,a.full); a.invalidate() },
@@ -187,13 +240,26 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
         "quit" | "close-tab" | "close-saved" | "close-others" | "close-right" | "close-all" => a.close_request(ui,id,arg)?,
         "dismiss" => { a.popup = "" },
         "ignore" => {},
-        "cancel" => a.dismiss(ui),
+        "cancel" => {
+            if a.dialog == "move" && a.prompt.transfer.new_folder { a.move_resume(ui) }
+            else { a.dismiss(ui) }
+        },
+        "destination" | "destination-fold" | "destination-new" | "destination-up" => a.move_action(ui,id,arg),
+        "gallery-clear" => a.browser.checked.clear(),
+        "gallery-move" => {
+            let dest = if !a.browser.folder.is_empty() { a.browser.folder.clone() } else { a.folder.clone() }
+            a.begin_move(ui,a.browser.checked.clone(),dest)?
+        },
         "accept" => {
             if (try a.accept(ui)) is .Err(err) { a.modal_error = err.message.clone() }
         },
         "discard" => { a.discard()?; a.dismiss(ui) },
-        "template" => { a.template = !a.template; a.s.use_texture_bases = a.template; a.changed() },
+        "template" => { a.template = arg == 0 },
         "scale" => { a.resize_scale = arg == 0 },
+        "fit-canvas" => {
+            a.resize_scale = false
+            if (try a.accept(ui)) is .Err(err) { a.modal_error = err.message.clone(); a.resize_scale = true }
+        },
         "new" | "project" | "convert" | "import" | "import-model" | "folder-plus" | "move" | "clone" | "rename" |
         "delete" | "unregister" | "reveal" | "resize" | "save-as" | "palette-in" | "palette-out" | "brush-file" => a.file_command(ui,id)?,
         "notes" | "note-tool" | "note-add" | "note-select" | "note-delete" | "note-rename" | "note-show" | "note-import" |
@@ -208,12 +274,13 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
                 if arg >= a.editor.docs.len() { return }
                 a.editor.docs[arg].path.clone()
             }
-            a.convert_prompt(ui,path)
+            a.project_from_skin(path)?
         },
-        "row-larger" => { a.s.explorer_row_height = std.num.min(a.s.explorer_row_height+5,128); a.changed() },
-        "row-smaller" => { a.s.explorer_row_height = std.num.max(a.s.explorer_row_height-5,12); a.changed() },
-        "swatch-larger" => { a.s.swatch_size = std.num.min(a.s.swatch_size+4,128); a.changed() },
-        "swatch-smaller" => { a.s.swatch_size = std.num.max(a.s.swatch_size-4,11); a.changed() },
+        "reverse-sort" => { a.reverse_sort = !a.reverse_sort; a.refresh() },
+        "row-larger" => { a.s.explorer_row_height = std.num.min(a.s.explorer_row_height+1,32766); a.changed() },
+        "row-smaller" => { a.s.explorer_row_height = std.num.max(a.s.explorer_row_height-1,12); a.changed() },
+        "swatch-larger" => { a.s.swatch_size = std.num.min(a.s.swatch_size+1,128); a.changed() },
+        "swatch-smaller" => { a.s.swatch_size = std.num.max(a.s.swatch_size-1,11); a.changed() },
         "switch-palette" => {
             let names = a.s.palette_names()
             if arg < names.len() {
@@ -229,7 +296,7 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
         "delete-palette" => a.ask(ui,id,"Delete palette?","Delete ${a.palette.name} and its saved colors?","Delete"),
         "update-swatch" => {
             if a.selected_swatch is .Some(k) {
-                if k < a.palette.colors.len() { let c = a.current(); a.palette.colors[k].color = c; a.save_palette() }
+                if k < a.palette.colors.len() { a.palette.colors[k].color = a.paint.primary; a.save_palette() }
             }
         },
         "rename-swatch" => {
@@ -241,10 +308,14 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
             if a.selected_swatch is .Some(k) {
                 let _ = a.palette.colors.try_remove(k)
                 a.selected_swatch = .None
+                if a.swatches.secondary is .Some(k2) {
+                    if k2 == k { a.swatches.secondary = .None }
+                    else if k2 > k { a.swatches.secondary = .Some(k2-1) }
+                }
                 a.save_palette()
             }
         },
-        "edit-swatches" => a.show_menu("palette"),
+        "edit-swatches" => { a.swatches.edit = !a.swatches.edit },
         "step-back" | "step-forward" => {
             for _ in 0..arg {
                 if a.editor.replay(id == "step-forward").is_none() { break }
@@ -257,19 +328,22 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
             if arg >= 4 { a.s.preview_fraction = 0.5 }
             a.set_mode(2)
         },
-        "snap-to" => { if arg < 6 { a.camera.snap(SNAP_VIEWS[arg]); a.invalidate() } },
         "parts" => {
             if a.has_doc() {
                 a.parts.open = !a.parts.open
                 if a.parts.open {
-                    a.parts.box = rect(a.popup_at.x,a.popup_at.bottom()+5.0,0.0,0.0)
+                    a.parts.box = rect(a.popup_at.x,a.popup_at.bottom()+10.0,0.0,0.0)
                     a.parts.scroll = 0.0
                 }
             }
         },
         "parts-lock" => { a.parts.locked = !a.parts.locked },
         "part" => {
-            if arg < a.model.parts.len() { a.model.parts[arg].visible = !a.model.parts[arg].visible; a.invalidate() }
+            if arg < a.model.parts.len() {
+                let name = a.model.parts[arg].name.clone()
+                for part in mut a.model.parts { if part.name == name { part.visible = !part.visible } }
+                a.invalidate()
+            }
         },
         "show-all" | "hide-outer" => {
             for part in mut a.model.parts { part.visible = id == "show-all" || !part.overlay }
@@ -279,7 +353,9 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
         "change-model" | "template-model" => {
             if arg < a.catalog.len() {
                 let name = a.catalog[arg].id.clone()
-                if id == "template-model" { a.chosen_model = name.clone() }
+                if id == "template-model" {
+                    if (try a.creation_model(name)) is .Err(err) { a.modal_error = err.message.clone() }
+                }
                 else {
                     a.set_model(ui,name)?
                     if a.gallery {
@@ -309,10 +385,12 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
                 a.changed()
             }
         },
-        "gallery" | "capes" | "gallery-tree" | "gallery-fold" | "gallery-parent" | "gallery-close" | "gallery-open" | "gallery-back" | "gallery-sort" | "gallery-size" |
-        "gallery-reset" | "gallery-play" | "gallery-light" | "gallery-guides" | "card-model" | "gallery-assign" |
+        "capes" => a.show_capes(ui),
+        "clear-cape-search" => { a.input.set(""); a.popup_scroll = 0.0 },
+        "gallery" | "gallery-tree" | "gallery-fold" | "gallery-folder-menu" | "gallery-parent" | "gallery-close" | "gallery-open" | "gallery-sort" | "gallery-size" |
+        "gallery-outer" | "gallery-item" | "gallery-reset" | "gallery-play" | "gallery-light" | "gallery-guides" | "card-model" | "gallery-assign" |
         "model-filter" | "gallery-filter" | "gallery-maps" | "gallery-shape" | "gallery-model" | "gallery-preset" => a.gallery_command(id,arg)?,
-        "combine" | "select-slot" | "edit-slot" | "browse-cape" | "browse-skin" | "clear-cape" | "spread" | "use-cape" => a.pair_command(id,arg)?,
+        "skin-slot" | "cape-slot" | "accessory-mode" | "combine" | "select-slot" | "edit-slot" | "browse-cape" | "browse-skin" | "clear-cape" | "spread" | "use-cape" => a.pair_command(id,arg)?,
         "place" => a.begin_placement(),
         "cancel-loading" => a.cancel_scene(),
         "scene" => {
@@ -323,7 +401,7 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
         },
         "scene-import" => { if one_file("Open Litematica scene",["litematic"])? is .Some(path) { a.request_scene(path) } },
         "about" => a.ask(ui,id,"AE Skin 3D","Minecraft skin editor · Blood edition. Paint a skin, edit a layered project or preview a model in a scene.","Close"),
-        "credits" => a.ask(ui,id,"License and credits","GPL-3.0-or-later. Based on MCSkin3D. See the bundled license and asset credits for attribution.","Close"),
+        "credits" => a.credits(ui),
         _ => a.show_menu(id,arg),
     }
 }

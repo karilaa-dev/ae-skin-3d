@@ -1,0 +1,160 @@
+namespace skin
+
+pub const MAC_ASSET: str = "ae-skin-3d-macos-aarch64.dmg"
+pub const WINDOWS_ASSET: str = "ae-skin-3d-windows-x86_64.exe"
+pub const UPDATE_LIMIT: u64 = 536870912
+
+@derive(std.Json)
+pub struct ReleaseFile {
+    pub name: str = ""
+    pub browser_download_url: str = ""
+    pub size: u64 = 0
+    pub digest: Option<str> = .None
+}
+
+pub struct UpdateAsset {
+    pub name: str
+    pub url: str
+    pub bytes: u64
+    pub sha256: str
+}
+
+pub fn native_asset_name() -> Option<str> {
+    let arch = std.os.host_arch_raw()
+    if std.os.macos() && arch == .Some(.Aarch64) { return .Some(MAC_ASSET.clone()) }
+    if std.os.windows() && arch == .Some(.X86_64) { return .Some(WINDOWS_ASSET.clone()) }
+    .None
+}
+
+pub fn update_digest(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') { return false }
+    }
+    true
+}
+
+/// Asset metadata is untrusted even when it comes from the release API.
+/// Only an exact published filename, repository, tag and SHA-256 are usable.
+pub fn Release.asset(r: Release, expected: str) -> Option<UpdateAsset> {
+    if !release_tag(r.tag) || (expected != MAC_ASSET && expected != WINDOWS_ASSET) { return .None }
+    for item in r.assets {
+        if item.name != expected || item.size == 0 || item.size > UPDATE_LIMIT { continue }
+        let url = item.browser_download_url
+        if url.replace("%2B","+").replace("%2b","+") != "$RELEASES_PAGE/download/${r.tag}/$expected" { continue }
+        let raw = item.digest ?? { continue }
+        let hash = raw.strip_prefix("sha256:") ?? { continue }
+        if !update_digest(hash) { continue }
+        return .Some(UpdateAsset { name:expected.clone(),url:url.clone(),bytes:item.size,sha256:hash.lower() })
+    }
+    .None
+}
+
+priv fn allowed_download(url: str) -> bool {
+    if url.len() > 16384 { return false }
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        if c <= 32 || c >= 127 || c == 92 { return false }
+    }
+    url.starts_with("https://github.com/") || url.starts_with("https://release-assets.githubusercontent.com/") ||
+        url.starts_with("https://objects.githubusercontent.com/")
+}
+
+priv fn UpdateAsset.stream(asset: UpdateAsset) -> http.OpenedResponse needs { http.Client,std.sys.Clock } fails { Error } {
+    let url = asset.url.clone()
+    let limit = std.sys.Clock.now().saturating_add(900000000000)
+    for _ in 0..5u64 {
+        if !allowed_download(url) { fail problem("Unsupported GitHub release redirect") }
+        let now = std.sys.Clock.now()
+        if now >= limit { fail problem("Update download timed out") }
+        let req = http.ClientRequest.new(.Get,url)
+        req.max_response_bytes = asset.bytes
+        req.timeout = http.ClientTimeout { connect_ms:15000,headers_ms:30000,idle_ms:60000,total_ms:(limit-now)/1000000 }
+        req = req.with_header("user-agent","ae-skin-3d/$APP_VERSION") ?? { fail problem("Could not prepare update request") }
+        let response = http.Client.open(req) ?? { fail problem("Could not download the update from GitHub") }
+        if response.status == 200 { return move response }
+        let (code,headers,body) = response.into_parts()
+        http.Client.close_body_quiet(move body)
+        if code != 301 && code != 302 && code != 303 && code != 307 && code != 308 {
+            fail problem("GitHub returned HTTP $code")
+        }
+        url = headers.get("location") ?? { fail problem("Missing release download address") }
+    }
+    fail problem("Too many release redirects")
+}
+
+/// Stream into a new file in the private staging directory. Never write to
+/// the running executable, a final download path or an existing file here.
+pub fn UpdateAsset.fetch(asset: UpdateAsset, path: str, progress: std.sync.Channel<u8>)
+    needs { http.Client,std.sys.Clock,std.sys.Fs } fails { Error } {
+    let response = asset.stream()?
+    let (_,headers,body) = response.into_parts()
+    defer http.Client.close_body_quiet(move body)
+    if headers.get("content-length") is .Some(raw) {
+        if (std.num.parse_u64(raw) ?? 0) != asset.bytes { fail problem("Download size differs from the release") }
+    }
+    let fd = std.sys.Fs.open(path,.CreateNew) ?? { fail problem("Cannot create a new download") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let hash = std.crypto.Sha256.new()
+    let count = 0u64
+    let last = 0u8
+    loop {
+        let chunk = http.Client.read_body(mut body,131072) ?? { fail problem("Connection interrupted during update") }
+        count += chunk.data.len()
+        if count > asset.bytes || (!chunk.done && chunk.data.is_empty()) { fail problem("Invalid update size") }
+        hash.update(chunk.data)
+        std.sys.Fs.write_all(fd,chunk.data) ?? { fail problem("Cannot write the downloaded update") }
+        let pct = (count*100/asset.bytes).to_u8()
+        if pct > last { last = pct; let _ = progress.try_send(pct) }
+        if chunk.done { break }
+    }
+    if count != asset.bytes || std.enc.hex_32(hash.finish()) != asset.sha256 {
+        fail problem("The update did not match GitHub's SHA-256 checksum and size")
+    }
+    std.sys.Fs.sync(fd,.Ordered) ?? { fail problem("Could not finish writing the update") }
+}
+
+test "release downloads require a native asset, fixed path, bounded size and complete digest" {
+    let url = "$RELEASES_PAGE/download/v1.0.0%2B3/$MAC_ASSET"
+    let raw = ReleaseFile { name:MAC_ASSET.clone(),browser_download_url:url.clone(),size:3,digest:.Some("sha256:${digest([1,2,3])}") }
+    let r = Release { tag:"v1.0.0+3",notes:"",channel:"stable",title:"",version:"",assets:[raw] }
+    assert r.asset(MAC_ASSET).is_some()
+    assert r.asset(WINDOWS_ASSET).is_none()
+    r.assets[0].size = UPDATE_LIMIT+1
+    assert r.asset(MAC_ASSET).is_none()
+    r.assets[0].size = 3
+    r.assets[0].browser_download_url = "$url?other=true"
+    assert r.asset(MAC_ASSET).is_none()
+    r.assets[0].browser_download_url = url.clone()
+    r.assets[0].digest = .Some("sha256:deadbeef")
+    assert r.asset(MAC_ASSET).is_none()
+    assert allowed_download("https://release-assets.githubusercontent.com/file?key=abc")
+    assert !allowed_download("http://github.com/file")
+    assert !allowed_download("https://github.com@example.org/file")
+    assert !allowed_download("https://github.com.evil.invalid/file")
+    assert !allowed_download("https://github.com:4000/file")
+}
+
+test "a release streams in bounded chunks and refuses truncation, corruption and a reused path" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty().with_chunk_size(2)) } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let bytes: Vec<u8> = [1,2,3,5,8,13]
+        let url = "$RELEASES_PAGE/download/v1.0.0/$WINDOWS_ASSET"
+        let asset = UpdateAsset { name:WINDOWS_ASSET.clone(),url:url.clone(),bytes:bytes.len(),sha256:digest(bytes) }
+        let progress = std.sync.Channel.new<u8>(101)
+        defer std.sync.Channel.release<u8>(move progress)
+        let file = temp.join("download")?
+        http.ClientStubCtrl.on_bytes(.Get,.Url { url:url.clone() },200,bytes.clone())
+        asset.fetch(file,progress)?
+        assert read_file(file)? == bytes
+        assert (try asset.fetch(file,progress)).is_err()
+        assert read_file(file)? == bytes
+        asset.bytes += 1
+        assert (try asset.fetch(temp.join("short")?,progress)).is_err()
+        asset.bytes -= 1
+        asset.sha256 = digest([8,8,8])
+        assert (try asset.fetch(temp.join("wrong")?,progress)).is_err()
+    }
+}

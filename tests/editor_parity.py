@@ -1,0 +1,558 @@
+"""Exercise the shared Rust and Blood desktop layout under an isolated X11 display.
+
+Pass the executable path as the only argument. Use a display at least 1170 × 775,
+a scale of 1 and the same Pillow and xdotool setup as linux_desktop.py.
+Install xclip to also verify the clipboard PNG from hybrid view.
+"""
+
+from contextlib import contextmanager
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+from PIL import Image, ImageGrab, PngImagePlugin
+
+from linux_desktop import first_window, wait_for, xdotool
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SKY = (135, 206, 235)
+BUTTON = (71, 71, 71)
+
+
+class Editor:
+    def __init__(self, window, folder):
+        self.window = window
+        self.folder = folder
+        geom = dict(line.split("=") for line in
+                    xdotool("getwindowgeometry", "--shell", window).splitlines())
+        self.origin = (int(geom["X"]), int(geom["Y"]))
+
+    def click(self, x, y, button=1):
+        xdotool("mousemove", "--window", self.window, str(x), str(y), "click", str(button))
+
+    def drag(self, start, end, button=1):
+        self.move(*start)
+        xdotool("mousedown", str(button))
+        try:
+            time.sleep(0.075)
+            self.move(*end)
+            time.sleep(0.15)
+        finally:
+            xdotool("mouseup", str(button))
+
+    def move(self, x, y):
+        xdotool("mousemove", "--window", self.window, str(x), str(y))
+
+    def image(self, x, y, w=1, h=1):
+        x += self.origin[0]
+        y += self.origin[1]
+        return ImageGrab.grab(bbox=(x, y, x + w, y + h)).convert("RGB")
+
+    def color(self, x, y, rgb, tolerance=3):
+        actual = self.image(x, y).getpixel((0, 0))
+        return all(abs(v - expected) <= tolerance for v, expected in zip(actual, rgb))
+
+    def expect(self, x, y, rgb, description):
+        wait_for(lambda: self.color(x, y, rgb), description)
+
+    def scenes(self):
+        self.click(164, 15)
+        self.click(201, 46)
+        self.expect(142, 223, (248, 248, 248), "scene list in place of editor panels")
+
+
+@contextmanager
+def editor(binary, *, two_libraries=False, **preferences):
+    with tempfile.TemporaryDirectory() as scratch:
+        profile = Path(scratch)
+        folder = profile / "My Skins"
+        folder.mkdir()
+        roots = [str(folder)]
+        if two_libraries:
+            other = profile / "Other Skins"
+            (other / "Nested").mkdir(parents=True)
+            roots.append(str(other))
+        config = profile / "config" / "mcskin3d" / "settings.json"
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({
+            "skin_directories": roots, "auto_update": False,
+            "theme": "light", **preferences,
+        }))
+        env = dict(os.environ, XDG_CONFIG_HOME=str(profile / "config"),
+                   XDG_DATA_HOME=str(profile / "data"), XDG_CACHE_HOME=str(profile / "cache"),
+                   AE_SKIN_ASSETS=str(ROOT), SDL_VIDEODRIVER="x11")
+        env.pop("WAYLAND_DISPLAY", None)
+        tags = PngImagePlugin.PngInfo()
+        tags.add_text("Model", "Players/Steve")
+        tags.add_text("ModelChecked", "1")
+        with Image.open(ROOT / "crates/library/assets/Steve.png") as source:
+            for name in ("Hero", "Knight", "Ranger"):
+                source.save(folder / f"{name}.png", pnginfo=tags)
+            if two_libraries:
+                rgba = source.convert("RGBA")
+                rgba.convert("LA").convert("RGBA").save(other / "Wolf.png", pnginfo=tags)
+                red, green, blue, alpha = rgba.split()
+                Image.merge("RGBA", (blue, green, red, alpha)).save(
+                    other / "Nested/Fox.png", pnginfo=tags)
+        with subprocess.Popen([binary], env=env) as app:
+            try:
+                win = first_window(app.pid)
+                wait_for(lambda: xdotool("getwindowname", win) == "Hero.png — AE Skin 3D",
+                         "initial skin")
+                xdotool("windowsize", "--sync", win, "1170", "775",
+                        "windowmove", win, "0", "0", "windowfocus", win)
+                yield Editor(win, folder)
+            finally:
+                app.terminate()
+                app.wait(timeout=15)
+
+
+def verify_viewport(binary):
+    with editor(binary, infinite_mouse=False) as app:
+        app.expect(314, 155, SKY, "top of editor viewport")
+        app.expect(707, 432, (0, 124, 124), "default front view")
+        assert app.color(710, 740, (103, 166, 55))
+        assert app.color(141, 223, (255, 255, 255))
+        assert not app.color(256, 200, SKY)
+        assert not app.color(314, 148, SKY)
+        # Orbit without changing a pixel in the explorer or the saved texture.
+        chrome = app.image(4, 42, 243, 687).tobytes()
+        skin = app.folder / "Hero.png"
+        before = skin.read_bytes()
+        initial = app.image(620, 302, 183, 258).tobytes()
+        app.drag((725, 412), (893, 452))
+        wait_for(lambda: app.image(620, 302, 183, 258).tobytes() != initial, "camera rotation")
+        assert chrome == app.image(4, 42, 243, 687).tobytes()
+        assert skin.read_bytes() == before
+        app.click(1109, 722)
+        app.expect(707, 432, (0, 124, 124), "camera reset")
+        app.scenes()
+        app.click(75, 174)
+        app.expect(300, 200, (221, 233, 255), "Superflat sky")
+        app.click(75, 208)
+        wait_for(lambda: app.image(300, 200).getpixel((0, 0))[1] < 100, "plains foliage")
+        xdotool("key", "Escape")
+        app.expect(141, 223, (255, 255, 255), "return to the editor")
+        assert not app.color(314, 155, SKY), "selected scene was lost on exit"
+
+
+def verify_camera(binary):
+    with editor(binary, infinite_mouse=True) as app:
+        app.expect(707, 432, (0, 124, 124), "camera preview")
+
+        def model():
+            return app.image(622, 295, 185, 305).tobytes()
+
+        front = model()
+        # A click snaps in place. Moving off the same face before release
+        # must orbit from the initial drag position instead.
+        app.drag((1110, 214), (950, 214))
+        wait_for(lambda: model() != front, "view cube drag")
+        app.click(1109, 722)
+        wait_for(lambda: model() == front, "original front view")
+        app.click(1137, 214)
+        wait_for(lambda: model() != front, "snap to a cube edge")
+        app.click(1109, 722)
+        wait_for(lambda: model() == front, "reset snap")
+        app.expect(715, 280, SKY, "sky above the head")
+        app.drag((708, 438), (708, 282), button=3)
+        wait_for(lambda: not app.color(715, 280, SKY), "right drag zoom in Camera mode")
+        app.click(1109, 722)
+        wait_for(lambda: model() == front, "reset zoom")
+        app.move(715, 433)
+        xdotool("mousedown", "1")
+        try:
+            app.move(1168, 433)
+            time.sleep(0.24)
+            edge = model()
+            wait_for(lambda: model() != edge, "continuing an orbit at the edge")
+        finally:
+            xdotool("mouseup", "1")
+        time.sleep(0.32)
+        stopped = model()
+        time.sleep(0.18)
+        assert model() == stopped, "camera continued after the mouse was released"
+
+
+def verify_split(binary):
+    with editor(binary, view_mode="hybrid", preview_side="top") as app:
+        line = (229, 229, 229)
+        app.expect(405, 227, SKY, "top of 3D preview")
+        app.expect(330, 447, line, "first row of divider")
+        app.expect(330, 453, line, "last row of divider")
+        app.expect(410, 500, (80, 80, 80), "checkerboard")
+        if shutil.which("xclip"):
+            # The previous scenario leaves the pointer on the far edge. Let
+            # the X11 focus and resize events settle before copying a frame.
+            app.move(112, 49)
+            time.sleep(0.2)
+            xdotool("windowfocus", app.window, "key", "ctrl+b")
+
+            def read_png():
+                result = subprocess.run(
+                    ["xclip", "-selection", "clipboard", "-o", "-t", "image/png"],
+                    capture_output=True, timeout=5,
+                )
+                if result.returncode == 0 and result.stdout.startswith(b"\x89PNG"):
+                    with Image.open(BytesIO(result.stdout)) as image:
+                        return image.convert("RGB")
+
+            preview = wait_for(read_png, "hybrid screenshot in clipboard")
+            assert preview.size == (911, 590)
+            assert preview.getpixel((25, 1)) == SKY
+            assert min(preview.getpixel((865, 44))) > 238, "missing view cube"
+            assert preview.getpixel((33, 295)) == (127, 127, 127), "splitter leaked into capture"
+            # Both pane sizes are odd. The middle texture boundary lies on a
+            # pixel center and the guide belongs on the next screen column.
+            assert preview.getpixel((455, 421)) == (0, 175, 175)
+            assert preview.getpixel((456, 421)) == (255, 255, 255)
+            assert preview.getpixel((420, 442)) == (127, 127, 127)
+
+        app.drag((350, 450), (350, 530))
+        app.move(350, 385)
+        app.expect(330, 530, line, "moved divider")
+        app.move(350, 530)
+        xdotool("mousedown", "1")
+        try:
+            app.move(350, 375)
+            time.sleep(0.2)
+            xdotool("key", "Escape")
+        finally:
+            xdotool("mouseup", "1")
+        app.move(630, 571)
+        app.expect(330, 530, line, "cancelled split drag")
+        xdotool("mousemove", "--window", app.window, "700", "530",
+                "click", "--repeat", "2", "--delay", "85", "1")
+        app.move(630, 571)
+        app.expect(330, 450, line, "double click to restore a 50:50 split")
+
+
+def verify_detached(binary):
+    with editor(binary, infinite_mouse=False) as app:
+        app.expect(314, 155, SKY, "editor")
+        app.click(225, 14)
+        app.click(316, 354)
+
+        def windows():
+            return xdotool("search", "--onlyvisible", "--name", "3D preview",
+                           check=False).splitlines()
+
+        win = wait_for(windows, "floating 3D preview")[0]
+        # Match the normal preview size even on small test displays.
+        xdotool("windowsize", "--sync", win, "410", "560", "windowmove", win, "745", "56")
+        preview = Editor(win, app.folder)
+        preview.expect(205, 260, (0, 113, 113), "shaded shirt")
+        preview.expect(205, 134, SKY, "default distance")
+        xdotool("windowfocus", app.window, "key", "d")
+        time.sleep(0.2)
+        xdotool("windowfocus", win)
+        preview.click(205, 260)
+        app.expect(56, 308, (0, 153, 153), "original shirt color in the primary swatch")
+        xdotool("keydown", "Shift_L")
+        try:
+            preview.click(205, 260)
+        finally:
+            xdotool("keyup", "Shift_L")
+        app.expect(180, 308, (0, 153, 153), "secondary eyedropper color")
+        preview.drag((205, 340), (205, 195), button=3)
+        wait_for(lambda: not preview.color(205, 134, SKY), "right drag zoom")
+        xdotool("windowfocus", app.window, "key", "c")
+        time.sleep(0.15)
+        xdotool("windowfocus", win, "mousemove", "--window", win, "205", "260",
+                "click", "--repeat", "2", "--delay", "75", "1")
+        preview.expect(205, 134, SKY, "double click to reframe")
+        xdotool("key", "Escape")
+        wait_for(lambda: not windows(), "closing just the preview")
+        app.expect(707, 432, (0, 124, 124), "return to docked view")
+
+
+def verify_resize(binary):
+    with editor(binary) as app:
+        app.expect(314, 155, SKY, "editor")
+        skin = app.folder / "Hero.png"
+        with Image.open(skin) as image:
+            original = image.convert("RGBA").tobytes()
+        app.click(114, 15)
+        app.click(177, 204)
+        wait_for(lambda: not app.color(314, 155, SKY), "resize dialog")
+        xdotool("key", "ctrl+a")
+        xdotool("type", "96")
+        xdotool("key", "Tab", "ctrl+a")
+        xdotool("type", "128")
+        app.click(702, 419)
+        app.click(702, 483)
+
+        def size():
+            with Image.open(skin) as image:
+                return image.size
+
+        wait_for(lambda: size() == (96, 128), "resize saved to the PNG")
+        with Image.open(skin) as image:
+            result = image.convert("RGBA")
+            assert result.crop((0, 0, 64, 64)).tobytes() == original
+            assert result.getpixel((95, 127))[3] == 0
+        xdotool("key", "ctrl+z", "ctrl+s")
+        wait_for(lambda: size() == (64, 64), "resize undo")
+
+
+def verify_gallery(binary):
+    with editor(binary) as app:
+        app.expect(314, 155, SKY, "editor")
+        app.click(176, 50)
+        app.expect(300, 200, (246, 246, 246), "gallery cards")
+        # Cards use unlit front faces and fill the stage from head to boots.
+        app.expect(76, 206, (0, 153, 153), "original shirt color on the card")
+        app.expect(74, 245, (107, 107, 107), "full-height gallery figure")
+        xdotool("keydown", "Control_L")
+        try:
+            app.click(63, 229)
+            app.click(208, 229)
+        finally:
+            xdotool("keyup", "Control_L")
+        app.expect(551, 720, BUTTON, "selection bar")
+        app.click(570, 716)
+        app.expect(740, 449, BUTTON, "move dialog")
+        app.click(424, 452)
+        wait_for(lambda: not app.color(367, 391, (255, 255, 255)), "new folder prompt")
+        xdotool("key", "ctrl+a")
+        xdotool("type", "Destination")
+        xdotool("key", "Return")
+        dest = app.folder / "Destination"
+        wait_for(dest.is_dir, "nested folder creation")
+        app.expect(782, 462, BUTTON, "move dialog with destination selected")
+        app.click(732, 464)
+        wait_for(lambda: (dest / "Hero.png").is_file() and (dest / "Knight.png").is_file(),
+                 "both selected skins moved together")
+        assert not (app.folder / "Hero.png").exists()
+        assert not (app.folder / "Knight.png").exists()
+        assert (app.folder / "Ranger.png").exists()
+
+
+def verify_folders(binary):
+    with editor(binary, two_libraries=True) as app:
+        app.expect(314, 155, SKY, "editor")
+        app.click(179, 51)
+        app.expect(943, 355, (0, 113, 113), "preview in the first library")
+        app.click(171, 109)
+        app.expect(943, 355, (79, 79, 79), "automatic selection in the second library")
+        app.click(64, 247)
+        app.expect(943, 355, (113, 113, 0), "nested folder selection")
+        app.click(35, 140)
+        app.expect(943, 355, (79, 79, 79), "parent folder selection")
+        app.click(53, 109)
+        app.expect(943, 355, (0, 113, 113), "return to the first library")
+
+
+def verify_responsive(binary):
+    with editor(binary, interface_zoom=200) as app:
+        app.expect(680, 550, SKY, "viewport below the wrapped toolbar")
+        app.expect(680, 530, (255, 255, 255), "third row of tool options")
+        xdotool("key", "l")
+        app.expect(908, 379, (10, 10, 10), "shading mode")
+        app.move(608, 321)
+        xdotool("click", "--repeat", "4", "5")
+        wait_for(lambda: not app.color(908, 379, (10, 10, 10)), "scroll tool rows")
+        app.expect(680, 550, SKY, "canvas stays in place")
+        xdotool("click", "--repeat", "4", "4")
+        app.expect(908, 379, (10, 10, 10), "return to the first row")
+        xdotool("key", "c")
+        xdotool("key", "ctrl+0")
+        app.expect(332, 155, SKY, "reset interface zoom")
+        app.expect(258, 281, (255, 255, 255), "restored explorer width")
+        app.expect(260, 281, SKY, "canvas starts at the original divider")
+        xdotool("windowsize", "--sync", app.window, "805", "564")
+        app.expect(312, 186, SKY, "two toolbar rows")
+        xdotool("key", "l")
+        app.expect(312, 244, (255, 255, 255), "wrapped shading options")
+        app.expect(312, 258, SKY, "canvas below the shading options")
+        xdotool("windowsize", "--sync", app.window, "720", "615")
+        app.click(179, 51)
+        app.expect(161, 506, (245, 245, 245), "stacked gallery preview")
+        app.expect(202, 440, (255, 255, 255), "preview title")
+        app.move(658, 353)
+        xdotool("click", "--repeat", "5", "5")
+        app.expect(202, 440, (245, 245, 245), "scroll to the preview")
+
+
+def verify_floating(binary):
+    with editor(binary, layout="floating", interface_zoom=200) as app:
+        app.expect(850, 311, (138, 101, 84), "view modes clear the model")
+        app.expect(908, 379, (0, 124, 124), "floating viewport")
+        assert app.color(990, 381, (248, 250, 250)), "lighting control"
+        assert app.color(1108, 315, (248, 250, 250)), "display controls"
+        xdotool("key", "l")
+        app.move(771, 590)
+        time.sleep(0.25)
+        model = app.image(778, 290, 144, 214).tobytes()
+        options = app.image(593, 551, 393, 55).tobytes()
+        xdotool("click", "--repeat", "6", "5")
+        wait_for(lambda: app.image(593, 551, 393, 55).tobytes() != options,
+                 "scroll within the floating options bar")
+        assert app.image(778, 290, 144, 214).tobytes() == model, "tool scroll zoomed the model"
+
+
+def verify_brush(binary):
+    with editor(binary) as app:
+        app.expect(314, 155, SKY, "viewport")
+        app.move(117, 260)
+        xdotool("key", "p")
+        time.sleep(0.25)
+
+        def stepper():
+            return app.image(517, 121, 86, 19).tobytes()
+
+        pixel = stepper()
+        xdotool("key", "bracketright", "bracketright")
+        wait_for(lambda: stepper() != pixel, "keyboard brush size")
+        app.move(560, 131)
+        xdotool("click", "--repeat", "2", "--delay", "140", "1")
+        app.move(117, 260)
+        wait_for(lambda: stepper() == pixel, "double-click resets to Pixel")
+        app.expect(588, 163, SKY, "presets closed after reset")
+
+
+def verify_placement(binary):
+    scene = ROOT / "crates/renderer/tests/fixtures/scene-details.litematic"
+    with editor(binary, scene="litematica", litematic_path=str(scene)) as app:
+        app.expect(300, 200, (179, 207, 255), "custom scene")
+        app.scenes()
+        app.click(1099, 120)
+        app.expect(810, 698, (178, 98, 71), "unobstructed placement camera above the platform")
+        assert app.color(125, 77, (255, 255, 255))
+        app.click(534, 52)
+        app.expect(141, 223, (255, 255, 255), "editor after placement")
+
+
+def verify_walkthrough(binary):
+    scene = ROOT / "crates/renderer/tests/fixtures/scene-details.litematic"
+    with editor(binary, scene="litematica", litematic_path=str(scene), infinite_mouse=False) as app:
+        app.expect(300, 200, (179, 207, 255), "custom scene")
+        app.click(869, 90)
+        inverted_sky = (76, 48, 0)
+        app.expect(715, 450, inverted_sky, "first-person HUD")
+        app.click(1078, 719)
+        app.expect(715, 173, (255, 255, 255), "walkthrough hint")
+        # Walking captures input while preserving both bars and the sidebar.
+        assert app.color(141, 223, (255, 255, 255))
+        assert app.color(715, 450, inverted_sky)
+        xdotool("key", "F5")
+        # Sample a patch of the blue-green shirt. The idle pose moves slightly.
+        def rear_view():
+            shirt = app.image(704, 517, 20, 20)
+            return all(r < 10 and 90 < g < 158 and abs(g - b) < 8
+                       for (r, g, b) in (shirt.getpixel(point) for point in [(0, 0), (9, 8), (19, 19)]))
+
+        wait_for(rear_view, "rear third-person camera")
+        # The lime glyphs exercise lightmap entry 255, the last in the table.
+        def lit_sign():
+            area = app.image(386, 482, 74, 29)
+            return any(g > 215 and b < 24 and r > 140 for _, (r, g, b) in area.getcolors(74 * 29))
+
+        wait_for(lit_sign, "glowing sign on the platform")
+        xdotool("key", "n")
+        xdotool("keydown", "w")
+        try:
+            time.sleep(0.25)
+        finally:
+            xdotool("keyup", "w")
+        xdotool("key", "Escape")
+        app.expect(715, 450, inverted_sky, "pause and release mouse")
+        # The player remains where they stopped even if a skin tab is replaced.
+        sky = app.image(275, 203, 455, 190).tobytes()
+        app.click(87, 198)
+        wait_for(lambda: xdotool("getwindowname", app.window).startswith("Knight.png"),
+                 "another skin in the same world")
+        assert app.image(275, 203, 455, 190).tobytes() == sky
+
+
+def verify_library(binary):
+    with editor(binary) as app:
+        app.expect(314, 155, SKY, "editor")
+        app.click(66, 173)
+        xdotool("key", "ctrl+r")
+        app.expect(388, 354, (255, 255, 255), "rename modal")
+        # The field contains just the stem with its caret after the last letter.
+        xdotool("type", "ine")
+        xdotool("key", "Return")
+        path = app.folder / "Heroine.png"
+        wait_for(path.is_file, "extension-preserving rename")
+        assert not (app.folder / "Hero.png").exists()
+        app.expect(314, 155, SKY, "return after rename")
+        app.click(66, 173)
+        xdotool("key", "Delete")
+        wait_for(lambda: app.image(765, 429).getpixel((0, 0))[1] < 100, "delete warning")
+        xdotool("key", "Escape")
+        app.expect(314, 155, SKY, "cancel deletion")
+        assert path.is_file()
+        xdotool("key", "ctrl+shift+n")
+        app.expect(388, 354, (255, 255, 255), "new folder modal")
+        xdotool("type", "Samples")
+        xdotool("key", "Return")
+        wait_for((app.folder / "Samples").is_dir, "folder with the typed name")
+
+
+def verify_project(binary):
+    with editor(binary) as app:
+        app.expect(314, 155, SKY, "editor")
+        app.click(68, 172, button=3)
+        app.click(152, 186)
+        folder = app.folder / "Hero Project"
+        manifest = folder / "skin-project.json"
+        wait_for(manifest.is_file, "project created beside the original")
+        app.expect(210, 120, (224, 224, 224), "selected base layer")
+        app.click(15, 89)  # add a blank layer
+        app.click(68, 90)  # duplicate
+        app.expect(36, 116, (125, 130, 133), "transparent layer checkerboard")
+        app.click(135, 122)
+        xdotool("keydown", "Control_L")
+        try:
+            app.click(135, 158)
+        finally:
+            xdotool("keyup", "Control_L")
+        app.expect(186, 160, (224, 224, 224), "multi-layer selection")
+        app.click(193, 90)
+        app.expect(396, 346, (255, 255, 255), "merge confirmation")
+        xdotool("key", "Escape")
+        app.expect(314, 155, SKY, "cancel merge")
+        app.click(128, 51)
+        app.click(85, 90)
+        app.expect(388, 354, (255, 255, 255), "preset name")
+        xdotool("type", "Layers")
+        xdotool("key", "Return")
+        app.expect(314, 155, SKY, "preset saved")
+        app.click(180, 54)
+        app.click(239, 128)
+        app.drag((683, 311), (747, 372))
+        xdotool("key", "ctrl+s")
+        wait_for(lambda: bool(json.loads(manifest.read_text())["overlays"]), "saved drawing")
+        project = json.loads(manifest.read_text())
+        assert project["model"] == "Players/Steve"
+        assert [entry["name"] for entry in project["layers"]] == [
+            "Hero", "Layer 2", "Layer 2 (Copy)",
+        ]
+        assert project["presets"] == [{"name": "Layers", "visible": [1, 2, 3], "order": [1, 2, 3]}]
+        assert all((folder / name).is_file() for name in project["files"].values())
+        assert (app.folder / "Hero.png").is_file()
+        drawing = project["overlays"][0]
+        assert all(abs(v - target) < 0.005 for v, target in zip(drawing["position"], [0.41, 0.103]))
+        stroke = drawing["content"]["drawing"]["strokes"][0]
+        assert stroke["color"] == [255, 255, 255, 255] and stroke["width"] == 1.0
+        assert stroke["points"][0] == [0.0, 0.0]
+        assert all(abs(v - target) < 0.005 for v, target in zip(stroke["points"][-1], [0.182, 0.174]))
+
+
+if __name__ == "__main__":
+    executable = Path(sys.argv[1]).resolve()
+    for verify in (verify_viewport, verify_camera, verify_split, verify_detached, verify_resize,
+                   verify_gallery, verify_folders, verify_responsive, verify_floating,
+                   verify_brush, verify_placement, verify_walkthrough, verify_library,
+                   verify_project):
+        verify(executable)
+        print(f"{verify.__name__} passed", flush=True)

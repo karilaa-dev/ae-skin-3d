@@ -1,0 +1,261 @@
+namespace skin
+
+/// A device can be shared by the gallery and editor. The same file can
+/// have a different preset, paint preview or attachment in those two views.
+@derive(Copy, Eq)
+enum Pixels { Editor(u64), Gallery(u64), Fixed }
+
+/// A viewport needs only a color and depth attachment. SDL presents the
+/// color attachment as an ordinary UI texture in its next command buffer.
+@derive(Copy)
+struct Atlas {
+    texture: u64 = 0, staging: u64 = 0
+    w: u32 = 0, h: u32 = 0
+    revision: Option<Pixels> = .None
+}
+
+pub struct Gpu {
+    pub device: u64 = 0
+    pipeline: u64 = 0, ghost: u64 = 0, sampler: u64 = 0
+    buffer: u64 = 0, transfer: u64 = 0, capacity: u32 = 0
+    target: u64 = 0, depth: u64 = 0
+    landscape: u64 = 0
+    terrain: TerrainCache = TerrainCache {}
+    pub surface: Sprite = Sprite {}
+    sources: [Atlas;7] = [Atlas {};7]
+}
+
+priv fn load_shader(device: u64, root: str, stage: u32, name: str = "preview") -> u64 needs { Native, std.sys.Fs } {
+    let kind = if stage == 0 { "vert" } else { "frag" }
+    let formats = Native.gpu_formats(device)
+    let metal = formats & 16 != 0
+    if !metal && formats & 2 == 0 { return 0 }
+    let suffix = if metal { "metal" } else { "spv" }
+    let bytes = read_file(std.path.join(root,"assets/shaders/$name.$kind.$suffix"),1048576) ?? { return 0 }
+    if bytes.is_empty() { return 0 }
+    let entry = if metal { c"main0" } else { c"main" }
+    if metal { bytes.push(0) }
+    let code = Native.allocate(bytes.len())
+    if code == 0 { return 0 }
+    defer Native.free(code)
+    let _ = Native.copy_shader(code,bytes,bytes.len())
+    Native.gpu_shader(device,GpuShaderInfo {
+        size: bytes.len(), code, entry: entry.as_ptr(), format: if metal { 16 } else { 2 }
+        stage, samplers: stage, uniform_buffers:if name == "terrain" && stage == 0 { 2 } else { 1 }
+    })
+}
+
+priv fn Gpu.initialize(mut gpu: Gpu, root: str) -> bool needs { Native, std.sys.Fs } {
+    let device = gpu.device
+    let vertex = load_shader(device,root,0)
+    if vertex == 0 { return false }
+    defer Native.release_shader(device,vertex)
+    let fragment = load_shader(device,root,1)
+    if fragment == 0 { return false }
+    defer Native.release_shader(device,fragment)
+    // The pipeline descriptor borrows three tables for the duration of
+    // creation only. One slot, four FLOAT4 attributes and straight alpha.
+    let layout = Native.allocate(16+64+36)
+    if layout == 0 { return false }
+    defer Native.free(layout)
+    let _ = Native.copy_layout(layout,[0,std.mem.size_of<GpuVertex>().to_u32(),0,0],16)
+    let _ = Native.copy_layout(layout+16,[0,0,12,0, 1,0,12,16, 2,0,12,32, 3,0,12,48],64)
+    // RGBA8_UNORM, SRC_ALPHA / ONE_MINUS_SRC_ALPHA, ADD, ONE / ONE_MINUS_SRC_ALPHA.
+    let _ = Native.copy_layout(layout+80,[4,7,8,1,2,8,1,0x00000100,0],36)
+    let info = GpuPipelineInfo { vertex, fragment, buffers: layout, attributes: layout+16, colors: layout+80 }
+    gpu.pipeline = Native.gpu_pipeline(device,info)
+    if gpu.pipeline == 0 { return false }
+    info.depth_write = 0
+    gpu.ghost = Native.gpu_pipeline(device,info)
+    if gpu.ghost == 0 { return false }
+    let land = load_shader(device,root,0,"terrain")
+    if land != 0 {
+        defer Native.release_shader(device,land)
+        let color = load_shader(device,root,1,"terrain")
+        if color != 0 {
+            defer Native.release_shader(device,color)
+            info.vertex = land
+            info.fragment = color
+            info.depth_write = 1
+            gpu.landscape = Native.gpu_pipeline(device,info)
+        }
+    }
+    gpu.sampler = Native.gpu_sampler(device,[0u32;13])
+    gpu.sampler != 0
+}
+
+pub fn Gpu.open(renderer: u64, root: str) -> Gpu needs { Native, std.sys.Fs } {
+    let device = Native.read_pointer(Native.renderer_props(renderer),c"SDL.renderer.gpu.device",0)
+    let gpu = Gpu { device }
+    if device != 0 && !gpu.initialize(root) { gpu.close() }
+    move gpu
+}
+
+priv fn Atlas.close(mut source: Atlas, device: u64) needs { Native } {
+    if source.texture != 0 { Native.release_gpu_texture(device,source.texture) }
+    if source.staging != 0 { Native.release_transfer(device,source.staging) }
+    source = Atlas {}
+}
+
+priv fn Gpu.release_buffers(mut gpu: Gpu) needs { Native } {
+    if gpu.buffer != 0 { Native.release_buffer(gpu.device,gpu.buffer); gpu.buffer = 0 }
+    if gpu.transfer != 0 { Native.release_transfer(gpu.device,gpu.transfer); gpu.transfer = 0 }
+    gpu.capacity = 0
+}
+
+pub fn Gpu.close(mut gpu: Gpu) needs { Native } {
+    let device = gpu.device
+    if device == 0 { return }
+    for i in 0..7u64 { gpu.sources[i].close(device) }
+    gpu.release_buffers()
+    if gpu.depth != 0 { Native.release_gpu_texture(device,gpu.depth) }
+    if gpu.surface.handle != 0 { Native.release(gpu.surface.handle) }
+    if gpu.sampler != 0 { Native.release_sampler(device,gpu.sampler) }
+    gpu.terrain.close(device)
+    if gpu.landscape != 0 { Native.release_pipeline(device,gpu.landscape) }
+    if gpu.ghost != 0 { Native.release_pipeline(device,gpu.ghost) }
+    if gpu.pipeline != 0 { Native.release_pipeline(device,gpu.pipeline) }
+    gpu = Gpu {}
+}
+
+priv fn Gpu.resize(mut gpu: Gpu, renderer: u64, w: u32, h: u32) -> bool needs { Native } {
+    if gpu.surface.w == w.to_f32() && gpu.surface.h == h.to_f32() { return true }
+    if gpu.depth != 0 { Native.release_gpu_texture(gpu.device,gpu.depth) }
+    if gpu.surface.handle != 0 { Native.release(gpu.surface.handle) }
+    let handle = Native.texture(renderer,RGBA32,2,w.to_i32(),h.to_i32())
+    gpu.surface = Sprite { handle, w: w.to_f32(), h: h.to_f32() }
+    gpu.depth = Native.gpu_texture(gpu.device,GpuTextureInfo { w,h })
+    if handle == 0 || gpu.depth == 0 { return false }
+    let _ = Native.pixel_mode(handle,1)
+    let _ = Native.texture_blend(handle,0)
+    gpu.target = Native.read_pointer(Native.texture_props(handle),c"SDL.texture.gpu.texture",0)
+    gpu.target != 0
+}
+
+priv fn Atlas.write(mut source: Atlas, device: u64, pass: u64, image: image.Image, revision: Pixels) -> bool needs { Native } {
+    let w = image.w
+    let h = image.h
+    if w == 0 || h == 0 { return false }
+    let bytes = image.pixels.len()
+    if source.w != w || source.h != h {
+        source.close(device)
+        source.texture = Native.gpu_texture(device,GpuTextureInfo { format:4, usage:1, w,h })
+        source.staging = Native.gpu_transfer(device,[0,bytes.to_u32(),0])
+        if source.texture == 0 || source.staging == 0 { return false }
+        source.w = w
+        source.h = h
+    } else if source.revision == .Some(revision) { return true }
+    let dst = Native.map_transfer(device,source.staging,true)
+    if dst == 0 { return false }
+    let _ = Native.copy_shader(dst,image.pixels,bytes)
+    Native.unmap_transfer(device,source.staging)
+    Native.gpu_write(pass,[source.staging,0,0],GpuRegion { texture: source.texture, width:w, height:h },true)
+    source.revision = .Some(revision)
+    if revision == .Fixed { Native.release_transfer(device,source.staging); source.staging = 0 }
+    true
+}
+
+priv fn Gpu.upload_vertices(mut gpu: Gpu, pass: u64, points: Vec<GpuVertex>) -> bool needs { Native } {
+    let device = gpu.device
+    let bytes = points.len()*std.mem.size_of<GpuVertex>()
+    if bytes == 0 { return true }
+    if bytes > 0x40000000 { return false }
+    if bytes > gpu.capacity.to_u64() {
+        gpu.release_buffers()
+        let size = 32768u32
+        while size.to_u64() < bytes { size *= 2 }
+        gpu.buffer = Native.gpu_buffer(device,[1,size,0])
+        gpu.transfer = Native.gpu_transfer(device,[0,size,0])
+        if gpu.buffer == 0 || gpu.transfer == 0 { return false }
+        gpu.capacity = size
+    }
+    send_vertices(device,pass,gpu.buffer,gpu.transfer,points,true)
+}
+
+pub fn send_vertices(device: u64, pass: u64, buffer: u64, transfer: u64, points: Vec<GpuVertex>, cycle: bool) -> bool needs { Native } {
+    let bytes = points.len()*std.mem.size_of<GpuVertex>()
+    let dst = Native.map_transfer(device,transfer,cycle)
+    if dst == 0 { return false }
+    let _ = Native.copy_vertices(dst,points,bytes)
+    Native.unmap_transfer(device,transfer)
+    // SDL_GPUBufferRegion packs the zero offset before size in the second word.
+    Native.gpu_upload(pass,[transfer,0],[buffer,bytes<<32],cycle)
+    true
+}
+
+priv fn Gpu.upload_scene(mut gpu: Gpu, cmd: u64, geometry: Geometry, a: App, gallery: bool) -> bool needs { Native } {
+    let pass = Native.gpu_copy(cmd)
+    if pass == 0 { return false }
+    defer Native.gpu_end_copy(pass)
+    if !gpu.upload_vertices(pass,geometry.vertices) { return false }
+    let device = gpu.device
+    if geometry.cached_world() {
+        let .Some(w) = a.world else { return false }
+        let .Some(t) = a.textures else { return false }
+        if !gpu.terrain.upload(device,pass,w,a.world_revision) { return false }
+        if !gpu.sources[BLOCKS_ATLAS].write(device,pass,t.blocks,.Fixed) ||
+           !gpu.sources[ENTITY_ATLAS].write(device,pass,t.entities,.Fixed) ||
+           !gpu.sources[SIGN_ATLAS].write(device,pass,t.signs,.Fixed) { return false }
+    } else if !gallery && gpu.terrain.buffer != 0 { gpu.terrain.close(device) }
+    let loaded = [false;7]
+    for batch in geometry.batches {
+        let slot = batch.slot.to_u64()
+        if loaded[slot] { continue }
+        loaded[slot] = true
+        let ok = match batch.slot {
+            SKIN_ATLAS | CAPE_ATLAS => {
+                if gallery { gpu.sources[slot].write(device,pass,a.browser.texture,.Gallery(a.gallery_revision)) }
+                else if (batch.slot == CAPE_ATLAS) == (a.paired() && a.pair.editing_cape) {
+                    gpu.sources[slot].write(device,pass,a.image,.Editor(a.image_revision))
+                } else { gpu.sources[slot].write(device,pass,a.pair.texture,.Editor(a.image_revision)) }
+            },
+            GRASS_ATLAS => gpu.sources[slot].write(device,pass,a.grass,.Fixed),
+            _ => {
+                let .Some(t) = a.textures else { return false }
+                match batch.slot {
+                    SIGN_ATLAS => gpu.sources[slot].write(device,pass,t.signs,.Fixed),
+                    ENTITY_ATLAS => gpu.sources[slot].write(device,pass,t.entities,.Fixed),
+                    SKY_ATLAS => gpu.sources[slot].write(device,pass,t.sky,.Fixed),
+                    _ => gpu.sources[slot].write(device,pass,t.blocks,.Fixed),
+                }
+            },
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn Gpu.draw(mut gpu: Gpu, renderer: u64, g: Geometry, a: App, gallery: bool = false) -> bool needs { Native } {
+    if !gpu.resize(renderer,g.width,g.height) { return false }
+    let cmd = Native.gpu_acquire(gpu.device)
+    if cmd == 0 { return false }
+    if !gpu.upload_scene(cmd,g,a,gallery) { let _ = Native.gpu_cancel(cmd); return false }
+    let c = rgb_float(g.background)
+    let target = GpuTarget { texture: gpu.target, r:c.x, g:c.y, b:c.z }
+    let pass = Native.gpu_begin(cmd,target,1,GpuDepth { texture: gpu.depth })
+    if pass == 0 { let _ = Native.gpu_cancel(cmd); return false }
+    Native.gpu_environment(cmd,0,g.environment,128)
+    let drawn = false
+    let bind = true
+    for batch in g.batches {
+        if !drawn && batch.slot != SKY_ATLAS {
+            if g.terrain is .Some(t) {
+                if t.cached && a.world is .Some(w) { gpu.draw_terrain(cmd,pass,t,w); bind = true }
+            }
+            drawn = true
+        }
+        Native.gpu_bind(pass,if batch.ghost { gpu.ghost } else { gpu.pipeline })
+        if bind {
+            Native.gpu_vertices(pass,0,[gpu.buffer,0],1)
+            Native.gpu_window(cmd,0,[2.0/g.width.to_f32(),-2.0/g.height.to_f32(),0.0,0.0],16)
+            bind = false
+        }
+        Native.gpu_atlas(pass,0,[gpu.sources[batch.slot.to_u64()].texture,gpu.sampler],1)
+        Native.gpu_draw(pass,batch.count,1,batch.first,0)
+    }
+    if !drawn && g.terrain is .Some(t) {
+        if t.cached && a.world is .Some(w) { gpu.draw_terrain(cmd,pass,t,w) }
+    }
+    Native.gpu_end(pass)
+    Native.gpu_submit(cmd)
+}

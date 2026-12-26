@@ -91,13 +91,13 @@ pub fn CubeAxes.paint(b: CubeAxes, atlas: image.Image, size: u32, t: Theme, hove
         for x in 0..size {
             let .Some(hit) = b.hit((x.to_f32()+0.5)*unit-2.0,(y.to_f32()+0.5)*unit-2.0) else { continue }
             let active = hit.direction.sub(hover).length_sq() == 0.0
-            let fill = if active { t.accent } else if hit.tile > 3 { t.selected } else if hit.tile > 1 { t.surface } else { t.panel }
+            let fill = if active { t.primary } else if hit.tile > 3 { t.selected } else if hit.tile > 1 { t.panel } else { t.surface }
             let dx = (hit.u-32.0).abs()
             let dy = (hit.v-32.0).abs()
             let tick = (5.0-dx.min(dy)).clamp(0.0,1.0)*(1.2-(dx.max(dy)-26.0).abs()).clamp(0.0,1.0)
-            let ink = rgb_vec(if active { 0xffffff } else { t.text })
+            let ink = rgb_vec(if active { t.primary_text } else { t.text })
             let base = rgb_vec(fill).lerp(ink,0.28*tick)
-            let shade = rgb_vec(t.muted).lerp(base,(hit.inset-1.0).clamp(0.0,1.0))
+            let shade = rgb_vec(t.input).lerp(base,(hit.inset-1.0).clamp(0.0,1.0))
             let c = float_pixel(shade.lerp(ink,hit.letter(atlas)))
             c[3] = channel(hit.inset.to_f64())
             put(mut img,y.to_u64()*size.to_u64()+x.to_u64(),c)

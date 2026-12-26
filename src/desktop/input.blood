@@ -8,6 +8,7 @@ pub const BLUR: u32 = 0x20f
 pub const CLOSE: u32 = 0x210
 pub const KEY_DOWN: u32 = 0x300
 pub const KEY_UP: u32 = 0x301
+pub const TEXT_EDITING: u32 = 0x302
 pub const TEXT_INPUT: u32 = 0x303
 pub const MOTION: u32 = 0x400
 pub const DOWN: u32 = 0x401
@@ -31,6 +32,9 @@ pub struct Event {
     pub dx: f32 = 0.0
     pub dy: f32 = 0.0
     pub ctrl: bool = false
+    pub control_key: bool = false
+    pub secondary_mod: bool = false
+    pub ime_start: u32 = 0, ime_length: u32 = 0
     pub shift: bool = false
     pub alt: bool = false
 }
@@ -43,6 +47,8 @@ priv fn high(word: u64) -> u32 { (word >> 32).to_u32() }
 /// with 64-bit pointers. The timestamp occupies word 1 in every event.
 pub fn read_event(raw: [u64;16], mods: u16) -> Event needs { Native } {
     let kind = low(raw[0])
+    // Moving a window to another display may only change the backing size.
+    if kind == 0x207 || kind == 0x208 || kind == 0x214 { kind = RESIZED }
     let e = Event { kind, window: low(raw[2]) }
     let flags = mods
     if kind == KEY_DOWN || kind == KEY_UP {
@@ -50,8 +56,12 @@ pub fn read_event(raw: [u64;16], mods: u16) -> Event needs { Native } {
         e.scancode = low(raw[3])
         flags = (raw[4] & 65535).to_u16()
         e.repeat = (raw[4] >> 40) & 255 != 0
-    } else if kind == TEXT_INPUT {
+    } else if kind == TEXT_INPUT || kind == TEXT_EDITING {
         e.text = native_text(raw[3])
+        if kind == TEXT_EDITING {
+            e.ime_start = low(raw[4])
+            e.ime_length = if high(raw[4]) < 0x80000000 { high(raw[4]) } else { 0 }
+        }
     } else if kind == MOTION || kind == DOWN || kind == UP {
         e.x = std.f32.from_bits(high(raw[3]))
         e.y = std.f32.from_bits(low(raw[4]))
@@ -74,7 +84,9 @@ pub fn read_event(raw: [u64;16], mods: u16) -> Event needs { Native } {
         e.text = native_text(raw[5])
     }
     e.shift = flags & 3 != 0
-    e.ctrl = flags & 192 != 0 || (std.os.macos() && flags & 3072 != 0)
+    e.control_key = flags & 192 != 0
+    e.ctrl = e.control_key || (std.os.macos() && flags & 3072 != 0)
+    e.secondary_mod = if std.os.macos() { flags & 192 != 0 && flags & 3072 == 0 } else { flags & 3072 != 0 }
     e.alt = flags & 768 != 0
     e
 }

@@ -106,7 +106,7 @@ test "paint sees empty outer layers, a sample sees the chest, and a cape blocks 
         let cape = load_model("crates/renderer/assets/Models/Players/Cape.xml",CAPE)?
         let cloth = blank(64,32)
         for i in 0..2048u64 { put(mut cloth,i,[255,255,255,255]) }
-        c.snap("Back")
+        c.snap_direction(math.Vec3.Z)
         for edit in [false,true] {
             let view = View.new(m,c,ViewOptions { edit_accessory: edit },400,400)
             let f = Frame.new(400,400,[0,0,0,255])

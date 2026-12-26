@@ -38,7 +38,7 @@ pub fn App.filter_models(mut a: App) needs { std.sys.Fs } {
 }
 
 pub fn App.change_gallery_model(mut a: App, arg: u64) needs { std.sys.Fs } fails { Error } {
-    if a.browser.official || arg >= a.catalog.len() || a.browser.selection.is_empty() { return }
+    if arg >= a.catalog.len() || a.browser.selection.is_empty() { return }
     let name = a.catalog[arg].id.clone()
     let model = a.get_model(name)?
     let path = a.browser.selection.clone()

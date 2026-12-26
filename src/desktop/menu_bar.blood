@@ -1,0 +1,197 @@
+namespace skin
+
+pub const BAR_MENUS: [str;7] = ["file","edit","skin","scenes","view","tools","help"]
+
+pub fn bar_position(name: str) -> Option<u64> {
+    for i in 0..7u64 { if BAR_MENUS[i] == name { return .Some(i) } }
+    .None
+}
+
+pub fn bar_menu(name: str) -> bool { bar_position(name).is_some() || name == "application" }
+
+/// Menubar actions are shared by the in-window menus and the macOS menu bar.
+pub fn App.bar_items(a: App, name: str) -> Menu {
+    let m = Menu { width:245.0 }
+    let open = a.has_doc()
+    let editable = open && !a.editor.docs[a.editor.active].read_only
+    let dirty = a.editor.docs.any { d => d.dirty() && !d.read_only }
+    let mac = std.os.macos()
+    match name {
+        "application" => {
+            m.item("Settings…","settings",0,false,true,"settings")
+            m.item("Keyboard shortcuts…","shortcuts",0,false,true,"keyboard")
+            m.rule()
+            m.item("Quit AE Skin 3D","quit",0,false,true,"quit")
+        },
+        "file" => {
+            m.item("New skin…","new",0,false,true,"new")
+            m.item("Open PNG…","open",0,false,true,"open")
+            m.rule()
+            m.item("Import skins…","import",0,false,true,"import")
+            m.item("Import Minecraft player…","download",0,false,true,"download")
+            m.rule()
+            m.item("Save","save",0,false,editable,"save")
+            m.item("Save as…","save-as",0,false,open,"save-as")
+            m.item("Save all","save-all",0,false,dirty,"save-all")
+            m.rule()
+            m.item("Copy screenshot","copy-shot",0,false,open,"screenshot")
+            m.item("Save screenshot…","screenshot",0,false,open,"screenshot")
+            m.rule()
+            m.item("Close window","close-window",0,false,true,"x")
+            if !mac { m.item("Quit AE Skin 3D","quit",0,false,true,"quit") }
+        },
+        "edit" => {
+            m.item("Undo","undo",0,false,!a.editor.undo.is_empty(),"undo")
+            m.item("Redo","redo",0,false,!a.editor.redo.is_empty(),"redo")
+            m.rule()
+            m.item("Swap colors","swap",0,false,true,"swap")
+            m.item("Edit swatches","edit-swatches",0,false,true,"palette")
+            m.item("Add swatch","add-swatch",0,false,true,"plus")
+            m.item("Remove selected swatch","remove-swatch",0,false,a.selected_swatch.is_some(),"minus")
+            m.rule()
+            m.item("Import palette…","palette-in",0,false,true,"import")
+            m.item("Export palette…","palette-out",0,false,true,"save-as")
+            if !mac { m.rule(); m.item("Keyboard shortcuts…","shortcuts",0,false,true,"keyboard") }
+        },
+        "skin" => {
+            let icon = if a.model.id.starts_with(ALEX) { "alex" } else if a.model.player() { "steve" } else { "model" }
+            m.item(if mac { "Model" } else { "Choose model…" },"model",0,false,editable,icon)
+            m.item("Import custom model…","import-model",0,false,true,"import")
+            m.item("Visible parts","parts",0,a.parts.open,open,"parts")
+            m.rule()
+            m.item("Skin + Cape","combine",0,a.pair.enabled,true,"skin-cape")
+            m.item("Official capes…","capes",0,false,true,"capes")
+            m.rule()
+            m.item("Resize texture…","resize",0,false,editable,"resize")
+            m.item("Double resolution","double",0,false,editable,"plus")
+            m.item("Halve resolution","halve",0,false,editable,"minus")
+        },
+        "scenes" => {
+            m.item("Open Scenes…","scene-browser",0,false,true,"grass")
+            m.rule()
+            for pass in 0..2u64 {
+                let section = false
+                for j in a.s.scene_order() {
+                    let key = a.s.scene_catalog[j].key()
+                    let custom = custom_scene(key)
+                    if custom != (pass == 1) { continue }
+                    if custom && !section { m.rule(); section = true }
+                    let icon = match key { "studio" => "view-3d", "superflat" => "grid", "plains" => "grass", _ => "model" }
+                    let title = a.s.scene_catalog[j].display_name.clone() ?? scene_name(key)
+                    if custom && (title == "Open Scenes…" || title == "Classic editor" || title == "Superflat" || title == "Vanilla plains") {
+                        title.push(" · ${basename(key)}")
+                    }
+                    m.item(title,"scene",j,key == a.s.scene_key(),true,icon)
+                }
+            }
+        },
+        "view" => {
+            m.item("Skin gallery","gallery",0,a.gallery,true,"gallery")
+            m.rule()
+            m.item("Zoom interface in","zoom-in",0,false,true,"zoom-in")
+            m.item("Zoom interface out","zoom-out",0,false,true,"zoom-out")
+            m.item("Reset interface zoom","zoom-reset",0,false,true,"reset")
+            m.rule()
+            for j in 0..4u64 {
+                m.item(MODE_NAMES[j],if j == 3 { "hand" } else { "mode" },j,j == a.current_view(),j != 3 || a.supports_hands(),MODE_ICONS[j])
+            }
+            m.item("Reset camera","reset-angle",0,false,true,"reset")
+            m.rule()
+            m.item("3D preview layout…","layout",0,false,true,"hybrid")
+            m.item(if a.detached { "Close 3D preview window" } else { "Open 3D preview window" },"preview",0,false,open,"external")
+            m.rule()
+            m.item("Grid","grid",0,a.s.grid,true,"grid")
+            m.item("Checkerboard","checker",0,a.s.checkerboard,true,"checker")
+            m.item("Texture guide","guide",0,a.s.texture_overlay,true,"image")
+            m.item("Texture guide style…","overlays",0,false,true,"image")
+            m.rule()
+            m.item("Grass","grass",0,a.s.grass,a.world.is_none(),"grass")
+            m.item("Show mobs","show-mobs",0,a.s.scene_show_mobs,custom_scene(a.s.scene_key()),"model")
+            m.item("Ghost hidden parts","ghost",0,a.s.ghost,true,"ghost")
+            m.item("Minecraft lighting","lighting",0,a.s.minecraft_lighting,true,"lighting")
+            if a.s.skin_layers_mod { m.item("Raised outer layer","skin-layers",0,a.s.skin_layers_3d,true,"skin-layers") }
+        },
+        "tools" => {
+            if !a.placement.active {
+                for j in 0..9u64 { m.item(TOOL_NAMES[j],"tool",j,a.paint.tool == TOOLS[j],true,TOOL_ICONS[j]) }
+                m.rule()
+                m.item("Brush presets…","brush-size",0,false,true,"brush")
+                m.rule()
+            }
+            if a.world.is_some() { m.item("Time of day…","clock",0,false,true,"brightness"); m.rule() }
+            if a.placement.active { m.item("Done","place-done",0,false,true,"check") }
+            else { m.item("Language editor…","lang-editor",0,false,true,"languages") }
+        },
+        "help" => {
+            m.item("Check for updates","updates",0,false,true,"refresh")
+            m.item("Check at startup","auto-update",0,a.s.auto_update,true,"refresh")
+            m.rule()
+            m.item("AE Skin 3D on GitHub","github",0,false,true,"external")
+            m.item("Planet Minecraft submission","planet",0,false,true,"external")
+            m.item("Licenses and credits","credits",0,false,true,"credits")
+        },
+        _ => {},
+    }
+    m
+}
+
+pub fn App.menu_switch(mut a: App, host: Ui, name: str) {
+    for control in host.controls {
+        if control.id == name && control.box.y < 32.0 {
+            a.popup_at = control.box
+            a.show_menu(name)
+            return
+        }
+    }
+}
+
+pub fn App.menu_motion(mut a: App, host: Ui) {
+    a.popup_index = .None
+    if !bar_menu(a.popup) || !host.workspace.menus.contains(host.mx,host.my) { return }
+    for control in host.controls {
+        if bar_menu(control.id) && control.id != a.popup && host.over(control.box) {
+            a.popup_at = control.box
+            a.show_menu(control.id)
+            return
+        }
+    }
+}
+
+pub fn App.menu_key(mut a: App, mut host: Ui, e: Event) -> bool needs { Native, ui.desktop.Host, std.sys.Host } fails { Error } {
+    if a.popup.is_empty() || a.popup == "quick-light" || a.popup == "fov" || e.kind != KEY_DOWN { return false }
+    let step = e.scancode
+    if step == 79 || step == 80 {
+        if bar_position(a.popup) is .Some(pos) {
+            a.menu_switch(host,BAR_MENUS[(pos+if step == 79 { 1u64 } else { 6u64 })%7])
+        }
+        return true
+    }
+    if step != 40 && step != 88 && step != 81 && step != 82 && step != 74 && step != 77 { return false }
+    let menu = a.menu()
+    let n = menu.rows.len()
+    if n == 0 { return true }
+    if step == 40 || step == 88 {
+        if a.popup_index is .Some(index) {
+            if index < n && menu.rows[index].enabled && !menu.rows[index].id.is_empty() {
+                let row = menu.rows[index]
+                a.popup = ""
+                a.command(mut host,row.id,row.arg)?
+            }
+        }
+        return true
+    }
+    let down = step == 81 || step == 74
+    let start = if down { n-1 } else { 0u64 }
+    let index = if step == 74 || step == 77 { start } else { a.popup_index ?? start }
+    for _ in 0..n {
+        index = (index+if down { 1u64 } else { n-1 })%n
+        if menu.rows[index].enabled && !menu.rows[index].id.is_empty() {
+            a.popup_index = .Some(index)
+            let y = 0.0f32
+            for k in 0..index { y += if menu.rows[k].id.is_empty() { 9.0 } else { 28.0 } }
+            a.popup_scroll = a.popup_scroll.min(y).max(y+38.0-a.popup_bounds.h)
+            break
+        }
+    }
+    true
+}

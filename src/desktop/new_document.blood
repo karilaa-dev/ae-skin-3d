@@ -1,0 +1,87 @@
+namespace skin
+
+pub fn document_name(id: str, project: bool) -> str {
+    let label = if project { "Project" } else { "Skin" }
+    "New $label ${basename(id)}"
+}
+
+pub fn App.creating(a: App) -> bool { a.dialog == "new" || a.dialog == "project" }
+
+// The two text widgets share the window's text input session. Keep their
+// values and selections separate when changing folders or filtering models.
+pub fn App.creation_key(mut a: App, e: Event) -> bool needs { Native } {
+    if e.scancode == 43 {
+        a.picker.listening = !a.picker.listening
+        return true
+    }
+    if !a.picker.listening || e.key == 27 { return false }
+    if e.key != 13 && e.scancode != 88 {
+        edit_field(mut a.picker.search,e,false)
+        a.popup_scroll = 0.0
+    }
+    true
+}
+
+pub fn App.creation_model(mut a: App, id: str) needs { std.sys.Fs } fails { Error } {
+    let model = a.get_model(id)?
+    let project = a.dialog == "project"
+    if a.input.value == document_name(a.chosen_model,project) {
+        a.input.set(document_name(id,project))
+        a.input.select_all()
+    }
+    a.chosen_model = id.clone()
+    a.prompt.detail = "Model · $id · ${model.w} × ${model.h}"
+    a.modal_error = ""
+}
+
+pub fn App.document_dialog(mut a: App, mut host: Ui) needs { Native,std.sys.Fs } {
+    let t = host.colors
+    let project = a.dialog == "project"
+    let r = host.modal(400.0,455.0,a.prompt.title)
+    let x = r.x+17.0
+    let w = r.w-34.0
+    let path = host.shortened(a.prompt.source,w)
+    host.text(path,x,r.y+67.0,t.muted)
+    host.text(host.tr(if project { "Project name" } else { "Skin name" }),x,r.y+96.0,t.text)
+    host.input_line(rect(x,r.y+115.0,w,24.0),"answer",field_text(a.input),"",field_cursor(a.input),!a.picker.listening)
+    host.text(a.prompt.detail,x,r.y+157.0,t.text,13,false,w)
+    let find = rect(x,r.y+176.0,w,24.0)
+    host.widget(Widget { kind:.Field,bounds:find,label:"Find a model…",active:a.picker.listening },"picker-find")
+    host.icon("search",rect(x+6.0,find.y,20.0,find.h),t.muted,14.0)
+    let text = rect(x+19.0,find.y,w-38.0,find.h)
+    host.input_contents(text,field_text(a.picker.search),host.tr("Find a model…"),field_cursor(a.picker.search),a.picker.listening)
+    if !a.picker.search.value.is_empty() {
+        host.icon_button(rect(find.right()-24.0,find.y,24.0,24.0),"x","picker-clear","Clear search",false,0,true,13.0)
+    }
+    let list = rect(x,r.y+208.0,w,if a.modal_error.is_empty() { 154.0f32 } else { 127.0f32 })
+    host.rounded(list,t.line,6.0)
+    host.rounded(list.inset(1.0),t.panel,5.0)
+    let area = list.inset(5.0)
+    let menu = Menu {}
+    a.picker.rows(mut menu,a.catalog,a.chosen_model,"template-model",false)
+    a.popup_bounds = list
+    a.popup_scroll = a.popup_scroll.clamp(0.0,(menu.rows.len().to_f32()*28.0-area.h).max(0.0))
+    let top = area.y-a.popup_scroll
+    host.clip(area)
+    for row in menu.rows {
+        let line = rect(area.x,top,area.w,28.0)
+        top += line.h
+        if line.bottom() <= area.y || line.y >= area.bottom() { continue }
+        host.widget(Widget { bounds:line,active:row.checked,enabled:row.enabled,label:row.label.clone() },row.id,row.arg)
+        if !row.icon.is_empty() { host.icon(row.icon,rect(line.x+7.0,line.y,16.0,28.0),t.text,15.0) }
+        host.text(row.label,line.x+31.0,line.cy(),if row.enabled { t.text } else { t.muted },13,false,line.w-60.0)
+        if row.checked { host.icon("check",rect(line.right()-23.0,line.y,16.0,28.0),t.text,13.0) }
+    }
+    host.unclip()
+    if !a.modal_error.is_empty() { host.text(a.modal_error,x,r.y+350.0,t.danger,13,false,w) }
+    host.choice(rect(x,r.y+370.0,w,28.0),"Template",["Model texture","UV face guide"],"template",if a.template { 0 } else { 1 })
+    let ok = host.tr(a.prompt.button)
+    let accept = (host.width(ok)+22.0).clamp(92.0,171.0)
+    host.box_button(rect(x+w-accept-74.0,r.bottom()-45.0,66.0,28.0),"Cancel","cancel")
+    host.box_button(rect(x+w-accept,r.bottom()-45.0,accept,28.0),ok,"accept",true)
+}
+
+test "default skin and project names follow the selected model" {
+    assert document_name(STEVE,false) == "New Skin Steve"
+    assert document_name("Mobs/Animals/Polar Bear",true) == "New Project Polar Bear"
+}

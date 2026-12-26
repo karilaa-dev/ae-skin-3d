@@ -1,0 +1,82 @@
+namespace skin
+
+/// Camera state shared by the resident world mesh and hit testing. The
+/// chunk indices belong to the currently installed scene, in draw order.
+pub struct TerrainPass {
+    pub cached: bool
+    pub projection: Projection
+    pub view: math.Mat4
+    pub inverse: math.Mat4
+    pub eye: math.Vec3
+    pub chunks: Vec<u64> = []
+    pub day: Day
+    pub smooth: bool
+    pub mobs: bool
+}
+
+pub fn WorldFace.atlas(f: WorldFace) -> u32 {
+    match f.kind { .Sign => SIGN_ATLAS, .Entity | .Mob => ENTITY_ATLAS, _ => BLOCKS_ATLAS }
+}
+
+/// The fallback projects only visible faces, so large schematics do not
+/// require a second, full copy on the device. A flat world is just a few
+/// repeating quads with a special UV basis.
+pub fn World.resident(w: World) -> bool { !w.flat && w.faces > 0 && w.faces <= 196608 }
+
+priv fn Chunk.trace_range(c: Chunk, first: u64, end: u64, images: WorldTextures, from: math.Vec3, ray: math.Vec3, near: f32, far: f32, purpose: RayPurpose, mobs: bool) -> f32 {
+    let d = far
+    for i in first..end {
+        let face = c.faces[i]
+        if !mobs && face.kind == .Mob { continue }
+        d = match face.atlas() {
+            SIGN_ATLAS => face.obscures(images.signs,from,ray,d,purpose,near),
+            ENTITY_ATLAS => face.obscures(images.entities,from,ray,d,purpose,near),
+            _ => face.obscures(images.blocks,from,ray,d,purpose,near),
+        }
+    }
+    d
+}
+
+pub fn Chunk.trace(c: Chunk, images: WorldTextures, from: math.Vec3, ray: math.Vec3, near: f32, far: f32, purpose: RayPurpose, mobs: bool) -> f32 {
+    if c.groups.is_empty() { return c.trace_range(0,c.faces.len(),images,from,ray,near,far,purpose,mobs) }
+    let d = far
+    for g in c.groups {
+        if (!mobs && g.mob) || (purpose != .Framing && !g.facing(from)) { continue }
+        if g.crosses(from,ray,near,d) { d = c.trace_range(g.first,g.end,images,from,ray,near,d,purpose,mobs) }
+    }
+    d
+}
+
+/// The unprojected ray has Z = -1 in eye space. Its parameter is depth,
+/// shared by the model, the CPU preview, and the resident world shader.
+priv fn TerrainPass.nearest(t: TerrainPass, w: World, textures: WorldTextures, ray: math.Vec3, purpose: RayPurpose) -> Option<f32> {
+    let p = t.projection
+    let inv = 1.0f32/ray.length_sq()
+    let d = p.far+1.0
+    for j in 0..t.chunks.len() {
+        let index = t.chunks[t.chunks.len()-1-j]
+        if index >= w.chunks.len() { continue }
+        let delta = w.chunks[index].center.sub(t.eye)
+        let radius = w.chunks[index].radius
+        let closest = (delta.dot(ray)*inv).clamp(p.near,d)
+        if delta.sub(ray.scale(closest)).length_sq() > radius*radius { continue }
+        d = w.chunks[index].trace(textures,t.eye,ray,p.near,d,purpose,t.mobs)
+    }
+    if d > p.far { .None } else { .Some(d) }
+}
+
+pub fn TerrainPass.probe(t: TerrainPass, w: World, textures: WorldTextures, x: i32, y: i32) -> Probe {
+    let p = t.projection
+    if x < 0 || y < 0 || x.to_f32() >= p.width || y.to_f32() >= p.height { return Probe {} }
+    let ray = t.inverse.transform_vector3(p.ray(x.to_f32()+0.5,y.to_f32()+0.5))
+    let d = t.nearest(w,textures,ray,.Painting) ?? { return Probe {} }
+    Probe { depth:1.0/d, paint_depth:1.0/d }
+}
+
+pub fn TerrainPass.surface(t: TerrainPass, w: World, textures: WorldTextures, x: f32, y: f32) -> Option<math.Vec3> {
+    let p = t.projection
+    if x < 0.0 || y < 0.0 || x >= p.width || y >= p.height { return .None }
+    let ray = t.inverse.transform_vector3(p.ray(x,y))
+    let d = t.nearest(w,textures,ray,.Placement) ?? { return .None }
+    .Some(t.eye.add(ray.scale(d)))
+}

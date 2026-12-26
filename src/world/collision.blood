@@ -290,34 +290,3 @@ pub fn World.move_player(w: World, feet: [f64;3], wish: [f64;3], grounded: bool,
     let on_floor = wish[1] <= CONTACT && clip_axis(boxes,body_box(end,crouching),1,-0.00001) > -0.00001+CONTACT
     PlayerMove { feet: end,displacement: moved,blocked,grounded: on_floor }
 }
-
-/// Sweep the 0.2-block camera box back from the eye. The overlap intervals
-/// of the three expanded slabs give the nearest unobstructed orbit distance.
-pub fn World.camera_clearance(w: World, v: WalkView) -> f32 {
-    if v.perspective == .Eyes { return 0.0 }
-    let sign = if v.perspective == .Front { -1.0f64 } else { 1.0f64 }
-    let (sy,cy) = v.heading.x.to_f64().sin_cos()
-    let (sp,cp) = v.heading.y.to_f64().sin_cos()
-    let dir = [sy*cp*sign,sp*sign,-cy*cp*sign]
-    let p = v.feet
-    p[1] += v.eye.to_f64()
-    let area = Collider { lo: p,hi: p }
-    for i in 0..3u64 { area.lo[i] -= 0.1; area.hi[i] += 0.1 }
-    let distance = 4.0f64
-    for b in w.obstacles(area.sweep([dir[0]*4.0,dir[1]*4.0,dir[2]*4.0])) {
-        let near = 0.0f64
-        let far = distance
-        for i in 0..3u64 {
-            if dir[i].abs() < CONTACT {
-                if p[i] < b.lo[i]-0.1 || p[i] > b.hi[i]+0.1 { far = -1.0; break }
-            } else {
-                let t = (b.lo[i]-0.1-p[i])/dir[i]
-                let u = (b.hi[i]+0.1-p[i])/dir[i]
-                near = near.max(t.min(u))
-                far = far.min(t.max(u))
-            }
-        }
-        if near <= far && far > 0.0 { distance = distance.min(near) }
-    }
-    distance.to_f32()
-}

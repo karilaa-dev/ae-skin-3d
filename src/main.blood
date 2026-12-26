@@ -4,6 +4,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     provide { Native, std.os.Libc, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
         let result = try run()
         if result is .Err(err) {
+            report_startup_failure(err.message)
             std.sys.Stdio.eprintln(err.message)
             return 1
         }
@@ -12,8 +13,14 @@ pub fn main() -> u8 needs { std.sys.Host } {
 }
 
 priv fn run() needs { Native, std.os.Libc, ui.desktop.Host, std.sys.Host, http.Client, std.tasks.Tasks } fails { Error } {
+    let exe = update_executable() ?? ""
+    if std.sys.Env.arg(0) == .Some(APPLY_UPDATE.clone()) {
+        apply_update(exe)?
+        return
+    }
     // Keep GTK from changing the encoding SDL uses for X11 window captions.
     if std.os.linux() { Native.gtk_keep_locale() }
+    let _ = Native.set_hint(c"SDL_MOUSE_FOCUS_CLICKTHROUGH",c"1")
     if !Native.init(32) { fail native_error("Could not initialize video") }
     defer Native.quit()
     if !Native.fonts_init() { fail native_error("Could not initialize fonts") }
@@ -30,10 +37,13 @@ priv fn run() needs { Native, std.os.Libc, ui.desktop.Host, std.sys.Host, http.C
         }
         index += 1
     }
-    let ui = Ui.create(app.paths.assets,app.caption(),1140,760)?
+    let ui = Ui.create(app.paths.assets,app.caption(),1170,775)?
     defer Ui.close(move ui)
+    app.updates.executable = exe.clone()
+    app.updates.automatic = app.s.auto_update
     app.draw(mut ui)
     let _ = Native.show(ui.window)
+    app.updates.cleanup = acknowledge_update(exe)
     app.wayland.connect(ui.window)
     defer app.wayland.disconnect()
     if !app.notice.is_empty() { app.notice_until = Native.ticks()+6000 }
@@ -68,10 +78,13 @@ priv fn run() needs { Native, std.os.Libc, ui.desktop.Host, std.sys.Host, http.C
     app.store()?
 }
 
-priv fn App.pump(mut a: App, mut ui: Ui, idle: i32 = 65) needs { Native, ui.desktop.Host, std.sys.Host } {
+pub fn App.pump(mut a: App, mut ui: Ui, idle: i32 = 65) needs { Native, ui.desktop.Host, std.sys.Host } {
+    a.updates.clean()
     a.wayland.dispatch()
     a.poll_sampler()
+    a.poll_menu(mut ui)
     a.advance_walk()
+    let moving = a.continue_drag(ui)
     let animating = a.animate_gallery()
     if a.rescan && a.drag.is_empty() && a.walk.active.is_none() { a.refresh() }
     if !a.notice.is_empty() && a.notice_until == 0 { a.notice_until = Native.ticks()+5500 }
@@ -81,8 +94,9 @@ priv fn App.pump(mut a: App, mut ui: Ui, idle: i32 = 65) needs { Native, ui.desk
             if a.browser.folded.remove(a.drag_over) { a.redraw = true }
         } else if a.folded.remove(a.drag_over) { a.filter() }
     }
+    if ui.tip_due() { a.redraw = true }
     if a.redraw { a.draw(mut ui) }
-    a.show_preview()
+    a.show_preview(ui)
     if !a.capture.is_empty() {
         if (try a.deliver_capture()) is .Err(err) { a.message(err.message) }
     }
@@ -90,7 +104,7 @@ priv fn App.pump(mut a: App, mut ui: Ui, idle: i32 = 65) needs { Native, ui.desk
     if std.os.linux() && (a.clipboard_active || dragging) {
         while Native.gtk_events_pending() != 0 { let _ = Native.gtk_iterate(0) }
     }
-    let wait = if dragging || a.wayland.source != 0 || a.walk.active.is_some() { 8i32 } else if animating { 14i32 } else { idle }
+    let wait = if dragging || a.wayland.source != 0 || a.walk.active.is_some() { 8i32 } else if animating || moving { 14i32 } else { idle }
     for _ in 0..64u64 {
         let e = event(wait) ?? { break }
         if (try a.handle(mut ui,e)) is .Err(err) { a.message(err.message); a.popup = "" }
@@ -118,14 +132,27 @@ priv fn asset_root() -> str needs { Native, std.sys.Fs, std.sys.Env } fails { Er
 }
 
 priv fn App.step(mut a: App, mut ui: Ui) needs { Native, ui.desktop.Host, std.sys.Host, http.Client, std.tasks.Tasks } {
+    if a.updates.manual || a.updates.automatic && a.waiting.is_empty() && a.pending_scene.is_empty() {
+        a.check_version(mut ui)
+    }
+    if a.stopped { return }
+    a.offer_update(ui)
+    a.advance(mut ui)
+}
+
+pub fn App.advance(mut a: App, mut ui: Ui) needs { Native, ui.desktop.Host, std.sys.Host, http.Client, std.tasks.Tasks } {
     a.pump(mut ui,if a.waiting.is_empty() { 65i32 } else { 1i32 })
     if a.stopped { return }
-    if a.dialog == "scenes" && a.scenes.loading {
-        let key = a.scenes.key.clone()
-        a.prepare_world(mut ui,key,true)
-    } else if !a.pending_scene.is_empty() {
+    if a.updates.staged.is_some() {
+        if a.dialog == "updating" { a.run_download(mut ui) }
+        else if a.dialog != "restart" {
+            if std.mem.replace(mut a.updates.staged,.None) is .Some(job) { job.cancel() }
+        }
+    }
+    if a.stopped { return }
+    if !a.pending_scene.is_empty() {
         let key = a.pending_scene.clone()
-        a.prepare_world(mut ui,key,false)
+        a.prepare_world(mut ui,key)
     }
     if !a.waiting.is_empty() && a.player.is_empty() && !a.stopped && a.walk.active.is_none() {
         a.index_library(mut ui)
@@ -155,7 +182,7 @@ priv fn App.step(mut a: App, mut ui: Ui) needs { Native, ui.desktop.Host, std.sy
                 a.import_player(dir,skin)?
             }
             if imported is .Err(err) {
-                a.ask(ui,"download","Import Minecraft player","Enter a Minecraft username to download its skin.","Download",.Some(name.clone()))
+                a.ask(ui,"download","Download player skin","","Download skin",.Some(name.clone()))
                 a.modal_error = err.message.clone()
             } else {
                 a.dismiss(ui)
@@ -178,15 +205,14 @@ priv fn read_world(key: str, root: str, cache: Option<WorldAssets>) -> PreparedW
     PreparedWorld { world:move world, resources:.Some(move resources) }
 }
 
-priv fn App.wants_world(a: App, key: str, preview: bool) -> bool {
+priv fn App.wants_world(a: App, key: str) -> bool {
     if a.stopped { return false }
-    if preview { return a.dialog == "scenes" && a.scenes.loading && a.scenes.key == key }
     a.pending_scene == key
 }
 
 /// Keep the previous scene usable while the next one is built. A switch
 /// or cancellation cannot publish a stale mesh or register a failed import.
-priv fn App.prepare_world(mut a: App, mut ui: Ui, key: str, preview: bool)
+priv fn App.prepare_world(mut a: App, mut ui: Ui, key: str)
     needs { Native, ui.desktop.Host, std.sys.Host, std.tasks.Tasks } {
     let root = a.paths.assets.clone()
     let cache = std.mem.replace(mut a.assets,.None)
@@ -198,8 +224,8 @@ priv fn App.prepare_world(mut a: App, mut ui: Ui, key: str, preview: bool)
             let _ = done.send(1)
             result
         }
-        while a.wants_world(key,preview) && done.try_recv().is_err() { a.pump(mut ui) }
-        if !a.wants_world(key,preview) { job.cancel() }
+        while a.wants_world(key) && done.try_recv().is_err() { a.pump(mut ui) }
+        if !a.wants_world(key) { job.cancel() }
         else {
             match job.join_ok() {
                 .Ok(loaded) => {
@@ -212,15 +238,11 @@ priv fn App.prepare_world(mut a: App, mut ui: Ui, key: str, preview: bool)
                         },
                         .None => {},
                     }
-                    if preview { a.preview_scene(move world) }
-                    else { a.install_scene(key,move world) }
+                    a.install_scene(key,move world)
                 },
                 .Err(err) => {
-                    if preview {
-                        a.scenes.failed = err.message.clone()
-                        a.scenes.loading = false
-                        a.redraw = true
-                    } else { a.cancel_scene(); a.message(err.message) }
+                    a.cancel_scene()
+                    a.message(err.message)
                 },
             }
         }

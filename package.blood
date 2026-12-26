@@ -14,6 +14,11 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "watch", source: .Blood, caps: [.Fs, .Env, .Clock], allow_ffi: true }
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        // Linux desktop builds: BLOOD_CC="$PWD/tools/blood-ui-cc" blood build
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "semver", source: .Blood }
+        Dep { name: "md", source: .Blood }
+        Dep { name: "ansi", source: .Blood }
     ]
     grants: [
         Grant { via: ["watch", "walk"], caps: [.Fs, .Env], allow_ffi: true }
@@ -26,7 +31,7 @@ Package {
             "wl_proxy_*", "wl_display_*", "wl_event_queue_destroy", "skin_wayland_event", "write", "close", "g_object_unref", "g_slist_free", "g_file_*", "gdk_*", "g_bytes_*", "renameat2", "renamex_np", "MoveFileW",
             "SHFileOperationW", "OleInitialize", "OleUninitialize", "ILCreateFromPathW", "ILFindLastID",
             "ILClone", "ILRemoveLastID", "ILFree", "SHCreateDataObject", "SHDoDragDrop", "IUnknown_AtomicRelease",
-            "objc_allocateClassPair", "objc_registerClassPair", "objc_disposeClassPair", "class_addMethod", "skin_copy_operation",
+            "objc_allocateClassPair", "objc_registerClassPair", "objc_disposeClassPair", "class_addMethod", "skin_copy_operation", "skin_menu_command",
             "GetDC", "ReleaseDC", "GetPixel", "GetCursorPos",
             "objc_getClass", "objc_msgSend", "objc_release", "sel_registerName", "dlsym", "skin_selected_color"]
         common: Link { libs: ["SDL3", "SDL3_ttf"] }
@@ -34,5 +39,5 @@ Package {
         macos: Link { frameworks: ["AppKit"], libs: ["objc"] }
         linux: Link { libs: ["gtk-3", "glib-2.0", "gobject-2.0", "gio-2.0", "gdk-3", "gdk_pixbuf-2.0", "wayland-client", "dl"] }
     }
-    toolchain: "0.0.19"
+    toolchain: "0.0.23"
 }

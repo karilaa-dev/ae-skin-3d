@@ -23,7 +23,7 @@ pub fn project_folder(path: str) -> bool needs { std.sys.Fs } {
     is_dir(path) && exists(std.path.join(path, MANIFEST))
 }
 
-priv fn scan_folder(mut out: Vec<Entry>, folder: str, depth: u32, mut visited: Set<str>) needs { std.sys.Fs } {
+priv fn scan_folder(mut out: Vec<Entry>, folder: str, depth: u32, mut visited: Set<str>, reverse: bool) needs { std.sys.Fs } {
     if depth > 80 || !visited.insert(folder.clone()) { return }
     let st = std.sys.Fs.lstat(folder) ?? { return }
     if st.kind != .Dir { return }
@@ -33,9 +33,11 @@ priv fn scan_folder(mut out: Vec<Entry>, folder: str, depth: u32, mut visited: S
                      revision:if kind == .Project { std.enc.hex_str(file_revision(file)) } else { "" } })
     if kind == .Project { return }
     let children = std.sys.Fs.list(folder) ?? { return }
+    children.sort_by_key { entry => entry.name.lower() }
+    if reverse { children.reverse() }
     for child in children {
         if child.kind == .Dir && !child.hidden {
-            scan_folder(mut out, std.path.join(folder, child.name), depth + 1, mut visited)
+            scan_folder(mut out, std.path.join(folder, child.name), depth + 1, mut visited,reverse)
         }
     }
     for child in children {
@@ -47,12 +49,12 @@ priv fn scan_folder(mut out: Vec<Entry>, folder: str, depth: u32, mut visited: S
     }
 }
 
-pub fn scan(folders: Vec<str>) -> Vec<Entry> needs { std.sys.Fs } {
+pub fn scan(folders: Vec<str>, reverse: bool = false) -> Vec<Entry> needs { std.sys.Fs } {
     let out: Vec<Entry> = []
     let visited: Set<str> = []
     for root in folders {
         let full = std.sys.Fs.resolve(root) ?? { continue }
-        scan_folder(mut out, full, 0, mut visited)
+        scan_folder(mut out, full, 0, mut visited,reverse)
     }
     index_folders(mut out)
     out
@@ -119,22 +121,33 @@ pub fn thumbnail(path: str, kind: EntryKind) -> image.Image needs { std.sys.Fs }
         let name = source_name(m, m.layers[0].id, .None)?
         img = skin_png(read_file(std.path.join(path, name))?)?
     } else { img = skin_png(read_file(path)?)? }
-    head_image(img)
+    library_icon(img,kind == .Project)
 }
 
 /// Thumbnails always use the bottom layer, even if an outfit hides it.
-pub fn head_image(img: image.Image) -> image.Image {
-    if img.w < 32 || img.h < 16 { return resized(img, 16, 16, true) ?? blank(1,1) }
-    let face = blank(16, 16)
-    for y in 0..16u32 {
-        for x in 0..16u32 {
-            let px = ((16 + x).to_u64() * img.w.to_u64() / 128).to_u32()
-            let py = ((16 + y).to_u64() * img.w.to_u64() / 128).to_u32()
-            let c = if py < img.h { over(texel(img, px + img.w / 2, py), texel(img, px, py)) } else { [0u8, 0, 0, 0] }
-            put(mut face, (y * 16 + x).to_u64(), c)
+pub fn head_image(img: image.Image, size: u32 = 16) -> image.Image {
+    let unit = img.w/8
+    if unit == 0 || unit*2 > img.h { return blank(0,0) }
+    let face = blank(size,size)
+    let visible = false
+    for y in 0..size {
+        let py = unit+(2*y+1)*unit/(size*2)
+        for x in 0..size {
+            let px = unit+(2*x+1)*unit/(size*2)
+            let c = over(texel(img,px+4*unit,py),texel(img,px,py))
+            if c[3] != 0 { visible = true }
+            put(mut face,(y*size+x).to_u64(),c)
         }
     }
-    face
+    if visible { return face }
+    blank(0,0)
+}
+
+pub fn library_icon(img: image.Image, project: bool) -> image.Image {
+    let face = head_image(img)
+    if face.w > 0 { return face }
+    if project { return resized(img,16,16,true) ?? blank(1,1) }
+    blank(1,1)
 }
 
 pub fn open_document(mut e: Editor, paths: Paths, input: str, permanent: bool = true) needs { std.sys.Fs } fails { Error } {

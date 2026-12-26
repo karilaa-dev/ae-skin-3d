@@ -12,77 +12,87 @@ pub fn add_folders(mut s: Settings) -> bool needs { Native, ui.desktop.Host, std
     changed
 }
 
+priv fn mini_icons(mut host: Ui, x: f32, y: f32, count: u64, vertical: bool, floating: bool) needs { Native } {
+    let t = host.colors
+    let length = count.to_f32()*7.0+3.0
+    let r = if vertical { rect(x,y,10.0,length) } else { rect(x,y,length,10.0) }
+    if floating { host.rounded(r,t.panel,3.0) }
+    for j in 0..count {
+        let step = j.to_f32()*7.0
+        host.rounded(rect(x+3.0+if vertical { 0.0 } else { step },y+3.0+if vertical { step } else { 0.0 },5.0,5.0),t.muted,1.0)
+    }
+}
+
 priv fn layout_sample(mut ui: Ui, r: Rect, floating: bool, selected: bool) needs { Native, std.sys.Fs } {
     let t = ui.colors
-    ui.rounded(r,if selected { t.accent } else if ui.over(r) { t.muted } else { t.line },9.0)
-    ui.rounded(r.inset(2.0),t.panel,7.0)
-    let box = rect(r.x+14.0,r.y+14.0,r.w-28.0,r.h-81.0)
-    ui.fill(box,0xdceaf6)
-    ui.fill(rect(box.x,box.y,box.w*0.23,box.h),t.surface)
+    let label = if floating { "Floating canvas" } else { "Toolbars" }
+    let description = if floating { "Tools float over the canvas, near where you paint." } else { "Tools and their settings in two bars above the canvas." }
+    let item = Widget { kind:.Action,bounds:r,label:label.clone(),active:selected }
+    ui.widget(move item,"layout",if floating { 1 } else { 0 })
+    ui.rounded(r,if selected { t.primary } else if ui.over(r) { t.input } else { t.line },7.0)
+    ui.rounded(r.inset(if selected { 2.0 } else { 1.0 }),t.panel,6.0)
+    let box = rect(r.x+12.0,r.y+12.0,r.w-24.0,96.0)
+    ui.rounded(box,t.line,5.0)
+    ui.rounded(box.inset(1.0),t.surface,4.0)
+    ui.fill(rect(box.x+1.0,box.y+7.0,46.0,88.0),t.panel)
     for i in 0..5u32 {
-        let y = box.y+18.0+14.0*i.to_f32()
-        ui.rounded(rect(box.x+8.0,y,box.w*0.23-16.0,4.0),t.line,2.0)
+        ui.rounded(rect(box.x+5.0,box.y+13.0+6.0*i.to_f32(),36.0,3.0),t.input,1.0)
     }
-    let left = box.x+box.w*0.23
-    let strip = if floating { rect(left+10.0,box.y+12.0,25.0,118.0) } else { rect(left,box.y,box.w*0.77,28.0) }
-    ui.rounded(strip,t.panel,if floating { 6.0 } else { 0.0 })
-    let icons = ["pencil","eraser","dropper","fill","stamp"]
-    for i in 0..5u64 {
-        let target = if floating { rect(strip.x,strip.y+2.0+i.to_f32()*23.0,25.0,22.0) }
-            else { rect(strip.x+5.0+i.to_f32()*27.0,strip.y,27.0,28.0) }
-        ui.icon(icons[i],target,t.text,14.0)
+    ui.rounded(rect(box.x+5.0,box.bottom()-32.0,36.0,26.0),t.line,2.0)
+    let area = rect(box.x+47.0,box.y+7.0,box.w-48.0,88.0)
+    ui.fill(area,shade_between(t.panel,0x87ceeb,0.65))
+    if floating {
+        mini_icons(mut ui,area.x+4.0,area.y+4.0,3,false,true)
+        mini_icons(mut ui,area.cx()-15.0,area.y+4.0,4,false,true)
+        mini_icons(mut ui,area.right()-14.0,area.y+18.0,5,true,true)
+        mini_icons(mut ui,area.cx()-12.0,area.bottom()-26.0,3,false,true)
+        mini_icons(mut ui,area.cx()-33.0,area.bottom()-14.0,9,false,true)
+    } else {
+        ui.fill(rect(area.x,area.y,area.w,23.0),t.panel)
+        mini_icons(mut ui,area.x+3.0,area.y,13,false,false)
+        mini_icons(mut ui,area.x+3.0,area.y+11.0,5,false,false)
+        mini_icons(mut ui,area.right()-46.0,area.y+11.0,6,false,false)
     }
-    let height = (box.h-36.0).max(20.0)
-    if ui.sprites.get_cloned("setup") is .Some(skin) {
-        ui.blit(skin,rect(left+(box.w*0.77-height*0.8)*0.5,box.bottom()-height-4.0,height*0.8,height))
-    }
-    ui.text(if floating { "Floating canvas" } else { "Toolbars" },r.x+18.0,r.bottom()-44.0,t.text,15,true)
-    ui.text(if floating { "Keep tools over the canvas" } else { "Keep tools above the canvas" },r.x+18.0,r.bottom()-21.0,t.muted)
-    if selected { ui.icon("check",rect(r.right()-41.0,r.bottom()-58.0,26.0,26.0),t.accent) }
-    ui.action(r,"layout",if floating { 1 } else { 0 })
+    ui.text(label,r.x+13.0,r.y+129.0,t.text,13)
+    ui.wrap(description,r.x+13.0,r.y+155.0,r.w-26.0,t.muted)
+    if selected { ui.icon("check",rect(r.right()-32.0,r.y+116.0,22.0,26.0),t.accent) }
 }
 
 priv fn setup_page(mut ui: Ui, s: Settings, layout: bool, offset: u64, message: str) needs { Native, std.sys.Fs } {
     ui.begin(s)
     let t = ui.colors
     let title = if layout { "Choose a layout" } else { "Choose skin folders" }
-    ui.text(title,32.0,44.0,t.text,24,true)
-    ui.text(if layout { "You can change this later in Settings." } else { "Add the folders where you keep your skins. Empty folders work too." },32.0,82.0,t.muted,14)
-    ui.text(if layout { "2 of 2" } else { "1 of 2" },ui.w-76.0,42.0,t.muted,13)
-    let footer = ui.h*0.9
-    let area = rect(32.0,116.0,ui.w-64.0,footer-181.0)
+    ui.text(title,24.0,37.0,t.text,16)
+    ui.text(if layout { "Step 2 of 2" } else { "Step 1 of 2" },ui.w-92.0,40.0,t.muted,12)
+    let y = ui.h-52.0
     if layout {
-        let width = (area.w-18.0)*0.5
-        layout_sample(mut ui,rect(area.x,area.y,width,area.h),false,s.layout != "floating")
-        layout_sample(mut ui,rect(area.x+width+18.0,area.y,width,area.h),true,s.layout == "floating")
-        ui.box_button(rect(32.0,footer-19.0,108.0,38.0),"Back","back")
-        ui.box_button(rect(ui.w-194.0,footer-19.0,162.0,38.0),"Open editor","start",true)
+        ui.text("You can switch later in Settings → Appearance.",24.0,73.0,t.muted)
+        let width = (ui.w-60.0)*0.5
+        layout_sample(mut ui,rect(24.0,97.0,width,213.0),false,s.layout != "floating")
+        layout_sample(mut ui,rect(36.0+width,97.0,width,213.0),true,s.layout == "floating")
+        ui.box_button(rect(ui.w-183.0,y,55.0,28.0),"Back","back")
+        ui.box_button(rect(ui.w-120.0,y,96.0,28.0),"Open editor","start",true)
     } else {
-        ui.rounded(area,t.line,8.0)
-        ui.rounded(area.inset(1.0),t.surface,7.0)
-        if s.skin_directories.is_empty() {
-            ui.icon("folder-plus",rect(area.cx()-24.0,area.cy()-52.0,48.0,48.0),t.muted,36.0)
-            ui.center("No folders added yet",rect(area.x,area.cy()+4.0,area.w,28.0),t.muted,14)
-        } else {
-            let y = area.y+8.0
-            for i in offset..s.skin_directories.len() {
-                if y+44.0 > area.bottom() { break }
-                let path = s.skin_directories[i]
-                ui.icon("folder",rect(area.x+12.0,y,32.0,40.0),t.muted)
-                ui.text(path,area.x+50.0,y+20.0,t.text,14,false,area.w-102.0)
-                ui.icon_button(rect(area.right()-45.0,y+5.0,30.0,30.0),"x","remove","Remove folder",false,i)
-                y += 44.0
-            }
+        ui.wrap("Add the folders where you keep your Minecraft skins. Empty folders work too.",24.0,72.0,ui.w-48.0,t.text)
+        let top = 112.0f32
+        for i in offset..s.skin_directories.len() {
+            if top+36.0 > y-27.0 { break }
+            let label = ui.shortened(s.skin_directories[i],ui.w-135.0)
+            ui.text(label,24.0,top+18.0,t.text)
+            ui.box_button(rect(ui.w-97.0,top+4.0,73.0,28.0),"Remove","remove",false,true,i)
+            top += 36.0
         }
-        ui.box_button(rect(32.0,footer-19.0,162.0,38.0),"Add folders…","add")
-        ui.box_button(rect(ui.w-194.0,footer-19.0,162.0,38.0),"Next","next",true,!s.skin_directories.is_empty())
+        ui.box_button(rect(24.0,y,105.0,28.0),"Add folders…","add",s.skin_directories.is_empty())
+        ui.box_button(rect(ui.w-176.0,y,48.0,28.0),"Quit","quit")
+        let ready = !s.skin_directories.is_empty()
+        ui.box_button(rect(ui.w-120.0,y,96.0,28.0),"Next","next",ready,ready)
     }
-    ui.text(message,32.0,area.bottom()+21.0,t.danger,12,false,area.w)
+    ui.text(message,24.0,y-19.0,t.danger,12,false,ui.w-48.0)
     ui.end()
 }
 
 pub fn setup(paths: Paths, mut s: Settings) -> bool needs { Native, ui.desktop.Host, std.sys.Fs } fails { Error } {
-    let ui = Ui.create(paths.assets,"Choose skin folders",760,510)?
+    let ui = Ui.create(paths.assets,"Choose skin folders",512,420,false,true)?
     defer Ui.close(move ui)
     let _ = Native.show(ui.window)
     let layout = false
@@ -91,14 +101,14 @@ pub fn setup(paths: Paths, mut s: Settings) -> bool needs { Native, ui.desktop.H
     let redraw = true
     loop {
         if redraw {
-            ui.resize(1.0)
+            ui.resize(1.0,true)
             setup_page(mut ui,s,layout,offset,message)
             redraw = false
         }
         let e = event(250) ?? { continue }
         if e.kind == QUIT || e.kind == CLOSE || (e.kind == KEY_DOWN && e.key == 27) { return false }
         if e.kind == RESIZED || e.kind == EXPOSED { redraw = true }
-        if e.kind == MOTION || e.kind == DOWN {
+        if e.kind == MOTION || e.kind == DOWN || e.kind == UP {
             ui.mx = e.x/ui.scale
             ui.my = e.y/ui.scale
             redraw = true
@@ -109,12 +119,16 @@ pub fn setup(paths: Paths, mut s: Settings) -> bool needs { Native, ui.desktop.H
             redraw = true
         }
         let key = e.kind == KEY_DOWN && e.key == 13
-        if !key && !(e.kind == DOWN && e.button == 1) { continue }
+        if !key {
+            let route = ui.route_pointer(e)
+            if route == .Captured || (route == .Editor && !(e.kind == DOWN && e.button == 1)) { continue }
+        }
         let item = if key { Control { box: rect(0.0,0.0,0.0,0.0),id: if layout { "start" } else { "next" } } }
             else { ui.target(ui.mx,ui.my) ?? { continue } }
         message = ""
         redraw = true
         match item.id {
+            "quit" => { return false },
             "add" => {
                 let result = try add_folders(mut s)
                 if result is .Err(err) { message = err.message.clone() }
@@ -123,15 +137,6 @@ pub fn setup(paths: Paths, mut s: Settings) -> bool needs { Native, ui.desktop.H
             "remove" => { let _ = s.skin_directories.remove(item.arg) ?? ""; offset = 0 },
             "next" => {
                 if s.skin_directories.is_empty() { continue }
-                if !ui.sprites.contains("setup") {
-                    let model = load_model(std.path.join(paths.assets,"crates/renderer/assets/Models/Players/Steve.xml"),STEVE)?
-                    let cam = Camera {}
-                    cam.orbit(480.0,52.0,18.0)
-                    cam.zoom(15.0)
-                    let f = Frame.new(240,300,[220,234,246,255])
-                    f.model(View.new(model,cam,ViewOptions {},240,300),model,model.base()?)
-                    let _ = ui.upload("setup",f.pixels)
-                }
                 layout = true
                 let _ = Native.set_title(ui.window,nul("Choose a layout"))
             },

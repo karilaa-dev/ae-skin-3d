@@ -1,0 +1,271 @@
+namespace skin
+
+pub struct Updates {
+    pub executable: str = ""
+    pub cleanup: str = ""
+    pub cleanup_after: u64 = 0
+    pub retries: u32 = 0
+    pub asset: Option<UpdateAsset> = .None
+    pub installed: str = ""
+    pub staged: Option<UpdateJob> = .None
+    pub percent: u8 = 0
+    pub automatic: bool = false
+    pub manual: bool = false
+    pub available: Option<Release> = .None
+}
+
+priv fn notes_text(body: str) -> str {
+    if body.is_empty() { return "" }
+    let text = md.to_ansi(body,75)
+    let dest = std.bytes.Bytes.with_capacity(text.len())
+    let state: ansi.Pending = .None
+    ansi.strip_into(text,mut state,.All,mut dest)
+    dest.into_str_lossy()
+}
+
+/// Always allow the current edit, file dialog or ongoing drag to finish first.
+pub fn App.offer_update(mut a: App, ui: Ui) needs { Native,std.sys.Fs } {
+    if a.updates.available.is_none() || !a.drag.is_empty() || !a.dialog.is_empty() || !a.popup.is_empty() || !a.field.is_empty() || a.walk.active.is_some() { return }
+    let .Some(release) = std.mem.replace(mut a.updates.available,.None) else { return }
+    if release.channel != a.s.channel() { return }
+    let notes = notes_text(release.notes)
+    a.updates.asset = .None
+    a.updates.installed = ""
+    let detail = "Download the new version from the release page."
+    let action = "Open release page"
+    if native_asset_name() is .Some(name) {
+        if release.asset(name) is .Some(asset) {
+            if writable_install(asset,a.updates.executable) is .Some(path) {
+                action = "Update and restart"
+                detail = ""
+                a.updates.installed = path.clone()
+                a.updates.asset = .Some(asset.clone())
+            } else if name == MAC_ASSET {
+                action = "Download disk image…"
+                detail = "Open the downloaded disk image and drag the app to Applications."
+                a.updates.asset = .Some(asset.clone())
+            }
+        }
+    }
+    if !notes.is_empty() {
+        if !detail.is_empty() { detail.push("\n\n") }
+        detail.push(notes)
+    }
+    a.ask(ui,"release",release.title,detail,action)
+    a.prompt.source = "$RELEASES_PAGE/tag/${release.tag}"
+    a.prompt.skip = release.skip_id()
+    a.message("AE Skin 3D ${release.version} is available")
+}
+
+pub fn App.check_version(mut a: App, mut ui: Ui) needs { Native,ui.desktop.Host,std.sys.Host,http.Client,std.tasks.Tasks } {
+    let channel = a.s.channel()
+    a.updates.automatic = false
+    let done = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release<u8>(move done)
+    scope {
+        let job = fork {
+            let result = try latest_release(channel)
+            let _ = done.send(1)
+            result
+        }
+        while !a.stopped && a.s.channel() == channel && (a.updates.manual || a.s.auto_update) && done.try_recv().is_err() {
+            a.advance(mut ui)
+        }
+        if a.stopped || a.s.channel() != channel || (!a.updates.manual && !a.s.auto_update) {
+            job.cancel()
+            if channel != a.s.channel() && a.s.auto_update { a.updates.automatic = true }
+        } else {
+            let manual = std.mem.replace(mut a.updates.manual,false)
+            match job.join_ok() {
+                .Ok(.Some(release)) => {
+                    if manual || !release.skipped(a.s.skipped_update_version) { a.updates.available = .Some(move release) }
+                },
+                .Ok(.None) => { if manual { a.message("No newer build on the $channel channel.") } },
+                .Err(err) => { if manual { a.message(err.message) } },
+            }
+        }
+    }
+}
+
+pub fn App.credits(mut a: App, ui: Ui) needs { Native,std.sys.Fs } {
+    let text = "AE Skin 3D is licensed under GPL-3.0-or-later.\nSource: https://github.com/karilaa-dev/ae-skin-3d\n\nMinecraft cape artwork belongs to Mojang Studios / Microsoft and its respective creators.\n\nOriginal program assets © Paril & whtdragon. Original splash © DezoLord."
+    for path in ["assets/CREDITS.txt","assets/icons/LICENSE-LUCIDE","LICENSE"] {
+        let file = std.path.join(a.paths.assets,path)
+        if path == "assets/icons/LICENSE-LUCIDE" { text.push("\n\nLucide and Feather icons") }
+        text.push("\n\n")
+        if (try read_file(file,1048576)) is .Ok(bytes) { text.push(std.text.from_utf8_lossy(bytes)) }
+        else { text.push("https://github.com/karilaa-dev/ae-skin-3d/blob/main/$path") }
+    }
+    a.ask(ui,"credits","Licenses and credits",text,"Close")
+}
+
+pub fn Ui.wrap_lines(mut host: Ui, text: str, width: f32) -> Vec<str> needs { Native } {
+    let rows: Vec<str> = []
+    for paragraph in text.split("\n") {
+        let line = ""
+        for word in paragraph.trim().split(" ") {
+            if !line.is_empty() && host.width("$line $word") > width {
+                rows.push(std.mem.replace(mut line,""))
+            }
+            if !line.is_empty() { line.push(" ") }
+            if host.width(word) <= width { line.push(word); continue }
+            let i = 0u64
+            while i < word.len() {
+                let next = word.next_grapheme(i)
+                let symbol = word[i..next].clone()
+                if host.width(line)+host.width(symbol) > width { rows.push(std.mem.replace(mut line,"")) }
+                line.push(symbol)
+                i = next
+            }
+        }
+        rows.push(move line)
+    }
+    move rows
+}
+
+pub fn App.information(mut a: App, mut host: Ui) needs { Native,std.sys.Fs } {
+    let offer = a.dialog == "release"
+    let width = 620.0f32.min(host.w-20.0)
+    let w = width-34.0
+    if a.prompt.wrap_width != w {
+        a.prompt.lines = host.wrap_lines(a.prompt.detail,w-12.0)
+        a.prompt.wrap_width = w
+    }
+    let total = a.prompt.lines.len().to_f32()*20.0
+    let extra = if a.modal_error.is_empty() { 0.0f32 } else { 42.0f32 }
+    let footer = extra+if offer { 57.0f32 } else { 17.0f32 }
+    let height = (host.h-88.0-footer).min(360.0).min(total.max(50.0))
+    let r = host.modal(width,57.0+height+footer,a.prompt.title)
+    let body = rect(r.x+17.0,r.y+57.0,w,height)
+    let scroll = a.prompt.scroll.clamp(0.0,(total-height).max(0.0))
+    a.prompt.scroll = scroll
+    let start = (scroll/20.0).floor().to_u64()
+    let stop = std.num.min(a.prompt.lines.len(),start+(height/20.0).to_u64()+2)
+    host.clip(body)
+    for i in start..stop {
+        host.text(a.prompt.lines[i],body.x,body.y+10.0+i.to_f32()*20.0-scroll,host.colors.text,13,false,w-10.0)
+    }
+    if total > height { host.rounded(rect(body.right()-5.0,body.y+scroll*height/total,5.0,(height*height/total).max(8.0)),host.colors.muted,2.0,125) }
+    host.unclip()
+    if extra > 0.0 { host.wrap(a.modal_error,body.x,body.bottom()+11.0,w,host.colors.danger,2) }
+    if offer {
+        let y = r.bottom()-45.0
+        let w = (host.width(host.tr(a.prompt.button))+24.0).clamp(144.0,199.0)
+        let x = r.right()-w-17.0
+        host.box_button(rect(x-204.0,y,62.0,28.0),"Later","cancel")
+        host.box_button(rect(x-134.0,y,126.0,28.0),"Skip this version","skip-update")
+        host.box_button(rect(x,y,w,28.0),a.prompt.button,"accept",true)
+    }
+}
+
+pub fn Updates.clean(mut state: Updates) needs { Native,std.sys.Host } {
+    if state.cleanup.is_empty() || Native.ticks() < state.cleanup_after { return }
+    if finish_update(state.cleanup) || state.retries >= 100 { state.cleanup = "" }
+    else { state.retries += 1; state.cleanup_after = Native.ticks()+150 }
+}
+
+pub fn App.request_update(mut a: App, ui: Ui) needs { Native,ui.desktop.Host,std.sys.Host } fails { Error } {
+    let .Some(asset) = a.updates.asset else {
+        if !Native.open_url(nul(a.prompt.source)) { fail problem("Could not open the web browser") }
+        return
+    }
+    let installed = a.updates.installed.clone()
+    let manual = installed.is_empty()
+    if manual {
+        let .Some(file) = one_file("Download disk image",["dmg"],"",asset.name)? else { return }
+        if exists(file) { fail problem("Choose a new filename for the downloaded disk image") }
+        installed = file.clone()
+    }
+    let folder = update_folder(parent(installed))?
+    a.updates.staged = .Some(UpdateJob { folder,installed,asset:asset.clone(),manual })
+    a.updates.percent = 0
+    a.ask(ui,"updating","Downloading update",asset.name,"Cancel")
+}
+
+pub fn App.update_prompt(a: App, mut host: Ui) needs { Native,std.sys.Fs } {
+    let t = host.colors
+    let restart = a.dialog == "restart"
+    let extra = if a.modal_error.is_empty() { 0.0f32 } else { 40.0f32 }
+    let r = host.modal(422.0,169.0+extra,a.prompt.title)
+    let x = r.x+17.0
+    let w = r.w-34.0
+    let y = r.bottom()-45.0
+    if !restart {
+        let percent = a.updates.percent
+        let name = if percent == 100 { "Verifying update…" } else { "${a.prompt.detail} · $percent%" }
+        host.text(name,x,r.y+70.0,t.text,13,false,w)
+        host.rounded(rect(x,r.y+95.0,w,6.0),t.track,3.0)
+        if percent > 0 { host.rounded(rect(x,r.y+95.0,w*percent.to_f32()/100.0,6.0),t.accent,3.0) }
+        host.box_button(rect(r.right()-83.0,y,66.0,28.0),"Cancel","cancel")
+    } else {
+        host.wrap(a.prompt.detail,x,r.y+70.0,w,t.text,2)
+        host.box_button(rect(r.right()-247.0,y,66.0,28.0),"Cancel","cancel")
+        host.box_button(rect(r.right()-173.0,y,156.0,28.0),a.prompt.button,"accept",true)
+    }
+    if extra > 0.0 { host.wrap(a.modal_error,x,y-32.0,w,t.danger,2) }
+}
+
+pub fn App.restart_editor(mut a: App) needs { std.sys.Host } fails { Error } {
+    let .Some(job) = a.updates.staged else { return }
+    a.editor.end()
+    a.save(true)?
+    a.store()?
+    job.handoff()?
+    a.updates.staged = .None
+    a.stopped = true
+}
+
+priv fn App.stream_update(mut a: App, mut ui: Ui, job: UpdateJob)
+    needs { Native,ui.desktop.Host,std.sys.Host,http.Client,std.tasks.Tasks } fails { Error } {
+    let done = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release<u8>(move done)
+    let progress = std.sync.Channel.new<u8>(101)
+    defer std.sync.Channel.release<u8>(move progress)
+    let file = job.payload()
+    let asset = job.asset.clone()
+    scope {
+        let task = fork {
+            let result = try asset.fetch(file,progress)
+            let _ = done.send(1)
+            result
+        }
+        while !a.stopped && a.dialog == "updating" && done.try_recv().is_err() {
+            while progress.try_recv() is .Ok(percent) { a.updates.percent = percent; a.redraw = true }
+            a.pump(mut ui)
+        }
+        if a.stopped || a.dialog != "updating" { task.cancel() }
+        else { task.join_ok()? }
+    }
+    if a.stopped || a.dialog != "updating" { return }
+    // Native process creation and image mount/detach must stay on the
+    // host thread. Display verification progress before starting it.
+    a.updates.percent = 100
+    a.redraw = true
+    a.pump(mut ui,0)
+    if a.stopped || a.dialog != "updating" { return }
+    job.prepare()?
+    if job.manual {
+        move_exclusive(file,job.installed)?
+        a.dismiss(ui)
+        a.message("Disk image saved. Open the downloaded disk image and drag the app to Applications.")
+        return
+    }
+    if (a.editor.docs.any { d => d.dirty() }) {
+        a.ask(ui,"restart","Save your edits before restarting?","The verified update is ready to install.","Save all and restart")
+    } else { a.restart_editor()? }
+}
+
+pub fn App.run_download(mut a: App, mut ui: Ui)
+    needs { Native,ui.desktop.Host,std.sys.Host,http.Client,std.tasks.Tasks } {
+    let .Some(job) = a.updates.staged.clone() else { return }
+    if (try a.stream_update(mut ui,job)) is .Err(err) {
+        if a.dialog == "updating" {
+            a.dismiss(ui)
+            a.message(err.message)
+        }
+    }
+    if a.dialog != "restart" && a.updates.staged.is_some() {
+        job.cancel()
+        a.updates.staged = .None
+    }
+}

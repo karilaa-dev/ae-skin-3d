@@ -6,7 +6,7 @@ priv fn close_output(move output: Option<std.os.Fd>) needs { std.sys.Fs } {
     match move output { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }
 }
 
-priv fn transfer_file(source: str, target: str, expected: std.sys.Stat) -> str needs { std.sys.Fs } fails { Error } {
+pub fn transfer_file(source: str, target: str, expected: std.sys.Stat) -> str needs { std.sys.Fs } fails { Error } {
     let input = std.sys.Fs.open(source,.ReadNonBlockNoFollow) ?? { fail problem("Cannot open $source") }
     defer std.sys.Fs.close_quiet(move input)
     let stat = std.sys.Fs.stat_fd(input) ?? { fail problem("Cannot inspect $source") }

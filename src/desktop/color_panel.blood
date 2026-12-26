@@ -1,0 +1,226 @@
+namespace skin
+
+// Keep a hue at zero saturation and a saturation at zero value, independently
+// for the two inks. Otherwise a drag along a gray/black edge loses the hue.
+pub fn remembered_hsv(c: [u8;4], previous: [f64;3]) -> [f64;3] {
+    let next = hsv(c)
+    if next[1] == 0.0 { next[0] = previous[0] }
+    if next[2] == 0.0 { next[1] = previous[1] }
+    next
+}
+
+pub fn App.choose_ink(mut a: App, secondary: bool) {
+    if a.picking_secondary != secondary {
+        std.mem.swap(mut a.hsv,mut a.other_hsv)
+        a.picking_secondary = secondary
+        a.redraw = true
+    }
+}
+
+pub fn hex_digits(c: [u8;4]) -> str {
+    std.text.fmt_hex_u64_upper((packed(c).to_u64()<<8) | c[3].to_u64(),8)
+}
+
+pub fn valid_hex_edit(text: str) -> bool {
+    let raw = text.strip_prefix("#") ?? text.clone()
+    if raw.len() > 8 { return false }
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'A' && c <= 'F' || c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn color_plane(hue: f64, value: f64, wheel: bool) -> image.Image {
+    let img = blank(256,256)
+    for y in 0..256u64 {
+        let v = y.to_f64()/255.0
+        for x in 0..256u64 {
+            let u = x.to_f64()/255.0
+            if wheel {
+                let dx = u*2.0-1.0
+                let dy = 1.0-v*2.0
+                let s = (dx*dx+dy*dy).sqrt()
+                let edge = channel((1.0-s)*127.5+0.5)
+                if edge != 0 { put(mut img,y*256+x,from_hsv(dy.atan2(dx)*180.0/std.f64.PI,s.min(1.0),value,edge)) }
+            } else {
+                let edge = corner(x,y,256,256,6.0)
+                put(mut img,y*256+x,from_hsv(hue,u,1.0-v,edge))
+            }
+        }
+    }
+    img
+}
+
+priv fn corner(x: u64, y: u64, w: u64, h: u64, radius: f64) -> u8 {
+    let dx = (radius-std.num.min(x,w-1-x).to_f64()-0.5).max(0.0)
+    let dy = (radius-std.num.min(y,h-1-y).to_f64()-0.5).max(0.0)
+    if dx == 0.0 || dy == 0.0 { return 255 }
+    channel(radius+0.5-(dx*dx+dy*dy).sqrt())
+}
+
+priv fn strip_image(hsv: [f64;3], wheel: bool) -> image.Image {
+    let img = blank(12,212)
+    for y in 0..212u64 {
+        let v = y.to_f64()/211.0
+        let c = if wheel { from_hsv(hsv[0],hsv[1],1.0-v,255) } else { from_hsv(v*359.99,1.0,1.0,255) }
+        for x in 0..12u64 {
+            c[3] = corner(x,y,12,212,4.0)
+            put(mut img,y*12+x,c)
+        }
+    }
+    img
+}
+
+priv fn App.picker(mut a: App, mut ui: Ui, r: Rect) needs { Native } {
+    let wheel = !a.s.square_color_picker
+    let strip = rect(r.right()+8.0,r.y,14.0,r.h)
+    let stamp = if wheel { (a.hsv[2]*255.0).round() } else { (a.hsv[0]*4.0).round() }
+    if a.cached_hue != stamp || a.wheel != wheel {
+        let _ = ui.upload("colors",color_plane(a.hsv[0],a.hsv[2],wheel),true)
+        a.cached_hue = stamp
+    }
+    let high = if wheel { packed(from_hsv(a.hsv[0],a.hsv[1],1.0,255)) } else { 0u32 }
+    if a.strip_color != high || a.wheel != wheel {
+        let _ = ui.upload("hue",strip_image(a.hsv,wheel),true)
+        a.strip_color = high
+    }
+    a.wheel = wheel
+    if !wheel { ui.rounded(r,ui.colors.line,5.0) }
+    ui.blit(ui.sprites.get("colors") ?? Sprite {},r.inset(1.0))
+    ui.action(r,"color-plane")
+    ui.rounded(strip,ui.colors.line,5.0)
+    ui.blit(ui.sprites.get("hue") ?? Sprite {},strip.inset(1.0))
+    ui.action(strip,"hue")
+    let cx = r.x+r.w*a.hsv[1].to_f32()
+    let cy = r.y+r.h*(1.0-a.hsv[2].to_f32())
+    let sy = strip.y+strip.h*(a.hsv[0]/360.0).to_f32()
+    if wheel {
+        let angle = a.hsv[0].to_f32()*DEGREE
+        cx = r.cx()+angle.cos()*a.hsv[1].to_f32()*r.w*0.5
+        cy = r.cy()-angle.sin()*a.hsv[1].to_f32()*r.h*0.5
+        sy = strip.bottom()-strip.h*a.hsv[2].to_f32()
+    }
+    cx = cx.clamp(r.x+8.0,r.right()-8.0)
+    cy = cy.clamp(r.y+8.0,r.bottom()-8.0)
+    sy = sy.clamp(strip.y+3.0,strip.bottom()-3.0)
+    let handle = rect(strip.x+1.0,sy-2.0,strip.w-2.0,4.0)
+    ui.rounded(handle,0x000000,2.0,115)
+    ui.rounded(handle.inset(1.0),0xffffff,1.0)
+    let spot = rect(cx-7.0,cy-7.0,14.0,14.0)
+    ui.rounded(spot,0x000000,7.0,115)
+    ui.rounded(spot.inset(1.0),0xffffff,6.0)
+    ui.rounded(spot.inset(3.0),packed(a.current()),4.0)
+}
+
+priv fn channel_image(c: [u8;4], hsv: [f64;3], use_hsv: bool, i: u64, width: u32) -> image.Image {
+    let img = blank(width,10)
+    for x in 0..width.to_u64() {
+        let ratio = x.to_f64()/(width-1).to_f64()
+        let ink = c
+        if use_hsv && i != 3 {
+            let h = hsv
+            h[i] = if i == 0 { ratio*359.99 } else { ratio }
+            ink = from_hsv(h[0],h[1],h[2],255)
+        } else { ink[i] = channel(ratio) }
+        for y in 0..10u64 {
+            let pixel = ink
+            if i == 3 {
+                let gray = if ((x/5+y/5)%2 == 0) { 0.72f64 } else { 1.0f64 }
+                for k in 0..3u64 { pixel[k] = channel(gray*(1.0-ratio)+c[k].to_f64()*ratio/255.0) }
+            }
+            pixel[3] = corner(x,y,width.to_u64(),10,3.0)
+            put(mut img,y*width.to_u64()+x,pixel)
+        }
+    }
+    img
+}
+
+@derive(Copy, Eq)
+pub struct RampKey {
+    rgb: u32, hsv: [f64;3], use_hsv: bool, width: u32
+}
+
+priv fn App.channels(mut a: App, mut ui: Ui, box: Rect) needs { Native, std.sys.Fs } {
+    let t = ui.colors
+    let width = (box.w-77.0).max(3.0).round().to_u32()
+    let c = a.current()
+    let stamp = RampKey { rgb:packed(c),hsv:a.hsv,use_hsv:a.hsv_channels,width }
+    for i in 0..4u64 {
+        let y = box.y+30.0*i.to_f32()
+        let v = a.value_range(i)
+        let track = rect(box.x+20.0,y+6.0,width.to_f32()+2.0,12.0)
+        let ratio = v.value.to_f32()/v.high.to_f32()
+        ui.text(v.label,box.x,y+12.0,t.muted)
+        let key = "channel/$i"
+        if a.ramps != .Some(stamp) { let _ = ui.upload(key,channel_image(c,a.hsv,a.hsv_channels,i,width)) }
+        ui.rounded(track,t.line,4.0)
+        ui.blit(ui.sprites.get(key) ?? Sprite {},track.inset(1.0))
+        ui.action(rect(track.x,y,track.w,24.0),"channel",i)
+        let pointer = rect(track.x+1.0+(track.w-6.0)*ratio,track.y+1.0,4.0,10.0)
+        ui.rounded(pointer,0x000000,2.0,113)
+        ui.rounded(pointer.inset(1.0),0xffffff,1.0)
+        a.spinner(mut ui,rect(box.right()-48.0,y,48.0,24.0),i)
+    }
+    a.ramps = .Some(stamp)
+}
+
+priv fn App.inks(a: App, mut ui: Ui, box: Rect) needs { Native, std.sys.Fs } {
+    let t = ui.colors
+    let w = ((box.w-32.0)*0.5).floor()
+    for j in 0..2u64 {
+        let ink = if j == 0 { a.paint.primary } else { a.paint.secondary }
+        let active = a.picking_secondary == (j == 1)
+        let x = if j == 0 { box.x } else { box.x+w+32.0 }
+        let r = rect(x,box.y,if j == 0 { w } else { box.right()-x },56.0)
+        let label = ui.tr(if j == 0 { "Primary" } else { "Secondary" })
+        if active || ui.over(r) {
+            ui.rounded(r,if active { t.accent } else { t.input },9.0)
+            ui.rounded(r.inset(2.0),t.sidebar,7.0)
+        }
+        if ink[3] != 255 { ui.checker(r.inset(5.0),6.0,0xffffff,0xb8b8b8) }
+        ui.rounded(r.inset(4.0),packed(ink),5.0,ink[3])
+        if ink[3] != 255 || packed(ink) == t.sidebar {
+            ui.rounded(r.inset(4.0),t.text,5.0,30)
+            if ink[3] != 255 { ui.checker(r.inset(5.0),6.0,0xffffff,0xb8b8b8) }
+            ui.rounded(r.inset(5.0),packed(ink),4.0,ink[3])
+        }
+        ui.center(label,rect(r.x,r.bottom()+1.0,r.w,19.0),if active { t.text } else { t.muted },12)
+        ui.action(rect(r.x,r.y,r.w,75.0),"ink",j)
+    }
+    ui.icon_button(rect(box.cx()-14.0,box.y+14.0,28.0,28.0),"swap","swap","Swap colors  (S)",false,0,true,15.0)
+}
+
+pub fn App.colors(mut a: App, mut ui: Ui, area: Rect) needs { Native, std.sys.Fs } {
+    if area.h <= 0.0 { return }
+    let t = ui.colors
+    let x = area.x+12.0
+    let w = area.w-24.0
+    let side = picker_side(area.w,ui.h)
+    let stack = w < 204.0
+    let height = 95.0f32+side+10.0+if stack { 60.0f32 } else { 28.0f32 }+136.0
+    let max_scroll = (height-area.h).max(0.0)
+    a.color_scroll = a.color_scroll.clamp(0.0,max_scroll)
+    let y = area.y-a.color_scroll
+    ui.clip(area)
+    a.inks(mut ui,rect(x,y+10.0,w,75.0))
+    if side >= 16.0 {
+        a.picker(mut ui,rect((area.cx()-side*0.5-11.0).floor(),y+95.0,side,side))
+    }
+    let row = y+105.0+side
+    let hex = rect(x,row+2.0,if stack { w } else { 118.0 },24.0)
+    ui.widget(Widget { kind:.Field,bounds:hex,label:"Hex color",active:a.field == "hex" },"hex")
+    ui.text("#",x+9.0,hex.cy(),t.muted)
+    if a.field == "hex" { ui.input_contents(rect(hex.x+14.0,hex.y,hex.w-14.0,hex.h),field_text(a.input),"",field_cursor(a.input),true) }
+    else { ui.text(hex_digits(a.current()),x+22.0,hex.cy(),t.text) }
+    let modes = if stack { rect(x,row+32.0,88.0,28.0) } else { rect(hex.right()+4.0,row,88.0,28.0) }
+    ui.rounded(modes,t.hover,6.0)
+    for i in 0..2u64 {
+        ui.press(rect(modes.x+2.0+i.to_f32()*43.0,modes.y+2.0,41.0,24.0),if i == 0 { "RGB" } else { "HSV" },"set-channels",.Segment,i,a.hsv_channels == (i == 1))
+    }
+    a.channels(mut ui,rect(x,modes.bottom()+10.0,w,114.0))
+    if max_scroll > 0.0 && ui.over(area) {
+        ui.rounded(rect(area.right()-9.0,area.y+a.color_scroll*area.h/height,6.0,area.h*area.h/height),t.muted,3.0,118)
+    }
+    ui.unclip()
+}

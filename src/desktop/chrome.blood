@@ -1,0 +1,92 @@
+namespace skin
+
+// Store just the last visible head in each row, independent of the library
+// size. The upload revision lets the compositor distinguish texture changes
+// without invalidating the side panel on every pointer or camera event.
+pub fn Ui.head(mut host: Ui, key: str, img: image.Image, box: Rect) needs { Native } {
+    if host.heads.lookup_str(key) is .Some(old) {
+        if old == img.pixels {
+            if host.sprites.get_cloned(key) is .Some(sprite) { host.blit(sprite,box); return }
+        }
+    }
+    host.heads.insert(key.clone(),img.pixels.clone())
+    host.picture(key,img,box,true)
+}
+
+pub fn Ui.checker_sheet(mut host: Ui, box: Rect, first: u32, second: u32) needs { Native } {
+    let colors = [first,second]
+    let tile = host.sprites.get("sheet-checker") ?? Sprite {}
+    if tile.handle == 0 || host.checker_colors != colors {
+        let img = blank(128,128)
+        for y in 0..128u64 {
+            for x in 0..128u64 { put(mut img,y*128+x,rgba(colors[((x>>3)^(y>>3))&1])) }
+        }
+        tile = host.upload("sheet-checker",img)
+        host.checker_colors = colors
+    }
+    if tile.handle == 0 { host.checker(box,8.0,second,first) }
+    else { host.ops.push(.Tile { sprite:tile,box }) }
+}
+
+pub struct ChromeCache {
+    end: u64 = 0
+    handle: u64 = 0
+    w: i32 = 0, h: i32 = 0
+    scale: f32 = 0.0
+    controls: u64 = 0
+    paint: Vec<WidgetPaint> = []
+    ops: Vec<Operation> = []
+}
+
+priv fn Ui.same_chrome(host: Ui) -> bool {
+    if host.cache.end != host.cache.ops.len() || host.cache.controls != host.kit.revision ||
+       host.cache.paint != host.kit.display.widgets { return false }
+    for i in 0..host.cache.end {
+        if host.cache.ops[i] != host.ops[i] { return false }
+    }
+    true
+}
+
+priv fn Ui.copy_region(host: Ui, r: Rect) needs { Native } {
+    if r.w <= 0.0 || r.h <= 0.0 { return }
+    let s = host.pixel_scale
+    let src = [r.x*s,r.y*s,r.w*s,r.h*s]
+    let _ = Native.blit(host.renderer,host.cache.handle,.Some(src),r.values())
+}
+
+/// Retain the static header and sidebar while orbiting or panning. The
+/// viewport, cube, floating panels, status and dialogs remain independent.
+/// A failed allocation leaves the regular paint path in charge.
+pub fn Ui.paint_chrome(mut host: Ui) -> u64 needs { Native } {
+    let end = host.cache.end
+    if end == 0 { return 0 }
+    let scale = host.pixel_scale
+    let width = (host.w*scale).ceil().to_i32()
+    let height = (host.h*scale).ceil().to_i32()
+    if host.cache.w != width || host.cache.h != height || host.cache.scale != scale {
+        if host.cache.handle != 0 { Native.release(host.cache.handle) }
+        let texture = Native.texture(host.renderer,RGBA32,2,width,height)
+        if texture == 0 { host.cache.handle = 0; return 0 }
+        let _ = Native.texture_blend(texture,0)
+        let _ = Native.pixel_mode(texture,0)
+        host.cache = ChromeCache { handle:texture,w:width,h:height,scale,end }
+    }
+    if host.cache.handle == 0 { return 0 }
+    if !host.same_chrome() {
+        if !Native.render_target(host.renderer,host.cache.handle) { return 0 }
+        let _ = Native.set_scale(host.renderer,scale,scale)
+        host.ink(host.colors.panel)
+        let _ = Native.clear(host.renderer)
+        host.paint_operations(0,end)
+        let _ = Native.render_target(host.renderer,0)
+        let _ = Native.set_scale(host.renderer,scale,scale)
+        host.cache.controls = host.kit.revision
+        host.cache.paint = host.kit.display.widgets.clone()
+        host.cache.ops.clear()
+        for i in 0..end { host.cache.ops.push(host.ops[i]) }
+    }
+    let canvas = host.workspace.canvas
+    host.copy_region(rect(0.0,0.0,host.w,canvas.y))
+    host.copy_region(rect(0.0,canvas.y,canvas.x,canvas.h))
+    end
+}

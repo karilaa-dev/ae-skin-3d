@@ -29,16 +29,6 @@ pub fn Camera.pan(mut c: Camera, dx: f32, dy: f32) {
     c.offset = c.offset.add(math.Vec2.new(dx, -dy).scale(c.distance * 0.0015))
 }
 
-pub fn Camera.snap(mut c: Camera, face: str) {
-    let angles: [f32; 2] = match face.lower() {
-        "front" => [0.0,0.0], "back" => [180.0,0.0], "right" => [-90.0,0.0],
-        "left" => [90.0,0.0], "top" => [0.0,90.0], "bottom" => [0.0,-90.0],
-        _ => { return },
-    }
-    c.yaw = angles[0] * DEGREE
-    c.pitch = angles[1] * DEGREE
-}
-
 pub fn translate(x: f32, y: f32, z: f32) -> math.Mat4 {
     math.Mat4.from_translation(math.Vec3.new(x, y, z))
 }
@@ -123,17 +113,17 @@ pub struct Sheet {
 }
 
 @derive(Copy)
-pub struct SheetView { pub x: f32, pub y: f32, pub pixel: f32, pub w: u32, pub h: u32 }
+pub struct SheetView { pub x: f32, pub y: f32, pub pixel: f32, pub row: f32, pub w: u32, pub h: u32 }
 
 pub fn Sheet.view(s: Sheet, width: f32, height: f32, w: u32, h: u32) -> SheetView {
     let size = (width / w.to_f32()).min(height / h.to_f32()) * 0.9 * s.zoom
-    SheetView { x: (width - size * w.to_f32()) * 0.5 + s.offset.x, y: (height - size * h.to_f32()) * 0.5 + s.offset.y, pixel: size, w, h }
+    SheetView { x: (width - size * w.to_f32()) * 0.5 + s.offset.x, y: (height - size * h.to_f32()) * 0.5 + s.offset.y, pixel: size, row: size, w, h }
 }
 
 pub fn SheetView.at(view: SheetView, x: f32, y: f32) -> Option<[u32; 2]> {
-    if x < view.x || y < view.y || view.pixel <= 0.0 { return .None }
+    if x < view.x || y < view.y || view.pixel <= 0.0 || view.row <= 0.0 { return .None }
     let u = ((x - view.x) / view.pixel).floor()
-    let v = ((y - view.y) / view.pixel).floor()
+    let v = ((y - view.y) / view.row).floor()
     if u >= view.w.to_f32() || v >= view.h.to_f32() { return .None }
     .Some([u.to_u32(), v.to_u32()])
 }

@@ -1,0 +1,13 @@
+#!/bin/sh
+# Regenerate SDL GPU resources for Vulkan and Metal after editing the GLSL.
+set -eu
+cd "$(dirname "$0")/../assets/shaders"
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+for shader in preview.vert preview.frag terrain.vert terrain.frag; do
+    glslc -O "$shader" -o "$out/$shader.spv"
+    spirv-val "$out/$shader.spv"
+    spirv-cross "$out/$shader.spv" --msl --msl-version 20100 --output "$out/metal"
+    sed '${/^$/d;}' "$out/metal" > "$out/$shader.metal"
+done
+cp "$out"/*.metal "$out"/*.spv .

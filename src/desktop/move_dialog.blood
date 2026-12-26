@@ -1,0 +1,203 @@
+namespace skin
+
+pub fn Gallery.toggle_check(mut gallery: Gallery, path: str) {
+    if (gallery.checked.find_index { item => item == path }) is .Some(i) {
+        let _ = gallery.checked.remove(i) ?? ""
+    } else { gallery.checked.push(path.clone()) }
+}
+
+/// Keep the pending names and identities across library refreshes and the
+/// nested New Folder prompt. A row number can point at a different file later.
+pub struct TransferPlan {
+    sources: Vec<str> = []
+    stamps: Vec<ItemStamp> = []
+    folder: str = ""
+    expanded: Set<str> = Set.new<str>()
+    pub scroll: f32 = 0.0
+    pub new_folder: bool = false
+    previous: str = ""
+}
+
+priv fn TransferPlan.expand(mut plan: TransferPlan, dir: str) {
+    let path = dir.clone()
+    while !path.is_empty() {
+        let _ = plan.expanded.insert(path.clone())
+        let next = parent(path)
+        if next == path { break }
+        path = move next
+    }
+}
+
+priv fn TransferPlan.rows(plan: TransferPlan, entries: Vec<Entry>) -> Vec<u64> {
+    let rows: Vec<u64> = []
+    let hidden: Option<u32> = .None
+    for i in 0..entries.len() {
+        let item = entries[i]
+        if item.kind != .Folder { continue }
+        if hidden is .Some(depth) {
+            if item.depth > depth { continue }
+            hidden = .None
+        }
+        if plan.sources.contains(item.path) { hidden = .Some(item.depth); continue }
+        rows.push(i)
+        if !plan.expanded.contains(item.path) { hidden = .Some(item.depth) }
+    }
+    rows
+}
+
+pub fn App.begin_move(mut a: App, ui: Ui, sources: Vec<str>, target: str) needs { std.sys.Fs,Native } fails { Error } {
+    if sources.is_empty() { return }
+    let plan = TransferPlan { sources:sources.clone(),folder:target.clone() }
+    for src in sources { plan.stamps.push(item_stamp(src)?) }
+    if plan.folder.is_empty() || sources.contains(plan.folder) { plan.folder = parent(sources[0]) }
+    let dir = plan.folder.clone()
+    plan.expand(dir)
+    let single = sources.len() == 1
+    let name = if is_dir(sources[0]) { basename(sources[0]) } else { stem(sources[0]) }
+    let title = if single { "Move $name" } else { "Move ${sources.len()} items" }
+    a.ask(ui,"move",title,"","Move here")
+    a.input.set(if single { name.clone() } else { "" })
+    a.prompt.transfer = move plan
+}
+
+pub fn App.move_resume(mut a: App, ui: Ui) needs { Native } {
+    a.blur(ui)
+    a.modal_error = ""
+    a.prompt.transfer.new_folder = false
+    a.input.set(std.mem.replace(mut a.prompt.transfer.previous,""))
+}
+
+pub fn App.move_action(mut a: App, ui: Ui, id: str, arg: u64) needs { Native } {
+    a.blur(ui)
+    a.modal_error = ""
+    if id == "destination-new" {
+        a.prompt.transfer.new_folder = true
+        a.prompt.transfer.previous = a.input.value.clone()
+        a.focus(ui,"answer","")
+        return
+    }
+    if id == "destination-up" {
+        if !a.s.skin_directories.contains(a.prompt.transfer.folder) { a.prompt.transfer.folder = parent(a.prompt.transfer.folder) }
+        return
+    }
+    if arg >= a.library.len() || a.library[arg].kind != .Folder { return }
+    let path = a.library[arg].path.clone()
+    if id == "destination" { a.prompt.transfer.folder = move path; return }
+    if !a.prompt.transfer.expanded.remove(path) { let _ = a.prompt.transfer.expanded.insert(move path) }
+}
+
+pub fn App.move_keys(mut a: App, ui: Ui, e: Event) -> bool needs { Native } {
+    if a.prompt.transfer.new_folder || !a.field.is_empty() || e.scancode < 79 || e.scancode > 82 { return false }
+    let rows = a.prompt.transfer.rows(a.library)
+    let path = a.prompt.transfer.folder.clone()
+    let .Some(i) = (rows.find_index { j => a.library[j].path == path }) else { return true }
+    let open = a.prompt.transfer.expanded.contains(path)
+    if e.scancode == 80 && open || e.scancode == 79 && !open { a.move_action(ui,"destination-fold",rows[i]); return true }
+    let next = i
+    if e.scancode == 82 && i > 0 { next -= 1 }
+    if e.scancode == 81 && i+1 < rows.len() { next += 1 }
+    if e.scancode == 79 && i+1 < rows.len() && parent(a.library[rows[i+1]].path) == path { next += 1 }
+    if e.scancode == 80 { next = (rows.find_index { j => a.library[j].path == parent(path) }) ?? i }
+    a.move_action(ui,"destination",rows[next])
+    let y = next.to_f32()*28.0
+    a.prompt.transfer.scroll = a.prompt.transfer.scroll.clamp((y-152.0).max(0.0),y)
+    true
+}
+
+pub fn App.move_dialog(mut a: App, mut host: Ui) needs { Native,std.sys.Fs } {
+    let t = host.colors
+    let error = if a.modal_error.is_empty() { 0.0f32 } else { 30.0f32 }
+    if a.prompt.transfer.new_folder {
+        a.folder_prompt(mut host,a.prompt.transfer.folder)
+        return
+    }
+    let rows = a.prompt.transfer.rows(a.library)
+    let single = a.prompt.transfer.sources.len() == 1
+    let height = (rows.len().to_f32()*28.0+10.0).clamp(38.0,190.0)
+    let extra = if single { 42.0f32 } else { 0.0f32 }
+    let r = host.modal(460.0,154.0+height+extra+error,a.prompt.title)
+    let x = r.x+17.0
+    let w = r.w-34.0
+    let current = a.prompt.transfer.folder.clone()
+    let root = a.s.skin_directories.contains(current)
+    host.box_button(rect(x,r.y+57.0,40.0,28.0),"Up","destination-up",false,!root)
+    let location = "${basename(current)}/"
+    host.text(host.shortened(location,w-52.0),x+48.0,r.y+71.0,t.muted)
+    let area = rect(x,r.y+97.0,w,height)
+    host.rounded(area,t.line,6.0)
+    host.rounded(area.inset(1.0),t.panel,5.0)
+    let scroll = a.prompt.transfer.scroll.clamp(0.0,(rows.len().to_f32()*28.0+10.0-height).max(0.0))
+    a.prompt.transfer.scroll = scroll
+    host.clip(area.inset(4.0))
+    for i in 0..rows.len() {
+        let j = rows[i]
+        let entry = a.library[j]
+        let row = rect(area.x+5.0,area.y+5.0+i.to_f32()*28.0-scroll,w-10.0,28.0)
+        if row.bottom() < area.y || row.y > area.bottom() { continue }
+        let open = a.prompt.transfer.expanded.contains(entry.path)
+        let left = row.x+4.0+12.0*entry.depth.to_f32()
+        if current == entry.path || host.over(row) { host.rounded(row,if current == entry.path { t.selected } else { t.hover }) }
+        host.action(row,"destination",j)
+        host.icon_button(rect(left,row.y+4.0,20.0,20.0),if open { "chevron-down" } else { "chevron-right" },"destination-fold",if open { "Collapse" } else { "Expand" },false,j,true,12.0)
+        host.icon(if open { "folder-open" } else { "folder" },rect(left+24.0,row.y,16.0,row.h),t.text)
+        host.text(entry.name,left+45.0,row.cy(),t.text,13,false,(row.right()-left-48.0).max(0.0))
+    }
+    host.unclip()
+    if single { a.text_field(mut host,rect(x,area.bottom()+10.0,w,32.0),"answer",a.input.value) }
+    if error > 0.0 { host.text(a.modal_error,x,r.bottom()-64.0,t.danger,13,false,w) }
+    let y = r.bottom()-45.0
+    host.box_button(rect(x,y,100.0,28.0),"New folder…","destination-new")
+    host.box_button(rect(r.right()-179.0,y,66.0,28.0),"Cancel","cancel")
+    host.box_button(rect(r.right()-105.0,y,88.0,28.0),"Move here","accept",true)
+}
+
+priv fn moved_name(src: str, dir: str) -> str needs { std.sys.Fs } fails { Error } {
+    let original = basename(src)
+    if is_dir(src) || !exists(std.path.join(dir,original)) { return original }
+    let name = stem(original)
+    for i in 1..10000u64 {
+        let file = if i == 1 { "$name - Moved.png" } else { "$name - Moved ($i).png" }
+        if !exists(std.path.join(dir,file)) { return file }
+    }
+    fail problem("Choose a different name")
+}
+
+pub fn App.transfer_checked(mut a: App, sources: Vec<str>, target: str, copy: bool) needs { std.sys.Fs,Native } fails { Error } {
+    let first_error = ""
+    for src in sources {
+        if within(target,src) || !copy && parent(src) == target { continue }
+        let file = if copy { basename(src) } else { moved_name(src,target)? }
+        if (try a.organize(src,target,file,copy)) is .Err(err) {
+            if first_error.is_empty() { first_error = err.message.clone() }
+        }
+    }
+    if !first_error.is_empty() { fail problem(first_error) }
+    a.browser.checked.clear()
+}
+
+pub fn App.finish_move(mut a: App, ui: Ui, name: str) -> bool needs { Native,std.sys.Fs } fails { Error } {
+    let folder = checked_folder(a.s.skin_directories,a.prompt.transfer.folder)?
+    if a.prompt.transfer.new_folder {
+        if !safe_name(name) { fail problem("Enter a valid folder name") }
+        let path = std.path.join(folder,name)
+        std.sys.Fs.create_dir(path) ?? { fail problem("Cannot create this folder. Check its name and permissions.") }
+        a.prompt.transfer.expand(path)
+        a.prompt.transfer.folder = move path
+        a.refresh()
+        a.move_resume(ui)
+        return false
+    }
+    let sources = a.prompt.transfer.sources.clone()
+    for i in 0..sources.len() {
+        if item_stamp(sources[i])? != a.prompt.transfer.stamps[i] { fail problem("This item changed. Cancel and select it again.") }
+    }
+    if sources.len() == 1 {
+        let path = sources[0]
+        if name.is_empty() { fail problem("Enter a name") }
+        let file = if !is_dir(path) && extension(name) != "png" { "$name.png" } else { name.clone() }
+        a.organize(path,folder,file,false)?
+        a.browser.checked.clear()
+    } else { a.transfer_checked(sources,folder,false)? }
+    let _ = a.folded.remove(folder)
+    true
+}

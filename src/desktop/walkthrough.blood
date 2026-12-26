@@ -9,7 +9,6 @@ pub struct Walkthrough {
     pub until: u64 = 0
     pub attack: Option<u64> = .None
     pub from: f32 = 0.0
-    pub resolution: f32 = 1.0
 }
 
 pub fn Walkthrough.punch(mut w: Walkthrough, now: u64) {
@@ -30,9 +29,13 @@ pub fn Walkthrough.swing(mut w: Walkthrough, now: u64) -> f32 {
     0.0
 }
 
+pub fn App.can_walk(a: App) -> bool {
+    a.hand && a.has_doc() && a.world.is_some() && custom_scene(a.s.scene_key()) && a.model.player()
+}
+
 pub fn App.walk_view(a: App) -> Option<WalkView> {
     if a.walk.active is .Some(p) { return .Some(p.view()) }
-    if !a.hand || a.placement.active || a.world.is_none() { return .None }
+    if !a.can_walk() || a.placement.active || a.dialog == "scenes" { return .None }
     let .Some(p) = a.walk.paused.get_cloned(a.s.scene_key()) else { return .None }
     let view = p.view()
     view.heading.x += a.camera.look.x
@@ -42,7 +45,7 @@ pub fn App.walk_view(a: App) -> Option<WalkView> {
 }
 
 pub fn App.start_walk(mut a: App, ui: Ui) needs { Native } fails { Error } {
-    if !a.has_doc() || a.walk.active.is_some() || !a.model.player() || a.world.is_none() { return }
+    if !a.can_walk() || a.walk.active.is_some() { return }
     let key = a.s.scene_key()
     let .Some(world) = a.world else { return }
     let player = a.walk.paused.get_cloned(key) ?? {
@@ -61,14 +64,14 @@ pub fn App.start_walk(mut a: App, ui: Ui) needs { Native } fails { Error } {
     a.gallery = false
     a.hover = .None
     a.drag = ""
-    a.hand = true
-    a.s.view_mode = "first_person"
+    a.parts.open = false
+    a.swatches.open = false
+    a.popup = ""
     a.walk.active = .Some(player)
     a.walk.keys = WalkInput {}
     a.walk.tick = Native.ticks()
-    a.walk.resolution = 1.0
-    a.walk.hint = "WASD to move  ·  Space to jump  ·  N for noclip  ·  F5 to change view  ·  Esc to release"
-    a.walk.until = a.walk.tick+4200
+    a.walk.hint = "N toggles noclip · F5 changes view · Esc releases the mouse"
+    a.walk.until = a.walk.tick+3000
     a.changed()
 }
 
@@ -94,7 +97,7 @@ pub fn App.walk_event(mut a: App, ui: Ui, e: Event) needs { Native } {
         let c = Camera { look: p.look }
         c.turn(e.dx,e.dy)
         p.look = c.look
-        a.invalidate()
+        a.redraw_view()
     }
     if e.kind == DOWN && e.button == 1 { a.walk.punch(Native.ticks()) }
     if e.kind == KEY_DOWN || e.kind == KEY_UP {
@@ -107,7 +110,7 @@ pub fn App.walk_event(mut a: App, ui: Ui, e: Event) needs { Native } {
                 a.walk.hint = if p.noclip { "Noclip on" } else { "Noclip off" }
             } else {
                 p.perspective = match p.perspective { .Eyes => .Behind,.Behind => .Front,.Front => .Eyes }
-                a.walk.hint = match p.perspective { .Eyes => "First person",.Behind => "Third person",.Front => "Front-facing view" }
+                a.walk.hint = match p.perspective { .Eyes => "First person",.Behind => "Third person (rear)",.Front => "Front-facing view" }
             }
             a.walk.until = Native.ticks()+2000
             a.invalidate()
@@ -139,27 +142,18 @@ pub fn App.advance_walk(mut a: App) needs { Native } {
     if v.feet != old.feet || v.eye != old.eye || v.amplitude != old.amplitude || v.fov != old.fov ||
        v.perspective != .Eyes || swing != a.swing {
         a.swing = swing
-        a.invalidate()
+        a.redraw_view()
     }
 }
 
 pub fn App.walk_overlay(a: App, mut ui: Ui) needs { Native } {
-    let .Some(p) = a.walk.active else { return }
+    if a.walk.hint.is_empty() { return }
     let area = a.volume
-    if !a.walk.hint.is_empty() {
-        let w = (ui.width(a.walk.hint)+34.0).min(area.w-30.0)
-        let hint = rect(area.cx()-w*0.5,area.y+18.0,w,34.0)
-        ui.rounded(hint,0x10151e,8.0,190)
-        ui.center(a.walk.hint,hint,0xffffff)
-    }
-    if p.perspective == .Eyes {
-        let x = area.cx()
-        let y = area.cy()
-        ui.fill(rect(x-8.0,y-1.5,16.0,3.0),0x000000,138)
-        ui.fill(rect(x-1.5,y-8.0,3.0,16.0),0x000000,138)
-        ui.line(x-7.0,y,x+7.0,y,0xffffff)
-        ui.line(x,y-7.0,x,y+7.0,0xffffff)
-    }
+    let hint = ui.tr(a.walk.hint)
+    let width = (ui.width(hint)+26.0).min(area.w-22.0)
+    let box = rect((area.cx()-width*0.5).round(),area.y+14.0,width,39.0)
+    ui.popup(box)
+    ui.center(hint,box,ui.colors.text)
 }
 
 test "a hand swing spans six ticks after windup and ignores early repeats" {

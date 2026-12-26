@@ -26,6 +26,21 @@ test "settings restore independent locations and retain unrelated preferences" {
     }
 }
 
+test "the default update channel stays absent when saved over an explicit choice" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("settings.json")?
+        let s = Settings { update_channel:.Some("nightly") }
+        save_settings(path,s)?
+        assert load_settings(path)?.channel() == "nightly"
+        s.update_channel = .None
+        save_settings(path,s)?
+        assert !std.sys.Fs.read_text(path)?.contains("update_channel")
+        assert load_settings(path)?.update_channel.is_none()
+    }
+}
+
 test "settings preserve native path records without losing Unicode directories" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?

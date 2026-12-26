@@ -2,32 +2,69 @@ namespace skin
 
 pub fn App.layered(a: App) -> bool { a.has_doc() && a.editor.docs[a.editor.active].layered }
 
-pub fn App.select_layer(mut a: App, index: u64, ctrl: bool, shift: bool) {
+/// Painting targets a single active layer. A separate selection follows
+/// layer IDs across reorderings and keeps a fixed anchor for range gestures.
+pub struct LayerSelection {
+    pub document: u64 = 0
+    pub ids: Vec<u64> = []
+    pub anchor: Option<u64> = .None
+}
+
+pub fn LayerSelection.sync(mut s: LayerSelection, p: Project) {
+    let id = p.layers[p.active].id
+    if !s.ids.contains(id) { s.ids = [id] }
+    else { s.ids.retain { old => p.index(old).is_some() } }
+    if s.anchor.is_none() || !s.ids.contains(s.anchor ?? id) { s.anchor = .Some(id) }
+}
+
+pub fn LayerSelection.can_merge(s: LayerSelection, p: Project) -> bool {
+    if s.ids.len() < 2 { return false }
+    for id in s.ids {
+        let i = p.index(id) ?? { return false }
+        if !p.layers[i].visible { return false }
+    }
+    true
+}
+
+pub fn LayerSelection.click(mut s: LayerSelection, p: Project, index: u64, toggle: bool, range: bool, context: bool = false) -> u64 {
+    s.sync(p)
+    let id = p.layers[index].id
+    if context && s.ids.contains(id) { return index }
+    if range && !context {
+        let from = p.index(s.anchor ?? p.layers[p.active].id) ?? p.active
+        if !toggle { s.ids.clear() }
+        for i in std.num.min(from,index)..(std.num.max(from,index)+1) {
+            let next = p.layers[i].id
+            if !s.ids.contains(next) { s.ids.push(next) }
+        }
+        return index
+    }
+    if toggle && !context && s.ids.len() > 1 && s.ids.contains(id) {
+        s.ids.retain { other => other != id }
+        let next = p.active
+        if index == next { next = p.layers.find_index { layer => s.ids.contains(layer.id) } ?? p.active }
+        s.anchor = .Some(p.layers[next].id)
+        return next
+    }
+    if !toggle || context { s.ids.clear() }
+    if !s.ids.contains(id) { s.ids.push(id) }
+    s.anchor = .Some(id)
+    index
+}
+
+pub fn App.select_layer(mut a: App, index: u64, ctrl: bool, shift: bool, context: bool = false) {
     if !a.layered() { return }
     let i = a.editor.active
     if index >= a.editor.docs[i].project.layers.len() { return }
     a.editor.end()
-    let active = a.editor.docs[i].project.active
-    let id = a.editor.docs[i].project.layers[index].id
-    if a.selected_layers.is_empty() { a.selected_layers.push(a.editor.docs[i].project.layers[active].id) }
-    if shift {
-        a.selected_layers.clear()
-        for j in std.num.min(active,index)..(std.num.max(active,index)+1) {
-            a.selected_layers.push(a.editor.docs[i].project.layers[j].id)
-        }
-    } else if ctrl && a.selected_layers.contains(id) {
-        a.selected_layers.retain { other => other != id }
-    } else {
-        if !ctrl { a.selected_layers.clear() }
-        a.selected_layers.push(id)
-    }
-    a.editor.docs[i].project.active = index
+    let next = a.layers.click(a.editor.docs[i].project,index,ctrl,shift,context)
+    a.editor.docs[i].project.active = next
     a.redraw = true
 }
 
 pub fn App.commit_project(mut a: App, label: str, move project: Project) fails { Error } {
     if !a.editor.commit(label,move project) { fail problem("Could not apply the project edit") }
-    a.selected_layers.clear()
+    a.layers.sync(a.editor.docs[a.editor.active].project)
     a.invalidate()
 }
 
@@ -55,6 +92,10 @@ pub fn App.project_answer(mut a: App, kind: str, text: str, arg: u64) fails { Er
         "layer-plus" => {
             if !p.add(text,blank(p.layers[0].texture.w,p.layers[0].texture.h)) { fail problem("Could not add this layer") }
             label = "Add layer"
+        },
+        "layer-merge" => {
+            if !p.merge(a.layers.ids) { fail problem("Select at least two visible layers to merge") }
+            label = "Merge layers"
         },
         "layer-rename" => { p.layers[active].name = text.clone(); label = "Rename layer" },
         "layer-delete" => {
@@ -102,22 +143,56 @@ pub fn App.layer_command(mut a: App, ui: Ui, id: str, arg: u64) needs { Native, 
     let name = p.layers[k].name.clone()
     let label = ""
     match id {
-        "layer-plus" => a.ask(ui,id,"New layer","Add an empty texture above $name.","Add",.Some("Layer ${p.layers.len()+1}")),
-        "layer-rename" => a.ask(ui,id,"Rename layer","Layer name","Rename",.Some(name.clone())),
+        "layer-plus" => {
+            let next = p.next_id()
+            if !p.add("Layer $next",blank(p.layers[0].texture.w,p.layers[0].texture.h)) { fail problem("Could not add this layer") }
+            label = "Add layer"
+        },
+        "layer-rename" => a.ask(ui,id,"Rename layer","","Apply",.Some(name.clone())),
         "layer-delete" => {
             if p.layers.len() < 2 { fail problem("Keep at least one layer") }
             let affected: Vec<str> = []
             for preset in p.presets { if preset.visible.contains(p.layers[k].id) { affected.push(preset.name.clone()) } }
-            let info = if affected.is_empty() { "You can undo this change." } else { "Used by ${std.text.join(affected,", ")}" }
-            a.ask(ui,id,"Delete $name?",info,"Delete")
+            let info = name.clone()
+            if !affected.is_empty() {
+                info.push("\n")
+                info.push(ui.tr("This also changes the following presets."))
+                info.push("\n")
+                info.push(std.text.join(affected,", "))
+            }
+            a.ask(ui,id,"Delete this layer?",info,"Delete")
         },
-        "layer-clone" => { if p.duplicate(k,"$name copy") { label = "Duplicate layer" } },
+        "layer-clone" => {
+            let copy = ui.tr("Copy")
+            if p.duplicate(k,"$name ($copy)") { label = "Duplicate layer" }
+        },
         "layer-arrow-up" => { if p.move_layer(k,k+1) { label = "Move layer" } },
         "layer-arrow-down" => { if k > 0 && p.move_layer(k,k-1) { label = "Move layer" } },
         "layer-move" => { if p.move_layer(k,arg) { label = "Move layer" } },
         "layer-merge" => {
-            if !p.merge(a.selected_layers) { fail problem("Select at least two visible layers to merge") }
-            label = "Merge layers"
+            let order: Vec<u64> = []
+            let names: Vec<str> = []
+            let gap = false
+            let separated = false
+            for layer in p.layers {
+                if !layer.visible { continue }
+                if a.layers.ids.contains(layer.id) {
+                    order.push(layer.id)
+                    names.push(layer.name.clone())
+                    if gap { separated = true }
+                } else if !order.is_empty() { gap = true }
+            }
+            if order.len() < 2 || order.len() != a.layers.ids.len() { fail problem("Select at least two visible layers to merge") }
+            let info = std.text.join(names," + ")
+            info.push("\n")
+            info.push(ui.tr(if p.needs_sources(order) {
+                "Some presets need the original layers. They will stay hidden in the current stack alongside a merged copy."
+            } else { "The selected layers will become one in the project and its presets." }))
+            if separated {
+                info.push("\n")
+                info.push(ui.tr("The result goes at the lowest selected layer. Layers in between will appear above it."))
+            }
+            a.ask(ui,id,"Merge selected layers?",info,"Merge")
         },
         "layer-visible" => {
             if arg < p.layers.len() {
@@ -129,16 +204,39 @@ pub fn App.layer_command(mut a: App, ui: Ui, id: str, arg: u64) needs { Native, 
             let files = choose(Picker { title: "Import layers", multiple: true, extensions: ["png"] })?
             a.add_images(files)?
         },
-        "preset-save" => a.ask(ui,id,"Save as preset","Remember the current layer order and visibility.","Save",.Some("Outfit ${p.presets.len()+1}")),
+        "preset-save" => a.ask(ui,id,"Save layer order and visibility","","Apply",.Some("")),
         "preset-apply" => { if p.apply(arg) { label = "Apply preset" } },
         "preset-replace" | "preset-rename" | "preset-delete" => {
             if arg >= p.presets.len() { return }
             let title = p.presets[arg].name.clone()
-            if id == "preset-delete" { a.ask(ui,id,"Delete $title?","Remove this preset and its generated PNG on the next save.","Delete",.None,arg) }
-            else if id == "preset-rename" { a.ask(ui,id,"Rename preset","Choose a unique preset name.","Rename",.Some(title.clone()),arg) }
-            else { a.ask(ui,id,"Replace $title?","Update this preset with the current layer order and visibility.","Replace",.None,arg) }
+            if id == "preset-delete" { a.ask(ui,id,"Delete this preset?",title,"Delete",.None,arg) }
+            else if id == "preset-rename" { a.ask(ui,id,"Rename preset","","Apply",.Some(title.clone()),arg) }
+            else { a.ask(ui,id,"Update layer order and visibility?",title,"Update",.None,arg) }
         },
         _ => {},
     }
     if !label.is_empty() { a.commit_project(label,move p)? }
+}
+
+test "layer range anchor survives shift repeats, context clicks and reordering" {
+    let p = Project.new("Base",blank(1,1))
+    for name in ["Shoes","Shirt","Helmet"] { assert p.add(name,blank(1,1)) }
+    let s = LayerSelection {}
+    p.active = s.click(p,0,false,false)
+    p.active = s.click(p,3,false,true)
+    assert s.ids.len() == 4
+    p.active = s.click(p,1,false,true)
+    assert s.ids == [1u64,2]
+    p.active = s.click(p,0,false,false,true)
+    assert s.ids.len() == 2 && s.can_merge(p)
+    p.active = s.click(p,0,true,false)
+    assert p.active == 1 && s.ids == [2u64]
+    p.active = s.click(p,1,true,false)
+    assert s.ids.len() == 1
+    p.active = s.click(p,3,true,false)
+    assert p.move_layer(3,2)
+    s.sync(p)
+    assert s.ids.contains(4) && s.ids.contains(2)
+    p.layers[1].visible = false
+    assert !s.can_merge(p)
 }

@@ -43,7 +43,22 @@ priv fn load_source(folder: str, name: str, mut hashes: Vec<u8>, mut budget: u64
     img
 }
 
+@derive(Copy)
+priv enum ProjectRead { Editor, Gallery }
+
 pub fn load_project(folder: str) -> LoadedProject needs { std.sys.Fs } fails { Error } {
+    read_project(folder,.Editor)?
+}
+
+/// Gallery cards and the preview only need the layer stack. Validate the
+/// manifest names and IDs, but leave large reference files on disk. Keep
+/// the partial read separate from the editor's save-conflict digest.
+pub fn project_preview(folder: str) -> Project needs { std.sys.Fs } fails { Error } {
+    let data = read_project(folder,.Gallery)?
+    move data.project
+}
+
+priv fn read_project(folder: str, mode: ProjectRead) -> LoadedProject needs { std.sys.Fs } fails { Error } {
     if !is_dir(folder) { fail problem("Expected a project folder") }
     let data = read_file(std.path.join(folder, MANIFEST), 16777216)?
     let m = std.json.decode_bytes<Manifest>(data) ?? { fail problem("Invalid project manifest") }
@@ -61,6 +76,13 @@ pub fn load_project(folder: str) -> LoadedProject needs { std.sys.Fs } fails { E
     }
     let groups: [Option<u64>; 2] = [.None, .None]
     for info in m.overlays {
+        if mode is .Gallery {
+            if info.content.reference is .Some(item) {
+                if !seen.insert(item.id) { fail problem("Duplicate reference ID") }
+                let _ = source_name(m,item.id,.Some(item.name.clone()))?
+            }
+            continue
+        }
         let n = note_from(info)?
         if n.kind == .Reference {
             if !seen.insert(n.id) { fail problem("Duplicate reference ID") }

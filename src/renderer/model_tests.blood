@@ -51,7 +51,7 @@ test "camera orbit pan zoom hand transforms and texture zoom are independent" {
     assert (c.yaw / DEGREE - 27.957).abs() < 0.001
     c.turn(10.0, 800.0)
     assert (c.look.y - std.f32.HALF_PI).abs() < 0.001
-    c.snap("Top")
+    c.snap_direction(math.Vec3.NEG_Y)
     assert (c.pitch - std.f32.HALF_PI).abs() < 0.001
     c.zoom(-500.0)
     assert c.distance == 504.0

@@ -2,13 +2,14 @@ namespace skin
 
 priv fn App.adjust(mut a: App, ui: Ui, x: f32, y: f32) {
     let r = a.drag_box
-    let v = ((x-r.x-5.0)/(r.w-10.0).max(1.0)).clamp(0.0,1.0)
+    let v = control_ratio(r.w,x-r.x)
     let u = ((x-r.x)/r.w.max(1.0)).clamp(0.0,1.0)
     let t = ((y-r.y)/r.h.max(1.0)).clamp(0.0,1.0)
     match a.drag {
         "scene-time" => { a.scenes.options.time = (v*23999.0).round().to_u32(); a.scenes.dirty = true; return },
         "pref-range" | "pref-channel" => { a.adjust_pref(v); return },
-        "slider" => {
+        "channel" | "slider" => {
+            if a.drag == "channel" { v = u }
             let r = a.value_range(a.drag_arg)
             a.set_value(a.drag_arg,r.low+((r.high-r.low).to_f32()*v).round().to_i32())
             return
@@ -24,7 +25,7 @@ priv fn App.adjust(mut a: App, ui: Ui, x: f32, y: f32) {
                 hsv[2] = 1.0-t.to_f64()
             } else {
                 let dx = u*2.0-1.0
-                let dy = t*2.0-1.0
+                let dy = 1.0-t*2.0
                 hsv[0] = (dy.atan2(dx)/DEGREE).rem_euclid(360.0).to_f64()
                 hsv[1] = (dx*dx+dy*dy).sqrt().min(1.0).to_f64()
             }
@@ -33,7 +34,7 @@ priv fn App.adjust(mut a: App, ui: Ui, x: f32, y: f32) {
             return
         },
         "gallery-divider" => {
-            a.browser.split = ((ui.w-x)/ui.w).clamp(0.20,0.67)
+            a.browser.split = (ui.w-x).max(260.0)
             return
         },
         "swatch-size" => {
@@ -41,14 +42,13 @@ priv fn App.adjust(mut a: App, ui: Ui, x: f32, y: f32) {
             a.swatches.box.h = a.swatches.box.bottom()-y+12.0
             return
         },
-        "sidebar-split" => { a.split = y/ui.h; return },
-        "sidebar-width" => { a.left = x; a.invalidate(); return },
+        "sidebar-split" => { a.split = ui.workspace.status.y-y; return },
+        "sidebar-width" => { a.requested_sidebar = sidebar_width(ui.w,x,a.layered()); a.redraw_view(); return },
         "view-divider" => {
-            let ratio = match a.s.preview_side {
-                "left" => (x-a.volume.x)/(a.volume.w+a.flat.w), "right" => (a.volume.right()-x)/(a.volume.w+a.flat.w),
-                "bottom" => (a.volume.bottom()-y)/(a.volume.h+a.flat.h), _ => (y-a.volume.y)/(a.volume.h+a.flat.h),
-            }
-            a.s.preview_fraction = ratio.clamp(0.15,0.85)
+            a.s.preview_fraction = a.split_drag.fraction_at(a.s.preview_side,x,y,ui.workspace.canvas)
+            a.redraw_view()
+            a.config_dirty = true
+            return
         },
         _ => { return },
     }
@@ -56,15 +56,33 @@ priv fn App.adjust(mut a: App, ui: Ui, x: f32, y: f32) {
 }
 
 priv fn App.mouse_down(mut a: App, mut ui: Ui, e: Event) needs { Native, ui.desktop.Host, std.sys.Host } fails { Error } {
+    // The first click has opened the presets, so the second one hits the
+    // popup's dismiss layer in place of the original size button.
+    if e.button == 1 && e.clicks == 2 && a.popup == "brush-size" && ui.over(a.popup_at) {
+        a.popup = ""
+        a.set_brush(Settings {}.brush_size,a.s.brush_circle)
+        return
+    }
+    if a.creating() && e.button == 1 {
+        if ui.target(ui.mx,ui.my) is .Some(c) {
+            if c.id.starts_with("picker-") {
+                let box = c.box
+                if c.id == "picker-find" {
+                    a.picker.listening = true
+                    box = rect(box.x+19.0,box.y,box.w-38.0,box.h)
+                }
+                a.picker_input(mut ui,box,c.id,c.arg,e)
+                return
+            }
+            if c.id == "answer" { a.picker.listening = false }
+        }
+    }
     if e.button == 1 && !a.field.is_empty() {
         if ui.target(ui.mx,ui.my) is .Some(control) {
             if control.id == a.field && (e.clicks == 1 || a.field != "coordinate") {
-                if e.clicks > 1 { a.selection = Selection.all(a.input) }
-                else {
-                    a.drag = "select-text"
-                    a.drag_box = control.box
-                    a.select_at(mut ui,e.shift)
-                }
+                a.drag = "select-text"
+                a.drag_box = control.box
+                a.select_at(mut ui,e.shift,false)
                 return
             }
         }
@@ -76,7 +94,7 @@ priv fn App.mouse_down(mut a: App, mut ui: Ui, e: Event) needs { Native, ui.desk
                 if e.clicks > 1 {
                     a.blur(ui)
                     a.placement_action(ui,"place-axis",a.placement.edit)
-                } else { a.selection = Selection.all(a.input) }
+                } else { a.input.select_all() }
                 return
             }
         }
@@ -96,6 +114,7 @@ priv fn App.mouse_down(mut a: App, mut ui: Ui, e: Event) needs { Native, ui.desk
     }
     a.last_x = ui.mx
     a.last_y = ui.my
+    a.nav.velocity = math.Vec2.ZERO
     a.last_texel = .None
     a.drag = ""
     if ui.target(ui.mx,ui.my) is .Some(control) {
@@ -106,7 +125,7 @@ priv fn App.mouse_down(mut a: App, mut ui: Ui, e: Event) needs { Native, ui.desk
             if id.starts_with("picker-") { a.picker_input(mut ui,control.box,id,arg,e); return }
             a.picker_done(ui)
         }
-        let keep_light = a.popup == "quick-light" && id != "dismiss"
+        let keep_light = (a.popup == "quick-light" || a.popup == "fov") && id != "dismiss"
         if !keep_light && id != "ignore" { a.popup = "" }
         if e.button == 3 && id == "lighting" && !menu { a.popup_at = control.box; a.show_menu("quick-light"); return }
         if !menu { a.popup_at = control.box }
@@ -116,58 +135,63 @@ priv fn App.mouse_down(mut a: App, mut ui: Ui, e: Event) needs { Native, ui.desk
             return
         }
         if id == "ignore" || id == "dismiss" || id == "panel" { return }
-        if e.clicks > 1 && (id == "slider" || id == "pref-range" || id == "pref-channel" || id == "scene-time" || id == "hue") {
+        if e.clicks > 1 && (id == "slider" || id == "channel" || id == "pref-range" || id == "pref-channel" || id == "scene-time" || id == "hue") {
             a.reset_slider(id,arg)
             return
         }
         match id {
-            "orientation" => {
-                if e.button == 3 { a.show_menu("snap") }
-                else if a.nav.hit(a.camera,ui.mx,ui.my) is .Some(hit) {
-                    a.camera.snap_direction(hit.direction)
-                    a.hover = .None
-                    a.invalidate()
-                } else { a.drag = "rotate" }
+            "cape-select" => {
+                a.cape_choice = .Some(arg)
+                if e.clicks > 1 { a.command(mut ui,"accept")? }
             },
             "number" => a.input_value(ui,arg),
             "place-value" => a.placement_action(ui,if e.clicks > 1 { "place-axis" } else { "place-value" },arg),
             "sc-orbit" => {
-                if e.clicks > 1 { a.scenes.camera = Camera {}; a.scenes.dirty = true }
+                if e.clicks > 1 { a.frame_skin(); a.scenes.dirty = true }
                 else { a.drag = if e.shift || e.button == 2 { "sc-pan" } else { "sc-orbit" } }
             },
-            "scene-input" => { a.selection = Selection.all(a.input) },
+            "sc-input" => a.command(mut ui,if e.clicks > 1 && arg != 0 { "sc-reset" } else { "sc-input" },arg)?,
+            "scene-input" => { a.input.select_all() },
             "scene-time" => {
                 a.finish_scene_input(ui)?
                 a.drag_box = control.box
                 a.drag = id.clone()
                 a.adjust(ui,ui.mx,ui.my)
             },
-            "search" => a.focus(ui,id,a.query),
-            "hex" => a.focus(ui,id,color_hex(a.current())),
-            "gallery-divider" | "swatch-size" | "view-divider" | "sidebar-split" | "sidebar-width" | "color-plane" | "hue" | "slider" | "pref-range" | "pref-channel" => {
+            "search" => a.focus(ui,id,if a.gallery { a.browser.query } else { a.query }),
+            "hex" => a.focus(ui,id,hex_digits(a.current())),
+            "view-divider" => {
+                if e.button != 1 { return }
+                if e.clicks == 2 { a.s.preview_fraction = 0.5; a.changed() }
+                else {
+                    a.split_drag = SplitDrag { start:math.Vec2.new(ui.mx,ui.my),fraction:a.s.preview_fraction }
+                    a.drag = id.clone()
+                }
+            },
+            "gallery-divider" | "swatch-size" | "sidebar-split" | "sidebar-width" | "color-plane" | "hue" | "slider" | "channel" | "pref-range" | "pref-channel" => {
                 a.drag_arg = arg
                 if id == "pref-channel" { a.blur(ui) }
                 a.drag = id.clone()
                 a.drag_box = control.box
                 a.adjust(ui,ui.mx,ui.my)
             },
-            "answer" => { let value = a.input.clone(); a.focus(ui,"answer",value) },
-            "card" | "gallery-node" | "cape-card" | "gallery-space" | "gallery-orbit" => a.gallery_down(ui,e,id,arg)?,
+            "resize-width" | "resize-height" => a.resize_field(ui,id == "resize-width"),
+            "answer" => { let value = a.input.value.clone(); a.focus(ui,"answer",value) },
+            "card" | "gallery-node" | "gallery-check" | "gallery-space" | "gallery-orbit" => a.gallery_down(ui,e,id,arg)?,
             "entry" => a.pointer_entry(ui,e,arg)?,
             "note-select" => {
                 a.command(mut ui,id,arg)?
                 if e.clicks > 1 { a.command(mut ui,"note-rename")? }
             },
             "layer-select" => {
-                a.select_layer(arg,e.ctrl,e.shift)
+                a.select_layer(arg,e.ctrl,e.shift,e.button == 3)
                 if e.button == 3 { a.show_menu("layer-more") }
                 else if e.clicks > 1 { a.command(mut ui,"layer-rename")? }
                 else { a.drag = "layer" }
             },
             "swatch" => {
-                a.selected_swatch = .Some(arg)
-                if e.button == 3 { a.show_menu("palette") }
-                else if e.clicks > 1 { a.command(mut ui,"rename-swatch")? }
+                if e.button == 3 { a.pick_swatch(arg,true) }
+                else if e.clicks > 1 { a.selected_swatch = .Some(arg); a.command(mut ui,"rename-swatch")? }
                 else {
                     a.command(mut ui,id,arg)?
                     a.drag_arg = arg
@@ -200,23 +224,35 @@ priv fn App.mouse_down(mut a: App, mut ui: Ui, e: Event) needs { Native, ui.desk
     if !a.dialog.is_empty() || a.gallery || !a.has_doc() { return }
     let flat = a.flat.contains(ui.mx,ui.my)
     if !flat && !a.volume.contains(ui.mx,ui.my) { return }
-    if a.placement.active && e.button == 1 { a.placement_down(ui.mx,ui.my); return }
-    if flat && e.button == 1 && a.paired() && a.sheet_for(true).at(ui.mx,ui.my).is_some() {
+    if !flat && !a.placement.active && e.button == 1 {
+        if a.nav.hit(a.camera,ui.mx,ui.my) is .Some(hit) {
+            a.drag = "cube"
+            a.nav.start = math.Vec2.new(ui.mx,ui.my)
+            a.nav.target = hit.direction
+            return
+        }
+    }
+    if a.placement.active {
+        if flat || e.button == 2 { a.drag = "pan" }
+        else if e.button != 1 || e.alt { a.drag = "rotate" }
+        else {
+            a.drag = if e.shift { "pan" } else { "rotate" }
+            if !e.shift || a.placement.tool != .Surface { a.placement_down(ui.mx,ui.my) }
+        }
+        return
+    }
+    if e.button == 1 && flat && a.layered() && a.pane == "notes" { a.start_note(ui)?; return }
+    if e.button == 1 && a.dropper_active() {
+        a.drag = "sample"
+        a.sample_pane(ui.mx,ui.my,e.shift)
+        return
+    }
+    if flat && e.button == 1 && a.paired() && a.sheet_pixel(ui.mx,ui.my,true).is_some() {
         a.edit_slot(!a.pair.editing_cape)?
         return
     }
-    if flat && a.layered() && e.button == 1 {
-        if a.pane == "notes" { a.start_note(ui)?; return }
-        if a.paint.tool == .Dropper {
-            if a.editor.docs[a.editor.active].project.reference_color(a.sheet_view(),ui.mx,ui.my) is .Some(color) {
-                a.select_color(color)
-                return
-            }
-        }
-    }
     if e.button == 2 || e.button == 3 || a.paint.tool == .Camera {
-        a.drag = if flat { "pan-sheet" } else if e.button == 2 || e.shift { "pan" } else { "rotate" }
-        if a.s.infinite_mouse && a.drag == "rotate" { a.relative = Native.relative(ui.window,true) }
+        a.drag = canvas_gesture(flat,a.hand,a.paint.tool == .Camera,e.button,e.shift)
     } else if e.button == 1 {
         if a.paint.tool != .Dropper && !a.editor.docs[a.editor.active].editable() {
             a.message("Select a visible, editable layer to paint")
@@ -226,28 +262,54 @@ priv fn App.mouse_down(mut a: App, mut ui: Ui, e: Event) needs { Native, ui.desk
         a.editor.begin()
         a.apply_point(ui.mx,ui.my)
     }
-    a.hover = .None
-    a.invalidate()
+    if a.hover.is_some() {
+        a.hover = .None
+        a.refresh_hover()
+    }
+}
+
+pub fn App.dropper_active(a: App) -> bool {
+    a.paint.tool == .Dropper && !(a.layered() && a.pane == "notes")
+}
+
+pub fn canvas_gesture(sheet: bool, hand: bool, camera: bool, button: u8, shift: bool) -> str {
+    if !sheet && hand { return "rotate" }
+    if sheet && button != 2 { return "pan-sheet" }
+    if button == 2 && !camera && !shift { return if sheet { "zoom-sheet" } else { "zoom" } }
+    if button == 3 && camera { return "zoom" }
+    if sheet { return "pan-sheet" }
+    if button == 2 || shift { "pan" } else { "rotate" }
 }
 
 priv fn App.motion(mut a: App, mut ui: Ui, e: Event) needs { Native } {
-    let dx = if a.relative { e.dx/ui.scale } else { ui.mx-a.last_x }
-    let dy = if a.relative { e.dy/ui.scale } else { ui.my-a.last_y }
+    let dx = ui.mx-a.last_x
+    let dy = ui.my-a.last_y
+    if a.camera_drag() && a.s.infinite_mouse {
+        let scale = ui.pixel_scale
+        a.nav.velocity = math.Vec2.new((dx*scale).clamp(-12.0,12.0),(dy*scale).clamp(-12.0,12.0))
+        a.nav.moved_at = Native.ticks()
+        a.nav.last_tick = a.nav.moved_at
+    }
     match a.drag {
         "" => {
             if ui.target(ui.mx,ui.my).is_some() { a.point(-1.0,-1.0) }
             else { a.point(ui.mx,ui.my) }
         },
-        "select-text" => a.select_at(mut ui,true),
-        "picker-select" => a.picker.selection.point(mut ui,a.picker.query,a.drag_box,true),
+        "select-text" => a.select_at(mut ui,true,true),
+        "picker-select" => point_field(mut a.picker.search,mut ui,a.drag_box,true,true),
         "start-entry" | "start-folder" | "entry" => a.drag_entry(ui),
         "note-draw" | "note-move" | "note-resize" => a.drag_note(ui.mx,ui.my),
         "surface" | "axis" => a.place_drag(ui.mx,ui.my,e.shift),
         "paint" => a.stroke(ui.mx,ui.my),
-        "rotate" => {
-            if a.hand && !a.placement.active { a.camera.turn(dx,dy) } else { a.camera.orbit(a.volume.w,dx,dy) }
-            a.invalidate()
+        "sample" => a.sample_pane(ui.mx,ui.my,e.shift),
+        "cube" => {
+            let delta = math.Vec2.new(ui.mx,ui.my).sub(a.nav.start)
+            if delta.x.abs().max(delta.y.abs())*ui.pixel_scale > 3.0 {
+                a.drag = "rotate"
+                a.move_camera(ui,delta.x,delta.y)
+            }
         },
+        "rotate" | "zoom" | "zoom-sheet" | "pan" | "pan-sheet" => a.move_camera(ui,dx,dy),
         "sc-orbit" => { a.scenes.camera.orbit(a.scenes.area.w,dx,dy); a.scenes.dirty = true },
         "sc-pan" => { a.scenes.camera.pan(dx,dy); a.scenes.dirty = true },
         "gallery-orbit" => { a.browser.camera.orbit(a.browser.preview.w,dx,dy); a.browser.refresh = true },
@@ -256,8 +318,6 @@ priv fn App.motion(mut a: App, mut ui: Ui, e: Event) needs { Native } {
             a.browser.refresh = true
         },
         "gallery-pan" => { a.browser.camera.pan(dx,dy); a.browser.refresh = true },
-        "pan" => { a.camera.pan(dx,dy); a.invalidate() },
-        "pan-sheet" => { a.sheet.offset = a.sheet.offset.add(math.Vec2.new(dx,dy)); a.invalidate() },
         _ => a.adjust(ui,ui.mx,ui.my),
     }
     a.last_x = ui.mx
@@ -265,10 +325,12 @@ priv fn App.motion(mut a: App, mut ui: Ui, e: Event) needs { Native } {
 }
 
 priv fn App.scroll_view(mut a: App, ui: Ui, e: Event) {
-    if !a.popup.is_empty() { a.popup_scroll = (a.popup_scroll-e.dy*54.0).max(0.0); return }
+    if !a.popup.is_empty() || (a.creating() || a.dialog == "capes") && ui.over(a.popup_bounds) { a.popup_scroll = (a.popup_scroll-e.dy*54.0).max(0.0); return }
+    if a.dialog == "credits" || a.dialog == "release" || a.dialog.starts_with("layer-") || a.dialog.starts_with("preset-") || a.dialog.starts_with("note-") { a.prompt.scroll = (a.prompt.scroll-e.dy*60.0).max(0.0); return }
+    if a.dialog == "move" { a.prompt.transfer.scroll = (a.prompt.transfer.scroll-e.dy*50.0).max(0.0); return }
     if a.dialog == "scenes" {
         if !a.scenes.settings && ui.over(a.scenes.area) { a.scenes.camera.zoom(e.dy); a.scenes.dirty = true }
-        else { a.scenes.scroll = (a.scenes.scroll-e.dy*2.0).max(0.0) }
+        else if !a.scenes.settings { a.scenes.scroll = (a.scenes.scroll-e.dy*47.0).max(0.0) }
         return
     }
     if a.dialog == "catalog" {
@@ -276,19 +338,33 @@ priv fn App.scroll_view(mut a: App, ui: Ui, e: Event) {
         return
     }
     if a.dialog == "settings" {
-        a.prefs.scroll = (a.prefs.scroll-e.dy*3.0).max(0.0)
+        if a.prefs.shortcuts { a.prefs.key_scroll = (a.prefs.key_scroll-e.dy*67.0).max(0.0) }
+        else { a.prefs.scroll = (a.prefs.scroll-e.dy*67.0).max(0.0) }
         return
     }
     if !a.dialog.is_empty() { return }
     if e.ctrl { a.change_zoom(if e.dy > 0.0 { 10 } else { -10 }); return }
     if a.gallery {
         if ui.over(a.browser.tree) { a.browser.tree_scroll -= e.dy*64.0 }
-        else if ui.over(a.browser.preview) {
+        else if ui.over(a.browser.roots) { a.browser.root_scroll -= e.dy*48.0 }
+        else if ui.over(a.browser.detail) && ui.over(a.browser.preview) {
             if a.browser.maps { a.browser.sheet.zoom_about(math.Vec2.new(ui.mx-a.browser.preview.cx(),ui.my-a.browser.preview.cy()),e.dy) }
             else { a.browser.camera.zoom(e.dy) }
             a.browser.refresh = true
+        } else {
+            // Scroll the pane under the pointer before the surrounding page.
+            let amount = -e.dy*36.0
+            if ui.over(a.browser.detail) {
+                let before = a.browser.detail_scroll
+                a.browser.detail_scroll = (before+amount).clamp(0.0,a.browser.detail_max)
+                amount -= a.browser.detail_scroll-before
+            } else if ui.over(a.browser.grid) {
+                let before = a.gallery_scroll
+                a.gallery_scroll = (before+amount).clamp(0.0,a.browser.grid_max)
+                amount -= a.gallery_scroll-before
+            }
+            a.browser.page_scroll = (a.browser.page_scroll+amount).clamp(0.0,a.browser.page_max)
         }
-        else { a.gallery_scroll -= e.dy*82.0 }
         return
     }
     if !a.placement.active && a.parts.open && ui.over(a.parts.box) {
@@ -300,34 +376,65 @@ priv fn App.scroll_view(mut a: App, ui: Ui, e: Event) {
         return
     }
     if !a.placement.active && a.sidebar && ui.mx < a.left {
-        if ui.my < 133.0+a.library_height { a.scroll -= e.dy*52.0 }
+        if !ui.over(ui.workspace.library) { a.color_scroll -= e.dy*32.0 }
         else if a.pane == "notes" { a.notes.scroll -= e.dy*60.0 }
+        else if a.pane == "presets" { a.presets_scroll -= e.dy*51.0 }
         else if a.pane == "layers" { a.layers_scroll -= e.dy*51.0 }
-        else { a.swatch_scroll -= e.dy*30.0 }
+        else { a.scroll -= e.dy*52.0 }
         return
     }
-    if ui.my < 62.0 { a.tab_scroll -= e.dy*50.0; return }
+    if !a.placement.active && a.toolbar && a.s.layout == "floating" && a.has_doc() {
+        if a.docks.wheel(ui,e) { return }
+    }
+    if !a.placement.active && ui.over(ui.workspace.header) {
+        let vertical = ui.workspace.header_limit > 0.0 && !e.shift && e.dy != 0.0
+        let step = if e.dx != 0.0 { e.dx } else { e.dy }
+        let py = ui.my+a.rows_scroll
+        if vertical {
+            a.rows_scroll = (a.rows_scroll-e.dy*36.0).clamp(0.0,ui.workspace.header_limit)
+        } else if ui.workspace.tabs.contains(ui.mx,py) { a.tab_scroll -= step*50.0 }
+        else if ui.workspace.toolbar.contains(ui.mx,py) {
+            a.tools_scroll = (a.tools_scroll-step*40.0).clamp(0.0,(306.0-ui.workspace.toolbar.w).max(0.0))
+        } else if ui.workspace.parameters.contains(ui.mx,py) { a.options_scroll = (a.options_scroll-step*40.0).max(0.0) }
+        return
+    }
     if a.flat.contains(ui.mx,ui.my) {
         a.sheet.zoom_about(math.Vec2.new(ui.mx-a.flat.cx(),ui.my-a.flat.cy()),e.dy)
         a.point(ui.mx,ui.my)
-    } else if a.volume.contains(ui.mx,ui.my) { a.camera.zoom(e.dy) }
-    a.invalidate()
+    } else if a.volume.contains(ui.mx,ui.my) && !a.hand {
+        a.camera.zoom(e.dy)
+        a.redraw_view()
+    }
 }
 
 pub fn App.handle(mut a: App, mut ui: Ui, e: Event) needs { Native, ui.desktop.Host, std.sys.Host } fails { Error } {
-    if a.detached && e.window == a.preview.id { a.preview_event(e); return }
+    if a.detached && e.window == a.preview.id {
+        if e.kind == KEY_DOWN && e.ctrl && e.key == 'q' { a.command(mut ui,"quit")? }
+        else { a.preview_event(mut ui,e) }
+        return
+    }
     if e.kind == QUIT || e.kind == CLOSE { a.pause_walk(ui); a.command(mut ui,"quit")?; return }
     if e.window != 0 && e.window != ui.id { return }
+    if e.kind == DOWN || e.kind == WHEEL || e.kind == BLUR || e.kind == LEAVE || e.kind == KEY_DOWN {
+        ui.hover_tip(false)
+    }
     if a.sampler_event(e)? { return }
     if a.walk.active.is_some() { a.walk_event(ui,e); return }
-    if a.relative && (e.kind == BLUR || e.kind == UP || e.kind == DOWN || e.kind == KEY_DOWN && e.key == 27) {
-        let _ = Native.relative(ui.window,false)
-        a.relative = false
-        if e.kind != UP { a.drag = "" }
+    if e.kind == KEY_DOWN && e.key == 27 && a.drag == "view-divider" {
+        a.s.preview_fraction = a.split_drag.fraction
+        a.drag = ""
+        a.redraw_view()
+        return
+    }
+    if e.kind == KEY_DOWN && e.key == 27 && a.camera_drag() {
+        a.drag = ""
+        a.redraw = true
+        return
     }
     if e.kind == EXPOSED || e.kind == RESIZED { a.invalidate(); return }
     if e.kind == BLUR || e.kind == LEAVE {
-        if e.kind == BLUR { a.editor.end(); a.drag = ""; a.paint.shift = false }
+        ui.cancel_pointer()
+        if e.kind == BLUR { a.editor.end(); a.drag = ""; a.paint.shift = false; a.limit_face = false }
         ui.mx = -1.0
         ui.my = -1.0
         a.point(-1.0,-1.0)
@@ -343,20 +450,34 @@ pub fn App.handle(mut a: App, mut ui: Ui, e: Event) needs { Native, ui.desktop.H
         return
     }
     if e.kind == DROP_COMPLETE { a.dropping = false; a.drop_files(ui)?; return }
-    if e.kind == KEY_DOWN || e.kind == KEY_UP || e.kind == TEXT_INPUT {
-        a.redraw = true
+    if e.kind == MOTION || e.kind == DOWN || e.kind == KEY_DOWN || e.kind == KEY_UP {
         if e.shift != a.paint.shift {
             a.paint.shift = e.shift
-            if a.hover.is_some() { a.invalidate() }
+            if a.hover.is_some() { a.refresh_hover() }
         }
+        if a.limit_face != e.control_key {
+            a.limit_face = e.control_key
+            if a.paint.tool == .Fill && a.hover.is_some() { a.point(ui.mx,ui.my) }
+        }
+    }
+    if e.kind == TEXT_EDITING {
+        if a.picker.listening { compose_text(mut a.picker.search,e) }
+        else if !a.field.is_empty() { compose_text(mut a.input,e) }
+        a.redraw = true
+        return
+    }
+    if e.kind == KEY_DOWN || e.kind == KEY_UP || e.kind == TEXT_INPUT {
+        a.redraw = true
         if e.kind == KEY_UP { return }
         if picking_model(a.popup) { a.picker_key(mut ui,e)?; return }
         if e.key == 27 && !a.popup.is_empty() { a.popup = ""; if a.field == "edit-number" { a.blur(ui) }; return }
+        if a.menu_key(mut ui,e)? { return }
         if !a.dialog.is_empty() {
             if a.dialog == "scenes" {
                 if e.key == 27 {
                     if !a.field.is_empty() { a.blur(ui); a.modal_error = "" }
                     else if a.scenes.removing { a.scenes.removing = false }
+                    else if a.scenes.settings { a.command(mut ui,"sc-close")? }
                     else { a.dismiss(ui) }
                 } else if e.key == 13 || e.scancode == 88 {
                     if a.scenes.removing { a.command(mut ui,"sc-confirm")? }
@@ -365,6 +486,16 @@ pub fn App.handle(mut a: App, mut ui: Ui, e: Event) needs { Native, ui.desktop.H
                 } else if !a.field.is_empty() { a.edit_text(ui,e) }
                 return
             }
+            if a.dialog == "credits" || a.dialog == "release" {
+                let delta = match e.scancode { 74 => -10000000.0f32,75 => -300.0,77 => 10000000.0,78 => 300.0,81 => 20.0,82 => -20.0,_ => 0.0 }
+                if delta != 0.0 { a.prompt.scroll = (a.prompt.scroll+delta).max(0.0); return }
+            }
+            if a.dialog == "resize" && e.scancode == 43 { a.resize_field(ui,a.field != "resize-width"); return }
+            if a.dialog == "move" && e.key == 27 && a.prompt.transfer.new_folder { a.move_resume(ui); return }
+            if a.creating() && a.creation_key(e) { return }
+            if a.dialog == "move" && a.move_keys(ui,e) { return }
+            // A focused folder tree navigates with arrows. Only a name field submits on Enter.
+            if a.dialog == "move" && a.field.is_empty() && (e.key == 13 || e.scancode == 88) { return }
             if a.dialog == "catalog" { a.catalog_key(mut ui,e)?; return }
             if a.dialog == "settings" && a.pref_key(ui,e) { return }
             if e.key == 27 { a.dismiss(ui) }
@@ -388,8 +519,9 @@ pub fn App.handle(mut a: App, mut ui: Ui, e: Event) needs { Native, ui.desktop.H
         if e.key == 27 && !a.pending_scene.is_empty() { a.cancel_scene(); return }
         if e.key == 27 && !a.gallery && a.parts.open { a.parts.open = false; return }
         if e.key == 27 && !a.gallery && a.swatches.open { a.swatches.open = false; return }
+        if e.key == 27 && a.gallery && !a.browser.checked.is_empty() { a.browser.checked.clear(); return }
         if e.key == 27 { a.gallery = false; a.invalidate(); return }
-        if a.gallery && e.key == 13 { a.gallery_command("gallery-open",0)?; return }
+        if a.gallery { return }
         a.popup = ""
         a.shortcut(mut ui,e)?
     }
@@ -397,6 +529,15 @@ pub fn App.handle(mut a: App, mut ui: Ui, e: Event) needs { Native, ui.desktop.H
         a.redraw = true
         ui.mx = e.x/ui.scale
         ui.my = e.y/ui.scale
+        if e.kind == MOTION { ui.hover_tip(a.drag.is_empty()) }
+        if e.kind == MOTION && !a.popup.is_empty() { a.menu_motion(ui) }
+        if e.kind != WHEEL {
+            match ui.route_pointer(e) {
+                .Captured => { return },
+                .Activated => { a.mouse_down(mut ui,e)?; return },
+                .Editor => {},
+            }
+        }
         if e.kind == MOTION {
             a.motion(mut ui,e)
             if a.drag == "entry" && (ui.mx < 0.0 || ui.my < 0.0 || ui.mx >= ui.w || ui.my >= ui.h) {

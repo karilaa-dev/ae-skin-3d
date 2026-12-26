@@ -1,0 +1,178 @@
+namespace skin
+
+@derive(Copy)
+struct TerrainRange { first: u32, count: u32, slot: u32 }
+
+/// Each chunk owns a range of draw calls. Visibility and far-to-near
+/// composition can change every frame without uploading new vertices.
+struct TerrainCache {
+    revision: Option<u64> = .None
+    buffer: u64 = 0
+    starts: Vec<u32> = []
+}
+
+pub fn TerrainCache.close(mut terrain: TerrainCache, device: u64) needs { Native } {
+    if terrain.buffer != 0 { Native.release_buffer(device,terrain.buffer) }
+    terrain = TerrainCache {}
+}
+
+priv fn terrain_vertices(mut vertices: Vec<GpuVertex>, f: WorldFace) {
+    let normal = if f.kind == .Block { f.quad.normal() } else { math.Vec3.ZERO }
+    let plane = normal.dot(f.quad.p[0])
+    for i in [0u64,1,2,0,2,3] {
+        let p = f.quad.p[i]
+        let uv = f.quad.uv[i]
+        let c = f.smooth[i]
+        vertices.push(GpuVertex {
+            x:p.x,y:p.y,z:p.z,flags:f.light.to_f32(),
+            u:uv.x,v:uv.y,ox:c.sky.to_f32(),oy:c.block.to_f32(),
+            red:f.tint.x,green:f.tint.y,blue:f.tint.z,pad:c.ambient.to_f32()/255.0,
+            ux:normal.x,uy:normal.y,vx:normal.z,vy:plane
+        })
+    }
+}
+
+pub fn TerrainCache.upload(mut terrain: TerrainCache, device: u64, pass: u64, w: World, revision: u64) -> bool needs { Native } {
+    if terrain.revision == .Some(revision) { return true }
+    terrain.close(device)
+    let vertices = Vec.with_capacity<GpuVertex>(w.faces*6)
+    for chunk in w.chunks {
+        terrain.starts.push(vertices.len().to_u32())
+        for face in chunk.faces {
+            terrain_vertices(mut vertices,face)
+        }
+    }
+    let size = vertices.len()*std.mem.size_of<GpuVertex>()
+    if size == 0 || size > 0x40000000 { return false }
+    terrain.buffer = Native.gpu_buffer(device,[1,size.to_u32(),0])
+    if terrain.buffer == 0 { return false }
+    let staging = Native.gpu_transfer(device,[0,size.to_u32(),0])
+    if staging == 0 { return false }
+    defer Native.release_transfer(device,staging)
+    if !send_vertices(device,pass,terrain.buffer,staging,vertices,false) { return false }
+    terrain.revision = .Some(revision)
+    true
+}
+
+priv fn terrain_uniforms(cmd: u64, t: TerrainPass) needs { Native } {
+    // SDL GPU exposes a 4 KiB range per Vulkan uniform binding. The
+    // complete lightmap uses all of it, including the fullbright entries.
+    let words = [0.0f32;24]
+    let map = [0.0f32;1024]
+    let v = t.view
+    let p = t.projection
+    let offset = 0u64
+    for c in [v.x_axis,v.y_axis,v.z_axis,v.w_axis] {
+        words[offset] = c.x
+        words[offset+1] = c.y
+        words[offset+2] = c.z
+        words[offset+3] = c.w
+        offset += 4
+    }
+    words[16] = 2.0*p.focal/p.width
+    words[17] = 2.0*p.focal/p.height
+    words[20] = t.eye.x
+    words[21] = t.eye.y
+    words[22] = t.eye.z
+    words[23] = if t.smooth { 1.0 } else { 0.0 }
+    for i in 0..256u64 {
+        let light = t.day.lightmap((i>>4).to_u32(),(i&15).to_u32())
+        map[i*4] = light.x
+        map[1+i*4] = light.y
+        map[2+i*4] = light.z
+    }
+    Native.gpu_window(cmd,0,words,96)
+    Native.gpu_window(cmd,1,map,4096)
+}
+
+/// A box is hidden only when all eight corners lie beyond a single
+/// plane. Testing the outermost corner avoids clipping visible edges.
+@derive(Copy)
+struct ClipPlane {
+    axis: math.Vec3
+    extent: math.Vec3
+    offset: f32
+}
+
+priv fn clip_plane(v: math.Vec4) -> ClipPlane {
+    let axis = math.Vec3.new(v.x,v.y,v.z)
+    ClipPlane { axis, extent:axis.abs(),offset:v.w+0.001 }
+}
+
+priv fn clip_planes(view: math.Mat4, p: Projection) -> [ClipPlane;6] {
+    let rows = view.transpose()
+    let x = rows.x_axis
+    let y = rows.y_axis
+    let z = rows.z_axis
+    let w = rows.w_axis
+    let u = z.scale(-0.5*p.width/p.focal)
+    let v = z.scale(-0.5*p.height/p.focal)
+    [clip_plane(u.add(x)),clip_plane(u.sub(x)),clip_plane(v.add(y)),clip_plane(v.sub(y)),
+     clip_plane(z.neg().sub(w.scale(p.near))),clip_plane(z.add(w.scale(p.far)))]
+}
+
+priv fn FaceGroup.visible(batch: FaceGroup, planes: [ClipPlane;6]) -> bool {
+    let center = batch.high.add(batch.low).scale(0.5)
+    let half = batch.high.sub(batch.low).scale(0.5)
+    for plane in planes {
+        if plane.axis.dot(center)+plane.offset + plane.extent.dot(half) < 0.0 { return false }
+    }
+    true
+}
+
+priv fn Gpu.draw_range(gpu: Gpu, pass: u64, batch: TerrainRange, mut previous: u32) needs { Native } {
+    if previous != batch.slot {
+        Native.gpu_atlas(pass,0,[gpu.sources[batch.slot.to_u64()].texture,gpu.sampler],1)
+        previous = batch.slot
+    }
+    Native.gpu_draw(pass,batch.count,1,batch.first,0)
+}
+
+pub fn Gpu.draw_terrain(gpu: Gpu, cmd: u64, pass: u64, t: TerrainPass, world: World) needs { Native } {
+    Native.gpu_bind(pass,gpu.landscape)
+    Native.gpu_vertices(pass,0,[gpu.terrain.buffer,0],1)
+    terrain_uniforms(cmd,t)
+    let planes = clip_planes(t.view,t.projection)
+    let previous = 0u32
+    let pending: Option<TerrainRange> = .None
+    for translucent in [false,true] {
+        for index in t.chunks {
+            for group in world.chunks[index].groups {
+                if group.translucent != translucent || (group.mob && !t.mobs) || !group.facing(t.eye) || !group.visible(planes) { continue }
+                let batch = TerrainRange {
+                    first:gpu.terrain.starts[index]+6*group.first.to_u32()
+                    count:6*(group.end-group.first).to_u32(),slot:group.slot
+                }
+                if pending is .Some(last) {
+                    if last.slot == batch.slot && last.first+last.count == batch.first {
+                        let combined = last
+                        combined.count += batch.count
+                        pending = .Some(combined)
+                        continue
+                    }
+                    gpu.draw_range(pass,last,mut previous)
+                }
+                pending = .Some(batch)
+            }
+        }
+    }
+    if pending is .Some(last) { gpu.draw_range(pass,last,mut previous) }
+}
+
+test "mesh culling retains boxes crossing the camera or a frustum edge" {
+    let p = Projection {width:100.0,height:60.0,focal:50.0,near:1.0,far:100.0}
+    let planes = clip_planes(math.Mat4.IDENTITY,p)
+    let b = FaceGroup { first:0,end:1,slot:0,translucent:false,mob:false,low:math.Vec3.new(-1.0,-1.0,-2.0),high:math.Vec3.ONE }
+    assert b.visible(planes)
+    b.low = math.Vec3.new(1.9,-1.0,-2.0)
+    b.high = math.Vec3.new(3.0,1.0,-1.0)
+    assert b.visible(planes)
+    b.low.x = 2.1
+    assert !b.visible(planes)
+    b.low = math.Vec3.new(0.0,1.3,-2.0)
+    b.high.y = 3.0
+    assert !b.visible(planes)
+    b.low = math.Vec3.new(0.0,0.0,-110.0)
+    b.high = math.Vec3.new(2.0,2.0,-101.0)
+    assert !b.visible(planes)
+}

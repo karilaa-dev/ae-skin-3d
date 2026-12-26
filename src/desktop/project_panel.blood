@@ -1,0 +1,137 @@
+namespace skin
+
+// A project replaces the top of the explorer. Its color tools remain
+// accessible while working with any layer, preset or annotation.
+pub fn App.project_panel(mut a: App, mut host: Ui, box: Rect) needs { Native, std.sys.Fs } {
+    let t = host.colors
+    let explore = a.pane == "explorer"
+    let notes = a.pane == "notes"
+    let y = box.y+4.0
+    host.icon_button(rect(4.0,y,30.0,30.0),"folder","project-explorer","Skin explorer",explore)
+    let labels = ["Layers","Presets","Notes"]
+    let widths = [host.width(host.tr("Layers"))+22.0,host.width(host.tr("Presets"))+22.0,host.width(host.tr("Notes"))+22.0]
+    let all = widths[0]+widths[1]+widths[2]
+    let scale = ((box.w-76.0)/all).min(1.0)
+    host.rounded(rect(38.0,y+1.0,all*scale+2.0,28.0),t.canvas,6.0)
+    let x = 40.0f32
+    for j in 0..3u64 {
+        let width = widths[j]*scale
+        let id = ["layers-pane","presets-pane","notes"][j]
+        host.press(rect(x,y+3.0,width-2.0,24.0),labels[j],id,.Segment,0,a.pane == ["layers","presets","notes"][j])
+        x += width
+    }
+    if notes {
+        let visible = a.editor.docs[a.editor.active].project.show_overlays
+        host.icon_button(rect(box.right()-29.0,y,26.0,30.0),if visible { "eye" } else { "eye-off" },"note-show","Show notes and references")
+    }
+    host.fill(rect(box.x,box.y+38.0,box.w,1.0),t.line)
+    let area = rect(box.x,box.y+39.0,box.w,(box.h-39.0).max(0.0))
+    if explore { a.explorer(mut host,area); return }
+    host.clip(area)
+    if notes { a.note_panel(mut host,area) }
+    else if a.pane == "presets" { a.preset_panel(mut host,area) }
+    else { a.layer_panel(mut host,area) }
+    host.unclip()
+}
+
+priv fn App.layer_panel(mut a: App, mut host: Ui, area: Rect) needs { Native, std.sys.Fs } {
+    let i = a.editor.active
+    let t = host.colors
+    let count = a.editor.docs[i].project.layers.len()
+    let active = a.editor.docs[i].project.active
+    let y = area.y+5.0
+    let step = ((area.w-103.0)/6.0).min(26.0)
+    let can = [true,true,true,active+1<count,active>0,count>1]
+    for j in 0..6u64 {
+        let icon = ["plus","import","clone","arrow-up","arrow-down","delete"][j]
+        let id = ["layer-plus","import-layers","layer-clone","layer-arrow-up","layer-arrow-down","layer-delete"][j]
+        let hint = ["New transparent layer","Import layers","Duplicate layer","Move layer up","Move layer down","Delete layer"][j]
+        host.icon_button(rect(4.0+j.to_f32()*step,y,step,27.0),icon,id,hint,false,0,can[j],15.0)
+    }
+    let merge = a.layers.can_merge(a.editor.docs[i].project)
+    host.box_button(rect(4.0+6.0*step,y,62.0,28.0),"Merge","layer-merge",false,merge)
+    host.icon_button(rect(area.right()-33.0,y,30.0,28.0),"download","save-as","Export as PNG")
+    let list = rect(area.x+4.0,area.y+37.0,area.w-8.0,(area.h-37.0).max(0.0))
+    let rows = count.to_f32()*34.0
+    a.layers_scroll = a.layers_scroll.clamp(0.0,(rows+78.0-list.h).max(0.0))
+    host.clip(list)
+    for j in 0..count {
+        let k = count-j-1
+        let r = rect(list.x,list.y+j.to_f32()*34.0-a.layers_scroll,list.w,34.0)
+        if r.bottom() <= list.y || r.y >= list.bottom() { continue }
+        let selected = k == active || a.layers.ids.contains(a.editor.docs[i].project.layers[k].id)
+        let visible = a.editor.docs[i].project.layers[k].visible
+        if selected || host.over(r) { host.rounded(r,if selected { t.selected } else { t.hover }) }
+        host.action(r,"layer-select",k)
+        host.icon_button(rect(r.x+1.0,r.y+3.0,28.0,28.0),if visible { "eye" } else { "eye-off" },"layer-visible","Toggle visibility",false,k, true,15.0)
+        let thumb = rect(r.x+30.0,r.y+4.0,26.0,26.0)
+        host.head("layer/$j",project_thumbnail(a.editor.docs[i].project.layers[k].texture),thumb)
+        host.text(a.editor.docs[i].project.layers[k].name,r.x+64.0,r.cy(),if visible { t.text } else { t.muted },13,false,r.w-99.0)
+        host.icon_button(rect(r.right()-33.0,r.y+2.0,28.0,30.0),"rename","layer-edit","Rename layer",false,k, true,15.0)
+    }
+    let at = list.y+rows+16.0-a.layers_scroll
+    let hint = if a.layers.ids.len() < 2 {
+        if std.os.macos() { "Cmd-click to select layers or Shift-click for a range" }
+        else { "Ctrl-click to select layers or Shift-click for a range" }
+    } else if merge { "Merge selected layers" } else { "Show all selected layers to merge them" }
+    host.wrap(host.tr(hint),12.0,at,list.w-16.0,t.muted,2)
+    host.text(host.tr("Drop a PNG here to add a layer"),12.0,at+48.0,t.muted,12,false,list.w-16.0)
+    host.unclip()
+}
+
+priv fn App.preset_panel(mut a: App, mut host: Ui, area: Rect) needs { Native, std.sys.Fs } {
+    let i = a.editor.active
+    let t = host.colors
+    let count = a.editor.docs[i].project.presets.len()
+    host.box_button(rect(4.0,area.y+5.0,124.0,28.0),"Save as preset…","preset-save")
+    host.icon_button(rect(area.right()-35.0,area.y+5.0,30.0,28.0),"download","save-as","Export as PNG")
+    let list = rect(4.0,area.y+37.0,area.w-8.0,(area.h-37.0).max(0.0))
+    let rows = count.to_f32()*34.0
+    a.presets_scroll = a.presets_scroll.clamp(0.0,(rows+84.0-list.h).max(0.0))
+    host.clip(list)
+    for j in 0..count {
+        let r = rect(list.x,list.y+j.to_f32()*34.0-a.presets_scroll,list.w,33.0)
+        if r.bottom() <= list.y || r.y >= list.bottom() { continue }
+        let name = a.editor.docs[i].project.presets[j].name.clone()
+        let label = host.shortened(name,r.w-108.0)
+        host.widget(Widget { bounds:r,label:name.clone() },"preset-apply",j)
+        host.text(label,r.x+8.0,r.cy(),t.text)
+        for k in 0..3u64 {
+            let icon = ["save","rename","delete"][k]
+            let id = ["preset-replace","preset-rename","preset-delete"][k]
+            host.icon_button(rect(r.right()-92.0+30.0*k.to_f32(),r.y+2.0,29.0,29.0),icon,id,["Update preset","Rename preset","Delete preset"][k],false,j)
+        }
+    }
+    host.wrap(host.tr("Each preset remembers layer order and visibility. Editing a shared layer changes every preset that uses it."),12.0,list.y+15.0+rows-a.presets_scroll,list.w-14.0,t.muted,4)
+    host.unclip()
+}
+
+/// Fit the entire texture in the same 32 × 32 checkerboard used for layer
+/// and reference previews. Never retain a second HD texture for a list row.
+pub fn project_thumbnail(texture: image.Image) -> image.Image {
+    let bitmap = blank(32,32)
+    let fit = texture.w.to_f32().max(texture.h.to_f32()).max(1.0)/32.0
+    for y in 0..32u32 {
+        let v = (y.to_f32()-15.5)*fit+0.5*texture.h.to_f32()
+        for x in 0..32u32 {
+            let u = (x.to_f32()-15.5)*fit+0.5*texture.w.to_f32()
+            let c = if ((x>>3)^(y>>3))&1 == 0 { rgba(0x7d8285) } else { rgba(0x9ca0a2) }
+            if u >= 0.0 && v >= 0.0 && u < texture.w.to_f32() && v < texture.h.to_f32() {
+                c = over(texel(texture,u.to_u32(),v.to_u32()),c)
+            }
+            put(mut bitmap,(y*32+x).to_u64(),c)
+        }
+    }
+    move bitmap
+}
+
+test "layer previews letterbox rectangular images and preserve transparency over checks" {
+    let img = blank(64,32)
+    put(mut img,65,rgba(0xef410a))
+    let tile = project_thumbnail(img)
+    assert tile.w == 32 && tile.h == 32
+    assert texel(tile,0,0) == rgba(0x7d8285)
+    assert texel(tile,0,8) == rgba(0xef410a)
+    assert texel(tile,7,8) == rgba(0x9ca0a2)
+    assert texel(tile,8,8) == rgba(0x7d8285)
+}

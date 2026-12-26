@@ -1,0 +1,71 @@
+namespace skin
+
+/// Keep the original face order for alpha blending. Groups share one
+/// texture atlas, pass, and bounding box for drawing and ray queries.
+@derive(Copy)
+pub struct FaceGroup {
+    first: u64, end: u64, slot: u32
+    translucent: bool, mob: bool
+    low: math.Vec3, high: math.Vec3
+    normal: math.Vec3 = math.Vec3.ZERO
+    plane: f32 = 0.0
+}
+
+pub fn Chunk.group_faces(mut chunk: Chunk) {
+    chunk.groups.clear()
+    for i in 0..chunk.faces.len() {
+        let face = chunk.faces[i]
+        let slot = face.atlas()
+        let mob = face.kind == .Mob
+        let low = face.quad.p[0]
+        let high = low
+        for p in face.quad.p {
+            low = low.min(p)
+            high = high.max(p)
+        }
+        let n = chunk.groups.len()
+        let normal = if face.kind == .Block { face.quad.normal() } else { math.Vec3.ZERO }
+        let plane = normal.dot(face.quad.p[0])
+        if n > 0 {
+            let last = chunk.groups[n-1]
+            if i-last.first < 32 && last.slot == slot && last.mob == mob && last.translucent == face.translucent {
+                last.low = last.low.min(low)
+                last.high = last.high.max(high)
+                last.end = i+1
+                if last.normal != normal { last.normal = math.Vec3.ZERO }
+                last.plane = last.plane.min(plane)
+                chunk.groups[n-1] = last
+                continue
+            }
+        }
+        chunk.groups.push(FaceGroup { first:i,end:i+1,slot,translucent:face.translucent,mob,low,high,normal,plane })
+    }
+}
+
+pub fn FaceGroup.facing(group: FaceGroup, eye: math.Vec3) -> bool {
+    group.normal == math.Vec3.ZERO || group.normal.dot(eye) >= group.plane-0.0001
+}
+
+priv fn slab(a: f32, b: f32, origin: f32, direction: f32, mut near: f32, mut far: f32) -> bool {
+    if direction.abs() < 0.0000000001 { return origin >= a && origin <= b }
+    let u = (a-origin)/direction
+    let v = (b-origin)/direction
+    near = near.max(u.min(v))
+    far = far.min(u.max(v))
+    near <= far
+}
+
+pub fn FaceGroup.crosses(g: FaceGroup, eye: math.Vec3, ray: math.Vec3, lower: f32, upper: f32) -> bool {
+    let near = lower
+    let far = upper
+    slab(g.low.x,g.high.x,eye.x,ray.x,mut near,mut far) &&
+    slab(g.low.y,g.high.y,eye.y,ray.y,mut near,mut far) &&
+    slab(g.low.z,g.high.z,eye.z,ray.z,mut near,mut far)
+}
+
+test "parallel and grazing rays intersect the same face group as its corners" {
+    let box = FaceGroup { first:0,end:2,slot:3,translucent:false,mob:false,low:math.Vec3.ZERO,high:math.Vec3.ONE }
+    assert box.crosses(math.Vec3.new(0.0,1.0,2.0),math.Vec3.NEG_Z,0.0,4.0)
+    assert !box.crosses(math.Vec3.new(1.01,1.0,2.0),math.Vec3.NEG_Z,0.0,4.0)
+    assert !box.crosses(math.Vec3.new(0.25,0.25,2.0),math.Vec3.NEG_Z,0.0,0.9)
+}

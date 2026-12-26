@@ -1,0 +1,56 @@
+namespace skin
+
+/// The nine-texel HUD sprite is centered in a 15×15 GUI cell. Use
+/// disjoint spans so the intersection is inverted exactly once.
+priv fn crosshair_rects(w: u32, h: u32) -> [Rect;3] {
+    let scale = std.num.max(1u32,std.num.min(w/320,h/240))
+    let s = scale.to_f32()
+    let x = (((w+scale-1)/scale).to_i32()-15)/2+7
+    let y = (((h+scale-1)/scale).to_i32()-15)/2+7
+    let cx = x.to_f32()*s
+    let cy = y.to_f32()*s
+    [rect(cx-4.0*s,cy,9.0*s,s),rect(cx,cy-4.0*s,s,4.0*s),rect(cx,cy+s,s,4.0*s)]
+}
+
+pub fn invert_crosshair(mut img: image.Image) {
+    for r in crosshair_rects(img.w,img.h) {
+        let clip = r.intersection(rect(0.0,0.0,img.w.to_f32(),img.h.to_f32()))
+        if clip.w <= 0.0 || clip.h <= 0.0 { continue }
+        for y in clip.y.to_u64()..clip.bottom().to_u64() {
+            for x in clip.x.to_u64()..clip.right().to_u64() {
+                let index = y*img.w.to_u64()+x
+                let c = pixel_at(img,index)
+                put(mut img,index,[255-c[0],255-c[1],255-c[2],255])
+            }
+        }
+    }
+}
+
+pub fn Ui.paint_crosshair(host: Ui, box: Rect) needs { Native } {
+    // White times ONE_MINUS_DST_COLOR, zero destination contribution.
+    // Compose in the renderer before screenshot capture, with no readback.
+    let inverse = Native.custom_blend(8,1,1,2,1,1)
+    if !Native.blend(host.renderer,inverse) { return }
+    let scale = host.pixel_scale
+    let w = (box.w*scale).round().to_u32()
+    let h = (box.h*scale).round().to_u32()
+    host.ink(0xffffff)
+    for span in crosshair_rects(w,h) {
+        let r = span.intersection(rect(0.0,0.0,w.to_f32(),h.to_f32()))
+        if r.w <= 0.0 || r.h <= 0.0 { continue }
+        let _ = Native.fill(host.renderer,[box.x+r.x/scale,box.y+r.y/scale,r.w/scale,r.h/scale])
+    }
+    let _ = Native.blend(host.renderer,1)
+}
+
+test "first-person HUD inverts the center once at native GUI scale" {
+    let tiny = blank(1,1)
+    invert_crosshair(mut tiny)
+    assert pixel_at(tiny,0) == [255u8;4]
+    let view = blank(640,480)
+    put(mut view,238*640+318,[179,207,255,80])
+    invert_crosshair(mut view)
+    assert texel(view,318,238) == [76u8,48,0,255]
+    assert texel(view,310,238)[0] == 255 && texel(view,309,238)[0] == 0
+    assert texel(view,319,247)[0] == 255 && texel(view,320,247)[0] == 0
+}
