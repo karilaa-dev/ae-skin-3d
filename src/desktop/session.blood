@@ -280,8 +280,11 @@ pub fn App.refresh(mut a: App) needs { std.sys.Fs } {
     a.waiting.reverse()
     a.library = move items
     if !a.browser.checked.is_empty() {
-        let current_items = a.library
-        a.browser.checked.retain { path => (current_items.find_index { e => e.path == path && e.kind != .Folder }).is_some() }
+        indices.clear()
+        for i in 0..a.library.len() {
+            if a.library[i].kind != .Folder { indices.insert(a.library[i].path.clone(),i) }
+        }
+        a.browser.checked.retain { path => indices.contains(path) }
     }
     refresh_paths(mut a.editor,a.library)
     let current = a.path()

@@ -284,3 +284,59 @@ test "library batches reject changed revisions and follow unique moves across re
         assert read_file(file)? != bytes
     }
 }
+
+test "a partial indexing batch resumes in order before later targets" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("Skins")?
+        ensure_dir(root)?
+        let a = App { paths:isolated_paths(temp.path()),s:Settings { skin_directories:[root.clone()] },
+                      catalog:[],grass:blank(0,0) }
+        let bytes = encoded(blank(64,64))?
+        for name in ["A.png","B.png","C.png","D.png"] { create_file(std.path.join(root,name),bytes)? }
+        a.refresh()
+        for i in 1..5u64 {
+            let work = a.index_targets()
+            assert work.len() == 5-i && work[0].index == i
+            let batch = read_batch(work,"",bytes.len()+1)
+            assert batch.indices == [i]
+            a.apply_batch(batch)?
+        }
+        assert a.waiting.is_empty() && indexed_models(a.paths.database)?.len() == 4
+    }
+}
+
+test "batching identical skins preserves individual IDs, conflicting assignments and moves" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let db = temp.join("library.sqlite3")?
+        let image = blank(64,64)
+        let bytes = encoded(image)?
+        let records: Vec<SkinFingerprint> = []
+        for i in 0..5u64 {
+            let path = temp.join("Copy $i.png")?
+            create_file(path,bytes)?
+            records.push(fingerprint(path,std.sys.Fs.stat(path)?,bytes,image,""))
+        }
+        records[0].legacy = .Some("Mobs/Wolf")
+        records[2].legacy = .Some(ALEX.clone())
+        records[3].detected = STEVE.clone()
+        let results = index_batch(db,records)?
+        assert results[0].model == "Mobs/Wolf" && results[1].model == "Mobs/Wolf"
+        assert results[2].model == ALEX && results[3].model == STEVE
+        let ids: Set<i64> = []
+        for result in results { assert result.id > 0 && ids.insert(result.id) }
+        let renamed = temp.join("Renamed.png")?
+        std.sys.Fs.rename(records[1].path,renamed)?
+        let fresh = temp.join("New copy.png")?
+        create_file(fresh,bytes)?
+        let moved = fingerprint(renamed,std.sys.Fs.stat(renamed)?,bytes,image,"")
+        let other = fingerprint(fresh,std.sys.Fs.stat(fresh)?,bytes,image,"")
+        let next = index_batch(db,[moved.clone(),other.clone(),other.clone(),moved.clone()])?
+        assert next[0].id == results[1].id && next[3].id == next[0].id
+        assert !ids.contains(next[1].id) && next[1].id == next[2].id
+        assert next[2].model == other.detected
+    }
+}

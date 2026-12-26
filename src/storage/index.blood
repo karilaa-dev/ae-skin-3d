@@ -27,12 +27,13 @@ pub struct LibraryBatch {
     pub indices: Vec<u64> = []
     pub projects: Map<u64,str> = Map.new<u64,str>()
     pub skipped: Vec<u64> = []
+    remaining: Vec<u64> = []
     pub changed: bool = false
 }
 
 pub fn App.index_targets(mut a: App) -> Vec<IndexTarget> {
     let targets: Vec<IndexTarget> = []
-    while targets.len() < 32 {
+    while targets.len() < 256 {
         let i = a.waiting.pop() ?? { break }
         if i >= a.library.len() { continue }
         let item = a.library[i]
@@ -42,10 +43,14 @@ pub fn App.index_targets(mut a: App) -> Vec<IndexTarget> {
     targets
 }
 
-pub fn read_batch(targets: Vec<IndexTarget>, cache: str) -> LibraryBatch needs { std.sys.Fs } {
+pub fn read_batch(targets: Vec<IndexTarget>, cache: str, byte_budget: u64 = 67108864) -> LibraryBatch needs { std.sys.Fs } {
     let batch = LibraryBatch {}
+    // Amortize durable commits across many small skins, but publish HD
+    // results promptly. Only one source image is retained at a time.
+    let bytes = 0u64
     for item in targets {
         if std.tasks.scope_cancelled() { break }
+        if bytes > 0 && bytes >= byte_budget { batch.remaining.push(item.index); continue }
         let project = item.kind == .Project
         let path = if project { std.path.join(item.file,MANIFEST) } else { item.file.clone() }
         let st = std.sys.Fs.lstat(path) ?? { batch.skipped.push(item.index); continue }
@@ -54,26 +59,34 @@ pub fn read_batch(targets: Vec<IndexTarget>, cache: str) -> LibraryBatch needs {
             continue
         }
         let data = read_file(path,if project { 16777216u64 } else { 134217728u64 }) ?? { batch.skipped.push(item.index); continue }
+        bytes += data.len()
         if project {
             let manifest = std.json.decode_bytes<Manifest>(data) ?? { batch.skipped.push(item.index); continue }
             batch.projects.insert(item.index,manifest.model.clone())
         } else {
             let img = skin_png(data) ?? { batch.skipped.push(item.index); continue }
+            bytes += img.pixels.len()
             batch.skins.push(fingerprint(path,st,data,img,cache))
             batch.indices.push(item.index)
         }
     }
+    batch.remaining.reverse()
     batch
 }
 
 pub fn App.apply_batch(mut a: App, batch: LibraryBatch) needs { std.sys.Fs } fails { Error } {
+    a.finish_batch(batch,try index_batch(a.paths.database,batch.skins))?
+}
+
+fn App.finish_batch(mut a: App, batch: LibraryBatch, result: Result<Vec<Identity>,bsqlite.Error>) needs { std.sys.Fs } fails { Error } {
+    for i in batch.remaining { a.waiting.push(i) }
     if batch.changed { a.rescan = true }
     for i in batch.skipped { a.library[i].indexed = true }
     for i in batch.projects.keys() {
         a.library[i].indexed = true
         a.library[i].model = batch.projects.get_cloned(i) ?? ""
     }
-    let ids = index_batch(a.paths.database,batch.skins) ?? { fail problem("Could not update the library index") }
+    let .Ok(ids) = result else { fail problem("Could not update the library index") }
     for i in 0..ids.len() {
         let index = batch.indices[i]
         let record = batch.skins[i]
@@ -87,11 +100,14 @@ pub fn App.apply_batch(mut a: App, batch: LibraryBatch) needs { std.sys.Fs } fai
             if old == record.path || exists(old) || a.editor.docs[j].digest != std.enc.hex_32(record.encoded) { continue }
             a.editor.docs[j].path = record.path.clone()
             a.editor.docs[j].file_id = record.stat.file_id()
+            a.redraw = true
             if a.selected == old { a.selected = record.path.clone(); a.folder = parent(a.selected) }
             if a.browser.selection == old { a.browser.selection = record.path.clone() }
             if a.editor.active == j { a.s.last_skin = .Some(record.path.clone()); a.config_dirty = true }
         }
     }
-    if a.gallery { a.browser.keys.clear() }
-    a.redraw = true
+    // Indexing sets model hints. Only a model filter changes the sorted
+    // results. Visible cards compare their own model and file revision.
+    if !a.browser.filter.is_empty() { a.browser.list.source = .None }
+    if a.gallery { a.redraw = true }
 }

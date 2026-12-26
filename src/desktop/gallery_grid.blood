@@ -29,11 +29,10 @@ priv fn App.gallery_header(a: App, mut host: Ui, r: Rect, tree: bool) needs { Na
     host.fill(rect(r.x,r.bottom()-1.0,r.w,1.0),t.line)
 }
 
-priv fn App.gallery_filters(a: App, mut host: Ui, area: Rect, items: Vec<u64>) -> f32 needs { Native,std.sys.Fs } {
+priv fn App.gallery_filters(a: App, mut host: Ui, area: Rect) -> f32 needs { Native,std.sys.Fs } {
     let t = host.colors
-    let n = items.len()
-    let folders = 0u64
-    for i in items { if a.library[i].kind == .Folder { folders += 1 } }
+    let n = a.browser.list.items.len()
+    let folders = a.browser.list.folders
     let skins = n-folders
     let summary = if folders == 1 { "1 folder · " } else if folders > 1 { "$folders folders · " } else { "" }
     summary.push(if skins == 1 { "1 skin" } else { "$skins skins" })
@@ -110,11 +109,11 @@ priv fn App.gallery_roots(mut a: App, mut host: Ui, area: Rect) needs { Native,s
     host.unclip()
 }
 
-priv fn App.select_gallery_item(mut a: App, items: Vec<u64>) needs { std.sys.Fs } {
+priv fn App.select_gallery_item(mut a: App) needs { std.sys.Fs } {
     if !a.browser.select_first { return }
     a.browser.select_first = false
     let first: Option<u64> = .None
-    for i in items {
+    for i in a.browser.list.items {
         if a.library[i].kind == .Folder { continue }
         if a.library[i].path == a.browser.selection && a.browser.texture.w > 0 { return }
         if first.is_none() { first = .Some(i) }
@@ -148,34 +147,42 @@ pub fn App.draw_gallery(mut a: App, mut host: Ui, r: Rect) needs { Native, std.s
     let width = if stacked { 0.0f32 } else { gallery_width(r.w,sidebar,a.browser.split) }
     if !stacked && a.browser.split == 0.0 { a.browser.split = width }
     let column = rect(r.x+sidebar,top,r.w-sidebar-width,height)
-    let items = a.gallery_items()
-    a.select_gallery_item(items)
+    a.update_gallery_list()
+    a.select_gallery_item()
+    let count = a.browser.list.items.len()
     a.browser.roots = ZERO_RECT
     if !tree && a.s.skin_directories.len() > 1 {
         a.gallery_roots(mut host,column)
         column.y += 32.0
         column.h -= 32.0
     }
-    let start_y = a.gallery_filters(mut host,column,items)
+    let start_y = a.gallery_filters(mut host,column)
     let area = rect(column.x,start_y,column.w,(column.bottom()-start_y).max(0.0))
     a.browser.grid = area.intersection(viewport)
     let side = gallery_card_side(a.s.gallery_card_size).min(area.w-24.0)
     let cell = side+8.0
     let columns = ((area.w-16.0)/cell).floor().max(1.0).to_u64()
-    let rows = (items.len()+columns-1)/columns
+    let rows = (count+columns-1)/columns
     let content = rows.to_f32()*cell+16.0+if a.browser.checked.is_empty() { 0.0 } else { 58.0 }
     a.browser.grid_max = (content-area.h).max(0.0)
     a.gallery_scroll = a.gallery_scroll.clamp(0.0,a.browser.grid_max)
     let start = ((a.gallery_scroll-12.0).max(0.0)/cell).floor().to_u64()*columns
-    let end = std.num.min(items.len(),start+(area.h/cell+3.0).to_u64()*columns)
+    let span = (area.h/cell+3.0).to_u64()*columns
+    let end = std.num.min(count,start+span)
+    // Never reuse a texture still referenced by this frame's display list.
+    // Absolute row positions keep overlapping cards resident across scrolls.
+    let slots = std.num.max(64u64,span)
     host.clip(area)
     host.action(area,"gallery-space")
-    if items.is_empty() { host.center("No matching items",area,t.muted,15) }
+    if count == 0 { host.center("No matching items",area,t.muted,15) }
     for k in start..end {
         let x = area.x+12.0+cell*(k%columns).to_f32()
         let y = area.y+12.0+cell*(k/columns).to_f32()-a.gallery_scroll
         let box = rect(x,y,side,side)
-        if box.bottom() > area.y && box.y < area.bottom() { a.gallery_card(mut host,items[k],k-start,box,area) }
+        if box.bottom() > area.y && box.y < area.bottom() {
+            let j = a.browser.list.items[k]
+            a.gallery_card(mut host,j,k%slots,box,area)
+        }
     }
     host.unclip()
     if content > area.h {

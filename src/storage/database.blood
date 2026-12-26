@@ -105,13 +105,38 @@ priv fn blob_at(rows: bsqlite.RowSet, row: u64, col: u64) -> [u8] {
     cell.as_blob() ?? []
 }
 
-priv fn lookup_identity(mut db: bsqlite.Database, path: str, native: [u8], pixels: [u8], hash: [u8])
+/// A pack can contain many copies of the same template. Keep the set of
+/// live siblings for one run of identical files in one write transaction.
+/// A move, a hard link, a pending save or a legacy row always gets the full
+/// identity check. A new copy inherits a model only if all copies agree.
+priv struct Siblings {
+    collect: bool = false
+    encoded: Option<[u8;32]> = .None
+    files: Set<str> = Set.new<str>()
+    paths: Set<str> = Set.new<str>()
+    models: Set<str> = Set.new<str>()
+}
+
+priv fn Siblings.model(s: Siblings) -> str {
+    if s.models.len() == 1 { return s.models.items_view()[0].clone() }
+    ""
+}
+
+priv fn lookup_identity(mut db: bsqlite.Database, record: SkinFingerprint, native: [u8], mut copies: Siblings)
     -> Identity needs { std.sys.Fs } fails { bsqlite.Error } {
+    let path = record.path
+    let hash = record.encoded
+    if copies.encoded == .Some(hash) && !copies.paths.contains(path) && !copies.files.contains(std.enc.hex_str(native)) {
+        return Identity { model:copies.model() }
+    }
+    copies.encoded = .None
     // Pending rows must precede historical pixels. After an interrupted
     // publication a copy of the old skin cannot claim the new document.
     let pending = db.query("SELECT document,model,destination,native_id,encoded,token FROM pending_save")?
     let rows = db.query_params("SELECT id,model,path,native_id,encoded FROM skin WHERE pixels=? ORDER BY id",
-        [bsqlite.OwnedVal.blob(pixels)])?
+        [bsqlite.OwnedVal.blob(record.pixels)])?
+    let collect = copies.collect && pending.len() == 0
+    if collect { copies.files.clear(); copies.paths.clear() }
     let missing: Vec<Identity> = []
     let identical: Vec<Identity> = []
     let choices: Set<str> = []
@@ -131,6 +156,11 @@ priv fn lookup_identity(mut db: bsqlite.Database, path: str, native: [u8], pixel
                 for byte in token { candidate.published.push(byte) }
             } else if published.contains(candidate.id) && was_moved(old,prior_id) { continue }
             if std.bytes.eq(native,prior_id) || (old == path && prior_id.len() == 0) { return candidate }
+            if prior_id.is_empty() || old == path { collect = false }
+            if collect {
+                let _ = copies.files.insert(std.enc.hex_str(prior_id))
+                let _ = copies.paths.insert(old.clone())
+            }
             if old != path && was_moved(old,prior_id) {
                 if (missing.find_index { previous => previous.id == candidate.id }).is_some() { continue }
                 if same_bytes { identical.push(candidate.clone()) }
@@ -143,13 +173,17 @@ priv fn lookup_identity(mut db: bsqlite.Database, path: str, native: [u8], pixel
     if !missing.is_empty() {
         choices.clear()
         for item in missing { let _ = choices.insert(item.model.clone()) }
+    } else if collect {
+        copies.encoded = .Some(hash)
+        copies.models = move choices
+        return Identity { model:copies.model() }
     }
     if choices.len() == 1 { return Identity { model: choices.items_view()[0].clone() } }
     Identity {}
 }
 
-/// A worker computes these fingerprints without retaining a decoded
-/// image. Only the main task owns write transactions on the library.
+/// The indexer computes these fingerprints without retaining a decoded
+/// image. Database transactions are serialized with editor commands.
 pub struct SkinFingerprint {
     pub path: str
     pub stat: std.sys.Stat
@@ -170,7 +204,7 @@ pub fn fingerprint(path: str, st: std.sys.Stat, data: [u8], img: image.Image, ca
                       legacy:legacy_choice(cache,path,st),detected:move model,switched }
 }
 
-priv fn write_record(mut db: bsqlite.Database, record: SkinFingerprint, model: str = "", known: i64 = 0, expected: str = "")
+priv fn write_record(mut db: bsqlite.Database, record: SkinFingerprint, mut copies: Siblings, model: str = "", known: i64 = 0, expected: str = "")
     -> Identity needs { std.sys.Fs } fails { bsqlite.Error } {
     let st = record.stat
     let path = record.path
@@ -178,7 +212,7 @@ priv fn write_record(mut db: bsqlite.Database, record: SkinFingerprint, model: s
     let pixels = record.pixels
     let hash = record.encoded
     let found = if known > 0 && expected.is_empty() { Identity { id:known } }
-                else { lookup_identity(mut db,path,native,pixels,hash)? }
+                else { lookup_identity(mut db,record,native,mut copies)? }
     if !expected.is_empty() {
         if found.id != known { fail .Busy }
         let prior = db.query_params("SELECT model,encoded FROM skin WHERE id=?", [bsqlite.OwnedVal.Int(found.id)])?
@@ -202,6 +236,11 @@ priv fn write_record(mut db: bsqlite.Database, record: SkinFingerprint, model: s
     if found.id == 0 {
         let _ = db.exec_params("INSERT INTO skin(path,native_id,pixels,encoded,model,revision) VALUES(?,?,?,?,?,?)",params)?
         found.id = db.last_insert_rowid()
+        if copies.encoded.is_some() {
+            let _ = copies.files.insert(std.enc.hex_str(native))
+            let _ = copies.paths.insert(path.clone())
+            let _ = copies.models.insert(found.model.clone())
+        }
     } else {
         let _ = db.exec_params("DELETE FROM skin WHERE path=? AND native_id=? AND encoded=? AND id<>?",
             [key.clone(), os_id.clone(), bytes.clone(), .Int(found.id)])?
@@ -235,7 +274,8 @@ priv fn index_file(db_path: str, path: str, st: std.sys.Stat, data: [u8], img: i
     if st.file_id() != latest.file_id() || file_revision(st) != file_revision(latest) || !file_matches(path,std.enc.hex_32(hash)) {
         fail .Busy
     }
-    let found = write_record(mut db,record,model,known,expected)?
+    let single = Siblings {}
+    let found = write_record(mut db,record,mut single,model,known,expected)?
     let _ = db.exec("COMMIT")?
     found
 }
@@ -384,10 +424,13 @@ pub fn index_batch(path: str, records: Vec<SkinFingerprint>) -> Vec<Identity> ne
     defer bsqlite.Database.close(move db)
     let _ = db.exec("BEGIN IMMEDIATE")?
     migrate(mut db)?
-    for record in records {
+    let copies = Siblings {}
+    for i in 0..records.len() {
+        let record = records[i]
         if (try std.sys.Fs.lstat(record.path)) is .Ok(current) {
             if same_revision(record.stat,current) {
-                out.push(write_record(mut db,record)?)
+                copies.collect = i+1 < records.len() && records[i+1].encoded == record.encoded
+                out.push(write_record(mut db,record,mut copies)?)
                 continue
             }
         }

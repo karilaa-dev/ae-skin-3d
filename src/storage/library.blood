@@ -81,11 +81,15 @@ priv fn index_folders(mut items: Vec<Entry>) {
 pub fn filter_library(items: Vec<Entry>, query: str) -> Vec<u64> {
     let needle = query.lower().trim()
     let visible: Vec<u64> = []
+    if needle.is_empty() {
+        for i in 0..items.len() { visible.push(i) }
+        return visible
+    }
     let wanted = Vec.filled(items.len(), false)
     let stack: Vec<u64> = []
     for i in 0..items.len() {
         while stack.len() > items[i].depth.to_u64() { let _ = stack.pop() ?? 0 }
-        if needle.is_empty() || items[i].name.lower().contains(needle) {
+        if items[i].name.lower().contains(needle) {
             wanted[i] = true
             for parent in stack { wanted[parent] = true }
         }

@@ -25,6 +25,7 @@ pub fn App.gallery_model(a: App, j: u64) -> str needs { std.sys.Fs } fails { Err
 }
 
 pub fn App.filter_models(mut a: App) needs { std.sys.Fs } {
+    a.browser.list.source = .None
     let ids: Set<str> = []
     for j in 0..a.library.len() {
         if a.library[j].kind == .Folder { continue }
@@ -51,7 +52,7 @@ pub fn App.change_gallery_model(mut a: App, arg: u64) needs { std.sys.Fs } fails
     }
     a.browser.selected_model = name.clone()
     a.browser.model = move model
-    a.browser.keys.clear()
+    a.browser.list.source = .None
     a.browser.reset_view()
     a.browser.index = indexed_models(a.paths.database) ?? []
     a.redraw = true

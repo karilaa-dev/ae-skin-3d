@@ -43,10 +43,52 @@ pub struct Gallery {
     pub choices: Vec<str> = []
     pub index: Map<str,ModelHint> = Map.new<str,ModelHint>()
     pub refresh: bool = true
-    pub keys: Map<u64,str> = Map.new<u64,str>()
+    pub keys: Map<u64,CardKey> = Map.new<u64,CardKey>()
+    list: GalleryList = GalleryList {}
 }
 
 pub const CARD_SIZES: [str;4] = ["small","medium","large","extra_large"]
+
+@derive(Eq)
+struct GalleryQuery {
+    epoch: u64
+    folder: str
+    query: str
+    filter: str
+    reverse: bool
+    models: Vec<[str;2]> = []
+}
+
+struct GalleryList {
+    source: Option<GalleryQuery> = .None
+    items: Vec<u64> = []
+    folders: u64 = 0
+}
+
+@derive(Eq)
+pub struct CardKey {
+    path: str
+    file: Option<std.sys.FileId>
+    revision: str
+    model: str
+    maps: bool
+    document: u64 = 0
+    edit: u64 = 0
+}
+
+fn App.card_key(a: App, j: u64) -> CardKey {
+    let item = a.library[j]
+    let key = CardKey { path:item.path.clone(),file:item.id,revision:item.revision.clone(),
+                        model:item.model.clone(),maps:a.s.gallery_skin_maps }
+    for doc in a.editor.docs {
+        if item.path != doc.path { continue }
+        key.document = doc.id
+        key.edit = doc.revision
+        key.model = doc.project.model.clone()
+        break
+    }
+    key
+}
 
 priv fn gallery_entries(library: Vec<Entry>, docs: Vec<Document>, folder: str, filter: str, needle: str, reverse: bool) -> Vec<u64> {
     let directories: Vec<u64> = []
@@ -77,9 +119,20 @@ priv fn gallery_entries(library: Vec<Entry>, docs: Vec<Document>, folder: str, f
     directories
 }
 
-pub fn App.gallery_items(a: App) -> Vec<u64> {
-    let needle = a.browser.query.trim().lower()
-    gallery_entries(a.library,a.editor.docs,a.browser.folder,a.browser.filter,needle,a.browser.reverse)
+/// Scrolling or animating the preview does not change the sorted results.
+/// An assignment in an open, unsaved document overrides the library index.
+fn App.update_gallery_list(mut a: App) {
+    let b = a.browser
+    let q = GalleryQuery { epoch:a.library_epoch,folder:b.folder.clone(),query:b.query.clone(),
+                           filter:b.filter.clone(),reverse:b.reverse }
+    if !q.filter.is_empty() {
+        for doc in a.editor.docs { q.models.push([doc.path.clone(),doc.project.model.clone()]) }
+    }
+    if b.list.source is .Some(old) { if q == old { return } }
+    let items = gallery_entries(a.library,a.editor.docs,q.folder,q.filter,q.query.trim().lower(),q.reverse)
+    let folders = 0u64
+    for i in items { if a.library[i].kind == .Folder { folders += 1 } }
+    a.browser.list = GalleryList { source:.Some(move q),items:move items,folders }
 }
 
 pub fn App.gallery_folder(mut a: App, path: str) {
@@ -205,7 +258,10 @@ pub fn App.gallery_select(mut a: App, index: u64) needs { std.sys.Fs } fails { E
     a.browser.project = move project
     a.browser.preset = .None
     a.browser.selected_model = model.clone()
-    a.library[index].model = model.clone()
+    if a.library[index].model != model {
+        a.library[index].model = model.clone()
+        if !a.browser.filter.is_empty() { a.browser.list.source = .None }
+    }
     a.browser.reset_view()
     a.redraw = true
 }
@@ -368,16 +424,14 @@ pub fn App.gallery_card(mut a: App, mut ui: Ui, j: u64, slot: u64, box: Rect, ar
     if folder {
         a.folder_heads(mut ui,j,slot,thumb)
     } else {
-        let stamp = a.library[j].modified
-        let rev = 0u64
-        if (a.editor.docs.find_index { doc => doc.path == path }) is .Some(i) { rev = a.editor.docs[i].revision }
-        let key = "$path/$stamp/$rev/${a.s.gallery_skin_maps}"
+        let key = a.card_key(j)
         let sprite = "card-$slot"
-        if (a.browser.keys.lookup(slot) ?? "") != key || !ui.sprites.contains(sprite) {
+        let retained = if a.browser.keys.lookup(slot) is .Some(old) { old == key } else { false }
+        if !retained || !ui.sprites.contains(sprite) {
             let img = a.card_image(j) ?? blank(0,0)
             if img.w > 0 { let _ = ui.upload(sprite,img) }
             else { ui.drop_sprite(sprite); ui.sprites.insert(sprite.clone(),Sprite {}) }
-            a.browser.keys.insert(slot,key.clone())
+            a.browser.keys.insert(slot,move key)
         }
         let image = ui.sprites.get(sprite) ?? Sprite {}
         if image.handle != 0 { ui.blit(image,fit(thumb,image.w,image.h)) }
@@ -473,4 +527,42 @@ test "gallery search stays inside the selected folder and keeps folders first un
     let b = Gallery { choices:["Mobs/Wolf","Custom/Wolf",ALEX.clone()] }
     assert b.filter_label(ALEX) == "Alex" && b.filter_label("Mobs/Wolf") == "Wolf · Mobs"
     assert card_model_title("Players/Alex (Minimal)") == "Slim"
+}
+
+test "gallery results follow filtering, file replacement and unsaved document models" {
+    let paths = Paths { config:"",data:"",database:"",cache:"",assets:"" }
+    let a = App { paths:move paths,s:Settings {},catalog:[],grass:blank(0,0) }
+    let root = "Skins"
+    for label in ["Beta","Alpha"] {
+        a.library.push(Entry { path:std.path.join(root,label),name:label.clone(),depth:1,
+                               kind:.Skin,model:STEVE.clone(),modified:0,id:.None })
+    }
+    a.browser.folder = root.clone()
+    a.update_gallery_list()
+    assert a.browser.list.items.len() == 2 && a.browser.list.items[0] == 1
+    a.browser.reverse = true
+    a.update_gallery_list()
+    assert a.browser.list.items[0] == 0
+    a.browser.query = "  alpha "
+    a.update_gallery_list()
+    assert a.browser.list.items.len() == 1 && a.browser.list.items[0] == 1
+    a.browser.filter = ALEX.clone()
+    a.update_gallery_list()
+    assert a.browser.list.items.is_empty()
+    let original = a.card_key(1)
+    let _ = a.editor.open(a.library[1].path,Project.new("Base",blank(64,64)),false,false)
+    let active = a.card_key(1)
+    assert original != active
+    a.editor.docs[0].project.model = ALEX.clone()
+    a.update_gallery_list()
+    assert a.card_key(1) != active && a.browser.list.items.len() == 1
+    a.editor.close(0)
+    a.update_gallery_list()
+    assert a.card_key(1) == original && a.browser.list.items.is_empty()
+    a.library[1].revision = "replacement"
+    assert a.card_key(1) != original
+    a.library[1].model = ALEX.clone()
+    a.library_epoch += 1
+    a.update_gallery_list()
+    assert a.browser.list.items.len() == 1
 }
