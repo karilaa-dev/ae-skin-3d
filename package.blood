@@ -33,6 +33,8 @@ Package {
             "ILClone", "ILRemoveLastID", "ILFree", "SHCreateDataObject", "SHDoDragDrop", "IUnknown_AtomicRelease",
             "objc_allocateClassPair", "objc_registerClassPair", "objc_disposeClassPair", "class_addMethod", "skin_copy_operation", "skin_menu_command",
             "GetDC", "ReleaseDC", "GetPixel", "GetCursorPos",
+            "WinVerifyTrust", "WTHelperProvDataFromStateData", "WTHelperGetProvSignerFromChain",
+            "WTHelperGetProvCertFromChain", "CertGetEnhancedKeyUsage",
             "FindResourceW", "SizeofResource", "LoadResource", "LockResource",
             "objc_getClass", "objc_msgSend", "objc_release", "sel_registerName", "dlsym", "skin_selected_color"]
         common: Link { libs: ["SDL3", "SDL3_ttf"] }
@@ -40,7 +42,7 @@ Package {
             // Windows ships one portable EXE. Include SDL's static system dependencies.
             lib_dirs: ["target/sdl/lib"]
             libs: ["user32", "gdi32", "shell32", "ole32", "shlwapi", "winmm", "imm32", "oleaut32",
-                   "version", "uuid", "advapi32", "setupapi", "dinput8", "usp10", "rpcrt4"]
+                   "version", "uuid", "advapi32", "setupapi", "dinput8", "usp10", "rpcrt4", "wintrust", "crypt32"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
         macos: Link { frameworks: ["AppKit"], libs: ["objc"], lib_dirs: ["target/sdl/lib"] }

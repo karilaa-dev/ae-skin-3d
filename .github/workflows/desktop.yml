@@ -107,6 +107,10 @@ jobs:
           if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate) {
             throw "Expected a valid timestamped signature on $env:ASSET. $($signature.StatusMessage)"
           }
+      - name: Test signed update, rollback archive and relaunch
+        if: needs.identify.outputs.channel != ''
+        shell: pwsh
+        run: python tests/windows_package.py --signed "dist/$env:ASSET"
       - name: Upload signed Windows download
         if: needs.identify.outputs.channel != ''
         uses: actions/upload-artifact@v7

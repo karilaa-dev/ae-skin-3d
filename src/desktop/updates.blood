@@ -2,7 +2,7 @@ namespace skin
 
 /// Keep a visible window after the editor closes during a macOS replacement.
 /// Only the main thread owns SDL. The helper needs no user library or fonts.
-pub fn UpdateJob.install_with_progress(job: UpdateJob) needs { Native,FileMove,std.sys.Host,std.tasks.Tasks } fails { Error } {
+pub fn UpdateJob.install_with_progress(job: UpdateJob) needs { Native,FileMove,WindowsTrust,std.sys.Host,std.tasks.Tasks } fails { Error } {
     if !Native.init(32) { fail native_error("Could not initialize the updater") }
     defer Native.quit()
     let window = Native.window(nul("Updating AE Skin 3D…"),320,56,8)
@@ -95,7 +95,7 @@ pub fn App.offer_update(mut a: App, ui: Ui) needs { Native,std.sys.Fs } {
     a.message("AE Skin 3D ${release.version} is available")
 }
 
-pub fn App.check_version(mut a: App, mut ui: Ui) needs { Native,FileMove,ui.desktop.Host,std.sys.Host,http.Client,std.tasks.Tasks } {
+pub fn App.check_version(mut a: App, mut ui: Ui) needs { Native,FileMove,WindowsTrust,ui.desktop.Host,std.sys.Host,http.Client,std.tasks.Tasks } {
     let channel = a.s.channel()
     a.updates.automatic = false
     let done = std.sync.Channel.new<u8>(1)
@@ -254,16 +254,19 @@ pub fn App.restart_editor(mut a: App) needs { std.sys.Host } fails { Error } {
 }
 
 priv fn App.stream_update(mut a: App, mut ui: Ui, job: UpdateJob)
-    needs { Native,FileMove,ui.desktop.Host,std.sys.Host,http.Client,std.tasks.Tasks } fails { Error } {
+    needs { Native,FileMove,WindowsTrust,ui.desktop.Host,std.sys.Host,http.Client,std.tasks.Tasks } fails { Error } {
     let done = std.sync.Channel.new<u8>(1)
     defer std.sync.Channel.release<u8>(move done)
     let progress = std.sync.Channel.new<u8>(101)
     defer std.sync.Channel.release<u8>(move progress)
     let file = job.payload()
-    let asset = job.asset.clone()
     scope {
         let task = fork {
-            let result = try asset.fetch(file,progress)
+            // Windows may need the network to check the certificate chain.
+            let result = try {
+                job.asset.fetch(file,progress)?
+                if !job.bundle() { job.prepare_portable()? }
+            }
             let _ = done.send(1)
             result
         }
@@ -281,7 +284,7 @@ priv fn App.stream_update(mut a: App, mut ui: Ui, job: UpdateJob)
     a.redraw = true
     a.pump(mut ui,0)
     if a.stopped || a.dialog != "updating" { return }
-    job.prepare()?
+    if job.bundle() { job.prepare_bundle()? }
     if job.manual {
         move_exclusive(file,job.installed)?
         a.dismiss(ui)
@@ -294,7 +297,7 @@ priv fn App.stream_update(mut a: App, mut ui: Ui, job: UpdateJob)
 }
 
 pub fn App.run_download(mut a: App, mut ui: Ui)
-    needs { Native,FileMove,ui.desktop.Host,std.sys.Host,http.Client,std.tasks.Tasks } {
+    needs { Native,FileMove,WindowsTrust,ui.desktop.Host,std.sys.Host,http.Client,std.tasks.Tasks } {
     let .Some(job) = a.updates.staged.clone() else { return }
     if (try a.stream_update(mut ui,job)) is .Err(err) {
         if a.dialog == "updating" {

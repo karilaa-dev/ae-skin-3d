@@ -1,7 +1,7 @@
 namespace skin
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { Native, FileMove, std.os.Libc, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+    provide { Native, FileMove, WindowsTrust, std.os.Libc, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
         let result = try run()
         if result is .Err(err) {
             report_startup_failure(err.message)
@@ -12,7 +12,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
 }
 
-priv fn run() needs { Native, FileMove, std.os.Libc, ui.desktop.Host, std.sys.Host, http.Client, std.tasks.Tasks } fails { Error } {
+priv fn run() needs { Native, FileMove, WindowsTrust, std.os.Libc, ui.desktop.Host, std.sys.Host, http.Client, std.tasks.Tasks } fails { Error } {
     let exe = update_executable() ?? ""
     if std.sys.Env.arg(0) == .Some(APPLY_UPDATE.clone()) {
         let job = update_request(exe)?
@@ -161,7 +161,7 @@ priv fn asset_root() -> str needs { Native, std.sys.Fs, std.sys.Env } fails { Er
     fail problem("Could not find model assets. Start in the project folder or set AE_SKIN_ASSETS to its root.")
 }
 
-priv fn App.step(mut a: App, mut ui: Ui) needs { Native,FileMove, ui.desktop.Host, std.sys.Host, http.Client, std.tasks.Tasks } {
+priv fn App.step(mut a: App, mut ui: Ui) needs { Native,FileMove,WindowsTrust, ui.desktop.Host, std.sys.Host, http.Client, std.tasks.Tasks } {
     if a.updates.manual || a.updates.automatic && a.waiting.is_empty() && a.pending_scene.is_empty() {
         a.check_version(mut ui)
     }
@@ -170,7 +170,7 @@ priv fn App.step(mut a: App, mut ui: Ui) needs { Native,FileMove, ui.desktop.Hos
     a.advance(mut ui)
 }
 
-pub fn App.advance(mut a: App, mut ui: Ui) needs { Native,FileMove, ui.desktop.Host, std.sys.Host, http.Client, std.tasks.Tasks } {
+pub fn App.advance(mut a: App, mut ui: Ui) needs { Native,FileMove,WindowsTrust, ui.desktop.Host, std.sys.Host, http.Client, std.tasks.Tasks } {
     let checking = a.check_library && a.drag.is_empty() && a.walk.active.is_none()
     let pending = checking || !a.waiting.is_empty() || !a.pending_scene.is_empty()
     a.pump(mut ui,if pending { 1i32 } else { 65i32 })

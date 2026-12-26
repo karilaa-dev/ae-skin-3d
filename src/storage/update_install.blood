@@ -41,17 +41,15 @@ pub fn UpdateJob.cancel(j: UpdateJob) needs { std.sys.Fs } {
     }
 }
 
-pub fn UpdateJob.prepare(j: UpdateJob) needs { std.sys.Host } fails { Error } {
-    if j.bundle() {
-        inspect_image(j.payload(),.None,std.sys.temp_dir())?
-        if !j.manual {
-            verify_bundle(j.installed)?
-            copy_bundle(j.installed,join_path(j.folder,"helper.app"))?
-        }
-    } else {
-        let stat = std.sys.Fs.lstat(j.installed) ?? { fail problem("Cannot locate the installed editor") }
-        let _ = transfer_file(j.installed,j.helper(),stat)?
-    }
+pub fn UpdateJob.prepare_bundle(j: UpdateJob) needs { std.sys.Host } fails { Error } {
+    inspect_image(j.payload(),.None,std.sys.temp_dir())?
+    if !j.manual { copy_update_helper(j.installed,join_path(j.folder,"helper.app"))? }
+}
+
+pub fn UpdateJob.prepare_portable(j: UpdateJob) needs { WindowsTrust,std.sys.Fs } fails { Error } {
+    verify_windows_update(j.payload())?
+    let stat = std.sys.Fs.lstat(j.installed) ?? { fail problem("Cannot locate the installed editor") }
+    let _ = transfer_file(j.installed,j.helper(),stat)?
 }
 
 // Earlier releases used six alphanumeric characters. Blood
@@ -125,7 +123,8 @@ pub fn UpdateJob.handoff(j: UpdateJob) needs { std.sys.Host } fails { Error } {
     let args: Vec<str> = [APPLY_UPDATE.clone(),basename(j.installed),j.asset.sha256.clone(),j.asset.name.clone()]
     let child = update_environment().launch(j.helper(),move args,"")?
     let ready = join_path(j.folder,"helper-ready")
-    for _ in 0..500u64 {
+    let deadline = std.sys.Clock.now().saturating_add(10000000000)
+    while std.sys.Clock.now() < deadline {
         if marker(ready) {
             release_child(move child)?
             create_file(join_path(j.folder,"commit"),[])?
@@ -162,7 +161,7 @@ pub struct InstalledUpdate {
 }
 
 /// Windows may keep the old executable locked briefly as its window closes.
-pub fn UpdateJob.install_portable(j: UpdateJob) -> InstalledUpdate needs { FileMove,std.sys.Fs,std.sys.Process,std.sys.Clock } fails { Error } {
+priv fn UpdateJob.swap_portable(j: UpdateJob) -> InstalledUpdate needs { FileMove,std.sys.Fs,std.sys.Process,std.sys.Clock } fails { Error } {
     let dir = parent(j.installed)
     let archive = join_path(dir,"old")
     ensure_dir(archive)?
@@ -191,12 +190,15 @@ pub fn UpdateJob.restore(j: UpdateJob, stage: InstalledUpdate) needs { FileMove 
     }
 }
 
-priv fn UpdateJob.install(j: UpdateJob, temp: str) -> InstalledUpdate needs { FileMove,std.sys.Fs,std.sys.Process,std.sys.Clock } fails { Error } {
+priv fn UpdateJob.install(j: UpdateJob, temp: str) -> InstalledUpdate needs { FileMove,WindowsTrust,std.sys.Fs,std.sys.Process,std.sys.Clock } fails { Error } {
     let download = j.payload()
     if (std.sys.Fs.resolve(download) ?? "") != download || update_checksum(download)? != j.asset.sha256 {
         fail problem("Update verification failed")
     }
-    if !j.bundle() { return j.install_portable()? }
+    if !j.bundle() {
+        verify_windows_update(download)?
+        return j.swap_portable()?
+    }
     let backup = join_path(j.folder,"previous.app")
     inspect_image(download,.Some(backup.clone()),temp)?
     exchange_bundle(j.installed,backup)?
@@ -214,7 +216,8 @@ priv fn UpdateJob.launch_checked(j: UpdateJob, stage: InstalledUpdate, env: Upda
     let started = join_path(j.folder,"started")
     if (try env.launch(stage.updated,[],j.folder)) is .Ok(child) {
         let exited = false
-        for _ in 0..1200u64 {
+        let deadline = std.sys.Clock.now().saturating_add(120000000000)
+        while std.sys.Clock.now() < deadline {
             if marker(started) { break }
             if (child.try_wait() ?? .None).is_some() { exited = true; break }
             std.sys.Clock.sleep(std.time.Duration { ns:100000000 })
@@ -238,7 +241,19 @@ priv fn UpdateJob.launch_checked(j: UpdateJob, stage: InstalledUpdate, env: Upda
     fail problem("The updated editor could not start. Restored the previous version.")
 }
 
-pub fn UpdateJob.apply(j: UpdateJob, env: UpdateEnvironment) needs { FileMove,std.sys.Fs,std.sys.Process,std.sys.Clock } fails { Error } {
+// Polling a file and sleeping can take much longer than the requested sleep
+// interval. A missing parent must still time out after 20 seconds.
+priv fn wait_for_commit(dir: str) -> bool needs { std.sys.Fs,std.sys.Clock } {
+    let commit = join_path(dir,"commit")
+    let deadline = std.sys.Clock.now().saturating_add(20000000000)
+    while std.sys.Clock.now() < deadline {
+        if marker(commit) { return true }
+        std.sys.Clock.sleep(std.time.Duration { ns:20000000 })
+    }
+    false
+}
+
+pub fn UpdateJob.apply(j: UpdateJob, env: UpdateEnvironment) needs { FileMove,WindowsTrust,std.sys.Fs,std.sys.Process,std.sys.Clock } fails { Error } {
     let lock = join_path(parent(j.installed),".mcskin3d-update.lock")
     let fd = std.sys.Fs.open(lock,.ReadWriteCreateNoFollow) ?? { fail problem("Cannot open the install lock") }
     defer std.sys.Fs.close_quiet(move fd)
@@ -246,22 +261,17 @@ pub fn UpdateJob.apply(j: UpdateJob, env: UpdateEnvironment) needs { FileMove,st
     if (std.sys.Fs.resolve(j.installed) ?? "") != j.installed || update_checksum(j.executable())? != update_checksum(j.helper())? {
         fail problem("The installed editor changed during download")
     }
-    if j.bundle() { verify_bundle(j.installed)? }
+    if j.bundle() { verify_local_bundle(j.installed)? }
     create_file(join_path(j.folder,"helper-ready"),[])?
-    for _ in 0..1000u64 {
-        if marker(join_path(j.folder,"commit")) {
-            match (try j.install(env.temp)) {
-                .Ok(stage) => j.launch_checked(stage,env)?,
-                .Err(err) => {
-                    if (update_checksum(j.executable()) ?? "") == update_checksum(j.helper())? {
-                        env.restart_original(j.executable())?
-                    }
-                    fail err
-                },
+    if !wait_for_commit(j.folder) { return }
+    match (try j.install(env.temp)) {
+        .Ok(stage) => j.launch_checked(stage,env)?,
+        .Err(err) => {
+            if (update_checksum(j.executable()) ?? "") == update_checksum(j.helper())? {
+                env.restart_original(j.executable())?
             }
-            return
-        }
-        std.sys.Clock.sleep(std.time.Duration { ns:20000000 })
+            fail err
+        },
     }
 }
 
@@ -324,13 +334,13 @@ priv fn clean_bundle(dir: str) -> bool needs { std.sys.Host } {
     let helper = join_path(dir,"helper")
     let legacy = !is_dir(bundle)
     if !legacy {
-        if exists(helper) || (try verify_bundle(bundle)).is_err() { return false }
+        if exists(helper) || (try verify_local_bundle(bundle)).is_err() { return false }
         helper = join_path(bundle,MAC_BINARY)
     }
     // The archived executable must be the one that supplied this helper.
     // Leave unrelated files and replaced app bundles alone.
     let archived = join_path(previous,MAC_BINARY)
-    if (try verify_bundle(previous)).is_err() { return false }
+    if (try verify_local_bundle(previous)).is_err() { return false }
     if (std.sys.Fs.resolve(archived) ?? "") != archived || (std.sys.Fs.resolve(helper) ?? "") != helper { return false }
     let hash = update_checksum(helper) ?? { return false }
     if (update_checksum(archived) ?? "") != hash { return false }
@@ -383,6 +393,40 @@ test "update staging recognizes both releases and ignores an unrelated directory
     }
 }
 
+test "the update authorization deadline includes time spent between polls" {
+    provide { std.sys.SystemFs,std.sys.SystemEnv,std.sys.Clock.Test } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Clock.Test.set_step(std.time.nanos(80000000u64))
+        assert !wait_for_commit(temp.path())
+        let elapsed = std.sys.Clock.now()
+        assert elapsed >= 20000000000 && elapsed < 20300000000
+        create_file(temp.join("commit")?,[])?
+        assert wait_for_commit(temp.path())
+    }
+}
+
+test "matching the release digest does not authorize an unsigned Windows update" {
+    provide { WindowsTrust,FileMove,std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.sys.Fs.resolve(temp.path())?
+        let original = join_path(root,"My Editor.exe")
+        create_file(original,[1])?
+        let j = UpdateJob {
+            folder:update_folder(root)?,installed:original.clone()
+            asset:UpdateAsset { name:WINDOWS_ASSET.clone(),url:"",sha256:digest([2]),bytes:1 }
+        }
+        create_file(j.payload(),[2])?
+        assert update_checksum(j.payload())? == j.asset.sha256
+        assert (try j.prepare_portable()).is_err()
+        assert !exists(j.helper())
+        assert (try j.install(root)).is_err()
+        assert !exists(join_path(root,"old")) && !exists(join_path(root,WINDOWS_ASSET))
+        assert read_file(original)? == [1u8] && read_file(j.payload())? == [2u8]
+    }
+}
+
 test "portable updater preserves old archives and rolls back without overwriting files" {
     provide { FileMove,std.sys.Host } {
         let temp = std.r#test.TempDir.new()?
@@ -402,10 +446,10 @@ test "portable updater preserves old archives and rolls back without overwriting
         }
         assert checked_job(j.folder,root)
         assert !checked_job(old,root)
-        assert (try j.install_portable()).is_err()
+        assert (try j.swap_portable()).is_err()
         assert read_file(original)? == [1u8]
         create_file(j.payload(),[2])?
-        let stage = j.install_portable()?
+        let stage = j.swap_portable()?
         assert read_file(stage.backup)? == [1u8]
         assert read_file(stage.updated)? == [2u8]
         j.restore(stage)?

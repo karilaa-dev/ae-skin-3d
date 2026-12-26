@@ -106,7 +106,7 @@ priv fn bundle_tool(exe: str, move args: Vec<str>, operation: str) -> str needs 
 
 /// plutil handles both binary and XML property lists. Keep paths as separate
 /// arguments and verify the signature against the sealed Info.plist.
-pub fn verify_bundle(root: str) needs { std.sys.Fs,std.sys.Process } fails { Error } {
+pub fn verify_local_bundle(root: str) needs { std.sys.Fs,std.sys.Process } fails { Error } {
     check_bundle_tree(root)?
     let info = join_path(root,"Contents/Info.plist")
     let keys = ["CFBundleExecutable","CFBundleIdentifier","CFBundlePackageType"]
@@ -118,10 +118,26 @@ pub fn verify_bundle(root: str) needs { std.sys.Fs,std.sys.Process } fails { Err
     let _ = bundle_tool("/usr/bin/codesign",["--verify","--strict","--deep","--verbose=2",root.clone()],"Verifying the application signature")?
 }
 
-pub fn copy_bundle(source: str, destination: str) needs { std.sys.Fs,std.sys.Process } fails { Error } {
+/// Require our Developer ID Application certificate on the outer bundle.
+/// Nested libraries have their own identifiers, checked separately by --deep.
+priv fn verify_bundle(root: str) needs { std.sys.Fs,std.sys.Process } fails { Error } {
+    verify_local_bundle(root)?
+    let requirement = "-R=anchor apple generic and identifier \"org.furryllc.aeskin3d\""
+    requirement.push(" and certificate 1[field.1.2.840.113635.100.6.2.6]")
+    requirement.push(" and certificate leaf[field.1.2.840.113635.100.6.1.13]")
+    requirement.push(" and certificate leaf[subject.OU] = \"2N5KR68546\"")
+    let _ = bundle_tool("/usr/bin/codesign",["--verify","--strict",requirement,root.clone()],"Verifying the update publisher")?
+}
+
+priv fn copy_bundle(source: str, destination: str) needs { std.sys.Fs,std.sys.Process } fails { Error } {
     std.sys.Fs.create_dir(destination) ?? { fail problem("Cannot reserve a place for the application") }
     let _ = bundle_tool("/usr/bin/ditto",[source.clone(),destination.clone()],"Copying the application")?
-    verify_bundle(destination)?
+}
+
+pub fn copy_update_helper(source: str, destination: str) needs { std.sys.Fs,std.sys.Process } fails { Error } {
+    verify_local_bundle(source)?
+    copy_bundle(source,destination)?
+    verify_local_bundle(destination)?
 }
 
 /// Keep the mount separate from the download directory. A failed detach
@@ -136,7 +152,10 @@ pub fn inspect_image(path: str, destination: Option<str>, temp: str) needs { std
     let result = try {
         let root = join_path(mount,"MCSkin3D.app")
         verify_bundle(root)?
-        if destination is .Some(out) { copy_bundle(root,out)? }
+        if destination is .Some(out) {
+            copy_bundle(root,out)?
+            verify_bundle(out)?
+        }
     }
     let _ = bundle_tool("/usr/bin/hdiutil",["detach",mount.clone()],"Ejecting the update disk image")?
     std.sys.Fs.remove(mount) ?? {}

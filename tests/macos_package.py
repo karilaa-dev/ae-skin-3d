@@ -12,17 +12,17 @@ import tempfile
 import time
 
 
-def await_helper_window(helper, marker):
+def await_window(process, marker):
     deadline = time.monotonic() + 20
     while not marker.exists():
-        if helper.poll() is not None:
-            raise RuntimeError(f"The helper exited with status {helper.returncode} before opening its progress window")
+        if process.poll() is not None:
+            raise RuntimeError(f"Process exited with status {process.returncode} before writing {marker.name}")
         if time.monotonic() >= deadline:
-            raise TimeoutError("The helper did not acknowledge its progress window within 20 seconds")
+            raise TimeoutError(f"Timed out waiting for {marker.name} after 20 seconds")
         time.sleep(0.05)
 
 
-def update_editor(app, dmg, home):
+def update_editor(app, dmg, home, signed):
     directory = app.parent
     original_inode = app.stat().st_ino
     env = dict(os.environ, HOME=str(home))
@@ -50,6 +50,21 @@ while true {
         helper_app = job / "helper.app"
         subprocess.run(["/usr/bin/ditto", app, helper_app], check=True)
         subprocess.run(["/usr/bin/codesign", "--verify", "--strict", helper_app], check=True)
+        if not signed:
+            # An ad hoc build cannot install itself. Still exercise its first
+            # editable window using the post-update startup handshake.
+            with subprocess.Popen([app / "Contents/MacOS/ae-skin-3d"], cwd=directory,
+                                  env=dict(env, MCSKIN3D_UPDATE_JOB=str(job))) as editor:
+                try:
+                    await_window(editor, job / "started")
+                finally:
+                    if editor.poll() is None:
+                        editor.terminate()
+                        try:
+                            editor.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            editor.kill()
+            (job / "started").unlink()
         helper = helper_app / "Contents/MacOS/ae-skin-3d"
         shutil.copyfile(dmg, job / "download")
         with dmg.open("rb") as release:
@@ -60,22 +75,31 @@ while true {
         # before it authorizes the install.
         with subprocess.Popen(args, cwd=directory, env=env) as canceled:
             try:
-                await_helper_window(canceled, ready)
+                await_window(canceled, ready)
                 assert canceled.wait(timeout=45) == 0
             finally:
                 if canceled.poll() is None:
                     canceled.kill()
         assert app.stat().st_ino == original_inode
         ready.unlink()
-        with subprocess.Popen(args, cwd=directory, env=env,
+        with subprocess.Popen(args, cwd=directory, env=env, stderr=subprocess.PIPE,
                               start_new_session=True) as updater:
             try:
-                await_helper_window(updater, ready)
+                await_window(updater, ready)
                 # Check that progress is visible while the editor still owns the install.
                 subprocess.run([probe, str(updater.pid)], check=True, timeout=15)
                 assert app.stat().st_ino == original_inode
                 (job / "commit").touch(exist_ok=False)
-                assert updater.wait(timeout=180) == 0, "The updater failed"
+                _, stderr = updater.communicate(timeout=180)
+                if not signed:
+                    # Even a correctly sealed app with the right bundle ID
+                    # and release digest must pass our Developer ID requirement.
+                    assert updater.returncode == 1, stderr
+                    assert b"Verifying the update publisher failed" in stderr, stderr
+                    assert app.stat().st_ino == original_inode
+                    assert not (job / "previous.app").exists()
+                    return
+                assert updater.returncode == 0, stderr
                 assert app.stat().st_ino != original_inode, "The installed bundle was not replaced"
                 # The new editor cleans up only after opening its editable window.
                 deadline = time.monotonic() + 15
@@ -167,7 +191,7 @@ def verify(dmg, signed):
         (profile / "settings.json").write_text(json.dumps({
             "skin_directories": [str(skins)], "auto_update": False,
         }))
-        update_editor(app, dmg, home)
+        update_editor(app, dmg, home, signed)
         assert not list(skins.iterdir()), "The app added files to an empty skin folder"
 
 

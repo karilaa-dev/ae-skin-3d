@@ -1,0 +1,90 @@
+namespace skin
+
+// Win64 WINTRUST_DATA, including the optional signature settings pointer.
+// Ask the OS to verify the file, keep the verified chain alive, and never show UI.
+@repr(C)
+@derive(Copy)
+pub struct UpdateTrust {
+    size: u32 = 88, policy: u64 = 0, client: u64 = 0
+    ui: u32 = 2, revocation: u32 = 1, choice: u32 = 1 // WTD_UI_NONE, WHOLECHAIN, CHOICE_FILE
+    file: u64, action: u32 = 1, state: u64 = 0 // WTD_STATEACTION_VERIFY
+    url: u64 = 0, flags: u32 = 0x80, context: u32 = 0, settings: u64 = 0 // check chain excluding root
+}
+
+@target(os = "windows")
+pub shareable extern service WindowsTrust {
+    fn verify(window: u64, @ptr guid: [u32], mut data: UpdateTrust) -> i32 = "WinVerifyTrust"
+    fn provider(state: u64) -> u64 = "WTHelperProvDataFromStateData"
+    fn signer(provider: u64, index: u32, timestamp: i32, counter: u32) -> u64 = "WTHelperGetProvSignerFromChain"
+    fn certificate(signer: u64, index: u32) -> u64 = "WTHelperGetProvCertFromChain"
+    fn usages(cert: u64, flags: u32, @ptr mut buf: [u64], mut bytes: u32) -> i32 = "CertGetEnhancedKeyUsage"
+    fn allocate(bytes: u64) -> u64 = "SDL_malloc"
+    fn free(ptr: u64) = "SDL_free"
+    fn copy_path(dst: u64, @ptr path: [u16], bytes: u64) -> u64 = "SDL_memcpy"
+    fn write(dst: u64, @ptr words: [u64], bytes: u64) -> u64 = "SDL_memcpy"
+    fn read(@ptr mut words: [u64], src: u64, bytes: u64) -> u64 = "SDL_memcpy"
+    fn compare(oid: u64, value: std.ffi.CStr) -> i32 = "SDL_strcmp"
+}
+
+// Check the actual primary signer, never an unsigned file attribute, a
+// timestamp signer, or an unrelated certificate included in the signature.
+priv fn published_by_us(state: u64) -> bool needs { WindowsTrust } {
+    if state == 0 { return false }
+    let provider = WindowsTrust.provider(state)
+    if provider == 0 { return false }
+    let signer = WindowsTrust.signer(provider,0,0,0)
+    if signer == 0 { return false }
+    let leaf = WindowsTrust.certificate(signer,0)
+    if leaf == 0 { return false }
+    let header = [0u64;2] // CRYPT_PROVIDER_CERT starts with cbStruct and pCert.
+    let _ = WindowsTrust.read(mut header,leaf,16)
+    if header[1] == 0 { return false }
+
+    // CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG reads the signed extension only.
+    // The bounded CERT_ENHKEY_USAGE buffer owns its pointer table and strings.
+    let usages = [0u64;512]
+    let bytes = 4096u32
+    if WindowsTrust.usages(header[1],2,mut usages,mut bytes) == 0 || bytes < 16 { return false }
+    let count = usages[0] & 0xffffffff
+    let ids = [0u64;64]
+    if count == 0 || count > ids.len() || usages[1] == 0 { return false }
+    let _ = WindowsTrust.read(mut ids,usages[1],count*8)
+    // Azure Artifact Signing rotates the leaf every few days. Its public
+    // trust and furryllc-production profile EKUs persist across renewals.
+    let public_trust = false
+    let profile = false
+    for i in 0..count {
+        if ids[i] == 0 { return false }
+        if WindowsTrust.compare(ids[i],c"1.3.6.1.4.1.311.97.1.0") == 0 { public_trust = true }
+        if WindowsTrust.compare(ids[i],c"1.3.6.1.4.1.311.97.6576186.665732900.865372795.149542551") == 0 { profile = true }
+    }
+    public_trust && profile
+}
+
+pub fn verify_windows_update(path: str) needs { WindowsTrust } fails { Error } {
+    if std.os.target_os() == 2u8 {
+        if path.contains("\0") { fail problem("Invalid update path") }
+        let wide = std.utf16.utf8_to_utf16(path.replace("/","\\"))
+        wide.push(0)
+        let bytes = wide.len()*2
+        // WINTRUST_FILE_INFO and its UTF-16 path live until the state is closed.
+        let file = WindowsTrust.allocate(32+bytes)
+        if file == 0 { fail problem("Cannot prepare update verification") }
+        defer WindowsTrust.free(file)
+        let _ = WindowsTrust.write(file,[32u64,file+32,0,0],32)
+        let _ = WindowsTrust.copy_path(file+32,wide,bytes)
+        let data = UpdateTrust { file }
+        let guid = [0x00aac56bu32,0x11d0cd44,0xc000c28c,0xee95c24f] // WINTRUST_ACTION_GENERIC_VERIFY_V2
+        let status = WindowsTrust.verify(std.u64.MAX,guid,mut data)
+        defer {
+            data.action = 2 // WTD_STATEACTION_CLOSE, even if verification failed
+            let _ = WindowsTrust.verify(std.u64.MAX,guid,mut data)
+        }
+        if status != 0 { fail problem("The Windows update has no valid Authenticode signature") }
+        if !published_by_us(data.state) { fail problem("Unexpected Windows update publisher") }
+    } else { fail problem("Windows update verification is unavailable") }
+}
+
+test "Win64 update trust record has the SDK layout" {
+    assert std.mem.size_of<UpdateTrust>() == 88
+}
