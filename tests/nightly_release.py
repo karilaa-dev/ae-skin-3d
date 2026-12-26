@@ -95,6 +95,29 @@ class NightlyRelease(unittest.TestCase):
     def test_older_build_cannot_replace_nightly(self):
         self.publish(BASE, [], status="behind")
 
+    def test_version_tags_publish_exact_download_names_and_checksums(self):
+        for channel, tag in (("stable", "v1.0.0"), ("prerelease", "v1.1.0-rc.1")):
+            with self.subTest(channel=channel), tempfile.TemporaryDirectory() as directory:
+                tmp = Path(directory)
+                gh = tmp / "gh"
+                gh.write_text(GH)
+                gh.chmod(0o755)
+                downloads = ["ae-skin-3d-windows-x86_64.exe", "ae-skin-3d-macos-aarch64.dmg",
+                             "ae-skin-3d-linux-x86_64.AppImage"]
+                for name in downloads:
+                    (tmp / name).write_bytes(name.encode())
+                env = dict(os.environ, PATH=directory + os.pathsep + os.environ["PATH"],
+                           GITHUB_REF=f"refs/tags/{tag}", GITHUB_REF_NAME=tag, GITHUB_REPOSITORY="test/app",
+                           AE_SKIN_BUILD_RUN="83", AE_SKIN_BUILD_CHANNEL=channel, AE_SKIN_NIGHTLY_DATE="",
+                           RUNNER_TEMP=directory)
+                subprocess.run(["bash", ROOT / "packaging/publish-release.sh", tmp], env=env, check=True)
+                command = (tmp / "calls").read_text().strip()
+                self.assertTrue(command.startswith(f"release create {tag} --verify-tag "))
+                self.assertEqual("--prerelease --latest=false" in command, channel == "prerelease")
+                self.assertTrue(command.endswith(" ".join(downloads + ["SHA256SUMS.txt"])))
+                self.assertEqual((tmp / "build-id.md").read_text(), "<!-- ae-skin-build-run: 83 -->\n")
+                subprocess.run(["sha256sum", "--check", "--quiet", "SHA256SUMS.txt"], check=True, cwd=tmp)
+
 
 if __name__ == "__main__":
     unittest.main()

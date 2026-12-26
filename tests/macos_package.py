@@ -1,4 +1,4 @@
-"""Copy the app as Finder would, then update and relaunch it on a clean CI account."""
+"""Copy the app as Finder would, then update and relaunch it with a fresh profile."""
 import argparse
 import hashlib
 import json
@@ -20,44 +20,24 @@ def await_helper_window(helper, marker):
         if time.monotonic() >= deadline:
             raise TimeoutError("The helper did not acknowledge its progress window within 20 seconds")
         time.sleep(0.05)
-    marker.unlink()
 
 
-def update_editor(app, dmg):
+def update_editor(app, dmg, home):
     directory = app.parent
     original_inode = app.stat().st_ino
-    with tempfile.TemporaryDirectory(prefix=".mcskin3d-update-", dir=directory) as job:
-        job = Path(job)
-        helper_app = job / "helper.app"
-        subprocess.run(["/usr/bin/ditto", app, helper_app], check=True)
-        subprocess.run(["/usr/bin/codesign", "--verify", "--strict", helper_app], check=True)
-        helper = helper_app / "Contents/MacOS/ae-skin-3d"
-        shutil.copyfile(dmg, job / "download")
-        with dmg.open("rb") as release:
-            digest = hashlib.file_digest(release, "sha256").hexdigest()
-        args = [helper, "--mcskin-apply-update", app.name, digest, dmg.name]
-        ready = job / "window-ready"
-        # Closing without the install byte cancels even when the editor exits.
-        with subprocess.Popen(args, cwd=directory, stdin=subprocess.PIPE) as canceled:
-            try:
-                await_helper_window(canceled, ready)
-                canceled.stdin.close()
-                assert canceled.wait(timeout=30) == 0
-            finally:
-                if canceled.poll() is None:
-                    canceled.kill()
-        assert app.stat().st_ino == original_inode
-        with subprocess.Popen(args, cwd=directory, stdin=subprocess.PIPE,
-                              start_new_session=True) as updater:
-            try:
-                await_helper_window(updater, ready)
-                # Keep stdin open, just as the editor does before exiting. The helper
-                # must have a visible window while its installer waits for EOF.
-                subprocess.run(["/usr/bin/swift", "-", str(updater.pid)], input="""
+    env = dict(os.environ, HOME=str(home))
+    for name in ("DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH", "AE_SKIN_ASSETS", "MCSKIN3D_UPDATE_JOB"):
+        env.pop(name, None)
+    job = directory / f".mcskin3d-update-{os.getpid()}-{time.time_ns()}"
+    job.mkdir(mode=0o700)
+    try:
+        # Compile before the helper starts its 20-second authorization timer.
+        probe = directory / "check-window"
+        subprocess.run(["/usr/bin/swiftc", "-", "-o", probe], input="""
 import Foundation
 import CoreGraphics
 let pid = Int(CommandLine.arguments[1])!
-let deadline = Date().addingTimeInterval(20)
+let deadline = Date().addingTimeInterval(10)
 while true {
     let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID)
         as? [[String: Any]] ?? []
@@ -66,10 +46,35 @@ while true {
     precondition(Date() < deadline, "The updater did not show a progress window")
     Thread.sleep(forTimeInterval: 0.1)
 }
-""", text=True, check=True, timeout=90)
+""", text=True, check=True, timeout=120)
+        helper_app = job / "helper.app"
+        subprocess.run(["/usr/bin/ditto", app, helper_app], check=True)
+        subprocess.run(["/usr/bin/codesign", "--verify", "--strict", helper_app], check=True)
+        helper = helper_app / "Contents/MacOS/ae-skin-3d"
+        shutil.copyfile(dmg, job / "download")
+        with dmg.open("rb") as release:
+            digest = hashlib.file_digest(release, "sha256").hexdigest()
+        args = [helper, "--mcskin-apply-update", app.name, digest, "ae-skin-3d-macos-aarch64.dmg"]
+        ready = job / "helper-ready"
+        # A helper must time out without touching the app if the editor dies
+        # before it authorizes the install.
+        with subprocess.Popen(args, cwd=directory, env=env) as canceled:
+            try:
+                await_helper_window(canceled, ready)
+                assert canceled.wait(timeout=45) == 0
+            finally:
+                if canceled.poll() is None:
+                    canceled.kill()
+        assert app.stat().st_ino == original_inode
+        ready.unlink()
+        with subprocess.Popen(args, cwd=directory, env=env,
+                              start_new_session=True) as updater:
+            try:
+                await_helper_window(updater, ready)
+                # Check that progress is visible while the editor still owns the install.
+                subprocess.run([probe, str(updater.pid)], check=True, timeout=15)
                 assert app.stat().st_ino == original_inode
-                updater.stdin.write(b"\x01")
-                updater.stdin.close()
+                (job / "commit").touch(exist_ok=False)
                 assert updater.wait(timeout=180) == 0, "The updater failed"
                 assert app.stat().st_ino != original_inode, "The installed bundle was not replaced"
                 # The new editor cleans up only after opening its editable window.
@@ -79,9 +84,18 @@ while true {
                         raise TimeoutError("The updated editor did not finish startup and cleanup")
                     time.sleep(0.1)
             finally:
-                # Both the helper and the relaunched editor belong to this test.
+                # The relaunched editor is detached from the helper's process group.
                 try:
                     os.killpg(updater.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+    finally:
+        binary = app / "Contents/MacOS/ae-skin-3d"
+        for line in subprocess.check_output(["ps", "-ax", "-o", "pid=,command="], text=True).splitlines():
+            pid, _, command = line.strip().partition(" ")
+            if command.strip() == str(binary):
+                try:
+                    os.kill(int(pid), signal.SIGTERM)
                 except ProcessLookupError:
                     pass
 
@@ -110,7 +124,20 @@ def verify(dmg, signed):
         binary = app / "Contents/MacOS/ae-skin-3d"
         assert (app / "Contents/_CodeSignature/CodeResources").is_file()
         resources = app / "Contents/Resources"
-        assert {p.name for p in resources.iterdir()} == {"MCSkin3D.icns", "en.lproj"}
+        assert not any(path.is_symlink() for path in app.rglob("*")), "Legacy installers reject links"
+        for path in ("assets/Models/Players/Steve.xml", "assets/Steve.png", "assets/shaders/preview.vert.metal",
+                     "assets/shaders/terrain.frag.metal", "packaging/ae-skin-3d.png", "LICENSE"):
+            assert (resources / path).stat().st_size > 0, path
+        for target in [binary, *(app / "Contents/Frameworks").glob("*.dylib")]:
+            deps = subprocess.check_output(["otool", "-L", target], text=True)
+            assert "/opt/homebrew/" not in deps and ".xcframework" not in deps
+            assert "SDL3.framework" not in deps and "SDL3_ttf.framework" not in deps
+            if target == binary:
+                for name in ("SDL3", "SDL3_ttf"):
+                    assert f"@loader_path/../Frameworks/lib{name}.dylib" in deps
+            elif target.name == "libSDL3_ttf.dylib":
+                assert "@loader_path/libSDL3.dylib" in deps
+            subprocess.run(["/usr/bin/lipo", target, "-verify_arch", "arm64"], check=True)
         metadata = plistlib.loads((app / "Contents/Info.plist").read_bytes())
         assert metadata["CFBundleIdentifier"] == "org.furryllc.aeskin3d"
         assert metadata["CFBundleName"] == "AE Skin 3D"
@@ -125,28 +152,23 @@ def verify(dmg, signed):
             str(app),
         ], text=True).strip()
         assert finder_name.removesuffix(".app") == "AE Skin 3D", finder_name
-        subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "--verbose=2", app], check=True)
+        subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", "--verbose=2", app], check=True)
         if signed:
             subprocess.run(["xcrun", "stapler", "validate", app], check=True)
             subprocess.run(["/usr/sbin/spctl", "--assess", "--type", "execute", app], check=True)
-        subprocess.run(["/usr/bin/lipo", binary, "-verify_arch", "arm64"], check=True)
 
         # Linux CI exercises the first-run chooser. Here we launch the installed app
         # with an empty, previously selected library. Never overwrite a real profile.
-        profile = directory / "profile"
-        profile.mkdir()
+        home = directory / "home"
+        profile = home / "Library/Application Support/org.MCSkin3D.MCSkin3D"
+        profile.mkdir(parents=True)
         skins = directory / "My Skins"
         skins.mkdir()
         (profile / "settings.json").write_text(json.dumps({
             "skin_directories": [str(skins)], "auto_update": False,
         }))
-        app_data = Path.home() / "Library/Application Support/org.MCSkin3D.MCSkin3D"
-        app_data.symlink_to(profile, target_is_directory=True)
-        try:
-            update_editor(app, dmg)
-            assert not list(skins.iterdir()), "The app added files to an empty skin folder"
-        finally:
-            app_data.unlink()
+        update_editor(app, dmg, home)
+        assert not list(skins.iterdir()), "The app added files to an empty skin folder"
 
 
 if __name__ == "__main__":

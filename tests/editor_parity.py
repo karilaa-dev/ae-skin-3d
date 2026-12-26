@@ -361,14 +361,21 @@ def verify_responsive(binary):
     with editor(binary, interface_zoom=200) as app:
         app.expect(680, 550, SKY, "viewport below the wrapped toolbar")
         app.expect(680, 530, (255, 255, 255), "third row of tool options")
+        # Compare the shading icon as its row moves. Glyph pixels in the
+        # adjacent label vary with the installed system font.
+        def tool_icon(y):
+            return app.image(523, y, 31, 32).tobytes()
+
+        pencil = tool_icon(368)
         xdotool("key", "l")
-        app.expect(908, 379, (10, 10, 10), "shading mode")
+        wait_for(lambda: tool_icon(368) != pencil, "shading mode")
+        shading = tool_icon(368)
         app.move(608, 321)
         xdotool("click", "--repeat", "4", "5")
-        wait_for(lambda: not app.color(908, 379, (10, 10, 10)), "scroll tool rows")
+        wait_for(lambda: tool_icon(268) == shading, "scroll the shading row to the top")
         app.expect(680, 550, SKY, "canvas stays in place")
         xdotool("click", "--repeat", "4", "4")
-        app.expect(908, 379, (10, 10, 10), "return to the first row")
+        wait_for(lambda: tool_icon(368) == shading, "return to the first row")
         xdotool("key", "c")
         xdotool("key", "ctrl+0")
         app.expect(332, 155, SKY, "reset interface zoom")

@@ -6,7 +6,7 @@
 
 <p align="center">
   A fast, native desktop Minecraft skin editor for Windows, macOS, and Linux.<br />
-  Built in Rust as a modern port of <a href="https://github.com/karilaa-dev/mcskin3d/tree/e4b5a3b59663ed9e8a4b17f7a18eea08c2d55dae">MCSkin3D</a>.
+  Built in <a href="https://github.com/anomalyco/blood">Blood</a> as a modern port of <a href="https://github.com/karilaa-dev/mcskin3d/tree/e4b5a3b59663ed9e8a4b17f7a18eea08c2d55dae">MCSkin3D</a>.
 </p>
 
 <p align="center">
@@ -262,28 +262,49 @@ All shortcuts can be viewed and customized in **Keyboard shortcuts…** (**AE Sk
 
 ## Build from source
 
-Install [stable Rust](https://www.rust-lang.org/tools/install) and your platform's native build tools.
+Install [Blood](https://github.com/anomalyco/blood#get-started) at the version pinned in [package.blood](package.blood). The editor uses Blood UI for controls, SDL3 for windows and rendering, and SDL3_ttf for text.
 
 | Platform | Prerequisites |
 | --- | --- |
-| **Windows** | Visual Studio Build Tools (*Desktop development with C++* and the Windows SDK) with the MSVC Rust toolchain. |
-| **macOS** | Xcode and its command-line tools, with Metal development support enabled. |
-| **Linux** | A C/C++ compiler, `pkg-config`, `fontconfig`, X11/XCB, `xkbcommon`, Wayland, ALSA, OpenSSL dev libraries, and a Vulkan-capable driver. See [`.github/actions/build-desktop/action.yml`](.github/actions/build-desktop/action.yml) for the exact Ubuntu package list. |
+| **Windows x64** | Visual Studio with *Desktop development with C++*, the Windows SDK, LLVM (including LLD and `llvm-rc`), CMake and Python 3.13. Run `python packaging/dependencies.py sdl` to build the static libraries. |
+| **macOS 15+ on Apple Silicon** | Xcode Command Line Tools and Python 3.13. Run `python3 packaging/dependencies.py sdl` to prepare the arm64 libraries. |
+| **Linux x64** | Clang, GTK 3, Wayland, SDL3 and SDL3_ttf development packages, and a supported system font such as DejaVu Sans. The [desktop action](.github/actions/build-desktop/action.yml) includes the Ubuntu 24.04 dependencies and installation steps for the pinned SDL builds. |
 
-Run the editor:
-
-```sh
-cargo run --locked --release
-cargo run --locked --release -- "/path/to/skin.png"
-```
-
-Run the test suite:
+From the checkout root, set the compiler wrapper on Linux. It selects the Blood UI backend used by the editor.
 
 ```sh
-cargo test --workspace --locked
-# GPU viewport & picking tests (requires a graphics adapter):
-cargo test --locked -p mcskin-renderer --test viewport -- --ignored
+export BLOOD_CC="$PWD/tools/blood-ui-cc"
 ```
+
+On all platforms, fetch the locked dependencies and initialize the workspace once. Run the checks and start the editor with an optional skin path.
+
+```sh
+blood pkg fetch
+blood load --stage-only .
+blood --frozen check
+blood --frozen test
+blood --frozen run --release
+blood --frozen run --release -- "/path/to/skin.png"
+```
+
+After editing source, use `blood check`, `blood test` and `blood run --release` to pick up changes. Development builds use the checkout's `assets/` directory. Set `AE_SKIN_ASSETS` to the checkout root when running a standalone development binary elsewhere.
+
+After editing GLSL in `assets/shaders/`, run `tools/compile-preview-shaders` with `glslc`, `spirv-val` and `spirv-cross` on your path. Commit the generated SPIR-V and Metal files alongside the source.
+
+### Testing downloads
+
+The [desktop workflow](.github/workflows/desktop.yml) builds each pull request for all three platforms. The Windows test starts the portable executable with a fresh profile. The macOS test mounts the DMG, copies the app, then exercises update cancellation, replacement and restart. The Linux tests extract the AppImage and use Xvfb to exercise first launch, editing and the viewport with Vulkan and the OpenGL fallback.
+
+To repeat the Linux package tests on a machine with the [CI dependencies](.github/actions/build-desktop/action.yml), run the following from the checkout root.
+
+```sh
+mkdir -p target/release
+blood build --release -o target/release/ae-skin-3d
+bash packaging/package-appimage.sh target/release/ae-skin-3d dist/ae-skin-3d-linux-x86_64.AppImage
+bash tests/linux_package.sh dist/ae-skin-3d-linux-x86_64.AppImage
+```
+
+For a version bump, edit `version` in [package.blood](package.blood) and run `python3 packaging/build_info.py` to refresh the development defaults. Release tags must match that version with a leading `v`. CI writes the build channel and run number into its checkout before compiling.
 
 ---
 
