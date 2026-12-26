@@ -54,6 +54,13 @@ runs:
           sudo ldconfig
           echo "BLOOD_CC=$PWD/tools/blood-ui-cc" >> "$GITHUB_ENV"
         fi
+    - name: Select the Windows SDK headers for Blood UI
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        ./tools/blood-ui-win.ps1
+        "INCLUDE=$env:INCLUDE" >> $env:GITHUB_ENV
+        "LIB=$env:LIB" >> $env:GITHUB_ENV
     - name: Check, test and build Blood
       shell: bash
       env:

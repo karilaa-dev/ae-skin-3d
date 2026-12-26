@@ -270,7 +270,13 @@ Install [Blood](https://github.com/anomalyco/blood#get-started) at the version p
 | **macOS 15+ on Apple Silicon** | Xcode Command Line Tools and Python 3.13. Run `python3 packaging/dependencies.py sdl` to prepare the arm64 libraries. |
 | **Linux x64** | Clang, GTK 3, Wayland, SDL3 and SDL3_ttf development packages, and a supported system font such as DejaVu Sans. The [desktop action](.github/actions/build-desktop/action.yml) includes the Ubuntu 24.04 dependencies and installation steps for the pinned SDL builds. |
 
-From the checkout root, set the compiler wrapper on Linux. It selects the Blood UI backend used by the editor.
+On Windows, run this script from the checkout root in PowerShell before the Blood commands. It selects the x64 SDK headers used by Blood UI for this shell.
+
+```powershell
+./tools/blood-ui-win.ps1
+```
+
+On Linux, set the compiler wrapper from the checkout root. It selects the Blood UI backend used by the editor.
 
 ```sh
 export BLOOD_CC="$PWD/tools/blood-ui-cc"
