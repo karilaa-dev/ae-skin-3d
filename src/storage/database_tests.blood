@@ -285,6 +285,49 @@ test "library batches reject changed revisions and follow unique moves across re
     }
 }
 
+test "an unchanged watch scan preserves pending rows and a changed snapshot replaces them" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("Skins")?
+        ensure_dir(root)?
+        let a = App { paths:isolated_paths(temp.path()),s:Settings { skin_directories:[root.clone()] },
+                      catalog:[],grass:blank(0,0) }
+        let path = std.path.join(root,"A.png")
+        let bytes = encoded(blank(64,64))?
+        create_file(path,bytes)?
+        create_file(std.path.join(root,"B.png"),bytes)?
+        a.refresh()
+        let epoch = a.library_epoch
+        a.library[1].thumbnail = blank(16,16)
+        a.library[1].model = ALEX.clone()
+        let _ = a.waiting.pop()?
+        a.redraw = false
+        a.check_library = true
+        a.apply_scan(scan(a.s.skin_directories),true)
+        assert a.library_epoch == epoch && a.waiting.len() == 1 && !a.check_library && !a.redraw
+        assert a.library[1].model == ALEX && a.library[1].thumbnail.w == 16
+        assert !same_library(a.library,scan(a.s.skin_directories,true))
+        let replaced = scan(a.s.skin_directories)
+        replaced[1].revision = "different bytes"
+        assert !same_library(a.library,replaced)
+        let renamed = std.path.join(root,"C.png")
+        std.sys.Fs.rename(path,renamed)?
+        a.apply_scan(scan(a.s.skin_directories),true)
+        assert a.library_epoch == epoch+1 && a.redraw && a.library[2].path == renamed
+        assert a.library[1].model.is_empty() && a.library[2].thumbnail.w == 0
+        let batch = read_batch(a.index_targets(),"")
+        assert (try a.finish_batch(batch,.Err(.Busy))).is_err()
+        assert a.waiting.is_empty()
+        a.apply_scan(scan(a.s.skin_directories),true)
+        assert a.waiting == [2u64,1] && a.library_epoch == epoch+1
+        let retry = read_batch(a.index_targets(),"")
+        a.apply_batch(retry)?
+        a.apply_scan(scan(a.s.skin_directories),true)
+        assert a.waiting.is_empty() && a.library[1].indexed && a.library[2].indexed
+    }
+}
+
 test "a partial indexing batch resumes in order before later targets" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?

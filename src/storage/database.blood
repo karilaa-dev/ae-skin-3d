@@ -435,6 +435,9 @@ pub fn index_batch(path: str, records: Vec<SkinFingerprint>) -> Vec<Identity> ne
     if records.is_empty() { return out }
     let db = bsqlite.Database.open_rw(path)?
     defer bsqlite.Database.close(move db)
+    // Give a concurrent reader a chance to release its shared lock. This
+    // transaction runs on the library worker, outside the event loop.
+    db.set_busy_timeout(std.time.millis(50))
     let _ = db.exec("BEGIN IMMEDIATE")?
     migrate(mut db)?
     let copies = Siblings {}

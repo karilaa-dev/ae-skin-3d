@@ -24,7 +24,7 @@ pub fn project_folder(path: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn scan_folder(mut out: Vec<Entry>, folder: str, depth: u32, mut visited: Set<str>, reverse: bool) needs { std.sys.Fs } {
-    if depth > 80 || !visited.insert(folder.clone()) { return }
+    if depth > 80 || std.tasks.scope_cancelled() || !visited.insert(folder.clone()) { return }
     let st = std.sys.Fs.lstat(folder) ?? { return }
     if st.kind != .Dir { return }
     let kind: EntryKind = if project_folder(folder) { .Project } else { .Folder }
@@ -42,6 +42,7 @@ priv fn scan_folder(mut out: Vec<Entry>, folder: str, depth: u32, mut visited: S
     }
     for child in children {
         if child.kind != .File || child.hidden || extension(child.name) != "png" { continue }
+        if std.tasks.scope_cancelled() { return }
         let path = std.path.join(folder, child.name)
         let info = std.sys.Fs.stat(path) ?? { continue }
         out.push(Entry { path: move path, name: child.name.clone(), depth: depth + 1, kind: .Skin,
@@ -58,6 +59,19 @@ pub fn scan(folders: Vec<str>, reverse: bool = false) -> Vec<Entry> needs { std.
     }
     index_folders(mut out)
     out
+}
+
+/// Compare the ordered filesystem snapshot only. Derived metadata such
+/// as the model and thumbnail can be newer than the worker's snapshot.
+fn same_library(previous: Vec<Entry>, current: Vec<Entry>) -> bool {
+    if previous.len() != current.len() { return false }
+    for i in 0..previous.len() {
+        let a = previous[i]
+        let b = current[i]
+        if a.path != b.path || a.depth != b.depth || a.kind != b.kind || a.id != b.id ||
+           a.modified != b.modified || a.revision != b.revision { return false }
+    }
+    true
 }
 
 /// The scan is in depth-first order. Count projects as a single skin and

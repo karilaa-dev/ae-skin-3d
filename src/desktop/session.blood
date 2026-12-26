@@ -155,6 +155,7 @@ pub struct App {
     pub stopped: bool = false
     pub config_dirty: bool = false
     pub rescan: bool = false
+    check_library: bool = false
 }
 
 pub fn App.new(move paths: Paths, move settings: Settings) -> App needs { std.sys.Fs } fails { Error } {
@@ -257,8 +258,27 @@ pub fn App.filter(mut a: App) {
 }
 
 pub fn App.refresh(mut a: App) needs { std.sys.Fs } {
-    let old = a.path()
     let items = scan(a.s.skin_directories,a.reverse_sort)
+    a.apply_scan(move items)
+}
+
+/// Preserve queued indexing, visible textures and the gallery's sorted
+/// result on a no-op check. Explicit refresh still rebuilds the list.
+fn App.apply_scan(mut a: App, move items: Vec<Entry>, check: bool = false) needs { std.sys.Fs } {
+    a.check_library = false
+    if check && same_library(a.library,items) {
+        // A failed database transaction leaves the affected rows unindexed.
+        // Retry once the previous queue has drained, without spinning on a
+        // persistent filesystem or database error.
+        if a.waiting.is_empty() {
+            for i in 0..a.library.len() {
+                if a.library[i].kind != .Folder && !a.library[i].indexed { a.waiting.push(i) }
+            }
+            a.waiting.reverse()
+        }
+        a.refresh_links()
+        return
+    }
     let known: Map<str,ModelHint> = []
     if a.library_epoch == 0 && exists(a.paths.database) {
         known = indexed_models(a.paths.database) ?? []
@@ -302,15 +322,21 @@ pub fn App.refresh(mut a: App) needs { std.sys.Fs } {
         }
         a.browser.checked.retain { path => indices.contains(path) }
     }
+    a.refresh_links()
+    a.filter()
+    a.rescan = false
+}
+
+priv fn App.refresh_links(mut a: App) needs { std.sys.Fs } {
+    let old = a.path()
     refresh_paths(mut a.editor,a.library)
     let current = a.path()
     if current != old {
         if a.selected == old { a.selected = current.clone(); a.folder = parent(current) }
         a.s.last_skin = .Some(current.clone())
         a.config_dirty = true
+        a.redraw = true
     }
-    a.filter()
-    a.rescan = false
 }
 
 pub fn App.load_guide(mut a: App) needs { std.sys.Fs } {

@@ -51,7 +51,7 @@ priv fn run() needs { Native, std.os.Libc, ui.desktop.Host, std.sys.Host, http.C
         // Some network and removable volumes do not support native events.
         let next = Native.ticks()+650
         while !app.stopped {
-            if Native.ticks() >= next { app.rescan = true; next = Native.ticks()+650 }
+            if Native.ticks() >= next { app.check_library = true; next = Native.ticks()+650 }
             app.step(mut ui)
         }
         app.store()?
@@ -67,8 +67,9 @@ priv fn run() needs { Native, std.os.Libc, ui.desktop.Host, std.sys.Host, http.C
             if roots.insert(root.clone()) { let _ = watcher.attach(root) }
         }
         let n = watcher.next_batch(mut events,0) ?? 0
-        if n > 0 || watcher.take_overflow(mut overflow) > 0 || Native.ticks() >= next {
-            app.rescan = true
+        let missed = watcher.take_overflow(mut overflow)
+        if n > 0 || missed > 0 || Native.ticks() >= next {
+            app.check_library = true
             events.clear()
             overflow.clear()
             next = Native.ticks()+5000
@@ -158,8 +159,13 @@ priv fn App.step(mut a: App, mut ui: Ui) needs { Native, ui.desktop.Host, std.sy
 }
 
 pub fn App.advance(mut a: App, mut ui: Ui) needs { Native, ui.desktop.Host, std.sys.Host, http.Client, std.tasks.Tasks } {
-    a.pump(mut ui,if a.waiting.is_empty() { 65i32 } else { 1i32 })
+    let checking = a.check_library && a.drag.is_empty() && a.walk.active.is_none()
+    a.pump(mut ui,if a.waiting.is_empty() && !checking { 65i32 } else { 1i32 })
     if a.stopped { return }
+    if a.check_library && a.drag.is_empty() && a.walk.active.is_none() {
+        a.scan_library(mut ui)
+        if a.stopped { return }
+    }
     if a.updates.staged.is_some() {
         if a.dialog == "updating" { a.run_download(mut ui) }
         else if a.dialog != "restart" {
@@ -265,6 +271,30 @@ priv fn App.prepare_world(mut a: App, mut ui: Ui, key: str)
         }
     }
     if a.assets.is_none() { a.assets = move cache }
+}
+
+/// Watch notifications and periodic checks use the same scan. A command
+/// that refreshes the list while the worker is busy supersedes its result.
+priv fn App.scan_library(mut a: App, mut ui: Ui) needs { Native,ui.desktop.Host,std.sys.Host,std.tasks.Tasks } {
+    let epoch = a.library_epoch
+    let roots = a.s.skin_directories.clone()
+    let reverse = a.reverse_sort
+    let done = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release<u8>(move done)
+    scope {
+        let job = fork {
+            let items = scan(roots,reverse)
+            let _ = done.send(1)
+            items
+        }
+        while !a.stopped && a.library_epoch == epoch && done.try_recv().is_err() { a.pump(mut ui,6) }
+        if a.stopped || a.library_epoch != epoch || a.rescan || !a.drag.is_empty() || a.walk.active.is_some() {
+            job.cancel()
+        } else {
+            let items = job.join_ok()
+            if a.s.skin_directories == roots && a.reverse_sort == reverse { a.apply_scan(move items,true) }
+        }
+    }
 }
 
 /// Read only a bounded batch while continuing to service SDL events.
