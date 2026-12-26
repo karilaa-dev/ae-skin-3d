@@ -77,8 +77,12 @@ priv fn Setup.key(mut page: Setup, mut s: Settings, controls: Vec<Control>, e: E
         let enter = e.key == 13 || e.scancode == 88
         if enter || e.key == 32 {
             if page.focus is .Some(index) {
-                if index < controls.len() && (!enter || controls[index].id != "layout") {
-                    return .Some(controls[index].clone())
+                if index < controls.len() {
+                    let item = controls[index]
+                    // Enter selects a focused alternative before it opens
+                    // the editor. Arrow keys already select as they move.
+                    let selected = item.id == "layout" && (item.arg == 1) == (s.layout == "floating")
+                    if !enter || !selected { return .Some(item.clone()) }
                 }
             }
             if enter {
@@ -222,6 +226,9 @@ test "setup keyboard actions keep the same defaults as clicking" {
     assert (page.key(mut s,controls,enter) ?? { fail problem("open") }).id == "start"
     let _ = page.key(mut s,controls,Event { kind:KEY_DOWN,scancode:80,window:1 })
     assert s.layout == "toolbars"
+    let _ = page.key(mut s,controls,Event { kind:KEY_DOWN,scancode:43,window:1 })
+    let choose = page.key(mut s,controls,enter) ?? { fail problem("select focused layout") }
+    assert choose.id == "layout" && choose.arg == 1 && s.layout == "toolbars"
     let back = page.key(mut s,controls,Event { kind:KEY_DOWN,key:27,window:1 })
     assert (back ?? { fail problem("back") }).id == "back"
     enter.repeat = true

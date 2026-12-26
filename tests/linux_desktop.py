@@ -85,6 +85,9 @@ def choose_library(binary, env, folders, settings):
 
             xdotool("windowfocus", setup, "key", "Return")
             page("Choose a layout")
+            xdotool("key", "Tab", "Tab", "Return")
+            page("Choose a layout")
+            assert not settings.exists()
             xdotool("key", "Right", "key", "Escape")
             page("Choose skin folders")
             assert not settings.exists()

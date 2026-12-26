@@ -197,7 +197,7 @@ pub fn Ui.create(root: str, title: str, w: i32, h: i32, preview: bool = false, s
         fail native_error("Could not create the renderer")
     }
     let _ = Native.blend(renderer,1)
-    let _ = Native.min_size(window,if setup { 512 } else if preview { 190 } else { 700 },if setup { 420 } else if preview { 220 } else { 470 })
+    let _ = Native.min_size(window,if setup { w } else if preview { 190 } else { 700 },if setup { h } else if preview { 220 } else { 470 })
     if (try read_file(std.path.join(root,"packaging/ae-skin-3d.png"))).ok() is .Some(bytes) {
         if (try png(bytes)).ok() is .Some(img) {
             let surface = Native.surface(img.w.to_i32(),img.h.to_i32(),RGBA32,img.pixels,img.w.to_i32()*4)
