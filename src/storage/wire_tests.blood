@@ -80,5 +80,28 @@ test "a missing project reference does not block gallery thumbnails or preset pr
         assert preview.composite().pixels == p.composite().pixels
         assert preview.notes.is_empty() && preview.presets[0].name == "Base outfit"
         assert (try load_project(dir)).is_err()
+        assert (try save_project(dir,p,original.digest)).is_err()
+        assert !exists(path)
+    }
+}
+
+test "a same-sized replacement reference blocks saving even when the manifest is untouched" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("References")?
+        let p = Project.new("Base",solid([7,6,5,4]))
+        p.notes.push(Note { kind:.Reference,id:2,name:"First",reference:solid([1,2,3,4]) })
+        p.notes.push(Note { kind:.Reference,id:3,name:"Second",reference:solid([5,6,7,8]) })
+        let expected = save_project(dir,p,"")?
+        let saved = load_project(dir)?
+        let source = std.path.join(dir,saved.manifest.files.get("3")?)
+        let external = encoded(solid([7,6,5,4]))?
+        std.sys.Fs.write(source,external)?
+        put(mut p.layers[0].texture,0,[1,2,3,255])
+        assert (try save_project(dir,p,expected)).is_err()
+        assert file_matches(std.path.join(dir,MANIFEST),saved.manifest_hash)
+        assert read_file(source)? == external
+        assert load_project(dir)?.project.layers[0].texture.pixels == saved.project.layers[0].texture.pixels
     }
 }

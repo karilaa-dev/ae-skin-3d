@@ -30,13 +30,17 @@ priv fn source_name(m: Manifest, id: u64, ref: Option<str>) -> str fails { Error
     name
 }
 
-priv fn load_source(folder: str, name: str, mut hashes: Vec<u8>, mut budget: u64) -> image.Image
-    needs { std.sys.Fs } fails { Error } {
+priv fn source_bytes(folder: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
     if name.starts_with("references/") && !is_dir(std.path.join(folder, "references")) {
         fail problem("Invalid references folder")
     }
-    let bytes = read_file(std.path.join(folder, name))?
-    hashes.push_bytes(std.crypto.sha256(bytes))
+    read_file(std.path.join(folder,name))?
+}
+
+priv fn load_source(folder: str, name: str, mut hashes: Vec<u8>, mut budget: u64) -> image.Image
+    needs { std.sys.Fs } fails { Error } {
+    let bytes = source_bytes(folder,name)?
+    if !hashes.is_empty() { hashes.push_bytes(std.crypto.sha256(bytes)) }
     let limits = image.Caps { max_pixels: std.num.min(budget, image.DEFAULT_MAX_PIXELS) }
     let img = image.png_decode(bytes, limits, .Libpng) ?? { fail problem("Cannot decode $name") }
     budget -= img.w.to_u64() * img.h.to_u64()
@@ -58,14 +62,24 @@ pub fn project_preview(folder: str) -> Project needs { std.sys.Fs } fails { Erro
     move data.project
 }
 
-priv fn read_project(folder: str, mode: ProjectRead) -> LoadedProject needs { std.sys.Fs } fails { Error } {
+priv fn read_manifest(folder: str) -> (Manifest,Vec<u8>) needs { std.sys.Fs } fails { Error } {
     if !is_dir(folder) { fail problem("Expected a project folder") }
     let data = read_file(std.path.join(folder, MANIFEST), 16777216)?
     let m = std.json.decode_bytes<Manifest>(data) ?? { fail problem("Invalid project manifest") }
     if m.version < 1 || m.version > 3 { fail problem("Unsupported project version ${m.version}") }
+    (move m,move data)
+}
+
+priv fn read_project(folder: str, mode: ProjectRead) -> LoadedProject needs { std.sys.Fs } fails { Error } {
+    let (m,data) = read_manifest(folder)?
     let p = Project { model: m.model.clone(), layers: [], active: m.active, presets: m.presets.clone(), show_overlays: m.show_overlays }
     let hashes: Vec<u8> = []
-    hashes.push_bytes(std.crypto.sha256(data))
+    let manifest_hash = ""
+    if mode is .Editor {
+        let hash = std.crypto.sha256(data)
+        manifest_hash = std.enc.hex_32(hash)
+        hashes.push_bytes(hash)
+    }
     let budget: u64 = 134217728
     let seen: Set<u64> = []
     for l in m.layers {
@@ -106,7 +120,42 @@ priv fn read_project(folder: str, mode: ProjectRead) -> LoadedProject needs { st
     if m.version < 3 {
         for preset in mut p.presets { preset.order = preset.resolve(p.layers) }
     }
-    LoadedProject { project: move p, digest: digest(hashes), manifest: move m, manifest_hash: digest(data) }
+    LoadedProject { project: move p, digest: if hashes.is_empty() { "" } else { digest(hashes) },
+                    manifest: move m, manifest_hash: move manifest_hash }
+}
+
+priv fn check_source(folder: str, name: str, mut hashes: Vec<u8>, mut budget: u64) needs { std.sys.Fs } fails { Error } {
+    let bytes = source_bytes(folder,name)?
+    let caps = image.Caps { max_pixels:std.num.min(budget,image.DEFAULT_MAX_PIXELS) }
+    let header = image.probe(bytes,caps) ?? { fail problem("Cannot decode $name") }
+    if header.format != .Png { fail problem("Cannot decode $name") }
+    budget -= header.w.to_u64()*header.h.to_u64()
+    hashes.push_bytes(std.crypto.sha256(bytes))
+}
+
+/// A document's expected digest comes from a validated load or a completed
+/// save. Check the same bytes in manifest, layer and reference order without
+/// decompressing another copy of the entire project for each conflict check.
+priv fn check_project(folder: str, expected: str, conflict: str) -> (Manifest,str) needs { std.sys.Fs } fails { Error } {
+    let (m,data) = read_manifest(folder)?
+    let hash = std.crypto.sha256(data)
+    let hashes: Vec<u8> = []
+    hashes.push_bytes(hash)
+    let seen: Set<u64> = []
+    let budget = 134217728u64
+    for layer in m.layers {
+        if !seen.insert(layer.id) { fail problem("Duplicate layer ID") }
+        check_source(folder,source_name(m,layer.id,.None)?,mut hashes,mut budget)?
+    }
+    for info in m.overlays {
+        if info.content.reference is .Some(item) {
+            if !seen.insert(item.id) { fail problem("Duplicate reference ID") }
+            let name = source_name(m,item.id,.Some(item.name.clone()))?
+            check_source(folder,name,mut hashes,mut budget)?
+        }
+    }
+    if seen.len() != m.files.len() || digest(hashes) != expected { fail problem(conflict) }
+    (move m,std.enc.hex_32(hash))
 }
 
 priv struct PendingFile { name: str, data: Vec<u8>, expected: str = "" }
@@ -195,10 +244,9 @@ pub fn save_project(folder: str, p: Project, expected: str) -> str needs { std.s
     let old = Manifest { model: "", presets: [], active: 0, show_overlays: true }
     let old_hash = ""
     if !expected.is_empty() {
-        let loaded = load_project(folder)?
-        if loaded.digest != expected { fail problem("Project changed on disk. Reopen it before saving.") }
-        old = move loaded.manifest
-        old_hash = move loaded.manifest_hash
+        let (previous,hash) = check_project(folder,expected,"Project changed on disk. Reopen it before saving.")?
+        old = move previous
+        old_hash = move hash
     } else if exists(path) { fail problem("A project already exists here") }
     let plan = Publication { meta: Manifest {
         model: p.model.clone(), active: p.active, presets: p.presets.clone(), show_overlays: p.show_overlays
@@ -216,8 +264,8 @@ pub fn save_project(folder: str, p: Project, expected: str) -> str needs { std.s
     }
     stage_outfits(mut plan, folder, p, old.preset_files)?
     let data = std.json.encode_pretty(plan.meta)
-    if !expected.is_empty() && load_project(folder)?.digest != expected {
-        fail problem("Project changed during save")
+    if !expected.is_empty() {
+        let _ = check_project(folder,expected,"Project changed during save")?
     }
     for write in plan.writes {
         replace_file(std.path.join(folder, write.name), write.data, write.expected)?
