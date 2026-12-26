@@ -78,6 +78,22 @@ def choose_library(binary, env, folders, settings):
                 wait_for(lambda: not visible("^Open Folder$"), "the selected folder")
                 assert not settings.exists()
 
+            # Keyboard navigation must leave both choices provisional. Returning
+            # to the first page preserves the folder order and the layout.
+            def page(name):
+                wait_for(lambda: xdotool("getwindowname", setup) == name, name)
+
+            xdotool("windowfocus", setup, "key", "Return")
+            page("Choose a layout")
+            xdotool("key", "Right", "key", "Escape")
+            page("Choose skin folders")
+            assert not settings.exists()
+            xdotool("key", "Return")
+            page("Choose a layout")
+            xdotool("key", "Left", "key", "BackSpace")
+            page("Choose skin folders")
+            assert not settings.exists()
+
             # After both selections return to the setup window, press Next and then
             # Open editor on the layout page. Both buttons share the same position.
             def editor_open():

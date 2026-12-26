@@ -202,7 +202,7 @@ pub fn Ui.create(root: str, title: str, w: i32, h: i32, preview: bool = false, s
             if surface != 0 { let _ = Native.set_icon(window,surface); Native.release_surface(surface) }
         }
     }
-    Ui { window,kit:Toolkit.new(Native.window_id(window),w.to_f32(),h.to_f32()),id: Native.window_id(window),renderer,gpu: Gpu.open(renderer,root),regular: move regular,bold: move bold,root: root.clone(),w: w.to_f32(),h: h.to_f32() }
+    Ui { window,kit:Toolkit.new(Native.window_id(window),w.to_f32(),h.to_f32()),id: Native.window_id(window),renderer,gpu: if setup { Gpu {} } else { Gpu.open(renderer,root) },regular: move regular,bold: move bold,root: root.clone(),w: w.to_f32(),h: h.to_f32() }
 }
 
 pub fn Ui.cursor(mut host: Ui, kind: u32, window: u64 = 0) needs { Native } {
