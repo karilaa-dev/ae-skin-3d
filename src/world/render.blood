@@ -54,7 +54,13 @@ pub fn Frame.terrain(mut frame: Frame, view: View, world: World, assets: WorldTe
     }
     let fog = day.fog(inverse.transform_vector3(math.Vec3.NEG_Z).normalize_or_zero().x)
     let lightmap = [math.Vec3.ONE;256]
-    for i in 0..256u64 { lightmap[i] = day.lightmap((i>>4).to_u32(),(i&15).to_u32()) }
+    if world.flat {
+        // flat_mesh uses only the ground's two sides, without corner light.
+        lightmap[0] = day.lightmap(0,0)
+        lightmap[240] = day.lightmap(15,0)
+    } else {
+        for i in 0..256u64 { lightmap[i] = day.lightmap((i>>4).to_u32(),(i&15).to_u32()) }
+    }
     for translucent in [false,true] {
         for i in pass.chunks {
             for face in world.chunks[i].faces {

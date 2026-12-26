@@ -8,18 +8,26 @@ struct TerrainRange { first: u32, count: u32, slot: u32 }
 struct TerrainCache {
     revision: Option<u64> = .None
     buffer: u64 = 0
+    indices: u64 = 0
     starts: Vec<u32> = []
+    radiance: Option<math.Vec3> = .None
+    lights: [f32;1024] = [0.0;1024]
 }
 
 pub fn TerrainCache.close(mut terrain: TerrainCache, device: u64) needs { Native } {
     if terrain.buffer != 0 { Native.release_buffer(device,terrain.buffer) }
+    if terrain.indices != 0 { Native.release_buffer(device,terrain.indices) }
     terrain = TerrainCache {}
 }
 
-priv fn terrain_vertices(mut vertices: Vec<GpuVertex>, f: WorldFace) {
+priv fn terrain_vertices(mut vertices: Vec<GpuVertex>, mut indices: Vec<u32>, f: WorldFace) {
     let normal = if f.kind == .Block { f.quad.normal() } else { math.Vec3.ZERO }
     let plane = normal.dot(f.quad.p[0])
-    for i in [0u64,1,2,0,2,3] {
+    // Share the diagonal vertices without changing triangle order,
+    // per-corner lighting or the order of translucent faces.
+    let base = vertices.len().to_u32()
+    for i in [0u32,1,2,0,2,3] { indices.push(base+i) }
+    for i in 0..4u64 {
         let p = f.quad.p[i]
         let uv = f.quad.uv[i]
         let c = f.smooth[i]
@@ -35,30 +43,49 @@ priv fn terrain_vertices(mut vertices: Vec<GpuVertex>, f: WorldFace) {
 pub fn TerrainCache.upload(mut terrain: TerrainCache, device: u64, pass: u64, w: World, revision: u64) -> bool needs { Native } {
     if terrain.revision == .Some(revision) { return true }
     terrain.close(device)
-    let vertices = Vec.with_capacity<GpuVertex>(w.faces*6)
+    let vertices = Vec.with_capacity<GpuVertex>(w.faces*4)
+    let indices = Vec.with_capacity<u32>(w.faces*6)
     for chunk in w.chunks {
-        terrain.starts.push(vertices.len().to_u32())
+        terrain.starts.push(indices.len().to_u32())
         for face in chunk.faces {
-            terrain_vertices(mut vertices,face)
+            terrain_vertices(mut vertices,mut indices,face)
         }
     }
     let size = vertices.len()*std.mem.size_of<GpuVertex>()
-    if size == 0 || size > 0x40000000 { return false }
+    let index_size = indices.len()*4
+    if size == 0 || size+index_size > 0x40000000 { return false }
     terrain.buffer = Native.gpu_buffer(device,[1,size.to_u32(),0])
-    if terrain.buffer == 0 { return false }
-    let staging = Native.gpu_transfer(device,[0,size.to_u32(),0])
+    terrain.indices = Native.gpu_buffer(device,[2,index_size.to_u32(),0])
+    if terrain.buffer == 0 || terrain.indices == 0 { return false }
+    let staging = Native.gpu_transfer(device,[0,(size+index_size).to_u32(),0])
     if staging == 0 { return false }
     defer Native.release_transfer(device,staging)
-    if !send_vertices(device,pass,terrain.buffer,staging,vertices,false) { return false }
+    let dst = Native.map_transfer(device,staging,false)
+    if dst == 0 { return false }
+    let _ = Native.copy_vertices(dst,vertices,size)
+    let _ = Native.copy_layout(dst+size,indices,index_size)
+    Native.unmap_transfer(device,staging)
+    Native.gpu_upload(pass,[staging,0],[terrain.buffer,size<<32],false)
+    Native.gpu_upload(pass,[staging,size],[terrain.indices,index_size<<32],false)
     terrain.revision = .Some(revision)
     true
 }
 
-priv fn terrain_uniforms(cmd: u64, t: TerrainPass) needs { Native } {
+priv fn TerrainCache.update_lights(mut terrain: TerrainCache, day: Day) {
+    if terrain.radiance == .Some(day.radiance) { return }
+    for i in 0..256u64 {
+        let light = day.lightmap((i>>4).to_u32(),(i&15).to_u32())
+        terrain.lights[i*4] = light.x
+        terrain.lights[1+i*4] = light.y
+        terrain.lights[2+i*4] = light.z
+    }
+    terrain.radiance = .Some(day.radiance)
+}
+
+priv fn TerrainCache.uniforms(mut terrain: TerrainCache, cmd: u64, t: TerrainPass) needs { Native } {
     // SDL GPU exposes a 4 KiB range per Vulkan uniform binding. The
     // complete lightmap uses all of it, including the fullbright entries.
     let words = [0.0f32;24]
-    let map = [0.0f32;1024]
     let v = t.view
     let p = t.projection
     let offset = 0u64
@@ -75,14 +102,9 @@ priv fn terrain_uniforms(cmd: u64, t: TerrainPass) needs { Native } {
     words[21] = t.eye.y
     words[22] = t.eye.z
     words[23] = if t.smooth { 1.0 } else { 0.0 }
-    for i in 0..256u64 {
-        let light = t.day.lightmap((i>>4).to_u32(),(i&15).to_u32())
-        map[i*4] = light.x
-        map[1+i*4] = light.y
-        map[2+i*4] = light.z
-    }
+    terrain.update_lights(t.day)
     Native.gpu_window(cmd,0,words,96)
-    Native.gpu_window(cmd,1,map,4096)
+    Native.gpu_window(cmd,1,terrain.lights,4096)
 }
 
 /// A box is hidden only when all eight corners lie beyond a single
@@ -125,13 +147,14 @@ priv fn Gpu.draw_range(gpu: Gpu, pass: u64, batch: TerrainRange, mut previous: u
         Native.gpu_atlas(pass,0,[gpu.sources[batch.slot.to_u64()].texture,gpu.sampler],1)
         previous = batch.slot
     }
-    Native.gpu_draw(pass,batch.count,1,batch.first,0)
+    Native.gpu_draw_indexed(pass,batch.count,1,batch.first,0,0)
 }
 
-pub fn Gpu.draw_terrain(gpu: Gpu, cmd: u64, pass: u64, t: TerrainPass, world: World) needs { Native } {
+pub fn Gpu.draw_terrain(mut gpu: Gpu, cmd: u64, pass: u64, t: TerrainPass, world: World) needs { Native } {
     Native.gpu_bind(pass,gpu.landscape)
     Native.gpu_vertices(pass,0,[gpu.terrain.buffer,0],1)
-    terrain_uniforms(cmd,t)
+    Native.gpu_indices(pass,[gpu.terrain.indices,0],1) // SDL_GPU_INDEXELEMENTSIZE_32BIT
+    gpu.terrain.uniforms(cmd,t)
     let planes = clip_planes(t.view,t.projection)
     let previous = 0u32
     let pending: Option<TerrainRange> = .None
@@ -175,4 +198,30 @@ test "mesh culling retains boxes crossing the camera or a frustum edge" {
     b.low = math.Vec3.new(0.0,0.0,-110.0)
     b.high = math.Vec3.new(2.0,2.0,-101.0)
     assert !b.visible(planes)
+}
+
+test "indexed terrain preserves both triangles and refreshes lighting when daylight changes" {
+    let vertices: Vec<GpuVertex> = []
+    let indices: Vec<u32> = []
+    let surface = WorldFace {
+        quad:Quad { p:[math.Vec3.ZERO,math.Vec3.X,math.Vec3.ONE,math.Vec3.Y],
+                    uv:[math.Vec2.ZERO,math.Vec2.X,math.Vec2.ONE,math.Vec2.Y] }
+    }
+    terrain_vertices(mut vertices,mut indices,surface)
+    surface.kind = .Fluid
+    surface.light = 191
+    terrain_vertices(mut vertices,mut indices,surface)
+    assert vertices.len() == 8
+    assert indices == [0u32,1,2,0,2,3,4,5,6,4,6,7]
+    assert vertices[6].flags == 191.0 && vertices[6].u == 1.0 && vertices[6].v == 1.0
+    let terrain = TerrainCache {}
+    for time in [6000u32,6000,12700,18000,6000] {
+        let day = Day.at(time)
+        terrain.update_lights(day)
+        for i in 0..256u64 {
+            let expected = day.lightmap((i>>4).to_u32(),(i&15).to_u32())
+            assert terrain.lights[4*i] == expected.x && terrain.lights[4*i+1] == expected.y
+            assert terrain.lights[4*i+2] == expected.z && terrain.lights[4*i+3] == 0.0
+        }
+    }
 }
