@@ -168,7 +168,7 @@ pub fn App.mac_menu(mut a: App, host: Ui) -> bool needs { Native } {
     false
 }
 
-pub fn App.poll_menu(mut a: App, mut host: Ui) needs { Native,ui.desktop.Host,std.sys.Host } {
+pub fn App.poll_menu(mut a: App, mut host: Ui) needs { Native,FileMove,ui.desktop.Host,std.sys.Host } {
     if !std.os.macos() || a.mac.target == 0 { return }
     let props = Native.properties()
     let index = Native.read_number(props,c"skin.menu",0)

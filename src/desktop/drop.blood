@@ -84,7 +84,7 @@ pub fn App.drag_entry(mut a: App, ui: Ui) needs { Native } {
     if a.drag_over != path { a.drag_over = move path; a.hover_since = Native.ticks() }
 }
 
-pub fn App.end_drag(mut a: App, ui: Ui, e: Event) needs { Native, std.sys.Fs, ui.desktop.Host } fails { Error } {
+pub fn App.end_drag(mut a: App, ui: Ui, e: Event) needs { Native,FileMove, std.sys.Fs, ui.desktop.Host } fails { Error } {
     if a.drag == "note-draw" || a.drag == "note-move" || a.drag == "note-resize" {
         if (try a.finish_note(ui)) is .Err(err) { a.drag = ""; fail problem(err.message) }
     }

@@ -130,7 +130,7 @@ pub fn App.catalog_action(mut a: App, mut ui: Ui, id: str, arg: u64) needs { Nat
     }
 }
 
-pub fn App.catalog_key(mut a: App, mut ui: Ui, e: Event) needs { Native, std.sys.Host, ui.desktop.Host } fails { Error } {
+pub fn App.catalog_key(mut a: App, mut ui: Ui, e: Event) needs { Native,FileMove, std.sys.Host, ui.desktop.Host } fails { Error } {
     if !a.catalog_editor.pending.is_empty() {
         if e.key == 27 { a.command(mut ui,"lang-resume")? }
         if e.key == 13 { a.command(mut ui,"lang-save-first")? }

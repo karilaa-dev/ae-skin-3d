@@ -43,7 +43,7 @@ pub fn UpdateJob.cancel(j: UpdateJob) needs { std.sys.Fs } {
 
 pub fn UpdateJob.prepare(j: UpdateJob) needs { std.sys.Host } fails { Error } {
     if j.bundle() {
-        inspect_image(j.payload(),.None)?
+        inspect_image(j.payload(),.None,std.sys.temp_dir())?
         if !j.manual {
             verify_bundle(j.installed)?
             copy_bundle(j.installed,std.path.join(j.folder,"helper.app"))?
@@ -86,16 +86,25 @@ priv fn checked_job(dir: str, root: str) -> bool needs { std.sys.Fs } {
     stat.kind == .Dir && (std.sys.Fs.resolve(dir) ?? "") == dir
 }
 
-/// Only set the startup handshake for the newly installed executable.
-/// A helper must not acknowledge startup on behalf of its child.
-priv fn launch(path: str, move args: Vec<str>, job: str) -> std.sys.IoChild needs { std.sys.Host } fails { Error } {
-    let cmd = std.sys.command(path)
-    cmd.args = move args
+// Capture process-global state before the macOS install worker starts.
+pub struct UpdateEnvironment { vars: Vec<str>, temp: str }
+
+pub fn update_environment() -> UpdateEnvironment needs { std.sys.Env } {
     let env: Vec<str> = []
     for pair in std.sys.Env.vars() {
         let (key,value) = pair
         if !key.is_empty() && key.upper() != STARTUP_JOB { env.push("$key=$value") }
     }
+    UpdateEnvironment { vars:move env,temp:std.sys.temp_dir() }
+}
+
+/// Only set the startup handshake for the newly installed executable.
+/// A helper must not acknowledge startup on behalf of its child.
+priv fn UpdateEnvironment.launch(e: UpdateEnvironment, path: str, move args: Vec<str>, job: str)
+    -> std.sys.IoChild needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command(path)
+    cmd.args = move args
+    let env = e.vars.clone()
     if !job.is_empty() { env.push("$STARTUP_JOB=$job") }
     cmd.env = .Some(move env)
     let options = std.sys.SpawnOptions { stdin:.Null,stdout:.Null,stderr:.Null,own_group:true,reset_sigpipe:true,detached:true }
@@ -114,7 +123,7 @@ priv fn release_child(move child: std.sys.IoChild) needs { std.sys.Process } fai
 pub fn UpdateJob.handoff(j: UpdateJob) needs { std.sys.Host } fails { Error } {
     if j.manual || !checked_job(j.folder,parent(j.installed)) { fail problem("Invalid staging directory") }
     let args: Vec<str> = [APPLY_UPDATE.clone(),basename(j.installed),j.asset.sha256.clone(),j.asset.name.clone()]
-    let child = launch(j.helper(),move args,"")?
+    let child = update_environment().launch(j.helper(),move args,"")?
     let ready = std.path.join(j.folder,"helper-ready")
     for _ in 0..500u64 {
         if marker(ready) {
@@ -129,9 +138,9 @@ pub fn UpdateJob.handoff(j: UpdateJob) needs { std.sys.Host } fails { Error } {
     fail problem("The update helper did not start")
 }
 
-priv fn exchange_bundle(app: str, previous: str) needs { Native } fails { Error } {
+priv fn exchange_bundle(app: str, previous: str) needs { FileMove } fails { Error } {
     if std.os.target_os() == 1u8 {
-        if Native.move_macos(nul(app),nul(previous),2) == 0 { return }
+        if FileMove.move_macos(nul(app),nul(previous),2) == 0 { return }
     }
     fail problem("Could not exchange the installed and staged applications")
 }
@@ -153,7 +162,7 @@ pub struct InstalledUpdate {
 }
 
 /// Windows may keep the old executable locked briefly as its window closes.
-pub fn UpdateJob.install_portable(j: UpdateJob) -> InstalledUpdate needs { Native,std.sys.Host } fails { Error } {
+pub fn UpdateJob.install_portable(j: UpdateJob) -> InstalledUpdate needs { FileMove,std.sys.Fs,std.sys.Process,std.sys.Clock } fails { Error } {
     let dir = parent(j.installed)
     let archive = std.path.join(dir,"old")
     ensure_dir(archive)?
@@ -174,7 +183,7 @@ pub fn UpdateJob.install_portable(j: UpdateJob) -> InstalledUpdate needs { Nativ
     fail problem("Could not archive the previous version")
 }
 
-pub fn UpdateJob.restore(j: UpdateJob, stage: InstalledUpdate) needs { Native } fails { Error } {
+pub fn UpdateJob.restore(j: UpdateJob, stage: InstalledUpdate) needs { FileMove } fails { Error } {
     if j.bundle() { exchange_bundle(j.installed,stage.backup)? }
     else {
         move_exclusive(stage.updated,j.payload())?
@@ -182,28 +191,28 @@ pub fn UpdateJob.restore(j: UpdateJob, stage: InstalledUpdate) needs { Native } 
     }
 }
 
-priv fn UpdateJob.install(j: UpdateJob) -> InstalledUpdate needs { Native,std.sys.Host } fails { Error } {
+priv fn UpdateJob.install(j: UpdateJob, temp: str) -> InstalledUpdate needs { FileMove,std.sys.Fs,std.sys.Process,std.sys.Clock } fails { Error } {
     let download = j.payload()
     if (std.sys.Fs.resolve(download) ?? "") != download || update_checksum(download)? != j.asset.sha256 {
         fail problem("Update verification failed")
     }
     if !j.bundle() { return j.install_portable()? }
     let backup = std.path.join(j.folder,"previous.app")
-    inspect_image(download,.Some(backup.clone()))?
+    inspect_image(download,.Some(backup.clone()),temp)?
     exchange_bundle(j.installed,backup)?
     InstalledUpdate { updated:j.executable(),backup:move backup }
 }
 
-priv fn restart_original(path: str) needs { std.sys.Host } fails { Error } {
-    let child = launch(path,[],"")?
+priv fn UpdateEnvironment.restart_original(e: UpdateEnvironment, path: str) needs { std.sys.Process } fails { Error } {
+    let child = e.launch(path,[],"")?
     release_child(move child)?
 }
 
 /// A successful spawn is not sufficient. Keep the previous application
 /// until the new editor has actually opened its first window.
-priv fn UpdateJob.launch_checked(j: UpdateJob, stage: InstalledUpdate) needs { Native,std.sys.Host } fails { Error } {
+priv fn UpdateJob.launch_checked(j: UpdateJob, stage: InstalledUpdate, env: UpdateEnvironment) needs { FileMove,std.sys.Fs,std.sys.Process,std.sys.Clock } fails { Error } {
     let started = std.path.join(j.folder,"started")
-    if (try launch(stage.updated,[],j.folder)) is .Ok(child) {
+    if (try env.launch(stage.updated,[],j.folder)) is .Ok(child) {
         let exited = false
         for _ in 0..1200u64 {
             if marker(started) { break }
@@ -221,7 +230,7 @@ priv fn UpdateJob.launch_checked(j: UpdateJob, stage: InstalledUpdate) needs { N
         if !exited { fail problem("The editor is still running. The previous version is in ${stage.backup}") }
     }
     j.restore(stage)?
-    restart_original(j.executable())?
+    env.restart_original(j.executable())?
     if (try read_file(std.path.join(j.folder,"startup-error"),65536)) is .Ok(reason) {
         let description = std.text.from_utf8_lossy(reason)
         fail problem("Restored the previous version. $description")
@@ -229,7 +238,7 @@ priv fn UpdateJob.launch_checked(j: UpdateJob, stage: InstalledUpdate) needs { N
     fail problem("The updated editor could not start. Restored the previous version.")
 }
 
-priv fn UpdateJob.apply(j: UpdateJob) needs { Native,std.sys.Host } fails { Error } {
+pub fn UpdateJob.apply(j: UpdateJob, env: UpdateEnvironment) needs { FileMove,std.sys.Fs,std.sys.Process,std.sys.Clock } fails { Error } {
     let lock = std.path.join(parent(j.installed),".mcskin3d-update.lock")
     let fd = std.sys.Fs.open(lock,.ReadWriteCreateNoFollow) ?? { fail problem("Cannot open the install lock") }
     defer std.sys.Fs.close_quiet(move fd)
@@ -241,11 +250,11 @@ priv fn UpdateJob.apply(j: UpdateJob) needs { Native,std.sys.Host } fails { Erro
     create_file(std.path.join(j.folder,"helper-ready"),[])?
     for _ in 0..1000u64 {
         if marker(std.path.join(j.folder,"commit")) {
-            match (try j.install()) {
-                .Ok(stage) => j.launch_checked(stage)?,
+            match (try j.install(env.temp)) {
+                .Ok(stage) => j.launch_checked(stage,env)?,
                 .Err(err) => {
                     if (update_checksum(j.executable()) ?? "") == update_checksum(j.helper())? {
-                        restart_original(j.executable())?
+                        env.restart_original(j.executable())?
                     }
                     fail err
                 },
@@ -258,7 +267,7 @@ priv fn UpdateJob.apply(j: UpdateJob) needs { Native,std.sys.Host } fails { Erro
 
 /// Derive the installation directory from our own executable. Neither a
 /// command-line argument nor a downloaded manifest may supply a full path.
-pub fn apply_update(exe: str) needs { Native,std.sys.Host } fails { Error } {
+pub fn update_request(exe: str) -> UpdateJob needs { std.sys.Fs,std.sys.Env } fails { Error } {
     let name = std.sys.Env.arg(1) ?? ""
     let hash = std.sys.Env.arg(2) ?? ""
     let asset = std.sys.Env.arg(3) ?? ""
@@ -275,7 +284,7 @@ pub fn apply_update(exe: str) needs { Native,std.sys.Host } fails { Error } {
         asset:UpdateAsset { name:asset.clone(),url:"",bytes:0,sha256:hash.clone() }
     }
     if exe != job.helper() { fail problem("Not an update helper") }
-    job.apply()?
+    job
 }
 
 priv fn startup_job(exe: str) -> Option<str> needs { std.sys.Env,std.sys.Fs } {
@@ -375,7 +384,7 @@ test "update staging recognizes both releases and ignores an unrelated directory
 }
 
 test "portable updater preserves old archives and rolls back without overwriting files" {
-    provide { Native,std.sys.Host } {
+    provide { FileMove,std.sys.Host } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let root = std.sys.Fs.resolve(temp.path())?

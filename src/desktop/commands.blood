@@ -63,7 +63,7 @@ pub fn App.open_entry(mut a: App, index: u64, pinned: bool) needs { std.sys.Fs }
     }
 }
 
-pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native, ui.desktop.Host, std.sys.Host } fails { Error } {
+pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native,FileMove, ui.desktop.Host, std.sys.Host } fails { Error } {
     a.redraw = true
     if id.starts_with("lang-") || a.dialog == "catalog" && (id == "cancel" || id == "quit") {
         if (try a.catalog_action(mut ui,id,arg)) is .Err(err) { a.modal_error = err.message.clone() }

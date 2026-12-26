@@ -40,20 +40,31 @@ pub fn available_path(dir: str, name: str, suffix: str, label: str = "New") -> s
     fail problem("Choose a different name")
 }
 
+// Only these file operations can run in the updater's worker. Keep window
+// and input calls on the main thread in the separate Native service.
+pub shareable extern service FileMove {
+    @target(os = "linux")
+    fn move_linux(dir1: i32, @ptr from: [u8], dir2: i32, @ptr to: [u8], flags: u32) -> i32 = "renameat2"
+    @target(os = "macos")
+    fn move_macos(@ptr from: [u8], @ptr to: [u8], flags: u32) -> i32 = "renamex_np"
+    @target(os = "windows")
+    fn move_windows(@ptr from: [u16], @ptr to: [u16]) -> i32 = "MoveFileW"
+}
+
 /// The standard rename operation can silently overwrite a racing writer.
-pub fn move_exclusive(source: str, dest: str) needs { Native } fails { Error } {
+pub fn move_exclusive(source: str, dest: str) needs { FileMove } fails { Error } {
     if source == dest { return }
     let ok = false
     if std.os.linux() {
-        ok = Native.move_linux(-100,nul(source),-100,nul(dest),1) == 0
+        ok = FileMove.move_linux(-100,nul(source),-100,nul(dest),1) == 0
     } else if std.os.target_os() == 1u8 {
-        ok = Native.move_macos(nul(source),nul(dest),4) == 0
+        ok = FileMove.move_macos(nul(source),nul(dest),4) == 0
     } else if std.os.target_os() == 2u8 {
         let src = std.utf16.utf8_to_utf16(source)
         let dst = std.utf16.utf8_to_utf16(dest)
         src.push(0)
         dst.push(0)
-        ok = Native.move_windows(src,dst) != 0
+        ok = FileMove.move_windows(src,dst) != 0
     }
     if !ok { fail problem("Cannot move to $dest. Check the name and permissions.") }
 }
@@ -68,7 +79,7 @@ pub fn import_skin(roots: Vec<str>, parent_dir: str, name: str, data: [u8], copy
 }
 
 pub fn create_project(roots: Vec<str>, parent_dir: str, name: str, project: Project)
-    -> str needs { Native, std.sys.Fs } fails { Error } {
+    -> str needs { Native,FileMove, std.sys.Fs } fails { Error } {
     let dir = checked_folder(roots,parent_dir)?
     let path = available_path(dir,name,"","Copy")?
     let stage = std.path.join(dir,".skin-project-${Native.ticks()}")
@@ -85,7 +96,7 @@ pub fn create_project(roots: Vec<str>, parent_dir: str, name: str, project: Proj
 }
 
 pub fn App.organize(mut a: App, source: str, target: str, name: str, copy: bool)
-    needs { Native, std.sys.Fs } fails { Error } {
+    needs { Native,FileMove, std.sys.Fs } fails { Error } {
     let _ = checked_folder(a.s.skin_directories,parent(source))?
     let dir = checked_folder(a.s.skin_directories,target)?
     let .Some(index) = (a.library.find_index { it => it.path == source && it.depth > 0 }) else { fail problem("Select a library item") }

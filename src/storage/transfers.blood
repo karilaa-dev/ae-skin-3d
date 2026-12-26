@@ -93,7 +93,7 @@ priv fn clean_stage(dir: str) needs { std.sys.Fs } {
 
 /// Publish only a complete, verified tree. When the source and destination
 /// are on different volumes the original remains recoverable until commit.
-pub fn staged_transfer(source: str, dest: str, copy: bool) needs { Native,std.sys.Fs } fails { Error } {
+pub fn staged_transfer(source: str, dest: str, copy: bool) needs { Native,FileMove,std.sys.Fs } fails { Error } {
     if within(dest,source) { fail problem("A folder cannot be placed inside itself") }
     let stage = transfer_stage(parent(dest))?
     defer clean_stage(stage)
@@ -122,7 +122,7 @@ pub fn staged_transfer(source: str, dest: str, copy: bool) needs { Native,std.sy
 }
 
 test "staged folder transfers preserve empty folders and hidden files and restore a conflicting move" {
-    provide { std.sys.Host,Native } {
+    provide { std.sys.Host,Native,FileMove } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let source = temp.join("Folder")?

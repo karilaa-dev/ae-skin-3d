@@ -37,7 +37,7 @@ pub fn display_chord(key: str) -> str {
     key.upper().replace("MOD-",modifier).replace("ALT-","Alt+").replace("SHIFT-","Shift+")
 }
 
-pub fn App.shortcut(mut a: App, mut ui: Ui, e: Event) needs { Native, ui.desktop.Host, std.sys.Host } fails { Error } {
+pub fn App.shortcut(mut a: App, mut ui: Ui, e: Event) needs { Native,FileMove, ui.desktop.Host, std.sys.Host } fails { Error } {
     let key = chord(e)
     if key.is_empty() { return }
     let custom = false

@@ -55,7 +55,7 @@ priv fn App.adjust(mut a: App, ui: Ui, x: f32, y: f32) {
     a.changed()
 }
 
-priv fn App.mouse_down(mut a: App, mut ui: Ui, e: Event) needs { Native, ui.desktop.Host, std.sys.Host } fails { Error } {
+priv fn App.mouse_down(mut a: App, mut ui: Ui, e: Event) needs { Native,FileMove, ui.desktop.Host, std.sys.Host } fails { Error } {
     // The first click has opened the presets, so the second one hits the
     // popup's dismiss layer in place of the original size button.
     if e.button == 1 && e.clicks == 2 && a.popup == "brush-size" && ui.over(a.popup_at) {
@@ -418,7 +418,7 @@ priv fn App.canvas_motion(a: App, ui: Ui, x: f32, y: f32) -> bool {
     ui.target(ui.mx,ui.my).is_none() && ui.target(x,y).is_none()
 }
 
-pub fn App.handle(mut a: App, mut ui: Ui, e: Event) needs { Native, ui.desktop.Host, std.sys.Host } fails { Error } {
+pub fn App.handle(mut a: App, mut ui: Ui, e: Event) needs { Native,FileMove, ui.desktop.Host, std.sys.Host } fails { Error } {
     if a.detached && e.window == a.preview.id {
         if e.kind == KEY_DOWN && e.ctrl && e.key == 'q' { a.command(mut ui,"quit")? }
         else { a.preview_event(mut ui,e) }

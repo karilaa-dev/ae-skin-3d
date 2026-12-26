@@ -1,7 +1,7 @@
 namespace skin
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { Native, std.os.Libc, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+    provide { Native, FileMove, std.os.Libc, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
         let result = try run()
         if result is .Err(err) {
             report_startup_failure(err.message)
@@ -12,10 +12,11 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
 }
 
-priv fn run() needs { Native, std.os.Libc, ui.desktop.Host, std.sys.Host, http.Client, std.tasks.Tasks } fails { Error } {
+priv fn run() needs { Native, FileMove, std.os.Libc, ui.desktop.Host, std.sys.Host, http.Client, std.tasks.Tasks } fails { Error } {
     let exe = update_executable() ?? ""
     if std.sys.Env.arg(0) == .Some(APPLY_UPDATE.clone()) {
-        apply_update(exe)?
+        let job = update_request(exe)?
+        if job.bundle() { job.install_with_progress()? } else { job.apply(update_environment())? }
         return
     }
     // Keep GTK from changing the encoding SDL uses for X11 window captions.
@@ -25,7 +26,10 @@ priv fn run() needs { Native, std.os.Libc, ui.desktop.Host, std.sys.Host, http.C
     defer Native.quit()
     if !Native.fonts_init() { fail native_error("Could not initialize fonts") }
     defer Native.fonts_quit()
-    let paths = paths(asset_root()?)?
+    let embedded = embedded_resources()?
+    defer remove_resources(embedded)
+    let root = if embedded.is_empty() { asset_root()? } else { embedded.clone() }
+    let paths = paths(root)?
     let settings = load_settings(paths.config)?
     if settings.skin_directories.is_empty() && !setup(paths,mut settings)? { return }
     let app = App.new(move paths,move settings)?
@@ -79,7 +83,7 @@ priv fn run() needs { Native, std.os.Libc, ui.desktop.Host, std.sys.Host, http.C
     app.store()?
 }
 
-pub fn App.pump(mut a: App, mut ui: Ui, idle: i32 = 65) needs { Native, ui.desktop.Host, std.sys.Host } {
+pub fn App.pump(mut a: App, mut ui: Ui, idle: i32 = 65) needs { Native,FileMove, ui.desktop.Host, std.sys.Host } {
     a.updates.clean()
     a.wayland.dispatch()
     a.poll_sampler()
@@ -112,7 +116,7 @@ pub fn App.pump(mut a: App, mut ui: Ui, idle: i32 = 65) needs { Native, ui.deskt
     }
 }
 
-priv fn App.dispatch_event(mut a: App, mut ui: Ui, e: Event) needs { Native,ui.desktop.Host,std.sys.Host } {
+priv fn App.dispatch_event(mut a: App, mut ui: Ui, e: Event) needs { Native,FileMove,ui.desktop.Host,std.sys.Host } {
     if (try a.handle(mut ui,e)) is .Err(err) { a.message(err.message); a.popup = "" }
 }
 
@@ -120,7 +124,7 @@ priv fn App.dispatch_event(mut a: App, mut ui: Ui, e: Event) needs { Native,ui.d
 /// open a database or replace library rows. Deliver it after the commit,
 /// ahead of the rest of the SDL queue.
 priv fn App.poll_inputs(mut a: App, mut ui: Ui, idle: i32, writing: bool) -> Option<Event>
-    needs { Native,ui.desktop.Host,std.sys.Host } {
+    needs { Native,FileMove,ui.desktop.Host,std.sys.Host } {
     let wait = idle
     for _ in 0..64u64 {
         let e = ui.event(wait) ?? { break }
@@ -140,13 +144,15 @@ priv fn App.poll_inputs(mut a: App, mut ui: Ui, idle: i32, writing: bool) -> Opt
     .None
 }
 
+pub const MODEL_ASSET: str = "assets/Models/Players/Steve.xml"
+
 priv fn asset_root() -> str needs { Native, std.sys.Fs, std.sys.Env } fails { Error } {
     let cwd = std.sys.Fs.resolve(".") ?? "."
     for start in [std.sys.Env.var("AE_SKIN_ASSETS") ?? "",native_text(Native.base_path()),cwd] {
         if start.is_empty() { continue }
         let path = start.clone()
         for _ in 0..8u32 {
-            if exists(std.path.join(path,"assets/Models/Players/Steve.xml")) { return path }
+            if exists(std.path.join(path,MODEL_ASSET)) { return path }
             let up = std.path.parent(path) ?? { break }
             if up == path { break }
             path = move up
@@ -155,7 +161,7 @@ priv fn asset_root() -> str needs { Native, std.sys.Fs, std.sys.Env } fails { Er
     fail problem("Could not find model assets. Start in the project folder or set AE_SKIN_ASSETS to its root.")
 }
 
-priv fn App.step(mut a: App, mut ui: Ui) needs { Native, ui.desktop.Host, std.sys.Host, http.Client, std.tasks.Tasks } {
+priv fn App.step(mut a: App, mut ui: Ui) needs { Native,FileMove, ui.desktop.Host, std.sys.Host, http.Client, std.tasks.Tasks } {
     if a.updates.manual || a.updates.automatic && a.waiting.is_empty() && a.pending_scene.is_empty() {
         a.check_version(mut ui)
     }
@@ -164,7 +170,7 @@ priv fn App.step(mut a: App, mut ui: Ui) needs { Native, ui.desktop.Host, std.sy
     a.advance(mut ui)
 }
 
-pub fn App.advance(mut a: App, mut ui: Ui) needs { Native, ui.desktop.Host, std.sys.Host, http.Client, std.tasks.Tasks } {
+pub fn App.advance(mut a: App, mut ui: Ui) needs { Native,FileMove, ui.desktop.Host, std.sys.Host, http.Client, std.tasks.Tasks } {
     let checking = a.check_library && a.drag.is_empty() && a.walk.active.is_none()
     let pending = checking || !a.waiting.is_empty() || !a.pending_scene.is_empty()
     a.pump(mut ui,if pending { 1i32 } else { 65i32 })
@@ -243,7 +249,7 @@ priv fn App.wants_world(a: App, key: str) -> bool {
 /// Keep the previous scene usable while the next one is built. A switch
 /// or cancellation cannot publish a stale mesh or register a failed import.
 priv fn App.prepare_world(mut a: App, mut ui: Ui, key: str)
-    needs { Native, ui.desktop.Host, std.sys.Host, std.tasks.Tasks } {
+    needs { Native,FileMove, ui.desktop.Host, std.sys.Host, std.tasks.Tasks } {
     let root = a.paths.assets.clone()
     let cache = std.mem.replace(mut a.assets,.None)
     let done = std.sync.Channel.new<u8>(1)
@@ -284,7 +290,7 @@ priv fn App.prepare_world(mut a: App, mut ui: Ui, key: str)
 
 /// Watch notifications and periodic checks use the same scan. A command
 /// that refreshes the list while the worker is busy supersedes its result.
-priv fn App.scan_library(mut a: App, mut ui: Ui) needs { Native,ui.desktop.Host,std.sys.Host,std.tasks.Tasks } {
+priv fn App.scan_library(mut a: App, mut ui: Ui) needs { Native,FileMove,ui.desktop.Host,std.sys.Host,std.tasks.Tasks } {
     let epoch = a.library_epoch
     let roots = a.s.skin_directories.clone()
     let reverse = a.reverse_sort
@@ -308,7 +314,7 @@ priv fn App.scan_library(mut a: App, mut ui: Ui) needs { Native,ui.desktop.Host,
 
 /// Read only a bounded batch while continuing to service SDL events.
 /// A refresh rebuilds the queue and invalidates all old row indices.
-priv fn App.index_library(mut a: App, mut ui: Ui) needs { Native,ui.desktop.Host,std.sys.Host,std.tasks.Tasks } {
+priv fn App.index_library(mut a: App, mut ui: Ui) needs { Native,FileMove,ui.desktop.Host,std.sys.Host,std.tasks.Tasks } {
     let targets = a.index_targets()
     if targets.is_empty() { return }
     let epoch = a.library_epoch

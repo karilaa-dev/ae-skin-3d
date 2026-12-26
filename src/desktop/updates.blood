@@ -1,5 +1,43 @@
 namespace skin
 
+/// Keep a visible window after the editor closes during a macOS replacement.
+/// Only the main thread owns SDL. The helper needs no user library or fonts.
+pub fn UpdateJob.install_with_progress(job: UpdateJob) needs { Native,FileMove,std.sys.Host,std.tasks.Tasks } fails { Error } {
+    if !Native.init(32) { fail native_error("Could not initialize the updater") }
+    defer Native.quit()
+    let window = Native.window(nul("Updating AE Skin 3D…"),320,56,8)
+    if window == 0 { fail native_error("Could not open the updater") }
+    defer Native.destroy_window(window)
+    let renderer = Native.renderer(window,0)
+    if renderer == 0 { fail native_error("Could not create the progress indicator") }
+    defer Native.destroy_renderer(renderer)
+    let _ = Native.show(window)
+    let done = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release<u8>(move done)
+    let env = update_environment()
+    scope {
+        let install = fork {
+            let result = try job.apply(env)
+            let _ = done.send(1)
+            result
+        }
+        let event = [0u64;16]
+        while done.try_recv().is_err() {
+            let _ = Native.color(renderer,245,245,245,255)
+            let _ = Native.clear(renderer)
+            let _ = Native.color(renderer,213,213,213,255)
+            let _ = Native.fill(renderer,[20.0,24.0,280.0,8.0])
+            let phase = (Native.ticks()%2000).to_f32()/1000.0
+            let _ = Native.color(renderer,20,113,224,255)
+            let _ = Native.fill(renderer,[20.0+200.0*(1.0-(phase-1.0).abs()),24.0,80.0,8.0])
+            let _ = Native.present(renderer)
+            let _ = Native.wait(mut event,32)
+        }
+        let result = install.join_ok()
+        result?
+    }
+}
+
 pub struct Updates {
     pub executable: str = ""
     pub cleanup: str = ""
@@ -57,7 +95,7 @@ pub fn App.offer_update(mut a: App, ui: Ui) needs { Native,std.sys.Fs } {
     a.message("AE Skin 3D ${release.version} is available")
 }
 
-pub fn App.check_version(mut a: App, mut ui: Ui) needs { Native,ui.desktop.Host,std.sys.Host,http.Client,std.tasks.Tasks } {
+pub fn App.check_version(mut a: App, mut ui: Ui) needs { Native,FileMove,ui.desktop.Host,std.sys.Host,http.Client,std.tasks.Tasks } {
     let channel = a.s.channel()
     a.updates.automatic = false
     let done = std.sync.Channel.new<u8>(1)
@@ -216,7 +254,7 @@ pub fn App.restart_editor(mut a: App) needs { std.sys.Host } fails { Error } {
 }
 
 priv fn App.stream_update(mut a: App, mut ui: Ui, job: UpdateJob)
-    needs { Native,ui.desktop.Host,std.sys.Host,http.Client,std.tasks.Tasks } fails { Error } {
+    needs { Native,FileMove,ui.desktop.Host,std.sys.Host,http.Client,std.tasks.Tasks } fails { Error } {
     let done = std.sync.Channel.new<u8>(1)
     defer std.sync.Channel.release<u8>(move done)
     let progress = std.sync.Channel.new<u8>(101)
@@ -256,7 +294,7 @@ priv fn App.stream_update(mut a: App, mut ui: Ui, job: UpdateJob)
 }
 
 pub fn App.run_download(mut a: App, mut ui: Ui)
-    needs { Native,ui.desktop.Host,std.sys.Host,http.Client,std.tasks.Tasks } {
+    needs { Native,FileMove,ui.desktop.Host,std.sys.Host,http.Client,std.tasks.Tasks } {
     let .Some(job) = a.updates.staged.clone() else { return }
     if (try a.stream_update(mut ui,job)) is .Err(err) {
         if a.dialog == "updating" {

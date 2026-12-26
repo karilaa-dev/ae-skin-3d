@@ -157,7 +157,7 @@ pub fn App.menu_motion(mut a: App, host: Ui) {
     }
 }
 
-pub fn App.menu_key(mut a: App, mut host: Ui, e: Event) -> bool needs { Native, ui.desktop.Host, std.sys.Host } fails { Error } {
+pub fn App.menu_key(mut a: App, mut host: Ui, e: Event) -> bool needs { Native,FileMove, ui.desktop.Host, std.sys.Host } fails { Error } {
     if a.popup.is_empty() || a.popup == "quick-light" || a.popup == "fov" || e.kind != KEY_DOWN { return false }
     let step = e.scancode
     if step == 79 || step == 80 {

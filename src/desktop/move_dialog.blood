@@ -162,7 +162,7 @@ priv fn moved_name(src: str, dir: str) -> str needs { std.sys.Fs } fails { Error
     fail problem("Choose a different name")
 }
 
-pub fn App.transfer_checked(mut a: App, sources: Vec<str>, target: str, copy: bool) needs { std.sys.Fs,Native } fails { Error } {
+pub fn App.transfer_checked(mut a: App, sources: Vec<str>, target: str, copy: bool) needs { std.sys.Fs,Native,FileMove } fails { Error } {
     let first_error = ""
     for src in sources {
         if within(target,src) || !copy && parent(src) == target { continue }
@@ -175,7 +175,7 @@ pub fn App.transfer_checked(mut a: App, sources: Vec<str>, target: str, copy: bo
     a.browser.checked.clear()
 }
 
-pub fn App.finish_move(mut a: App, ui: Ui, name: str) -> bool needs { Native,std.sys.Fs } fails { Error } {
+pub fn App.finish_move(mut a: App, ui: Ui, name: str) -> bool needs { Native,FileMove,std.sys.Fs } fails { Error } {
     let folder = checked_folder(a.s.skin_directories,a.prompt.transfer.folder)?
     if a.prompt.transfer.new_folder {
         if !safe_name(name) { fail problem("Enter a valid folder name") }

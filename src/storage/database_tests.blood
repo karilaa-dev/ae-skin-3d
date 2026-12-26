@@ -101,7 +101,7 @@ test "temporary tabs commit on edit even after undo and conversion reads its sel
 }
 
 test "library tree transfers preserve different models for identical files and the open history" {
-    provide { std.sys.Host,Native } {
+    provide { std.sys.Host,Native,FileMove } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let root = temp.join("Skins")?

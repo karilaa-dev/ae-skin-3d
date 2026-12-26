@@ -160,7 +160,7 @@ pub fn App.discard(mut a: App) needs { std.sys.Fs } fails { Error } {
     }
 }
 
-pub fn App.accept(mut a: App, ui: Ui) needs { Native, ui.desktop.Host, std.sys.Host } fails { Error } {
+pub fn App.accept(mut a: App, ui: Ui) needs { Native,FileMove, ui.desktop.Host, std.sys.Host } fails { Error } {
     let kind = a.dialog.clone()
     let text = a.input.value.trim()
     if kind == "downloading" { return }

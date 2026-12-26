@@ -126,8 +126,8 @@ pub fn copy_bundle(source: str, destination: str) needs { std.sys.Fs,std.sys.Pro
 
 /// Keep the mount separate from the download directory. A failed detach
 /// must never cause a cleanup operation to traverse a mounted filesystem.
-pub fn inspect_image(path: str, destination: Option<str>) needs { std.sys.Host } fails { Error } {
-    let mount = update_folder(std.sys.temp_dir())?
+pub fn inspect_image(path: str, destination: Option<str>, temp: str) needs { std.sys.Fs,std.sys.Process } fails { Error } {
+    let mount = update_folder(temp)?
     let args: Vec<str> = ["attach","-readonly","-nobrowse","-noautoopen","-mountpoint",mount.clone(),path.clone()]
     let _ = bundle_tool("/usr/bin/hdiutil",move args,"Mounting the update disk image") ?? {
         std.sys.Fs.remove(mount) ?? {}

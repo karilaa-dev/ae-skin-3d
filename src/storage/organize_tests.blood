@@ -1,7 +1,7 @@
 namespace skin
 
 test "library organization stages projects, preserves imports and refuses collisions" {
-    provide { std.sys.Host, Native } {
+    provide { std.sys.Host, Native,FileMove } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let folder = temp.join("Library")?

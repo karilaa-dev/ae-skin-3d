@@ -18,7 +18,7 @@ pub fn discover_models(mut catalog: Vec<ModelEntry>, dir: str, prefix: str = "",
     }
 }
 
-pub fn App.project_from_skin(mut a: App, path: str) needs { Native,std.sys.Fs } fails { Error } {
+pub fn App.project_from_skin(mut a: App, path: str) needs { Native,FileMove,std.sys.Fs } fails { Error } {
     if path.is_empty() || extension(path) != "png" { return }
     a.editor.end()
     let project = a.project_source(path)?
@@ -52,7 +52,7 @@ pub fn App.project_source(a: App, path: str) -> Project needs { std.sys.Fs } fai
     p
 }
 
-pub fn App.create_new(mut a: App, kind: str, name: str) needs { Native, std.sys.Fs } fails { Error } {
+pub fn App.create_new(mut a: App, kind: str, name: str) needs { Native,FileMove, std.sys.Fs } fails { Error } {
     let id = a.chosen_model.clone()
     let dir = a.prompt.source.clone()
     let model = a.get_model(id)?
@@ -192,7 +192,7 @@ pub fn save_bytes(file: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
     replace_file(file,bytes,before)?
 }
 
-pub fn App.file_command(mut a: App, ui: Ui, id: str) needs { Native, ui.desktop.Host, std.sys.Fs } fails { Error } {
+pub fn App.file_command(mut a: App, ui: Ui, id: str) needs { Native,FileMove, ui.desktop.Host, std.sys.Fs } fails { Error } {
     let current = a.path()
     let selected = a.selected.clone()
     match id {

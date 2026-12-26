@@ -108,7 +108,7 @@ pub fn App.picker_done(mut a: App, ui: Ui) needs { Native } {
     a.popup = ""
 }
 
-pub fn App.picker_key(mut a: App, mut ui: Ui, e: Event) needs { Native,std.sys.Host,ui.desktop.Host } fails { Error } {
+pub fn App.picker_key(mut a: App, mut ui: Ui, e: Event) needs { Native,FileMove,std.sys.Host,ui.desktop.Host } fails { Error } {
     if e.key == 27 { a.picker_done(ui); return }
     if e.key == 8 && a.picker.search.value.is_empty() { a.picker.folder = model_parent(a.picker.folder); a.popup_scroll = 0.0; return }
     if e.key == 13 || e.scancode == 88 {

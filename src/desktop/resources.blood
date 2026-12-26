@@ -1,0 +1,61 @@
+namespace skin
+
+// The portable Windows download and its update helper are single executables.
+// Keep packaged data separate from the editable library and any sibling files.
+pub fn embedded_resources() -> str needs { Native, std.sys.Fs, std.sys.Env } fails { Error } {
+    if std.os.target_os() == 2u8 {
+        let resource = Native.find_resource(0,1,10) // 1 RCDATA in windows.rc
+        if resource == 0 { return "" } // Unpackaged development build.
+        let size = Native.resource_size(0,resource).to_u64()
+        let data = Native.lock_resource(Native.load_resource(0,resource))
+        if data == 0 || size == 0 || size > 33554432 { fail problem("Cannot load bundled resources") }
+        let bytes = Vec.filled(size,0u8)
+        let _ = Native.copy_bytes(mut bytes,data,size)
+        let (pid,nonce) = std.sys.Fs.temp_seed("ae-skin-3d")
+        let root = std.path.join(std.sys.temp_dir(),"ae-skin-3d-$pid-$nonce")
+        std.sys.Fs.create_dir_mode(root,448) ?? { fail problem("Cannot create the resources folder") }
+        if (try unpack_resources(bytes,root)) is .Err(err) {
+            remove_resources(root)
+            fail err
+        }
+        return root
+    }
+    ""
+}
+
+pub fn remove_resources(root: str) needs { std.sys.Fs } {
+    if !root.is_empty() { std.sys.Fs.remove_tree(root) ?? {} }
+}
+
+priv fn unpack_resources(bytes: [u8], root: str) needs { std.sys.Fs } fails { Error } {
+    let limits = zip.Options { max_entries:1024,max_entry_bytes:8388608,max_inflated_bytes:33554432 }
+    let archive = zip.Archive.from_bytes_with(bytes,limits) ?? { fail problem("Invalid resources archive") }
+    for entry in archive.entries() {
+        let path = root.clone()
+        for part in entry.path.split("/") {
+            if !safe_name(part) { fail problem("Invalid resource path") }
+            path = std.path.join(path,part)
+        }
+        let data = archive.bytes(entry.path,limits) ?? { fail problem("Cannot unpack ${entry.path}") }
+        ensure_dir(parent(path))?
+        let fd = std.sys.Fs.open(path,.CreateNew) ?? { fail problem("Cannot create resource ${entry.path}") }
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd,data) ?? { fail problem("Cannot write resource ${entry.path}") }
+    }
+    if !exists(std.path.join(root,MODEL_ASSET)) { fail problem("Missing bundled models") }
+}
+
+test "portable resources unpack once into a private root without replacing existing files" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let archive = zip.Archive.new()
+        archive.put(MODEL_ASSET,"model",.Stored)?
+        archive.put("assets/Quick Picks.swtch","palette",.Stored)?
+        let data = archive.to_bytes()
+        unpack_resources(data,temp.path())?
+        assert std.sys.Fs.read_text(temp.join(MODEL_ASSET)?)? == "model"
+        assert (try unpack_resources(data,temp.path())).is_err()
+        assert (try unpack_resources([0,1,2],temp.path())).is_err()
+    }
+}

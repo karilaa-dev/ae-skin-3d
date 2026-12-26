@@ -235,12 +235,14 @@ pub extern service Native {
     fn read_number(props: u32, name: std.ffi.CStr, fallback: i64) -> i64 = "SDL_GetNumberProperty"
     fn set_number(props: u32, name: std.ffi.CStr, value: i64) -> bool = "SDL_SetNumberProperty"
 
-    @target(os = "linux")
-    fn move_linux(dir1: i32, @ptr from: [u8], dir2: i32, @ptr to: [u8], flags: u32) -> i32 = "renameat2"
-    @target(os = "macos")
-    fn move_macos(@ptr from: [u8], @ptr to: [u8], flags: u32) -> i32 = "renamex_np"
     @target(os = "windows")
-    fn move_windows(@ptr from: [u16], @ptr to: [u16]) -> i32 = "MoveFileW"
+    fn find_resource(module: u64, name: u64, kind: u64) -> u64 = "FindResourceW"
+    @target(os = "windows")
+    fn resource_size(module: u64, resource: u64) -> u32 = "SizeofResource"
+    @target(os = "windows")
+    fn load_resource(module: u64, resource: u64) -> u64 = "LoadResource"
+    @target(os = "windows")
+    fn lock_resource(resource: u64) -> u64 = "LockResource"
     @target(os = "linux")
     fn file_ref(@ptr path: [u8]) -> u64 = "g_file_new_for_path"
     @target(os = "linux")
