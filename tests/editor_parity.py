@@ -69,7 +69,7 @@ class Editor:
 
 
 @contextmanager
-def editor(binary, *, two_libraries=False, **preferences):
+def editor(binary, *, two_libraries=False, prepare=None, **preferences):
     with tempfile.TemporaryDirectory() as scratch:
         profile = Path(scratch)
         folder = profile / "My Skins"
@@ -101,17 +101,24 @@ def editor(binary, *, two_libraries=False, **preferences):
                 red, green, blue, alpha = rgba.split()
                 Image.merge("RGBA", (blue, green, red, alpha)).save(
                     other / "Nested/Fox.png", pnginfo=tags)
+        initial = prepare(folder) if prepare else "Hero.png"
         with subprocess.Popen([binary], env=env) as app:
             try:
                 win = first_window(app.pid)
-                wait_for(lambda: xdotool("getwindowname", win) == "Hero.png — AE Skin 3D",
+                wait_for(lambda: xdotool("getwindowname", win) == f"{initial} — AE Skin 3D",
                          "initial skin")
                 xdotool("windowsize", "--sync", win, "1170", "775",
                         "windowmove", win, "0", "0", "windowfocus", win)
                 yield Editor(win, folder)
             finally:
                 app.terminate()
-                app.wait(timeout=15)
+                try:
+                    app.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    # Do not leave Popen waiting forever on a save prompt
+                    # when a test failed halfway through a stroke.
+                    app.kill()
+                    raise
 
 
 def verify_viewport(binary):
