@@ -31,10 +31,10 @@ priv fn source_name(m: Manifest, id: u64, ref: Option<str>) -> str fails { Error
 }
 
 priv fn source_bytes(folder: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
-    if name.starts_with("references/") && !is_dir(std.path.join(folder, "references")) {
+    if name.starts_with("references/") && !is_dir(join_path(folder, "references")) {
         fail problem("Invalid references folder")
     }
-    read_file(std.path.join(folder,name))?
+    read_file(join_path(folder,name))?
 }
 
 priv fn load_source(folder: str, name: str, mut hashes: Vec<u8>, mut budget: u64) -> image.Image
@@ -64,7 +64,7 @@ pub fn project_preview(folder: str) -> Project needs { std.sys.Fs } fails { Erro
 
 priv fn read_manifest(folder: str) -> (Manifest,Vec<u8>) needs { std.sys.Fs } fails { Error } {
     if !is_dir(folder) { fail problem("Expected a project folder") }
-    let data = read_file(std.path.join(folder, MANIFEST), 16777216)?
+    let data = read_file(join_path(folder, MANIFEST), 16777216)?
     let m = std.json.decode_bytes<Manifest>(data) ?? { fail problem("Invalid project manifest") }
     if m.version < 1 || m.version > 3 { fail problem("Unsupported project version ${m.version}") }
     (move m,move data)
@@ -175,7 +175,7 @@ priv fn stage_source(mut plan: Publication, folder: str, id: u64, ref: Option<st
     let data = encoded(img)?
     let hash = std.crypto.sha256(data)
     let name = "${prefix(id, ref, 3)}${std.enc.hex_str(hash[0..8])}.png"
-    let path = std.path.join(folder, name)
+    let path = join_path(folder, name)
     if exists(path) {
         if !file_matches(path, std.enc.hex_32(hash)) { fail problem("File changed on disk. Reopen $name before saving.") }
     } else { plan.writes.push(PendingFile { name: name.clone(), data: move data }) }
@@ -197,7 +197,7 @@ priv fn stage_outfits(mut plan: Publication, folder: str, p: Project, old: Map<s
             let leaf = if i == 1 { "$stem.png" } else { "$stem ($i).png" }
             if !used.insert(leaf.lower()) { continue }
             let name = "presets/$leaf"
-            let path = std.path.join(folder, name)
+            let path = join_path(folder, name)
             let expected = ""
             if exists(path) {
                 expected = old.get(name) ?? { continue }
@@ -216,14 +216,14 @@ priv fn retire_outputs(folder: str, old: Manifest, fresh: Manifest) needs { std.
     // The old layer and reference paths have been checked by load_project.
     for name in old.files.values_view() {
         if fresh.files.values().contains(name) { continue }
-        let path = std.path.join(folder, name)
+        let path = join_path(folder, name)
         let data = read_file(path) ?? { continue }
         let hash = digest(data)
         if name.ends_with("${hash[0..16]}.png") { std.sys.Fs.remove(path) ?? {} }
     }
     // Only consider real directory entries for preset cleanup. Metadata is
     // untrusted and may contain unrelated paths or traversal components.
-    let dir = std.path.join(folder, "presets")
+    let dir = join_path(folder, "presets")
     if !is_dir(dir) { return }
     let entries = std.sys.Fs.list(dir) ?? { return }
     for item in entries {
@@ -231,7 +231,7 @@ priv fn retire_outputs(folder: str, old: Manifest, fresh: Manifest) needs { std.
         let key = "presets/${item.name}"
         if fresh.preset_files.contains(key) { continue }
         let .Some(hash) = old.preset_files.get_view(key) else { continue }
-        let path = std.path.join(dir, item.name)
+        let path = join_path(dir, item.name)
         if file_matches(path, hash) { std.sys.Fs.remove(path) ?? {} }
     }
 }
@@ -239,8 +239,8 @@ priv fn retire_outputs(folder: str, old: Manifest, fresh: Manifest) needs { std.
 pub fn save_project(folder: str, p: Project, expected: str) -> str needs { std.sys.Fs } fails { Error } {
     if !p.valid() { fail problem("Cannot save an invalid project") }
     ensure_dir(folder)?
-    ensure_dir(std.path.join(folder, "presets"))?
-    let path = std.path.join(folder, MANIFEST)
+    ensure_dir(join_path(folder, "presets"))?
+    let path = join_path(folder, MANIFEST)
     let old = Manifest { model: "", presets: [], active: 0, show_overlays: true }
     let old_hash = ""
     if !expected.is_empty() {
@@ -257,7 +257,7 @@ pub fn save_project(folder: str, p: Project, expected: str) -> str needs { std.s
     }
     for n in p.notes {
         if n.kind == .Reference {
-            ensure_dir(std.path.join(folder, "references"))?
+            ensure_dir(join_path(folder, "references"))?
             stage_source(mut plan, folder, n.id, .Some(n.name.clone()), n.reference)?
         }
         plan.meta.overlays.push(note_info(n))
@@ -268,11 +268,11 @@ pub fn save_project(folder: str, p: Project, expected: str) -> str needs { std.s
         let _ = check_project(folder,expected,"Project changed during save")?
     }
     for write in plan.writes {
-        replace_file(std.path.join(folder, write.name), write.data, write.expected)?
+        replace_file(join_path(folder, write.name), write.data, write.expected)?
     }
     replace_file(path, data, old_hash)?
     retire_outputs(folder, old, plan.meta)
-    ensure_dir(std.path.join(folder, "export")) ?? {}
+    ensure_dir(join_path(folder, "export")) ?? {}
     let hashes: Vec<u8> = []
     hashes.push_bytes(std.crypto.sha256(data))
     hashes.push_bytes(plan.hashes)

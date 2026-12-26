@@ -4,7 +4,7 @@ pub fn discover_models(mut catalog: Vec<ModelEntry>, dir: str, prefix: str = "",
     if depth > 32 || !is_dir(dir) { return }
     let entries = std.sys.Fs.list(dir) ?? { return }
     for entry in entries {
-        let path = std.path.join(dir,entry.name)
+        let path = join_path(dir,entry.name)
         if entry.kind == .Dir { discover_models(mut catalog,path,"$prefix${entry.name}/",depth+1); continue }
         let ext = extension(path)
         if entry.kind != .File || (ext != "xml" && ext != "tcn") { continue }
@@ -138,7 +138,7 @@ pub fn App.import_model(mut a: App, ui: Ui, path: str) needs { Native, std.sys.F
     let ext = extension(path)
     if ext != "xml" && ext != "tcn" { fail problem("Select a Techne XML or TCN model") }
     let _ = load_model(path,stem(path))?
-    let root = std.path.join(a.paths.data,"Models/Custom")
+    let root = join_path(a.paths.data,"Models/Custom")
     ensure_dir(root)?
     let dest = available_path(root,stem(path),".$ext")?
     create_file(dest,read_file(path,67108864)?)?
@@ -163,7 +163,7 @@ pub fn App.save_as(mut a: App) needs { Native, ui.desktop.Host, std.sys.Fs } fai
     if !a.has_doc() { return }
     let i = a.editor.active
     let path = a.path()
-    let folder = if a.editor.docs[i].layered { std.path.join(path,"export") }
+    let folder = if a.editor.docs[i].layered { join_path(path,"export") }
                  else if a.editor.docs[i].read_only { a.folder.clone() } else { parent(path) }
     if a.editor.docs[i].layered { ensure_dir(folder)? }
     let name = if a.editor.docs[i].layered { "${basename(path)}.png" } else { basename(path) }

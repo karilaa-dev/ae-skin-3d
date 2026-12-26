@@ -20,7 +20,7 @@ pub struct Entry {
 }
 
 pub fn project_folder(path: str) -> bool needs { std.sys.Fs } {
-    is_dir(path) && exists(std.path.join(path, MANIFEST))
+    is_dir(path) && exists(join_path(path, MANIFEST))
 }
 
 priv fn scan_folder(mut out: Vec<Entry>, folder: str, depth: u32, mut visited: Set<str>, reverse: bool) needs { std.sys.Fs } {
@@ -28,7 +28,7 @@ priv fn scan_folder(mut out: Vec<Entry>, folder: str, depth: u32, mut visited: S
     let st = std.sys.Fs.lstat(folder) ?? { return }
     if st.kind != .Dir { return }
     let kind: EntryKind = if project_folder(folder) { .Project } else { .Folder }
-    let file = if kind == .Project { std.sys.Fs.lstat(std.path.join(folder,MANIFEST)) ?? st } else { st }
+    let file = if kind == .Project { std.sys.Fs.lstat(join_path(folder,MANIFEST)) ?? st } else { st }
     out.push(Entry { path:folder.clone(),name:basename(folder),depth,kind,id:st.file_id(),modified:file.modified.ns,
                      revision:if kind == .Project { std.enc.hex_str(file_revision(file)) } else { "" } })
     if kind == .Project { return }
@@ -37,13 +37,13 @@ priv fn scan_folder(mut out: Vec<Entry>, folder: str, depth: u32, mut visited: S
     if reverse { children.reverse() }
     for child in children {
         if child.kind == .Dir && !child.hidden {
-            scan_folder(mut out, std.path.join(folder, child.name), depth + 1, mut visited,reverse)
+            scan_folder(mut out, join_path(folder, child.name), depth + 1, mut visited,reverse)
         }
     }
     for child in children {
         if child.kind != .File || child.hidden || extension(child.name) != "png" { continue }
         if std.tasks.scope_cancelled() { return }
-        let path = std.path.join(folder, child.name)
+        let path = join_path(folder, child.name)
         let info = std.sys.Fs.stat(path) ?? { continue }
         out.push(Entry { path: move path, name: child.name.clone(), depth: depth + 1, kind: .Skin,
                          id:info.file_id(),modified:info.modified.ns,revision:std.enc.hex_str(file_revision(info)) })
@@ -133,11 +133,11 @@ pub fn refresh_paths(mut e: Editor, items: Vec<Entry>) needs { std.sys.Fs } {
 pub fn thumbnail(path: str, kind: EntryKind) -> image.Image needs { std.sys.Fs } fails { Error } {
     let img = blank(0, 0)
     if kind == .Project {
-        let bytes = read_file(std.path.join(path, MANIFEST), 16777216)?
+        let bytes = read_file(join_path(path, MANIFEST), 16777216)?
         let m = std.json.decode_bytes<Manifest>(bytes) ?? { fail problem("Invalid project") }
         if m.layers.is_empty() { fail problem("Missing layer") }
         let name = source_name(m, m.layers[0].id, .None)?
-        img = skin_png(read_file(std.path.join(path, name))?)?
+        img = skin_png(read_file(join_path(path, name))?)?
     } else { img = skin_png(read_file(path)?)? }
     library_icon(img,kind == .Project)
 }
@@ -244,13 +244,13 @@ pub fn export_png(doc: Document, dest: str, overwrite: bool) needs { std.sys.Fs 
     let dir = folder.clone()
     loop {
         if project_folder(dir) {
-            if !doc.layered || dir != doc.path || !is_dir(std.path.join(dir, "export")) ||
-                !(folder == std.path.join(dir, "export") || std.path.is_under_in(std.path.host_flavor(), folder, std.path.join(dir, "export"))) {
+            if !doc.layered || dir != doc.path || !is_dir(join_path(dir, "export")) ||
+                !(folder == join_path(dir, "export") || std.path.is_under_in(std.path.host_flavor(), folder, join_path(dir, "export"))) {
                 fail problem("Use the project's export folder or a path outside projects")
             }
             break
         }
-        let next = std.path.parent(dir) ?? { break }
+        let next = std.path.parent_in(std.path.host_flavor(),dir) ?? { break }
         if next == dir || next.is_empty() { break }
         dir = move next
     }

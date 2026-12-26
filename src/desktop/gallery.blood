@@ -546,17 +546,17 @@ pub fn App.gallery_down(mut a: App, ui: Ui, e: Event, id: str, arg: u64) needs {
 }
 
 test "gallery search stays inside the selected folder and keeps folders first under model filtering" {
-    let root = std.path.join("Skins","Pack")
-    let rival = std.path.join("Skins","Pack2")
-    let nested = std.path.join(root,"Sub")
+    let root = join_path("Skins","Pack")
+    let rival = join_path("Skins","Pack2")
+    let nested = join_path(root,"Sub")
     let entries: Vec<Entry> = [
         Entry { path:root.clone(),name:"Pack",depth:1,kind:.Folder,id:.None,modified:0 },
         Entry { path:nested.clone(),name:"Sub",depth:2,kind:.Folder,id:.None,modified:0 },
-        Entry { path:std.path.join(nested,"Eclipse.png"),name:"Eclipse",depth:3,kind:.Skin,id:.None,modified:0,model:ALEX.clone() },
-        Entry { path:std.path.join(root,"Alpha.png"),name:"Alpha",depth:2,kind:.Skin,id:.None,modified:0,model:ALEX.clone() },
-        Entry { path:std.path.join(root,"Wolf.png"),name:"Wolf",depth:2,kind:.Skin,id:.None,modified:0,model:"Mobs/Wolf" },
-        Entry { path:std.path.join(root,"Coat"),name:"Coat",depth:2,kind:.Project,id:.None,modified:0,model:ALEX.clone() },
-        Entry { path:std.path.join(rival,"Eclipse.png"),name:"Eclipse",depth:2,kind:.Skin,id:.None,modified:0,model:ALEX.clone() },
+        Entry { path:join_path(nested,"Eclipse.png"),name:"Eclipse",depth:3,kind:.Skin,id:.None,modified:0,model:ALEX.clone() },
+        Entry { path:join_path(root,"Alpha.png"),name:"Alpha",depth:2,kind:.Skin,id:.None,modified:0,model:ALEX.clone() },
+        Entry { path:join_path(root,"Wolf.png"),name:"Wolf",depth:2,kind:.Skin,id:.None,modified:0,model:"Mobs/Wolf" },
+        Entry { path:join_path(root,"Coat"),name:"Coat",depth:2,kind:.Project,id:.None,modified:0,model:ALEX.clone() },
+        Entry { path:join_path(rival,"Eclipse.png"),name:"Eclipse",depth:2,kind:.Skin,id:.None,modified:0,model:ALEX.clone() },
     ]
     let result = gallery_entries(entries,[],root,ALEX,"",true)
     assert result.len() == 3 && result[0] == 1 && result[1] == 5 && result[2] == 3
@@ -607,7 +607,7 @@ test "gallery results follow filtering, file replacement and unsaved document mo
     let a = App { paths:move paths,s:Settings {},catalog:[],grass:blank(0,0) }
     let root = "Skins"
     for label in ["Beta","Alpha"] {
-        a.library.push(Entry { path:std.path.join(root,label),name:label.clone(),depth:1,
+        a.library.push(Entry { path:join_path(root,label),name:label.clone(),depth:1,
                                kind:.Skin,model:STEVE.clone(),modified:0,id:.None })
     }
     a.browser.folder = root.clone()

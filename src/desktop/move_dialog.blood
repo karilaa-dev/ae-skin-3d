@@ -153,11 +153,11 @@ pub fn App.move_dialog(mut a: App, mut host: Ui) needs { Native,std.sys.Fs } {
 
 priv fn moved_name(src: str, dir: str) -> str needs { std.sys.Fs } fails { Error } {
     let original = basename(src)
-    if is_dir(src) || !exists(std.path.join(dir,original)) { return original }
+    if is_dir(src) || !exists(join_path(dir,original)) { return original }
     let name = stem(original)
     for i in 1..10000u64 {
         let file = if i == 1 { "$name - Moved.png" } else { "$name - Moved ($i).png" }
-        if !exists(std.path.join(dir,file)) { return file }
+        if !exists(join_path(dir,file)) { return file }
     }
     fail problem("Choose a different name")
 }
@@ -179,7 +179,7 @@ pub fn App.finish_move(mut a: App, ui: Ui, name: str) -> bool needs { Native,Fil
     let folder = checked_folder(a.s.skin_directories,a.prompt.transfer.folder)?
     if a.prompt.transfer.new_folder {
         if !safe_name(name) { fail problem("Enter a valid folder name") }
-        let path = std.path.join(folder,name)
+        let path = join_path(folder,name)
         std.sys.Fs.create_dir(path) ?? { fail problem("Cannot create this folder. Check its name and permissions.") }
         a.prompt.transfer.expand(path)
         a.prompt.transfer.folder = move path

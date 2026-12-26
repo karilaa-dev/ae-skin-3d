@@ -6,7 +6,7 @@ pub const UPDATE_DIR: str = ".mcskin3d-update-"
 pub fn update_folder(root: str) -> str needs { std.sys.Fs } fails { Error } {
     let base = std.sys.Fs.resolve(root) ?? { fail problem("Cannot locate the installation directory") }
     let (pid,nonce) = std.sys.Fs.temp_seed(UPDATE_DIR)
-    let dir = std.path.join(base,"$UPDATE_DIR$pid-$nonce")
+    let dir = join_path(base,"$UPDATE_DIR$pid-$nonce")
     std.sys.Fs.create_dir_mode(dir,448) ?? { fail problem("Cannot create a staging directory in $base") }
     dir
 }
@@ -18,7 +18,7 @@ pub fn update_executable() -> str needs { std.sys.Fs,std.sys.Env,std.os.Libc } f
     if std.os.linux() {
         let dir = std.sys.Env.var("APPDIR") ?? { return exe }
         let image = std.sys.Env.var("APPIMAGE") ?? { return exe }
-        if (std.sys.Fs.resolve(std.path.join(dir,"usr/bin/ae-skin-3d")) ?? "") == exe {
+        if (std.sys.Fs.resolve(join_path(dir,"usr/bin/ae-skin-3d")) ?? "") == exe {
             return std.sys.Fs.resolve(image) ?? exe
         }
     }
@@ -28,7 +28,7 @@ pub fn update_executable() -> str needs { std.sys.Fs,std.sys.Env,std.os.Libc } f
 pub fn update_install_path(exe: str, bundle: bool) -> Option<str> {
     if !bundle { return if extension(exe) == "exe" { .Some(exe.clone()) } else { .None } }
     let path = parent(parent(parent(exe)))
-    if extension(path) != "app" || std.path.join(path,MAC_BINARY) != exe { return .None }
+    if extension(path) != "app" || join_path(path,MAC_BINARY) != exe { return .None }
     .Some(path)
 }
 
@@ -48,15 +48,15 @@ priv fn bundle_file(path: str, maximum: u64) -> bool needs { std.sys.Fs } {
 priv fn framework_link(root: str, path: str) -> bool needs { std.sys.Fs } {
     let target = std.sys.Fs.read_link(path) ?? { return false }
     for name in ["SDL3","SDL3_ttf"] {
-        let dir = std.path.join(root,"Contents/Frameworks/$name.framework")
-        let current = std.path.join(dir,"Versions/Current")
-        let version = std.path.join(dir,"Versions/A")
+        let dir = join_path(root,"Contents/Frameworks/$name.framework")
+        let current = join_path(dir,"Versions/Current")
+        let version = join_path(dir,"Versions/A")
         if path == current { return target == "A" && is_dir(version) }
-        if path != std.path.join(dir,name) && path != std.path.join(dir,"Resources") { continue }
+        if path != join_path(dir,name) && path != join_path(dir,"Resources") { continue }
         let leaf = basename(path)
-        if target != "Versions/Current/$leaf" || !is_dir(std.path.join(dir,"Versions")) || !is_dir(version) { return false }
+        if target != "Versions/Current/$leaf" || !is_dir(join_path(dir,"Versions")) || !is_dir(version) { return false }
         if (std.sys.Fs.read_link(current) ?? "") != "A" { return false }
-        let item = std.sys.Fs.lstat(std.path.join(version,leaf)) ?? { return false }
+        let item = std.sys.Fs.lstat(join_path(version,leaf)) ?? { return false }
         return if leaf == "Resources" { item.kind == .Dir } else { item.kind == .File }
     }
     false
@@ -75,7 +75,7 @@ pub fn check_bundle_tree(root: str) needs { std.sys.Fs } fails { Error } {
         count += list.entries.len()
         if count > 4096 || !list.invalid.is_empty() { fail problem("Invalid application directory contents") }
         for file in list.entries {
-            let next = std.path.join(path,file.name)
+            let next = join_path(path,file.name)
             let st = std.sys.Fs.lstat(next) ?? { fail problem("Missing application content") }
             match st.kind {
                 .File => {
@@ -91,9 +91,9 @@ pub fn check_bundle_tree(root: str) needs { std.sys.Fs } fails { Error } {
         }
     }
     for name in [MAC_BINARY,"Contents/Resources/MCSkin3D.icns","Contents/_CodeSignature/CodeResources"] {
-        if !bundle_file(std.path.join(root,name),UPDATE_LIMIT) { fail problem("Missing bundle file: $name") }
+        if !bundle_file(join_path(root,name),UPDATE_LIMIT) { fail problem("Missing bundle file: $name") }
     }
-    if !bundle_file(std.path.join(root,"Contents/Info.plist"),1048576) { fail problem("Invalid application property list") }
+    if !bundle_file(join_path(root,"Contents/Info.plist"),1048576) { fail problem("Invalid application property list") }
 }
 
 priv fn bundle_tool(exe: str, move args: Vec<str>, operation: str) -> str needs { std.sys.Process } fails { Error } {
@@ -108,7 +108,7 @@ priv fn bundle_tool(exe: str, move args: Vec<str>, operation: str) -> str needs 
 /// arguments and verify the signature against the sealed Info.plist.
 pub fn verify_bundle(root: str) needs { std.sys.Fs,std.sys.Process } fails { Error } {
     check_bundle_tree(root)?
-    let info = std.path.join(root,"Contents/Info.plist")
+    let info = join_path(root,"Contents/Info.plist")
     let keys = ["CFBundleExecutable","CFBundleIdentifier","CFBundlePackageType"]
     let expected = ["ae-skin-3d","org.furryllc.aeskin3d","APPL"]
     for i in 0..keys.len() {
@@ -134,7 +134,7 @@ pub fn inspect_image(path: str, destination: Option<str>, temp: str) needs { std
         fail problem("Could not mount the update disk image")
     }
     let result = try {
-        let root = std.path.join(mount,"MCSkin3D.app")
+        let root = join_path(mount,"MCSkin3D.app")
         verify_bundle(root)?
         if destination is .Some(out) { copy_bundle(root,out)? }
     }
@@ -148,13 +148,13 @@ test "native update paths and sealed bundle contents are required" {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let app = dir.join("MCSkin3D.app")?
-        let exe = std.path.join(app,MAC_BINARY)
+        let exe = join_path(app,MAC_BINARY)
         assert update_install_path(exe,true) == .Some(app.clone())
-        assert update_install_path(std.path.join(app,"other"),true).is_none()
+        assert update_install_path(join_path(app,"other"),true).is_none()
         assert update_install_path(exe,false).is_none()
         assert (try check_bundle_tree(app)).is_err()
         for file in [MAC_BINARY,"Contents/Resources/MCSkin3D.icns","Contents/_CodeSignature/CodeResources","Contents/Info.plist"] {
-            let path = std.path.join(app,file)
+            let path = join_path(app,file)
             ensure_dir(parent(path))?
             create_file(path,[1,2,3])?
         }
@@ -162,15 +162,15 @@ test "native update paths and sealed bundle contents are required" {
         assert update_checksum(exe)? == digest([1,2,3])
         if !std.os.windows() {
             for name in ["SDL3","SDL3_ttf"] {
-                let path = std.path.join(app,"Contents/Frameworks/$name.framework")
-                ensure_dir(std.path.join(path,"Versions/A/Resources"))?
-                create_file(std.path.join(path,"Versions/A/$name"),[1])?
-                std.sys.Fs.symlink("A",std.path.join(path,"Versions/Current"))?
-                std.sys.Fs.symlink("Versions/Current/$name",std.path.join(path,name))?
-                std.sys.Fs.symlink("Versions/Current/Resources",std.path.join(path,"Resources"))?
+                let path = join_path(app,"Contents/Frameworks/$name.framework")
+                ensure_dir(join_path(path,"Versions/A/Resources"))?
+                create_file(join_path(path,"Versions/A/$name"),[1])?
+                std.sys.Fs.symlink("A",join_path(path,"Versions/Current"))?
+                std.sys.Fs.symlink("Versions/Current/$name",join_path(path,name))?
+                std.sys.Fs.symlink("Versions/Current/Resources",join_path(path,"Resources"))?
             }
             check_bundle_tree(app)?
-            let current = std.path.join(app,"Contents/Frameworks/SDL3.framework/Versions/Current")
+            let current = join_path(app,"Contents/Frameworks/SDL3.framework/Versions/Current")
             std.sys.Fs.remove(current)?
             std.sys.Fs.symlink("../../../../..",current)?
             assert (try check_bundle_tree(app)).is_err()

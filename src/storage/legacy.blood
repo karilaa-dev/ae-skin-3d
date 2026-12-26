@@ -103,7 +103,7 @@ pub fn legacy_choice(folder: str, path: str, st: std.sys.Stat) -> Option<str> ne
         std.text.push_scalar(mut upper, if ch == 0x131 { ch } else { std.text.upper_char(ch) })
     }
     let key = digest("$upper\n${st.len}\n$ticks").upper()
-    let value = std.sys.Fs.read_text(std.path.join(folder, key)) ?? { return .None }
+    let value = std.sys.Fs.read_text(join_path(folder, key)) ?? { return .None }
     let name = value.trim_matches("\u{feff}").trim()
     if name.is_empty() || name.contains("\0") { return .None }
     .Some(move name)

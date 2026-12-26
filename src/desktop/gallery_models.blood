@@ -12,7 +12,7 @@ pub fn App.gallery_model(a: App, j: u64) -> str needs { std.sys.Fs } fails { Err
     for doc in a.editor.docs { if doc.path == path { return doc.project.model.clone() } }
     if !a.library[j].model.is_empty() { return a.library[j].model.clone() }
     if a.library[j].kind == .Project {
-        let data = read_file(std.path.join(path,MANIFEST),16777216)?
+        let data = read_file(join_path(path,MANIFEST),16777216)?
         let m = std.json.decode_bytes<Manifest>(data) ?? { fail problem("Invalid project manifest") }
         return m.model.clone()
     }

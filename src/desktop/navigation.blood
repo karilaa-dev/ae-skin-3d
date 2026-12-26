@@ -27,7 +27,7 @@ pub fn App.view_cube(mut a: App, mut ui: Ui) needs { Native, std.sys.Fs } {
         let box = rect(v.right()-side,v.y,side,side)
         a.nav.box = box
         if a.nav.labels.w == 0 {
-            let file = std.path.join(a.paths.assets,"assets/icons/original/cube_sides.png")
+            let file = join_path(a.paths.assets,"assets/icons/original/cube_sides.png")
             a.nav.labels = png(read_file(file) ?? []) ?? blank(1,1)
         }
         let hover = math.Vec3.ZERO

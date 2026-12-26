@@ -158,6 +158,7 @@ pub fn App.gallery_detail(mut a: App, mut host: Ui, r: Rect) needs { Native, std
     for root in a.s.skin_directories {
         if within(path,root) { path = path.strip_prefix(parent(root)) ?? path.clone(); break }
     }
+    if std.os.windows() { path = path.replace("\\","/") }
     let display = (path.strip_prefix("/") ?? path.clone()).replace("/"," / ")
     host.text(display,x,r.y+57.0,t.muted,12,false,width)
     let modes = gallery_modes_height(width,a.browser.maps)

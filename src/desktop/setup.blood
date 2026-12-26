@@ -200,7 +200,7 @@ test "first-run folders retain selection order, ignore duplicates and reveal the
         page.include(mut s,paths)
         assert s.skin_directories == paths && page.offset == 2
         assert page.message.is_empty()
-        page.include(mut s,[paths[0].clone(),std.path.join(paths[0],".")])
+        page.include(mut s,[paths[0].clone(),join_path(paths[0],".")])
         assert s.skin_directories.len() == 6 && !page.message.is_empty()
         page.include(mut s,[temp.join("missing")?])
         assert s.skin_directories == paths && page.message.starts_with("Choose accessible")

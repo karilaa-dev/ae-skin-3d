@@ -57,7 +57,7 @@ priv fn atlas_dimensions(img: image.Image) -> math.Vec2 { math.Vec2.new(img.w.to
 
 pub fn WorldPack.load(root: str) -> WorldPack needs { std.sys.Fs } fails { Error } {
     let textures = WorldTextures {
-        sky:skin_png(read_file(std.path.join(root,"assets/world-sky.png"))?)?
+        sky:skin_png(read_file(join_path(root,"assets/world-sky.png"))?)?
         blocks:skin_png(world_asset(root,"blocks.png")?)?
         signs:skin_png(world_asset(root,"signs.png")?)?
         entities:skin_png(world_asset(root,"entities.png")?)?

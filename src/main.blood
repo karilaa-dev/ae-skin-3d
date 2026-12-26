@@ -152,8 +152,8 @@ priv fn asset_root() -> str needs { Native, std.sys.Fs, std.sys.Env } fails { Er
         if start.is_empty() { continue }
         let path = start.clone()
         for _ in 0..8u32 {
-            if exists(std.path.join(path,MODEL_ASSET)) { return path }
-            let up = std.path.parent(path) ?? { break }
+            if exists(join_path(path,MODEL_ASSET)) { return path }
+            let up = std.path.parent_in(std.path.host_flavor(),path) ?? { break }
             if up == path { break }
             path = move up
         }

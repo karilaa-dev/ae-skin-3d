@@ -13,7 +13,7 @@ priv fn store_choice(mut doc: Document, paths: Paths, from: str, to: str) -> boo
         if doc.stored_model != to {
             // Retain unknown fields and the original version. A model-only
             // change must never rewrite layers, reference images or presets.
-            let file = std.path.join(doc.path,MANIFEST)
+            let file = join_path(doc.path,MANIFEST)
             let data = read_file(file,16777216)?
             if digest(data) != saved.manifest_hash { fail problem("The project changed on disk") }
             let fields = std.json.decode_bytes<Map<str,std.json.Value>>(data) ?? { fail problem("Invalid project manifest") }
@@ -78,7 +78,7 @@ test "gallery model changes preserve active tab, project layers, external edits 
         assert e.resize(128,128,true)
         assign_model(mut e,paths,dir,ALEX,STEVE)?
         assert e.docs[1].project.model == STEVE && load_project(dir)?.project.model == ALEX
-        let file = std.path.join(dir,MANIFEST)
+        let file = join_path(dir,MANIFEST)
         let data = read_file(file)?
         let changed = data.clone()
         changed.push(32)

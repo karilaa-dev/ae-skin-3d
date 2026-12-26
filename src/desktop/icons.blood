@@ -127,11 +127,11 @@ pub fn icon_image(root: str, key: str, classic: bool) -> (image.Image,bool) need
     if classic {
         let file = classic_path(key)
         if !file.is_empty() {
-            let path = std.path.join(root,"assets/icons/original/$file")
+            let path = join_path(root,"assets/icons/original/$file")
             if exists(path) { return (skin_png(read_file(path)?)?,false) }
         }
     }
-    let file = std.path.join(root,"assets/icons/lucid/$key.svg")
+    let file = join_path(root,"assets/icons/lucid/$key.svg")
     let source = ""
     if exists(file) {
         source = std.text.from_utf8_lossy(read_file(file,1048576)?).replace("currentColor","#ffffff")

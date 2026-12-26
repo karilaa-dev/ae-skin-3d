@@ -45,18 +45,18 @@ test "project save restores layers and notes and preserves edited preset files" 
         assert loaded.project.notes[0].reference.pixels == p.notes[0].reference.pixels
         assert loaded.project.notes[1].name == "test"
         assert loaded.project.composite().pixels == p.composite().pixels
-        let file = std.path.join(dir, "presets/Coat.png")
+        let file = join_path(dir, "presets/Coat.png")
         assert png(read_file(file)?)?.pixels == p.flatten([1, 2]).pixels
         std.sys.write_text(file, "external change")?
         let second = save_project(dir, p, first)?
         assert second != first
         assert file_matches(file, digest("external change"))
-        assert exists(std.path.join(dir, "presets/Coat (2).png"))
+        assert exists(join_path(dir, "presets/Coat (2).png"))
         assert (try save_project(dir, p, first)).is_err()
         p.presets.clear()
         let last = save_project(dir, p, second)?
-        assert !exists(std.path.join(dir, "presets/Coat (2).png"))
-        let layer_path = std.path.join(dir, loaded.manifest.files.get("1")?)
+        assert !exists(join_path(dir, "presets/Coat (2).png"))
+        let layer_path = join_path(dir, loaded.manifest.files.get("1")?)
         std.sys.Fs.write(layer_path, encoded(blank(8, 8))?)?
         assert (try save_project(dir, p, last)).is_err()
         assert file_matches(file, digest("external change"))
@@ -74,7 +74,7 @@ test "a missing project reference does not block gallery thumbnails or preset pr
         p.notes.push(Note { kind:.Reference,id:2,name:"sprite.png",reference:solid([1,2,3,4]) })
         let _ = save_project(dir,p,"")?
         let original = load_project(dir)?
-        let path = std.path.join(dir,original.manifest.files.get("2")?)
+        let path = join_path(dir,original.manifest.files.get("2")?)
         std.sys.Fs.remove(path)?
         let preview = project_preview(dir)?
         assert preview.composite().pixels == p.composite().pixels
@@ -95,12 +95,12 @@ test "a same-sized replacement reference blocks saving even when the manifest is
         p.notes.push(Note { kind:.Reference,id:3,name:"Second",reference:solid([5,6,7,8]) })
         let expected = save_project(dir,p,"")?
         let saved = load_project(dir)?
-        let source = std.path.join(dir,saved.manifest.files.get("3")?)
+        let source = join_path(dir,saved.manifest.files.get("3")?)
         let external = encoded(solid([7,6,5,4]))?
         std.sys.Fs.write(source,external)?
         put(mut p.layers[0].texture,0,[1,2,3,255])
         assert (try save_project(dir,p,expected)).is_err()
-        assert file_matches(std.path.join(dir,MANIFEST),saved.manifest_hash)
+        assert file_matches(join_path(dir,MANIFEST),saved.manifest_hash)
         assert read_file(source)? == external
         assert load_project(dir)?.project.layers[0].texture.pixels == saved.project.layers[0].texture.pixels
     }

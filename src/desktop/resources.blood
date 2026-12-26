@@ -12,7 +12,7 @@ pub fn embedded_resources() -> str needs { Native, std.sys.Fs, std.sys.Env } fai
         let bytes = Vec.filled(size,0u8)
         let _ = Native.copy_bytes(mut bytes,data,size)
         let (pid,nonce) = std.sys.Fs.temp_seed("ae-skin-3d")
-        let root = std.path.join(std.sys.temp_dir(),"ae-skin-3d-$pid-$nonce")
+        let root = join_path(std.sys.temp_dir(),"ae-skin-3d-$pid-$nonce")
         std.sys.Fs.create_dir_mode(root,448) ?? { fail problem("Cannot create the resources folder") }
         if (try unpack_resources(bytes,root)) is .Err(err) {
             remove_resources(root)
@@ -34,7 +34,7 @@ priv fn unpack_resources(bytes: [u8], root: str) needs { std.sys.Fs } fails { Er
         let path = root.clone()
         for part in entry.path.split("/") {
             if !safe_name(part) { fail problem("Invalid resource path") }
-            path = std.path.join(path,part)
+            path = join_path(path,part)
         }
         let data = archive.bytes(entry.path,limits) ?? { fail problem("Cannot unpack ${entry.path}") }
         ensure_dir(parent(path))?
@@ -42,7 +42,7 @@ priv fn unpack_resources(bytes: [u8], root: str) needs { std.sys.Fs } fails { Er
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.write_all(fd,data) ?? { fail problem("Cannot write resource ${entry.path}") }
     }
-    if !exists(std.path.join(root,MODEL_ASSET)) { fail problem("Missing bundled models") }
+    if !exists(join_path(root,MODEL_ASSET)) { fail problem("Missing bundled models") }
 }
 
 test "portable resources unpack once into a private root without replacing existing files" {

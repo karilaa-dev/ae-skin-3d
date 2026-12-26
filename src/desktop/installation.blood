@@ -6,7 +6,7 @@ pub fn App.import_legacy(mut a: App, ui: Ui) needs { Native, std.sys.Fs, std.sys
     let imported = import_installation(a.paths,mut a.s,files[0])?
     a.languages = move imported.languages
     let catalog = model_catalog(a.paths.assets)
-    discover_models(mut catalog,std.path.join(a.paths.data,"Models"))
+    discover_models(mut catalog,join_path(a.paths.data,"Models"))
     a.catalog = move catalog
     a.template = a.s.use_texture_bases
     a.load_guide()
@@ -20,15 +20,15 @@ pub fn App.import_legacy(mut a: App, ui: Ui) needs { Native, std.sys.Fs, std.sys
 }
 
 pub fn App.overlays(a: App) -> Vec<AssetFile> needs { std.sys.Fs } {
-    let items = asset_files(std.path.join(a.paths.data,"Overlays"),["png"])
-    for file in asset_files(std.path.join(a.paths.assets,"assets/Overlays"),["png"]) {
+    let items = asset_files(join_path(a.paths.data,"Overlays"),["png"])
+    for file in asset_files(join_path(a.paths.assets,"assets/Overlays"),["png"]) {
         if (items.find_index { item => item.label == file.label }).is_none() { items.push(file.clone()) }
     }
     items
 }
 
 pub fn App.brush_files(a: App) -> Vec<AssetFile> needs { std.sys.Fs } {
-    let files = asset_files(std.path.join(a.paths.data,"Brushes"),["png"])
+    let files = asset_files(join_path(a.paths.data,"Brushes"),["png"])
     if !a.brush_path.is_empty() && (files.find_index { item => item.path == a.brush_path }).is_none() {
         files.push(AssetFile { label:stem(a.brush_path),relative:basename(a.brush_path),path:a.brush_path.clone() })
     }

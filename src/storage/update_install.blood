@@ -12,17 +12,17 @@ pub struct UpdateJob {
     pub manual: bool = false
 }
 
-pub fn UpdateJob.payload(j: UpdateJob) -> str { std.path.join(j.folder,"download") }
+pub fn UpdateJob.payload(j: UpdateJob) -> str { join_path(j.folder,"download") }
 
 pub fn UpdateJob.bundle(j: UpdateJob) -> bool { j.asset.name == MAC_ASSET }
 
 priv fn UpdateJob.helper(j: UpdateJob) -> str {
-    if j.bundle() { std.path.join(std.path.join(j.folder,"helper.app"),MAC_BINARY) }
-    else { std.path.join(j.folder,"helper.exe") }
+    if j.bundle() { join_path(join_path(j.folder,"helper.app"),MAC_BINARY) }
+    else { join_path(j.folder,"helper.exe") }
 }
 
 priv fn UpdateJob.executable(j: UpdateJob) -> str {
-    if j.bundle() { std.path.join(j.installed,MAC_BINARY) } else { j.installed.clone() }
+    if j.bundle() { join_path(j.installed,MAC_BINARY) } else { j.installed.clone() }
 }
 
 pub fn writable_install(asset: UpdateAsset, executable: str) -> Option<str> needs { std.sys.Fs } {
@@ -36,7 +36,7 @@ pub fn writable_install(asset: UpdateAsset, executable: str) -> Option<str> need
 
 /// The parent owns the directory until it authorizes the helper to commit.
 pub fn UpdateJob.cancel(j: UpdateJob) needs { std.sys.Fs } {
-    if checked_job(j.folder,parent(j.folder)) && !exists(std.path.join(j.folder,"commit")) {
+    if checked_job(j.folder,parent(j.folder)) && !exists(join_path(j.folder,"commit")) {
         std.sys.Fs.remove_tree(j.folder) ?? {}
     }
 }
@@ -46,7 +46,7 @@ pub fn UpdateJob.prepare(j: UpdateJob) needs { std.sys.Host } fails { Error } {
         inspect_image(j.payload(),.None,std.sys.temp_dir())?
         if !j.manual {
             verify_bundle(j.installed)?
-            copy_bundle(j.installed,std.path.join(j.folder,"helper.app"))?
+            copy_bundle(j.installed,join_path(j.folder,"helper.app"))?
         }
     } else {
         let stat = std.sys.Fs.lstat(j.installed) ?? { fail problem("Cannot locate the installed editor") }
@@ -81,7 +81,7 @@ priv fn marker(path: str) -> bool needs { std.sys.Fs } {
 
 priv fn checked_job(dir: str, root: str) -> bool needs { std.sys.Fs } {
     let name = basename(dir)
-    if !job_name(name) || parent(dir) != root || std.path.join(root,name) != dir { return false }
+    if !job_name(name) || parent(dir) != root || join_path(root,name) != dir { return false }
     let stat = std.sys.Fs.lstat(dir) ?? { return false }
     stat.kind == .Dir && (std.sys.Fs.resolve(dir) ?? "") == dir
 }
@@ -124,11 +124,11 @@ pub fn UpdateJob.handoff(j: UpdateJob) needs { std.sys.Host } fails { Error } {
     if j.manual || !checked_job(j.folder,parent(j.installed)) { fail problem("Invalid staging directory") }
     let args: Vec<str> = [APPLY_UPDATE.clone(),basename(j.installed),j.asset.sha256.clone(),j.asset.name.clone()]
     let child = update_environment().launch(j.helper(),move args,"")?
-    let ready = std.path.join(j.folder,"helper-ready")
+    let ready = join_path(j.folder,"helper-ready")
     for _ in 0..500u64 {
         if marker(ready) {
             release_child(move child)?
-            create_file(std.path.join(j.folder,"commit"),[])?
+            create_file(join_path(j.folder,"commit"),[])?
             return
         }
         if (child.try_wait() ?? .None).is_some() { break }
@@ -146,11 +146,11 @@ priv fn exchange_bundle(app: str, previous: str) needs { FileMove } fails { Erro
 }
 
 priv fn archive_target(root: str, file: str) -> str needs { std.sys.Fs } fails { Error } {
-    let original = std.path.join(root,file)
+    let original = join_path(root,file)
     if (try std.sys.Fs.lstat(original)).is_err() { return original }
     let base = stem(file)
     for n in 2..10001u64 {
-        let dest = std.path.join(root,"$base ($n).exe")
+        let dest = join_path(root,"$base ($n).exe")
         if (try std.sys.Fs.lstat(dest)).is_err() { return dest }
     }
     fail problem("Could not reserve a name for the executable")
@@ -164,11 +164,11 @@ pub struct InstalledUpdate {
 /// Windows may keep the old executable locked briefly as its window closes.
 pub fn UpdateJob.install_portable(j: UpdateJob) -> InstalledUpdate needs { FileMove,std.sys.Fs,std.sys.Process,std.sys.Clock } fails { Error } {
     let dir = parent(j.installed)
-    let archive = std.path.join(dir,"old")
+    let archive = join_path(dir,"old")
     ensure_dir(archive)?
     if (std.sys.Fs.resolve(archive) ?? "") != archive { fail problem("Archive points outside the installation") }
     let backup = archive_target(archive,basename(j.installed))?
-    let target = if j.installed == std.path.join(dir,j.asset.name) { j.installed.clone() } else { archive_target(dir,j.asset.name)? }
+    let target = if j.installed == join_path(dir,j.asset.name) { j.installed.clone() } else { archive_target(dir,j.asset.name)? }
     for n in 0..201u64 {
         if (try move_exclusive(j.installed,backup)).is_ok() {
             if (try move_exclusive(j.payload(),target)).is_err() {
@@ -197,7 +197,7 @@ priv fn UpdateJob.install(j: UpdateJob, temp: str) -> InstalledUpdate needs { Fi
         fail problem("Update verification failed")
     }
     if !j.bundle() { return j.install_portable()? }
-    let backup = std.path.join(j.folder,"previous.app")
+    let backup = join_path(j.folder,"previous.app")
     inspect_image(download,.Some(backup.clone()),temp)?
     exchange_bundle(j.installed,backup)?
     InstalledUpdate { updated:j.executable(),backup:move backup }
@@ -211,7 +211,7 @@ priv fn UpdateEnvironment.restart_original(e: UpdateEnvironment, path: str) need
 /// A successful spawn is not sufficient. Keep the previous application
 /// until the new editor has actually opened its first window.
 priv fn UpdateJob.launch_checked(j: UpdateJob, stage: InstalledUpdate, env: UpdateEnvironment) needs { FileMove,std.sys.Fs,std.sys.Process,std.sys.Clock } fails { Error } {
-    let started = std.path.join(j.folder,"started")
+    let started = join_path(j.folder,"started")
     if (try env.launch(stage.updated,[],j.folder)) is .Ok(child) {
         let exited = false
         for _ in 0..1200u64 {
@@ -222,8 +222,8 @@ priv fn UpdateJob.launch_checked(j: UpdateJob, stage: InstalledUpdate, env: Upda
         if !exited { release_child(move child)? }
         else { std.sys.IoChild.abort(move child) }
         if marker(started) {
-            for file in ["commit","helper-ready"] { std.sys.Fs.remove(std.path.join(j.folder,file)) ?? {} }
-            create_file(std.path.join(j.folder,"cleanup"),[])?
+            for file in ["commit","helper-ready"] { std.sys.Fs.remove(join_path(j.folder,file)) ?? {} }
+            create_file(join_path(j.folder,"cleanup"),[])?
             return
         }
         // Do not replace a process that may still be using the new files.
@@ -231,7 +231,7 @@ priv fn UpdateJob.launch_checked(j: UpdateJob, stage: InstalledUpdate, env: Upda
     }
     j.restore(stage)?
     env.restart_original(j.executable())?
-    if (try read_file(std.path.join(j.folder,"startup-error"),65536)) is .Ok(reason) {
+    if (try read_file(join_path(j.folder,"startup-error"),65536)) is .Ok(reason) {
         let description = std.text.from_utf8_lossy(reason)
         fail problem("Restored the previous version. $description")
     }
@@ -239,7 +239,7 @@ priv fn UpdateJob.launch_checked(j: UpdateJob, stage: InstalledUpdate, env: Upda
 }
 
 pub fn UpdateJob.apply(j: UpdateJob, env: UpdateEnvironment) needs { FileMove,std.sys.Fs,std.sys.Process,std.sys.Clock } fails { Error } {
-    let lock = std.path.join(parent(j.installed),".mcskin3d-update.lock")
+    let lock = join_path(parent(j.installed),".mcskin3d-update.lock")
     let fd = std.sys.Fs.open(lock,.ReadWriteCreateNoFollow) ?? { fail problem("Cannot open the install lock") }
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.lock(fd,.ExclusiveNonBlocking) ?? { fail problem("Another update is in progress") }
@@ -247,9 +247,9 @@ pub fn UpdateJob.apply(j: UpdateJob, env: UpdateEnvironment) needs { FileMove,st
         fail problem("The installed editor changed during download")
     }
     if j.bundle() { verify_bundle(j.installed)? }
-    create_file(std.path.join(j.folder,"helper-ready"),[])?
+    create_file(join_path(j.folder,"helper-ready"),[])?
     for _ in 0..1000u64 {
-        if marker(std.path.join(j.folder,"commit")) {
+        if marker(join_path(j.folder,"commit")) {
             match (try j.install(env.temp)) {
                 .Ok(stage) => j.launch_checked(stage,env)?,
                 .Err(err) => {
@@ -280,7 +280,7 @@ pub fn update_request(exe: str) -> UpdateJob needs { std.sys.Fs,std.sys.Env } fa
     let root = parent(folder)
     if !checked_job(folder,root) || extension(name) != (if bundle { "app" } else { "exe" }) { fail problem("Invalid helper directory") }
     let job = UpdateJob {
-        folder, installed:std.path.join(root,name)
+        folder, installed:join_path(root,name)
         asset:UpdateAsset { name:asset.clone(),url:"",bytes:0,sha256:hash.clone() }
     }
     if exe != job.helper() { fail problem("Not an update helper") }
@@ -293,10 +293,10 @@ priv fn startup_job(exe: str) -> Option<str> needs { std.sys.Env,std.sys.Fs } {
                     else { update_install_path(exe,std.os.macos()) ?? { return .None } }
     if !checked_job(dir,parent(installed)) { return .None }
     let helper = if std.os.windows() { "helper.exe" } else { "helper" }
-    let file = std.path.join(dir,helper)
-    if std.os.macos() && is_dir(std.path.join(dir,"helper.app")) {
+    let file = join_path(dir,helper)
+    if std.os.macos() && is_dir(join_path(dir,"helper.app")) {
         if exists(file) { return .None }
-        file = std.path.join(std.path.join(dir,"helper.app"),MAC_BINARY)
+        file = join_path(join_path(dir,"helper.app"),MAC_BINARY)
     }
     let stat = std.sys.Fs.lstat(file) ?? { return .None }
     if stat.kind != .File || (std.sys.Fs.resolve(file) ?? "") != file { return .None }
@@ -307,36 +307,36 @@ pub fn report_startup_failure(message: str) needs { std.sys.Env,std.sys.Fs,std.o
     if std.sys.Env.var(STARTUP_JOB).is_none() { return }
     let exe = update_executable() ?? { return }
     let .Some(dir) = startup_job(exe) else { return }
-    if !exists(std.path.join(dir,"started")) {
-        create_file(std.path.join(dir,"startup-error"),message) ?? {}
+    if !exists(join_path(dir,"started")) {
+        create_file(join_path(dir,"startup-error"),message) ?? {}
     }
 }
 
 pub fn acknowledge_update(exe: str) -> str needs { std.sys.Env,std.sys.Fs } {
     let .Some(dir) = startup_job(exe) else { return "" }
-    create_file(std.path.join(dir,"started"),[]) ?? { return "" }
+    create_file(join_path(dir,"started"),[]) ?? { return "" }
     dir
 }
 
 priv fn clean_bundle(dir: str) -> bool needs { std.sys.Host } {
-    let previous = std.path.join(dir,"previous.app")
-    let bundle = std.path.join(dir,"helper.app")
-    let helper = std.path.join(dir,"helper")
+    let previous = join_path(dir,"previous.app")
+    let bundle = join_path(dir,"helper.app")
+    let helper = join_path(dir,"helper")
     let legacy = !is_dir(bundle)
     if !legacy {
         if exists(helper) || (try verify_bundle(bundle)).is_err() { return false }
-        helper = std.path.join(bundle,MAC_BINARY)
+        helper = join_path(bundle,MAC_BINARY)
     }
     // The archived executable must be the one that supplied this helper.
     // Leave unrelated files and replaced app bundles alone.
-    let archived = std.path.join(previous,MAC_BINARY)
+    let archived = join_path(previous,MAC_BINARY)
     if (try verify_bundle(previous)).is_err() { return false }
     if (std.sys.Fs.resolve(archived) ?? "") != archived || (std.sys.Fs.resolve(helper) ?? "") != helper { return false }
     let hash = update_checksum(helper) ?? { return false }
     if (update_checksum(archived) ?? "") != hash { return false }
     std.sys.Fs.remove_tree(previous) ?? { return false }
     if !legacy { std.sys.Fs.remove_tree(bundle) ?? { return false } }
-    let payload = std.path.join(dir,"download")
+    let payload = join_path(dir,"download")
     if (try std.sys.Fs.lstat(payload)) is .Ok(st) {
         if st.kind == .File { std.sys.Fs.remove(payload) ?? {} }
     }
@@ -346,18 +346,18 @@ priv fn clean_bundle(dir: str) -> bool needs { std.sys.Host } {
 /// Only remove files defined by the startup protocol. Unknown files, links
 /// and failed updates are left alone, including the Windows archive.
 pub fn finish_update(dir: str) -> bool needs { std.sys.Host } {
-    if !checked_job(dir,parent(dir)) || !marker(std.path.join(dir,"started")) { return true }
-    if !marker(std.path.join(dir,"cleanup")) { return false }
+    if !checked_job(dir,parent(dir)) || !marker(join_path(dir,"started")) { return true }
+    if !marker(join_path(dir,"cleanup")) { return false }
     if std.os.macos() && !clean_bundle(dir) { return true }
     let helper = if std.os.windows() { "helper.exe" } else { "helper" }
     for name in [helper,"previous"] {
-        let path = std.path.join(dir,name)
+        let path = join_path(dir,name)
         if (try std.sys.Fs.lstat(path)) is .Ok(st) {
             if st.kind != .File { return true }
             std.sys.Fs.remove(path) ?? { return false }
         }
     }
-    for item in ["started","cleanup"] { std.sys.Fs.remove(std.path.join(dir,item)) ?? {} }
+    for item in ["started","cleanup"] { std.sys.Fs.remove(join_path(dir,item)) ?? {} }
     std.sys.Fs.remove(dir) ?? {}
     true
 }
@@ -372,12 +372,12 @@ test "update staging recognizes both releases and ignores an unrelated directory
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let dir = update_folder(temp.path())?
-        let helper = std.path.join(dir,"helper")
+        let helper = join_path(dir,"helper")
         create_file(helper,[1])?
-        create_file(std.path.join(dir,"cleanup"),[])?
+        create_file(join_path(dir,"cleanup"),[])?
         assert finish_update(dir)
         assert read_file(helper)? == [1u8]
-        create_file(std.path.join(dir,"started"),[8])?
+        create_file(join_path(dir,"started"),[8])?
         assert finish_update(dir)
         assert read_file(helper)? == [1u8]
     }
@@ -390,9 +390,9 @@ test "portable updater preserves old archives and rolls back without overwriting
         let root = std.sys.Fs.resolve(temp.path())?
         let old = temp.join("old")?
         ensure_dir(old)?
-        let original = std.path.join(root,"Portable.exe")
-        let previous = std.path.join(old,"Portable.exe")
-        let published = std.path.join(root,WINDOWS_ASSET)
+        let original = join_path(root,"Portable.exe")
+        let previous = join_path(old,"Portable.exe")
+        let published = join_path(root,WINDOWS_ASSET)
         create_file(original,[1])?
         create_file(previous,[3])?
         create_file(published,[4])?

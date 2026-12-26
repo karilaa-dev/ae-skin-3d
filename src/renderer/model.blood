@@ -218,16 +218,16 @@ pub struct ModelEntry { pub id: str, pub path: str }
 
 pub fn model_catalog(root: str) -> Vec<ModelEntry> needs { std.sys.Fs } {
     let out: Vec<ModelEntry> = []
-    let dir = std.path.join(root, "assets/Models")
+    let dir = join_path(root, "assets/Models")
     let groups = std.sys.Fs.list(dir) ?? { return out }
     for group in groups {
         if group.kind != .Dir { continue }
-        let sub = std.path.join(dir, group.name)
+        let sub = join_path(dir, group.name)
         let files = std.sys.Fs.list(sub) ?? { continue }
         for file in files {
             if file.kind != .File || extension(file.name) != "xml" { continue }
             let name = file.name.strip_suffix(".xml") ?? { continue }
-            out.push(ModelEntry { id: "${group.name}/$name", path: std.path.join(sub, file.name) })
+            out.push(ModelEntry { id: "${group.name}/$name", path: join_path(sub, file.name) })
         }
     }
     out

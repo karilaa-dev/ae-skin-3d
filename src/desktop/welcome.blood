@@ -3,9 +3,9 @@ namespace skin
 /// Use the editor's own icon and bundled skin. Setup never has to decode
 /// the user's files, index a directory, or start a 3D pipeline for a sample.
 fn Ui.setup_art(mut host: Ui) needs { Native,std.sys.Fs } {
-    let bytes = read_file(std.path.join(host.root,"packaging/ae-skin-3d.png")) ?? []
+    let bytes = read_file(join_path(host.root,"packaging/ae-skin-3d.png")) ?? []
     if (try png(bytes)).ok() is .Some(img) { let _ = host.upload("logo",img) }
-    let skin = read_file(std.path.join(host.root,"assets/Steve.png")) ?? []
+    let skin = read_file(join_path(host.root,"assets/Steve.png")) ?? []
     if (try skin_png(skin)).ok() is .Some(img) {
         let _ = host.upload("figure",gallery_thumbnail(img,STEVE,false))
         let _ = host.upload("face",head_image(img,8))

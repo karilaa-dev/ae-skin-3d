@@ -23,8 +23,8 @@ test "library organization stages projects, preserves imports and refuses collis
         let actual = load_project(path)?
         assert actual.project.layers[0].texture.pixels == project.layers[0].texture.pixels
         assert scan(roots).len() == 4
-        assert (try import_skin(roots,std.path.join(path,"export"),"Extra",png)).is_err()
-        let renamed = std.path.join(folder,"Étoile")
+        assert (try import_skin(roots,join_path(path,"export"),"Extra",png)).is_err()
+        let renamed = join_path(folder,"Étoile")
         move_exclusive(path,renamed)?
         assert !exists(path) && load_project(renamed)?.digest == actual.digest
     }

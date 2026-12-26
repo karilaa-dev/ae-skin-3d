@@ -52,7 +52,7 @@ priv fn App.begin_catalog(mut a: App, ui: Ui, path: str) needs { Native, std.sys
 priv fn App.write_catalog(mut a: App, mut ui: Ui, save_as: bool) -> bool needs { Native, std.sys.Fs, ui.desktop.Host } fails { Error } {
     let name = a.catalog_editor.lang.text("#Name").trim()
     let data = a.catalog_editor.lang.encode()?
-    let folder = std.path.join(a.paths.data,"Languages")
+    let folder = join_path(a.paths.data,"Languages")
     ensure_dir(folder)?
     let path = a.catalog_editor.lang.file.clone()
     let stamp = a.catalog_editor.stamp.clone()
@@ -114,7 +114,7 @@ pub fn App.catalog_action(mut a: App, mut ui: Ui, id: str, arg: u64) needs { Nat
         },
         "lang-new" => a.begin_catalog(ui,"")?,
         "lang-open" => {
-            if one_file("Open language catalog",["lang"],std.path.join(a.paths.data,"Languages"))? is .Some(path) {
+            if one_file("Open language catalog",["lang"],join_path(a.paths.data,"Languages"))? is .Some(path) {
                 a.begin_catalog(ui,path)?
             }
         },

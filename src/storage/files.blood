@@ -76,6 +76,30 @@ pub fn safe_stem(name: str, fallback: str) -> str {
     if stem.trim().is_empty() { fallback.clone() } else { stem.trim() }
 }
 
-pub fn extension(path: str) -> str { std.text.ascii_lower_str(std.path.extension(path) ?? "") }
-pub fn basename(path: str) -> str { std.path.file_name(path) ?? path.clone() }
-pub fn parent(path: str) -> str { std.path.parent(path) ?? "." }
+// Blood's plain path functions use POSIX rules even on Windows. Join filesystem
+// paths in the same form as Fs.resolve, including paths from portable manifests.
+pub fn join_path(base: str, child: str) -> str {
+    let flavor = std.path.host_flavor()
+    if std.os.windows() && child.contains("/") {
+        return std.path.join_in(flavor,base,child.replace("/","\\"))
+    }
+    std.path.join_in(flavor,base,child)
+}
+
+pub fn extension(path: str) -> str { std.text.ascii_lower_str(std.path.extension_in(std.path.host_flavor(),path) ?? "") }
+pub fn basename(path: str) -> str { std.path.file_name_in(std.path.host_flavor(),path) ?? path.clone() }
+pub fn parent(path: str) -> str { std.path.parent_in(std.path.host_flavor(),path) ?? "." }
+
+test "native library and update paths round-trip with spaces and multiple components" {
+    let root = if std.os.windows() { "C:\\My Skins" } else { "/My Skins" }
+    let file = join_path(root,"Folder 1/Alex.Slim.PNG")
+    assert file == (if std.os.windows() { "C:\\My Skins\\Folder 1\\Alex.Slim.PNG" } else { "/My Skins/Folder 1/Alex.Slim.PNG" })
+    assert parent(parent(file)) == root
+    assert stem(file) == "Alex.Slim" && extension(file) == "png"
+    assert basename(file) == "Alex.Slim.PNG" && within(file,root)
+    assert join_path(root,std.path.relative_in(std.path.host_flavor(),root,file)) == file
+    if std.os.windows() {
+        assert parent("\\\\server\\share\\Skins\\A.png") == "\\\\server\\share\\Skins"
+        assert !within("C:\\My Skins Backup\\Alex.png",root)
+    }
+}

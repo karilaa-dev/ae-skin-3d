@@ -161,15 +161,15 @@ pub struct App {
 pub fn App.new(move paths: Paths, move settings: Settings) -> App needs { std.sys.Fs } fails { Error } {
     ensure_dir(paths.data)?
     let catalog = model_catalog(paths.assets)
-    discover_models(mut catalog,std.path.join(paths.data,"Models"))
-    let grass = skin_png(read_file(std.path.join(paths.assets,"assets/grass.png"))?)?
+    discover_models(mut catalog,join_path(paths.data,"Models"))
+    let grass = skin_png(read_file(join_path(paths.assets,"assets/grass.png"))?)?
     let a = App { paths: move paths, s: move settings, catalog: move catalog, grass: move grass }
     a.languages = Languages.load(a.paths)?
     a.template = a.s.use_texture_bases
     a.capes = official_capes(a.paths.assets)?
     a.brush = Brush.new(a.s.brush_size,a.s.brush_circle)
     if a.s.swatches.is_empty() && a.s.swatch_palette.is_empty() {
-        let bytes = read_file(std.path.join(a.paths.assets,"assets/Quick Picks.swtch")) ?? []
+        let bytes = read_file(join_path(a.paths.assets,"assets/Quick Picks.swtch")) ?? []
         a.palette = Palette.decode("swtch",bytes) ?? Palette {}
         a.palette.name = "Quick Picks"
     } else {
@@ -179,7 +179,7 @@ pub fn App.new(move paths: Paths, move settings: Settings) -> App needs { std.sy
             a.palette.colors.push(Swatch { name: move name, color: setting_color(a.s.swatches[i],0) })
         }
     }
-    a.tiny = skin_png(read_file(std.path.join(a.paths.assets,"assets/tinyfont.png"))?)?
+    a.tiny = skin_png(read_file(join_path(a.paths.assets,"assets/tinyfont.png"))?)?
     a.load_guide()
     a.refresh()
     if !a.s.skin_directories.is_empty() { a.folder = a.s.skin_directories[0].clone() }

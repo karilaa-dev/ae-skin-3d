@@ -128,7 +128,7 @@ pub fn App.check_version(mut a: App, mut ui: Ui) needs { Native,FileMove,ui.desk
 pub fn App.credits(mut a: App, ui: Ui) needs { Native,std.sys.Fs } {
     let text = "AE Skin 3D is licensed under GPL-3.0-or-later.\nSource: https://github.com/karilaa-dev/ae-skin-3d\n\nMinecraft cape artwork belongs to Mojang Studios / Microsoft and its respective creators.\n\nOriginal program assets © Paril & whtdragon. Original splash © DezoLord."
     for path in ["assets/CREDITS.txt","assets/icons/LICENSE-LUCIDE","LICENSE"] {
-        let file = std.path.join(a.paths.assets,path)
+        let file = join_path(a.paths.assets,path)
         if path == "assets/icons/LICENSE-LUCIDE" { text.push("\n\nLucide and Feather icons") }
         text.push("\n\n")
         if (try read_file(file,1048576)) is .Ok(bytes) { text.push(std.text.from_utf8_lossy(bytes)) }

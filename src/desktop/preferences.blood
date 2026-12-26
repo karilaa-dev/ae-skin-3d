@@ -275,7 +275,7 @@ pub fn App.preferences(mut a: App, ui: Ui, id: str, arg: u64) needs { Native, ui
                 let language = Language.parse(data)?
                 let name = language.text("#Name").trim()
                 if name.is_empty() || a.languages.names.contains(name) { fail problem("Choose a language with a new name") }
-                let dir = std.path.join(a.paths.data,"Languages")
+                let dir = join_path(a.paths.data,"Languages")
                 ensure_dir(dir)?
                 create_file(available_path(dir,stem(path),".lang","Copy")?,data)?
                 a.languages = Languages.load(a.paths)?

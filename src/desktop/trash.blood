@@ -3,7 +3,7 @@ namespace skin
 /// Use the desktop's recoverable trash operation. There is no permanent
 /// deletion fallback in the editor when the volume cannot recycle a file.
 pub fn move_to_trash(path: str) needs { Native } fails { Error } {
-    if !std.path.is_abs(path) || std.path.is_root(path) || path.contains("\0") {
+    if !std.path.is_abs_in(std.path.host_flavor(),path) || std.path.is_root_in(std.path.host_flavor(),path) || path.contains("\0") {
         fail problem("Select a file or folder inside a library")
     }
     if std.os.linux() {

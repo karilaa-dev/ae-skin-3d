@@ -9,14 +9,14 @@ pub struct Cape {
 }
 
 pub fn official_capes(root: str) -> Vec<Cape> needs { std.sys.Fs } fails { Error } {
-    let dir = std.path.join(root,"assets/OfficialCapes")
-    let data = read_file(std.path.join(dir,"catalog.xml"),1048576)?
+    let dir = join_path(root,"assets/OfficialCapes")
+    let data = read_file(join_path(dir,"catalog.xml"),1048576)?
     let items: Vec<Cape> = []
     for row in xml_elements(data)? {
         if row.tag != "cape" { continue }
         let id = row.attribute("id")
         if !safe_name(id) { fail problem("Invalid official cape filename") }
-        items.push(Cape { name: row.attribute("name"), path: std.path.join(dir,"$id.png"),
+        items.push(Cape { name: row.attribute("name"), path: join_path(dir,"$id.png"),
                           release: row.attribute("released"), reference: row.attribute("reference"), hash: row.attribute("sha256") })
     }
     // Descending release day, then ascending display name. A bare year
@@ -168,7 +168,10 @@ pub fn App.slot_menu(a: App, mut m: Menu) {
             if !(if cape { is_accessory(id) } else { is_player(id) }) { continue }
             let title = entry.name.clone()
             for root in a.s.skin_directories {
-                if (try entry.path.strip_prefix("$root/")) is .Ok(relative) { title = relative.clone(); break }
+                if within(entry.path,root) {
+                    title = std.path.relative_in(std.path.host_flavor(),root,entry.path)
+                    break
+                }
             }
             m.item(title,"select-slot",j)
         }

@@ -53,7 +53,7 @@ pub fn read_batch(targets: Vec<IndexTarget>, cache: str, byte_budget: u64 = 6710
         if std.tasks.scope_cancelled() { break }
         if bytes > 0 && bytes >= byte_budget { batch.remaining.push(item.index); continue }
         let project = item.kind == .Project
-        let path = if project { std.path.join(item.file,MANIFEST) } else { item.file.clone() }
+        let path = if project { join_path(item.file,MANIFEST) } else { item.file.clone() }
         let st = std.sys.Fs.lstat(path) ?? { batch.skipped.push(item.index); continue }
         if (!project && st.file_id() != item.id) || std.enc.hex_str(file_revision(st)) != item.revision {
             batch.changed = true

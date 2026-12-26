@@ -198,7 +198,7 @@ pub fn App.accept(mut a: App, ui: Ui) needs { Native,FileMove, ui.desktop.Host, 
         "folder-plus" => {
             let folder = checked_folder(a.s.skin_directories,a.prompt.source)?
             if !safe_name(text) { fail problem("Enter a valid folder name") }
-            let path = std.path.join(folder,text)
+            let path = join_path(folder,text)
             std.sys.Fs.create_dir(path) ?? { fail problem("Cannot create this folder. Check its name and permissions.") }
             a.folder = path.clone()
             a.selected = move path

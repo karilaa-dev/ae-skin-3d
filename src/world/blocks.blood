@@ -12,7 +12,7 @@ pub fn position_seed(p: Pos) -> u32 {
 }
 
 pub fn world_asset(root: str, file: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
-    let bytes = read_file(std.path.join(root,"assets/world/$file"),33554432)?
+    let bytes = read_file(join_path(root,"assets/world/$file"),33554432)?
     if extension(file) != "gz" { return bytes }
     std.compress.gzip.decompress(bytes,67108864) ?? { fail problem("Invalid compressed asset $file") }
 }

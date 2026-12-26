@@ -11,7 +11,7 @@ pub struct PartsPanel {
 pub fn armor_mask(root: str) -> image.Image needs { std.sys.Fs } {
     let mask = blank(64,32)
     for file in ["iron_layer_2.png","iron_layer_1.png"] {
-        let bytes = read_file(std.path.join(root,"assets/armor/$file")) ?? { continue }
+        let bytes = read_file(join_path(root,"assets/armor/$file")) ?? { continue }
         let layer = png(bytes) ?? { continue }
         if layer.w != 64 || layer.h != 32 { continue }
         for i in 0..2048u64 {

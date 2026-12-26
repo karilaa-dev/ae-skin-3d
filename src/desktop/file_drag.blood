@@ -21,7 +21,7 @@ pub fn finish_drag_source(widget: u64, _context: u64, uri: u64) {
 /// publish unsaved pixels or remove the source based on the drop result.
 pub fn App.export_drag(mut a: App, ui: Ui) needs { Native,std.sys.Fs } fails { Error } {
     let file = a.drag_path.clone()
-    if a.drag != "entry" || file.is_empty() || !exists(file) || !std.path.is_abs(file) { return }
+    if a.drag != "entry" || file.is_empty() || !exists(file) || !std.path.is_abs_in(std.path.host_flavor(),file) { return }
     let x = 0.0f32
     let y = 0.0f32
     if a.wayland.display != 0 {

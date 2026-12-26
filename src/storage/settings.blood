@@ -10,22 +10,22 @@ pub struct Paths {
 
 pub fn paths(root: str) -> Paths needs { std.sys.Env } fails { Error } {
     let home = std.sys.home_dir() ?? { fail problem("No home folder") }
-    let config = std.path.join(std.sys.config_dir() ?? std.path.join(home, ".config"), "mcskin3d")
-    let data = std.path.join(std.sys.Env.var("XDG_DATA_HOME") ?? std.path.join(home, ".local/share"), "mcskin3d")
-    let local = std.path.join(home, ".local/share")
+    let config = join_path(std.sys.config_dir() ?? join_path(home, ".config"), "mcskin3d")
+    let data = join_path(std.sys.Env.var("XDG_DATA_HOME") ?? join_path(home, ".local/share"), "mcskin3d")
+    let local = join_path(home, ".local/share")
     if std.os.macos() {
-        config = std.path.join(home, "Library/Application Support/org.MCSkin3D.MCSkin3D")
+        config = join_path(home, "Library/Application Support/org.MCSkin3D.MCSkin3D")
         data = config.clone()
-        local = std.path.join(home, "Library/Application Support")
+        local = join_path(home, "Library/Application Support")
     } else if std.os.windows() {
-        local = std.sys.Env.var("LOCALAPPDATA") ?? std.path.join(home, "AppData/Local")
-        config = std.path.join(std.sys.Env.var("APPDATA") ?? std.path.join(home, "AppData/Roaming"), "MCSkin3D/MCSkin3D/config")
-        data = std.path.join(local, "MCSkin3D/MCSkin3D/data")
+        local = std.sys.Env.var("LOCALAPPDATA") ?? join_path(home, "AppData/Local")
+        config = join_path(std.sys.Env.var("APPDATA") ?? join_path(home, "AppData/Roaming"), "MCSkin3D/MCSkin3D/config")
+        data = join_path(local, "MCSkin3D/MCSkin3D/data")
     }
     Paths {
-        config: std.path.join(config, "settings.json"), data: data.clone()
-        database: std.path.join(data, "library.sqlite3")
-        cache: std.path.join(local, "MCSkin3D/ModelChoices"), assets: root.clone()
+        config: join_path(config, "settings.json"), data: data.clone()
+        database: join_path(data, "library.sqlite3")
+        cache: join_path(local, "MCSkin3D/ModelChoices"), assets: root.clone()
     }
 }
 

@@ -39,7 +39,7 @@ pub fn transfer_file(source: str, target: str, expected: std.sys.Stat) -> str ne
 }
 
 pub fn transferred_path(root: str, relative: str) -> str {
-    if relative.is_empty() || relative == "." { root.clone() } else { std.path.join(root,relative) }
+    if relative.is_empty() || relative == "." { root.clone() } else { join_path(root,relative) }
 }
 
 priv fn transfer_tree(source: str, target: str) -> Map<str,str> needs { std.sys.Fs } fails { Error } {
@@ -63,7 +63,7 @@ priv fn transfer_tree(source: str, target: str) -> Map<str,str> needs { std.sys.
                     if name == "." || name == ".." || name.is_empty() || name.contains("/") || (std.os.windows() && name.contains("\\")) {
                         fail problem("Invalid child name in $path")
                     }
-                    pending.push(if rel.is_empty() { name.clone() } else { std.path.join(rel,name) })
+                    pending.push(if rel.is_empty() { name.clone() } else { join_path(rel,name) })
                 }
                 contents.insert(move rel,"folder")
             },
@@ -82,7 +82,7 @@ priv fn verify_tree(path: str, snapshot: Map<str,str>) needs { std.sys.Fs } fail
 }
 
 priv fn transfer_stage(dir: str) -> str needs { Native,std.sys.Fs } fails { Error } {
-    let stage = std.path.join(dir,".ae-transfer-${Native.ticks_ns()}")
+    let stage = join_path(dir,".ae-transfer-${Native.ticks_ns()}")
     std.sys.Fs.create_dir_mode(stage,448) ?? { fail problem("Cannot stage a transfer in $dir") }
     stage
 }
@@ -97,12 +97,12 @@ pub fn staged_transfer(source: str, dest: str, copy: bool) needs { Native,FileMo
     if within(dest,source) { fail problem("A folder cannot be placed inside itself") }
     let stage = transfer_stage(parent(dest))?
     defer clean_stage(stage)
-    let ready = std.path.join(stage,"contents")
+    let ready = join_path(stage,"contents")
     let snapshot = transfer_tree(source,ready)?
     verify_tree(ready,snapshot)?
     if copy { move_exclusive(ready,dest)?; return }
     let recovery = transfer_stage(parent(source))?
-    let backup = std.path.join(recovery,basename(source))
+    let backup = join_path(recovery,basename(source))
     if (try move_exclusive(source,backup)) is .Err(err) {
         clean_stage(recovery)
         fail problem(err.message)
@@ -128,21 +128,21 @@ test "staged folder transfers preserve empty folders and hidden files and restor
         let source = temp.join("Folder")?
         let dest = temp.join("Copy")?
         let moved = temp.join("Moved")?
-        ensure_dir(std.path.join(source,"empty"))?
+        ensure_dir(join_path(source,"empty"))?
         let bytes = Vec.filled(302111u64,7u8)
         bytes[200000] = 255
-        create_file(std.path.join(source,".hidden"),bytes)?
-        create_file(std.path.join(source,"empty.dat"),[])?
+        create_file(join_path(source,".hidden"),bytes)?
+        create_file(join_path(source,"empty.dat"),[])?
         staged_transfer(source,dest,true)?
-        assert is_dir(std.path.join(dest,"empty")) && read_file(std.path.join(dest,".hidden"))? == bytes
+        assert is_dir(join_path(dest,"empty")) && read_file(join_path(dest,".hidden"))? == bytes
         assert (try staged_transfer(source,dest,false)).is_err()
-        assert read_file(std.path.join(source,".hidden"))? == bytes
-        assert (try staged_transfer(source,std.path.join(source,"empty/deeper"),true)).is_err()
+        assert read_file(join_path(source,".hidden"))? == bytes
+        assert (try staged_transfer(source,join_path(source,"empty/deeper"),true)).is_err()
         staged_transfer(source,moved,false)?
-        assert !exists(source) && read_file(std.path.join(moved,".hidden"))? == bytes
+        assert !exists(source) && read_file(join_path(moved,".hidden"))? == bytes
         assert (std.sys.Fs.list(temp.path())?).len() == 2
         if !std.os.windows() {
-            std.sys.Fs.symlink(dest,std.path.join(moved,"outside"))?
+            std.sys.Fs.symlink(dest,join_path(moved,"outside"))?
             assert (try staged_transfer(moved,source,true)).is_err()
             assert !exists(source)
         }
@@ -167,7 +167,7 @@ pub fn transfer_models(paths: Paths, source: str, kind: EntryKind) -> Vec<Transf
         let bytes = read_file(file)?
         let img = skin_png(bytes) ?? { continue }
         let info = identify(paths.database,file,bytes,img,"",0,paths.cache)?
-        let relative = if source == file { "" } else { std.path.relative(source,file) }
+        let relative = if source == file { "" } else { std.path.relative_in(std.path.host_flavor(),source,file) }
         result.push(TransferredSkin { relative,id:info.id,encoded:std.crypto.sha256(bytes) })
     }
     result
@@ -175,7 +175,7 @@ pub fn transfer_models(paths: Paths, source: str, kind: EntryKind) -> Vec<Transf
 
 priv fn relocated(path: str, source: str, dest: str) -> str {
     if path == source { return dest.clone() }
-    if !path.is_empty() && within(path,source) { return transferred_path(dest,std.path.relative(source,path)) }
+    if !path.is_empty() && within(path,source) { return transferred_path(dest,std.path.relative_in(std.path.host_flavor(),source,path)) }
     path.clone()
 }
 

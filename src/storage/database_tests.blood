@@ -27,7 +27,7 @@ test "SQLite metadata follows moves and distinguishes identical live siblings" {
 }
 
 priv fn isolated_paths(dir: str) -> Paths {
-    Paths { config: std.path.join(dir, "settings.json"), data: dir.clone(), database: std.path.join(dir, "library.sqlite3"), cache: "", assets: "." }
+    Paths { config: join_path(dir, "settings.json"), data: dir.clone(), database: join_path(dir, "library.sqlite3"), cache: "", assets: "." }
 }
 
 test "open paint rename save undo and reopen in an isolated library" {
@@ -105,12 +105,12 @@ test "library tree transfers preserve different models for identical files and t
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let root = temp.join("Skins")?
-        let source = std.path.join(root,"Team")
-        let sub = std.path.join(source,"Players")
+        let source = join_path(root,"Team")
+        let sub = join_path(source,"Players")
         ensure_dir(sub)?
         let a = App { paths:isolated_paths(temp.path()),s:Settings { skin_directories:[root.clone()] },catalog:[],grass:blank(0,0) }
-        let x = std.path.join(source,"one.png")
-        let y = std.path.join(sub,"two.png")
+        let x = join_path(source,"one.png")
+        let y = join_path(sub,"two.png")
         let img = blank(64,64)
         let raw = encoded(img)?
         create_file(x,raw)?
@@ -124,15 +124,15 @@ test "library tree transfers preserve different models for identical files and t
         a.editor.end()
         a.refresh()
         a.organize(source,root,"Copy",true)?
-        let copied_x = std.path.join(root,"Copy/one.png")
-        let copied_y = std.path.join(root,"Copy/Players/two.png")
+        let copied_x = join_path(root,"Copy/one.png")
+        let copied_y = join_path(root,"Copy/Players/two.png")
         let x2 = identify(a.paths.database,copied_x,raw,img)?
         let y2 = identify(a.paths.database,copied_y,raw,img)?
         assert x2.id != first.id && y2.id != second.id && x2.id != y2.id
         assert x2.model == ALEX && y2.model == STEVE
         assert a.editor.docs.len() == 1 && a.path() == y
         a.organize(source,root,"Moved",false)?
-        let moved_y = std.path.join(root,"Moved/Players/two.png")
+        let moved_y = join_path(root,"Moved/Players/two.png")
         assert a.path() == moved_y && a.s.last_skin == .Some(moved_y.clone())
         assert a.editor.docs[0].dirty() && a.editor.docs[0].database_id == second.id
         assert identify(a.paths.database,moved_y,raw,img)?.id == second.id
@@ -240,10 +240,10 @@ test "library batches reject changed revisions and follow unique moves across re
         let paths = isolated_paths(temp.path())
         let root = temp.join("Skins")?
         ensure_dir(root)?
-        let file = std.path.join(root,"Alpha.png")
-        let other = std.path.join(root,"Beta.png")
-        let renamed = std.path.join(root,"Renamed.png")
-        let manual = std.path.join(root,"Manual.png")
+        let file = join_path(root,"Alpha.png")
+        let other = join_path(root,"Beta.png")
+        let renamed = join_path(root,"Renamed.png")
+        let manual = join_path(root,"Manual.png")
         let config = Settings { skin_directories:[root.clone()],last_skin:.Some(file.clone()) }
         let a = App { paths:paths.clone(),s:config.clone(),catalog:[],grass:blank(0,0) }
         let bytes = encoded(blank(64,64))?
@@ -297,10 +297,10 @@ test "an unchanged watch scan preserves pending rows and a changed snapshot repl
         ensure_dir(root)?
         let a = App { paths:isolated_paths(temp.path()),s:Settings { skin_directories:[root.clone()] },
                       catalog:[],grass:blank(0,0) }
-        let path = std.path.join(root,"A.png")
+        let path = join_path(root,"A.png")
         let bytes = encoded(blank(64,64))?
         create_file(path,bytes)?
-        create_file(std.path.join(root,"B.png"),bytes)?
+        create_file(join_path(root,"B.png"),bytes)?
         a.refresh()
         let epoch = a.library_epoch
         a.library[1].thumbnail = blank(16,16)
@@ -315,7 +315,7 @@ test "an unchanged watch scan preserves pending rows and a changed snapshot repl
         let replaced = scan(a.s.skin_directories)
         replaced[1].revision = "different bytes"
         assert !same_library(a.library,replaced)
-        let renamed = std.path.join(root,"C.png")
+        let renamed = join_path(root,"C.png")
         std.sys.Fs.rename(path,renamed)?
         a.apply_scan(scan(a.s.skin_directories),true)
         assert a.library_epoch == epoch+1 && a.redraw && a.library[2].path == renamed
@@ -341,7 +341,7 @@ test "a partial indexing batch resumes in order before later targets" {
         let a = App { paths:isolated_paths(temp.path()),s:Settings { skin_directories:[root.clone()] },
                       catalog:[],grass:blank(0,0) }
         let bytes = encoded(blank(64,64))?
-        for name in ["A.png","B.png","C.png","D.png"] { create_file(std.path.join(root,name),bytes)? }
+        for name in ["A.png","B.png","C.png","D.png"] { create_file(join_path(root,name),bytes)? }
         a.refresh()
         for i in 1..5u64 {
             let work = a.index_targets()
@@ -368,15 +368,15 @@ test "identical PNGs share decode work across a batch but have independent legac
         let first = encoded(image)?
         put(mut image,15,[15,25,50,255])
         let other = encoded(image)?
-        let third = std.path.join(root,"C.png")
-        create_file(std.path.join(root,"A.png"),first)?
-        create_file(std.path.join(root,"B.png"),other)?
+        let third = join_path(root,"C.png")
+        create_file(join_path(root,"A.png"),first)?
+        create_file(join_path(root,"B.png"),other)?
         create_file(third,first)?
-        create_file(std.path.join(root,"D.png"),first)?
+        create_file(join_path(root,"D.png"),first)?
         let st = std.sys.Fs.stat(third)?
         let ticks = 621355968000000000i64 + st.modified.ns / 100
         let key = digest("${third.upper()}\n${st.len}\n$ticks").upper()
-        create_file(std.path.join(cache,key),"Mobs/Wolf")?
+        create_file(join_path(cache,key),"Mobs/Wolf")?
         a.refresh()
         let jobs = a.index_targets()
         let batch = read_batch(jobs,cache,2*image.pixels.len()+first.len()*3+other.len())

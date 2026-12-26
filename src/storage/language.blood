@@ -70,9 +70,9 @@ pub struct Languages {
 }
 
 pub fn Languages.load(paths: Paths) -> Languages needs { std.sys.Fs } fails { Error } {
-    let base = Language.parse(read_file(std.path.join(paths.assets,"assets/Languages/English.lang"))?)?
+    let base = Language.parse(read_file(join_path(paths.assets,"assets/Languages/English.lang"))?)?
     let list = Languages { base: move base }
-    for file in asset_files(std.path.join(paths.data,"Languages"),["lang"]) {
+    for file in asset_files(join_path(paths.data,"Languages"),["lang"]) {
         let data = read_file(file.path,8388608) ?? { continue }
         let lang = Language.parse(data,file.path) ?? { continue }
         let name = lang.text("#Name").trim()
