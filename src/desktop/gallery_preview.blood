@@ -28,7 +28,7 @@ pub fn App.animate_gallery(mut a: App) -> bool needs { Native } {
     true
 }
 
-priv fn App.gallery_map(a: App, mut ui: Ui, well: Rect) needs { Native } {
+priv fn App.gallery_map(mut a: App, mut ui: Ui, well: Rect) needs { Native } {
     let b = a.browser
     let local = b.sheet.view(well.w,well.h,b.texture.w,b.texture.h)
     let target = rect(well.x+local.x,well.y+local.y,local.pixel*b.texture.w.to_f32(),local.row*b.texture.h.to_f32())
@@ -38,7 +38,7 @@ priv fn App.gallery_map(a: App, mut ui: Ui, well: Rect) needs { Native } {
         let second = setting_color(a.s.checkerboard_colors[1],0x505050)
         ui.checker_sheet(well,packed(first),packed(second))
     }
-    ui.picture("gallery-texture",b.texture,target.point_sampled(),b.refresh)
+    ui.picture("gallery-texture",b.texture,target.point_sampled(),b.map_revision != a.gallery_revision)
     if b.guides {
         ui.sheet_grid(well,target,local,setting_color(a.s.grid_color,0xffffff))
         if a.s.overlay.is_some() && a.guide.w > 0 {
@@ -52,6 +52,7 @@ priv fn App.gallery_map(a: App, mut ui: Ui, well: Rect) needs { Native } {
         }
     }
     ui.unclip()
+    a.browser.map_revision = a.gallery_revision
 }
 
 // The gallery and the editor are mutually exclusive views of this window.
@@ -78,7 +79,9 @@ priv fn App.gallery_body(mut a: App, mut host: Ui, well: Rect) needs { Native } 
         let frame = Frame.new(0,0,[0;4])
         let clear = rgba(host.colors.surface)
         let view = View.new(model,cam,opt,w,h)
-        if opt.layers { prepare_shells(mut a.browser.shells,model,a.browser.texture,opt) }
+        // Selecting a file, model or preset clears the shells. Orbit and
+        // animation alone leave the entire alpha plane unchanged.
+        if opt.layers { prepare_shells(mut a.browser.shells,model,a.browser.texture,opt,.Some(EMPTY_FACE)) }
         frame.begin(host.gpu.device != 0,w,h,clear)
         frame.model(view,model,a.browser.texture,false,a.browser.shells)
         if frame.live && !host.gpu.draw(host.renderer,frame.geometry,a,true) {

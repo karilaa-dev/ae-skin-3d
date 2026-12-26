@@ -17,11 +17,15 @@ pub fn App.gallery_model(a: App, j: u64) -> str needs { std.sys.Fs } fails { Err
         return m.model.clone()
     }
     let data = read_file(path)?
-    if a.browser.index.lookup_str(path) is .Some(hint) {
-        if digest(data) == hint.encoded { return hint.model.clone() }
-    }
-    if legacy_choice(a.paths.cache,path,std.sys.Fs.stat(path) ?? { fail problem("Missing skin") }) is .Some(id) { return id.clone() }
+    if a.gallery_hint(path,std.crypto.sha256(data))? is .Some(id) { return id }
     detect_model(data,skin_png(data)?)
+}
+
+fn App.gallery_hint(a: App, path: str, encoded: [u8;32]) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    if a.browser.index.lookup_str(path) is .Some(hint) {
+        if std.enc.hex_32(encoded) == hint.encoded { return .Some(hint.model.clone()) }
+    }
+    legacy_choice(a.paths.cache,path,std.sys.Fs.stat(path) ?? { fail problem("Missing skin") })
 }
 
 pub fn App.filter_models(mut a: App) needs { std.sys.Fs } {

@@ -43,8 +43,20 @@ pub struct Gallery {
     pub choices: Vec<str> = []
     pub index: Map<str,ModelHint> = Map.new<str,ModelHint>()
     pub refresh: bool = true
+    map_revision: u64 = 0
     pub keys: Map<u64,CardKey> = Map.new<u64,CardKey>()
     list: GalleryList = GalleryList {}
+    previews: Vec<CardPreview> = []
+    next_preview: u64 = 0
+}
+
+/// Keep a small ring of HD cutouts for reverse scrolling and copies.
+/// A map is at most 256² RGBA, so even 32 maps use at most 8 MiB.
+struct CardPreview {
+    encoded: [u8;32]
+    model: str
+    maps: bool
+    image: image.Image
 }
 
 pub const CARD_SIZES: [str;4] = ["small","medium","large","extra_large"]
@@ -360,6 +372,7 @@ pub fn App.gallery_command(mut a: App, id: str, arg: u64) needs { Native, std.sy
                     a.browser.preset = .Some(arg)
                 } else { a.browser.texture = p.composite(); a.browser.preset = .None }
                 a.gallery_revision += 1
+                a.browser.shells.clear()
                 a.browser.refresh = true
             }
         },
@@ -387,7 +400,7 @@ pub fn fit(area: Rect, w: f32, h: f32) -> Rect {
     rect(area.cx()-w*scale*0.5,area.cy()-h*scale*0.5,w*scale,h*scale)
 }
 
-priv fn App.card_image(a: App, j: u64) -> image.Image needs { std.sys.Fs } fails { Error } {
+priv fn App.card_image(mut a: App, j: u64) -> image.Image needs { std.sys.Fs } fails { Error } {
     let img = blank(0,0)
     let id = STEVE.clone()
     let path = a.library[j].path.clone()
@@ -400,9 +413,31 @@ priv fn App.card_image(a: App, j: u64) -> image.Image needs { std.sys.Fs } fails
         id = p.model.clone()
     } else {
         let data = read_file(path)?
+        let encoded = std.crypto.sha256(data)
+        id = a.library[j].model.clone()
+        if id.is_empty() { id = a.gallery_hint(path,encoded)? ?? "" }
+        let maps = a.s.gallery_skin_maps
+        for item in a.browser.previews {
+            if item.encoded == encoded && item.model == id && item.maps == maps {
+                a.library[j].model = id.clone()
+                return item.image.clone()
+            }
+        }
         img = skin_png(data)?
-        id = if a.library[j].model.is_empty() { detect_model(data,img) } else { a.library[j].model.clone() }
+        if id.is_empty() { id = detect_model(data,img) }
+        a.library[j].model = id.clone()
+        let thumb = gallery_thumbnail(img,id,maps)
+        if img.w >= 256 {
+            let entry = CardPreview { encoded,model:move id,maps,image:thumb.clone() }
+            if a.browser.previews.len() < 32 { a.browser.previews.push(move entry) }
+            else {
+                a.browser.previews[a.browser.next_preview] = move entry
+                a.browser.next_preview = (a.browser.next_preview+1)%32
+            }
+        }
+        return thumb
     }
+    if a.library[j].model.is_empty() { a.library[j].model = id.clone() }
     gallery_thumbnail(img,id,a.s.gallery_skin_maps)
 }
 
@@ -415,7 +450,6 @@ pub fn App.gallery_card(mut a: App, mut ui: Ui, j: u64, slot: u64, box: Rect, ar
     let active = checked || path == a.browser.selection || path == a.drag_over
     ui.rounded(box,if active { t.accent } else { t.line },6.0)
     ui.rounded(box.inset(1.0),if active { t.selected } else if ui.over(box) { t.hover } else { t.panel },5.0)
-    if !folder && a.library[j].model.is_empty() { a.library[j].model = a.gallery_model(j) ?? "Unknown" }
     let well = rect(box.x+1.0,box.y+1.0,box.w-2.0,box.h-50.0)
     let thumb = well.inset(6.0)
     ui.rounded(well,t.surface,5.0)
@@ -429,6 +463,11 @@ pub fn App.gallery_card(mut a: App, mut ui: Ui, j: u64, slot: u64, box: Rect, ar
         let retained = if a.browser.keys.lookup(slot) is .Some(old) { old == key } else { false }
         if !retained || !ui.sprites.contains(sprite) {
             let img = a.card_image(j) ?? blank(0,0)
+            // A newly discovered card can get its model from the same
+            // decode as the thumbnail. A broken preview may still have
+            // a readable manifest or a saved model assignment.
+            if a.library[j].model.is_empty() { a.library[j].model = a.gallery_model(j) ?? "Unknown" }
+            if key.model.is_empty() { key.model = a.library[j].model.clone() }
             if img.w > 0 { let _ = ui.upload(sprite,img) }
             else { ui.drop_sprite(sprite); ui.sprites.insert(sprite.clone(),Sprite {}) }
             a.browser.keys.insert(slot,move key)
@@ -527,6 +566,39 @@ test "gallery search stays inside the selected folder and keeps folders first un
     let b = Gallery { choices:["Mobs/Wolf","Custom/Wolf",ALEX.clone()] }
     assert b.filter_label(ALEX) == "Alex" && b.filter_label("Mobs/Wolf") == "Wolf · Mobs"
     assert card_model_title("Players/Alex (Minimal)") == "Slim"
+}
+
+test "HD card previews follow file contents, per-file model hints, maps and unsaved layers" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let a = App { paths:isolated_paths(temp.path()),s:Settings { gallery_skin_maps:false },catalog:[],grass:blank(0,0) }
+        let img = blank(256,256)
+        put(mut img,40+256*40,[255,10,20,255])
+        let bytes = encoded(img)?
+        for name in ["First.png","Copy.png"] {
+            let file = temp.join(name)?
+            create_file(file,bytes)?
+            a.library.push(Entry { path:file.clone(),name:name.clone(),kind:.Skin,depth:1,id:.None,modified:0 })
+            a.browser.index.insert(file.clone(),ModelHint { model:ALEX.clone(),encoded:digest(bytes),id:1,revision:"",native:"" })
+        }
+        let first = a.card_image(0)?
+        assert first.pixels == gallery_thumbnail(img,ALEX,false).pixels && a.library[0].model == ALEX
+        let second = a.card_image(1)?
+        assert second.pixels == first.pixels && a.browser.previews.len() == 1
+        a.library[1].model = STEVE.clone()
+        let _ = a.card_image(1)?
+        assert a.browser.previews.len() == 2
+        a.s.gallery_skin_maps = true
+        assert a.card_image(1)?.pixels == gallery_thumbnail(img,STEVE,true).pixels && a.browser.previews.len() == 3
+        let path = a.library[1].path.clone()
+        let replacement = blank(256,256)
+        replace_file(path,encoded(replacement)?,digest(bytes))?
+        a.library[1].model = ""
+        assert a.card_image(1)?.pixels == replacement.pixels && a.library[1].model == STEVE
+        let _ = a.editor.open(path,Project.new("Base",img.clone()),false,false)
+        assert a.card_image(1)?.pixels == img.pixels
+    }
 }
 
 test "gallery results follow filtering, file replacement and unsaved document models" {
