@@ -1,0 +1,114 @@
+namespace skin
+
+test "the interactive queue matches software paint and sample depth, including cutouts and raised walls" {
+    provide { std.sys.Host } {
+        let model = load_model("assets/Models/Players/Steve.xml",STEVE)?
+        let cape = load_model("assets/Models/Players/Cape.xml",CAPE)?
+        let img = skin_png(read_file("tests/fixtures/steve-striped-input.png")?)?
+        let grass = skin_png(read_file("assets/grass.png")?)?
+        let cloth = blank(64,32)
+        for i in 0..2048u64 { put(mut cloth,i,[197,56,85,255]) }
+        let gpu = Frame.new(0,0,[0;4])
+        let cpu = Frame.new(0,0,[0;4])
+        for i in 0..5u32 {
+            let camera = Camera {}
+            if i == 1 { camera.orbit(180.0,30.0,11.0) }
+            if i == 2 { camera.snap_direction(math.Vec3.Z) }
+            let opt = ViewOptions { layers:i == 1, edit_accessory:i == 2, hand: if i == 3 { .Left } else { .None } }
+            let view = View.new(model,camera,opt,180,126)
+            cpu.begin(false,180,126,[135,206,235,255])
+            gpu.begin(true,180,126,[135,206,235,255])
+            cpu.grass(view,grass)
+            gpu.grass(view,grass)
+            cpu.model(view,model,img)
+            gpu.model(view,model,img)
+            if i == 2 {
+                cpu.model(view,cape,cloth,true)
+                gpu.model(view,cape,cloth,true)
+            }
+            assert gpu.pixels.pixels.is_empty()
+            assert !gpu.geometry.batches.is_empty()
+            for row in 0..42i32 {
+                for col in 0..60i32 {
+                    let x = 3*col+1
+                    let y = 3*row+1
+                    let p = gpu.geometry.probe(x,y,img,cloth,grass)
+                    assert decode_hit(p.paint) == cpu.hit(x,y)
+                    assert decode_hit(p.sample) == cpu.hit(x,y,true)
+                }
+            }
+        }
+    }
+}
+
+test "software first-person grass agrees with the reference near the horizon" {
+    provide { std.sys.Host } {
+        let grass = skin_png(read_file("assets/grass.png")?)?
+        let view = View.new(Model {},Camera {},ViewOptions { hand:.Right },911,597)
+        let f = Frame.new(911,597,[135,206,235,255])
+        f.grass(view,grass)
+        assert texel(f.pixels,35,319) == [135,206,235,255]
+        assert texel(f.pixels,35,320) == [104,167,55,255]
+        assert texel(f.pixels,824,321) == [115,185,61,255]
+        assert texel(f.pixels,462,324) == [118,190,63,255]
+        assert f.depth[320*911+35] == f.depth[320*911+824]
+        assert f.depth[321*911+35] > f.depth[320*911+35]
+        assert f.hit(35,320).is_none() && f.hit(35,320,true).is_none()
+    }
+}
+
+test "SDL GPU descriptors and vertex stride match the 64-bit ABI" {
+    assert std.mem.size_of<GpuPipelineInfo>() == 168
+    assert std.mem.size_of<GpuTarget>() == 64
+    assert std.mem.size_of<GpuDepth>() == 32
+    assert std.mem.size_of<GpuRegion>() == 40
+    assert std.mem.size_of<GpuVertex>() == 64
+}
+
+priv fn depth_plane(z: f32, kind: Surface) -> WorldFace {
+    WorldFace {
+        kind, quad:Quad {
+            p:[math.Vec3.new(-4.0,-4.0,z), math.Vec3.new(4.0,-4.0,z),
+               math.Vec3.new(4.0,4.0,z), math.Vec3.new(-4.0,4.0,z)],
+            uv:[math.Vec2.ZERO,math.Vec2.X,math.Vec2.ONE,math.Vec2.Y]
+        }
+    }
+}
+
+test "terrain rays match frame depth through cutouts, clipping and hidden mobs" {
+    let chunk = Chunk { center: math.Vec3.new(0.0,0.0,-12.0) }
+    chunk.faces.push(depth_plane(-18.0,.Block))
+    chunk.faces.push(depth_plane(-13.0,.Sign))
+    chunk.faces.push(depth_plane(-10.0,.Mob))
+    chunk.faces.push(depth_plane(-6.0,.Block)) // Clipped by the near plane.
+    chunk.group_faces()
+    let world = World { map:Schematic {}, types:[], light:LightField {}, chunks:[move chunk],faces:4 }
+    let t = WorldTextures { blocks:blank(1,1),signs:blank(2,2),entities:blank(2,2),sky:blank(0,0) }
+    put(mut t.blocks,0,[100,130,170,255])
+    put(mut t.signs,0,[45,45,35,255])
+    put(mut t.signs,3,[120,75,21,2])
+    put(mut t.entities,2,[122,129,148,255])
+    let view = View.new(Model {},Camera {},ViewOptions { world:true },80,64)
+    view.world_eye = math.Mat4.IDENTITY
+    let cpu = Frame.new(0,0,[0;4])
+    let gpu = Frame.new(0,0,[0;4])
+    for visible in [false,true] {
+        cpu.begin(false,80,64,[0;4])
+        gpu.begin(true,80,64,[0;4])
+        cpu.terrain(view,world,t,Day.at(6000),visible)
+        gpu.terrain(view,world,t,Day.at(6000),visible,true)
+        let .Some(pass) = gpu.geometry.terrain else { fail problem("Expected cached world") }
+        assert gpu.geometry.vertices.is_empty()
+        for y in 0..64i32 {
+            for x in 0..80i32 {
+                let p = pass.probe(world,t,x,y)
+                assert p.depth == p.paint_depth
+                assert (p.depth-cpu.depth[(80*y+x).to_u64()]).abs() < 0.00001
+            }
+        }
+        let .Some(surface) = pass.surface(world,t,32.5,28.5) else { fail problem("Expected wall behind the mob") }
+        assert (surface.z+18.0).abs() < 0.0001
+        let z = pass.probe(world,t,32,28).depth
+        assert (z-1.0/(if visible { 10.0f32 } else { 18.0f32 })).abs() < 0.00001
+    }
+}

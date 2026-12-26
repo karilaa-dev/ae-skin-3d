@@ -1,0 +1,111 @@
+namespace skin
+
+pub const MANIFEST: str = "skin-project.json"
+
+// Match the existing on-disk format. The fixed size color and point arrays
+// become JSON arrays here, with their lengths checked before conversion.
+@derive(std.Json)
+priv struct LayerInfo { id: u64, name: str, visible: bool }
+
+@derive(std.Json)
+priv struct InkInfo { points: Vec<Vec<f32>>, color: Vec<u8>, width: f32 = 1.0 }
+
+@derive(std.Json)
+priv struct DrawingInfo { name: str, strokes: Vec<InkInfo> }
+
+@derive(std.Json)
+priv struct TextInfo { text: str, color: Vec<u8> }
+
+@derive(std.Json)
+priv struct RefInfo { id: u64, name: str }
+
+@derive(std.Json)
+priv struct Contents {
+    @std.Json(omit_empty: true) drawing: Option<DrawingInfo> = .None
+    @std.Json(omit_empty: true) text: Option<TextInfo> = .None
+    @std.Json(omit_empty: true) reference: Option<RefInfo> = .None
+    @std.Json(omit_empty: true) ink: Option<InkInfo> = .None
+}
+
+@derive(std.Json)
+priv struct NoteInfo {
+    visible: bool
+    position: Vec<f32>
+    scale: f32
+    content: Contents
+}
+
+@derive(std.Json)
+priv struct Manifest {
+    version: u32 = 3
+    model: str
+    files: Map<str, str> = Map.new<str, str>()
+    preset_files: Map<str, str> = Map.new<str, str>()
+    layers: Vec<LayerInfo> = []
+    active: u64
+    presets: Vec<Preset>
+    show_overlays: bool
+    overlays: Vec<NoteInfo> = []
+}
+
+priv fn point_of(xy: Vec<f32>) -> [f32; 2] fails { Error } {
+    if xy.len() != 2 { fail problem("Invalid note position") }
+    [xy[0], xy[1]]
+}
+
+pub fn color_of(c: Vec<u8>) -> [u8; 4] fails { Error } {
+    if c.len() != 4 { fail problem("Invalid RGBA color") }
+    [c[0], c[1], c[2], c[3]]
+}
+
+pub fn channels(c: [u8; 4]) -> Vec<u8> { [c[0], c[1], c[2], c[3]] }
+
+priv fn ink_of(info: InkInfo) -> Ink fails { Error } {
+    let points: Vec<[f32; 2]> = []
+    for xy in info.points { points.push(point_of(xy)?) }
+    Ink { color: color_of(info.color)?, width: info.width, points: move points }
+}
+
+priv fn note_info(n: Note) -> NoteInfo {
+    let content = Contents {}
+    match n.kind {
+        .Text => content.text = .Some(TextInfo { text: n.name.clone(), color: channels(n.color) })
+        .Reference => content.reference = .Some(RefInfo { id: n.id, name: n.name.clone() })
+        .Drawing => {
+            let strokes: Vec<InkInfo> = []
+            for stroke in n.strokes {
+                let points: Vec<Vec<f32>> = []
+                for pt in stroke.points { points.push([pt[0], pt[1]]) }
+                strokes.push(InkInfo { points: move points, color: channels(stroke.color), width: stroke.width })
+            }
+            content.drawing = .Some(DrawingInfo { name: n.name.clone(), strokes: move strokes })
+        }
+    }
+    NoteInfo { visible: n.visible, position: [n.position[0], n.position[1]], scale: n.scale, content: move content }
+}
+
+priv fn note_from(info: NoteInfo) -> Note fails { Error } {
+    let c = info.content
+    let count: u32 = 0
+    if c.text.is_some() { count += 1 }
+    if c.drawing.is_some() { count += 1 }
+    if c.reference.is_some() { count += 1 }
+    if c.ink.is_some() { count += 1 }
+    if count != 1 { fail problem("Expected one annotation type") }
+    let n = Note { kind: .Drawing, name: "", visible: info.visible, scale: info.scale, position: point_of(info.position)? }
+    if c.text is .Some(txt) {
+        n.kind = .Text
+        n.name = txt.text.clone()
+        n.color = color_of(txt.color)?
+    } else if c.reference is .Some(ref) {
+        n.kind = .Reference
+        n.id = ref.id
+        n.name = ref.name.clone()
+    } else if c.drawing is .Some(d) {
+        n.name = d.name.clone()
+        for ink in d.strokes { n.strokes.push(ink_of(ink)?) }
+    } else if c.ink is .Some(old) {
+        n.strokes.push(ink_of(old)?)
+    }
+    n
+}

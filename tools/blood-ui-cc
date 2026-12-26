@@ -1,0 +1,15 @@
+#!/bin/sh
+# SDL provides the window, fonts, rendering and input for our ui.engine.Backend.
+# Blood UI 0.0.23 otherwise detects optional Linux desktop headers and uses
+# ELF inline assembly for .deplibs, which Blood disallows in dependencies.
+# Select the UI package's built-in headless C stubs for those sources only.
+# Leave the compiler's dependency checks and all other sources unchanged.
+for source do
+    case "$source" in
+        */linux/*_linux.c|*/linux/wayland_stubs.c)
+            if test -f "${source%/*}/ui_linux.h"; then
+                exec clang -U__has_include "$@"
+            fi ;;
+    esac
+done
+exec clang "$@"

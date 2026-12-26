@@ -1,0 +1,115 @@
+namespace skin
+
+/// Persist only the model choice. An in-memory resize defers publication
+/// until its dimensions and pixels can be written together.
+priv fn store_choice(mut doc: Document, paths: Paths, from: str, to: str) -> bool needs { std.sys.Fs } fails { Error } {
+    if doc.read_only { fail problem("This skin is read-only") }
+    if doc.project.model != from { fail problem("The selected model has changed") }
+    if doc.layered {
+        let saved = load_project(doc.path)?
+        if saved.digest != doc.digest || saved.project.model != doc.stored_model { fail problem("The project changed on disk") }
+        let img = saved.project.layers[0].texture
+        if img.w != doc.width() || img.h != doc.height() { return false }
+        if doc.stored_model != to {
+            // Retain unknown fields and the original version. A model-only
+            // change must never rewrite layers, reference images or presets.
+            let file = join_path(doc.path,MANIFEST)
+            let data = read_file(file,16777216)?
+            if digest(data) != saved.manifest_hash { fail problem("The project changed on disk") }
+            let fields = std.json.decode_bytes<Map<str,std.json.Value>>(data) ?? { fail problem("Invalid project manifest") }
+            fields.insert("model",.Str(to.clone()))
+            replace_file(file,std.json.encode_pretty(fields),saved.manifest_hash)?
+            doc.digest = load_project(doc.path)?.digest
+        }
+    } else {
+        let data = read_file(doc.path)?
+        if digest(data) != doc.digest { fail problem("The skin changed on disk") }
+        let img = skin_png(data)?
+        if img.w != doc.width() || img.h != doc.height() { return false }
+        let row = identify(paths.database,doc.path,data,img,to,doc.database_id,paths.cache,doc.stored_model)?
+        doc.database_id = row.id
+    }
+    doc.stored_model = to.clone()
+    true
+}
+
+pub fn assign_model(mut e: Editor, paths: Paths, path: str, from: str, to: str) needs { std.sys.Fs } fails { Error } {
+    if from == to { return }
+    if to.trim().is_empty() { fail problem("Select a model") }
+    if (e.docs.find_index { d => d.path == path }) is .Some(index) {
+        e.end()
+        let persisted = store_choice(mut e.docs[index],paths,from,to)?
+        let current = e.active
+        e.select(index)
+        let _ = e.model(to,persisted)
+        e.select(current)
+    } else {
+        let temp = Editor {}
+        open_document(mut temp,paths,path)?
+        let _ = store_choice(mut temp.docs[0],paths,from,to)?
+    }
+}
+
+test "gallery model changes preserve active tab, project layers, external edits and pending resizes" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("Project")?
+        let paths = Paths { database: temp.join("test.db")?,cache:"",config:"",assets:".",data:"" }
+        let p = Project.new("Base",blank(64,64))
+        p.model = STEVE.clone()
+        let _ = save_project(dir,p,"")?
+        let e = Editor {}
+        let _ = e.open("active",p.clone(),false,false)
+        open_document(mut e,paths,dir)?
+        let more = p.clone()
+        assert more.add("Unsaved",blank(64,64))
+        assert e.commit("extra layer",move more)
+        e.select(0)
+        assign_model(mut e,paths,dir,STEVE,ALEX)?
+        assert e.active == 0 && e.docs[1].dirty()
+        let on_disk = load_project(dir)?
+        assert on_disk.project.model == ALEX && on_disk.project.layers.len() == 1
+        assert e.docs[1].project.layers.len() == 2
+        assert e.replay(false).is_some() && e.active == 1 && e.docs[1].project.model == STEVE
+        assert e.replay(true).is_some()
+        save_document(mut e,paths,1)?
+        assert !e.docs[1].dirty() && load_project(dir)?.project.layers.len() == 2
+        assert e.resize(128,128,true)
+        assign_model(mut e,paths,dir,ALEX,STEVE)?
+        assert e.docs[1].project.model == STEVE && load_project(dir)?.project.model == ALEX
+        let file = join_path(dir,MANIFEST)
+        let data = read_file(file)?
+        let changed = data.clone()
+        changed.push(32)
+        replace_file(file,changed,digest(data))?
+        assert (try assign_model(mut e,paths,dir,STEVE,ALEX)).is_err()
+        assert read_file(file)? == changed && e.docs[1].project.model == STEVE
+    }
+}
+
+test "gallery changes an indexed PNG model without saving paint or creating a tab" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("Skin.png")?
+        let paths = Paths { database: temp.join("test.db")?,cache:"",config:"",assets:".",data:"" }
+        let img = blank(64,64)
+        let bytes = encoded(img)?
+        create_file(file,bytes)?
+        let _ = identify(paths.database,file,bytes,img,STEVE)?
+        let e = Editor {}
+        assign_model(mut e,paths,file,STEVE,ALEX)?
+        assert e.docs.is_empty() && identify(paths.database,file,bytes,img)?.model == ALEX
+        open_document(mut e,paths,file)?
+        e.begin()
+        let _ = e.paint(3,4,Paint {},Brush.new(1,false))
+        e.end()
+        assign_model(mut e,paths,file,ALEX,CAPE)?
+        assert e.docs[0].dirty() && e.docs[0].width() == 64 && e.docs[0].height() == 64
+        assert read_file(file)? == bytes && identify(paths.database,file,bytes,img)?.model == CAPE
+        let _ = identify(paths.database,file,bytes,img,STEVE)?
+        assert (try assign_model(mut e,paths,file,CAPE,ALEX)).is_err()
+        assert e.docs[0].project.model == CAPE && identify(paths.database,file,bytes,img)?.model == STEVE
+    }
+}

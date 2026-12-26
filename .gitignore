@@ -1,2 +1,5 @@
 target/
-crates/*/Cargo.lock
+dist/
+__pycache__/
+.blood/
+/ae-skin-3d

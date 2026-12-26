@@ -1,0 +1,214 @@
+namespace skin
+
+@derive(Copy, Eq)
+pub enum Transparency { Off, Helmet, All }
+
+@derive(Copy)
+pub struct ViewOptions {
+    pub lighting: bool = true
+    pub smooth: bool = true
+    pub level: u32 = 15
+    pub angle: i32 = 0
+    pub surroundings: bool = true
+    pub tint: math.Vec3 = math.Vec3.ONE
+    pub layers: bool = false
+    pub fast_layers: bool = true
+    pub layer_parts: u32 = 63
+    pub pixel_scale: f32 = 1.15
+    pub head_scale: f32 = 1.18
+    pub body_width: f32 = 1.05
+    pub hand: Hand = .None
+    pub walk: Option<WalkView> = .None
+    pub clearance: f32 = 0.0
+    pub left_arm: bool = false
+    pub swing: f32 = 0.0
+    pub fov: f32 = 70.0
+    pub ghost: bool = false
+    pub transparency: Transparency = .Helmet
+    pub spread: f32 = 0.0
+    pub edit_accessory: bool = false
+    pub phase: f32 = 0.0
+    pub stride: f32 = 0.0
+    pub anchor: Option<math.Vec3> = .None
+    pub feet: math.Vec3 = math.Vec3.ZERO
+    pub rotation: math.Vec3 = math.Vec3.ZERO
+    pub world: bool = false
+}
+
+pub fn vector3(values: Vec<f32>) -> math.Vec3 {
+    if values.len() < 3 { return math.Vec3.ZERO }
+    math.Vec3.new(values[0], values[1], values[2])
+}
+
+pub fn view_options(s: Settings) -> ViewOptions {
+    let transparency: Transparency = match s.transparency {
+        "off" => .Off, "all" => .All, _ => .Helmet,
+    }
+    ViewOptions {
+        lighting: s.minecraft_lighting, smooth: s.smooth_lighting, level: s.light_level, angle: s.light_angle
+        surroundings: s.light_surroundings, layers: s.skin_layers_3d, fast_layers: s.layer_fast_render
+        layer_parts: s.layer_parts, pixel_scale: s.pixel_scale, head_scale: s.head_scale, body_width: s.body_width
+        fov: s.first_person_fov.to_f32(), ghost: s.ghost, transparency
+        feet: vector3(s.scene_position), rotation: vector3(s.scene_rotation), world: s.scene != "studio"
+    }
+}
+
+pub fn daylight(level: u32) -> f32 {
+    let n = std.num.min(level, 15).to_f32() / 15.0
+    let x = 1.0f32 - (n / (4.0 - 3.0 * n) + 10.0 / 255.0).min(1.0)
+    ((1.0 - x * x * x * x) * 255.0).round() / 255.0
+}
+
+priv fn snorm(x: f32) -> f32 { (x.clamp(-1.0,1.0) * 127.0).trunc() / 127.0 }
+
+pub fn entity_light(normal: math.Vec3, options: ViewOptions) -> math.Vec3 {
+    let n = math.Vec3.new(snorm(normal.x), snorm(normal.y), snorm(normal.z))
+    if options.angle != 0 { n = ry(-options.angle.to_f32()).transform_vector3(n) }
+    let diffuse = math.Vec3.new(0.2, 1.0, -0.7).normalize_or_zero()
+    let opposite = math.Vec3.new(-0.2, 1.0, 0.7).normalize_or_zero()
+    let dot = n.dot(diffuse).max(0.0) + n.dot(opposite).max(0.0)
+    options.tint.scale((0.4 + 0.6 * dot).min(1.0) * daylight(options.level))
+}
+
+@derive(Copy)
+pub struct View {
+    pub options: ViewOptions
+    pub projection: Projection
+    pub world_projection: Projection
+    pub eye: math.Mat4
+    pub world_eye: math.Mat4
+    pub placement: math.Mat4
+    pub normals: math.Mat4
+    pub bounds: Bounds
+}
+
+pub fn axes() -> math.Mat4 { math.Mat4.from_scale(math.Vec3.new(1.0,-1.0,-1.0)) }
+
+/// The player is authored in texture pixels with Y down. Scenes use blocks
+/// with Y up. Place the feet at the origin of the world-space rotation.
+pub fn View.new(model: Model, cam: Camera, options: ViewOptions, w: u32, h: u32) -> View {
+    if options.walk is .Some(view) { return walking_view(model,options,view,w,h) }
+    let bounds = model.bounds()
+    let ground = bounds.ground
+    let body = orientation(options.rotation)
+    let rot = axes().mul(body).mul(axes())
+    let projection = Projection.new(w,h,45.0,8.0)
+    let eye = cam.view(bounds.center)
+    let feet = options.feet
+    if options.anchor is .Some(origin) {
+        // While placing, orbit a fixed point on the terrain. The inverse
+        // translation in world_eye then cancels all player motion.
+        let delta = feet.sub(origin).mul(math.Vec3.new(16.0,-16.0,-16.0))
+        eye = eye.mul(math.Mat4.from_translation(delta))
+    }
+    let placement = translate(0.0,ground,0.0).mul(rot).mul(translate(0.0,-ground,0.0))
+    let world_eye = eye.mul(translate(0.0,ground,0.0)).mul(math.Mat4.from_scale(math.Vec3.new(16.0,-16.0,-16.0)))
+        .mul(math.Mat4.from_translation(feet.neg()))
+    let normals = axes()
+    let world_projection = projection
+    if options.hand != .None {
+        projection = Projection.new(w,h,70.0,0.8)
+        world_projection = Projection.new(w,h,options.fov.clamp(30.0,110.0),0.8)
+        eye = math.Mat4.IDENTITY
+        placement = math.Mat4.IDENTITY
+        let look = math.Mat4.from_rotation_x(cam.look.y).mul(math.Mat4.from_rotation_y(std.f32.PI + cam.look.x)).mul(body.transpose())
+        let head = feet.add(body.transform_vector3(math.Vec3.new(0.0,1.62,0.0)))
+        world_eye = math.Mat4.from_scale(math.Vec3.splat(16.0)).mul(look).mul(math.Mat4.from_translation(head.neg()))
+        normals = look.transpose()
+    }
+    if !options.world { projection.far = 512.0; world_projection.far = 512.0 }
+    View { options, projection, world_projection, eye, world_eye, placement, normals, bounds }
+}
+
+pub fn Frame.grass(mut f: Frame, view: View, src: image.Image) {
+    let feet = view.options.feet
+    let u = feet.x.fract()
+    let v = -feet.z.fract()
+    let y = -0.015625f32
+    let floor = Quad {
+        p: [math.Vec3.new(feet.x-32.0,y,feet.z+32.0), math.Vec3.new(feet.x+32.0,y,feet.z+32.0),
+            math.Vec3.new(feet.x+32.0,y,feet.z-32.0), math.Vec3.new(feet.x-32.0,y,feet.z-32.0)]
+        uv: [math.Vec2.new(u,v), math.Vec2.new(u+63.99995,v), math.Vec2.new(u+63.99995,v+63.99995), math.Vec2.new(u,v+63.99995)]
+    }
+    let intensity = if view.options.lighting && view.options.surroundings { daylight(view.options.level) } else { 1.0f32 }
+    let color = math.Vec3.splat(intensity)
+    if !f.live && f.ground_rows(view,floor,src,color) { return }
+    f.quad(floor.transformed(view.world_eye), view.world_projection, src, Material { slot: GRASS_ATLAS, repeat: true, solid: true, front: color, back: color })
+}
+
+priv fn object_pose(part: Part, model: Model, options: ViewOptions, accessory: bool) -> Option<math.Mat4> {
+    if options.hand != .None {
+        if accessory { return .None }
+        let show = if options.hand == .Right {
+            part.kind == "RightArm" || part.kind == "RightArmArmor"
+        } else { part.kind == "LeftArm" || part.kind == "LeftArmArmor" }
+        if !show { return .None }
+        return .Some(hand_pose(options.hand, options.swing))
+    }
+    if options.walk is .Some(view) { return .Some(avatar_pose(part,model,options,view,accessory)) }
+    if accessory { return .Some(accessory_pose(model, part, options.spread)) }
+    if options.stride > 0.0 && model.player() { return .Some(part.walk_pose(options.phase, options.stride)) }
+    .Some(part.pose)
+}
+
+pub fn Frame.model(mut f: Frame, view: View, model: Model, texture: image.Image, accessory: bool = false, shells: Vec<Shell> = []) {
+    let opt = view.options
+    let aspect = model.w.to_u64() * texture.h.to_u64() == model.h.to_u64() * texture.w.to_u64()
+    let lit = opt.lighting && aspect && (opt.world || model.player() || model.id == CAPE || model.id == ELYTRA)
+    // Opaque bases precede outer layers even when Techne interleaves parts.
+    for pass in 0..2u32 {
+        for i in 0..model.parts.len() {
+            let part = model.parts[i]
+            if (part.overlay || !part.visible) != (pass == 1) || (!part.visible && !opt.ghost) { continue }
+            let pose = object_pose(part,model,opt,accessory) ?? { continue }
+            let transform = view.placement.mul(pose)
+            let mv = view.eye.mul(transform)
+            let solid = opt.transparency == .Off || (opt.transparency == .Helmet && part.solid)
+            let mat = Material { slot: if accessory { CAPE_ATLAS } else { SKIN_ATLAS }, solid, ghost: !part.visible, editable: opt.edit_accessory == accessory, foreground: opt.hand != .None }
+            if !accessory && aspect && model.player() && raised_part(part,opt) {
+                if shells.len() > i {
+                    f.shell(shells[i],view,texture,mv,transform,mat,i,lit)
+                } else {
+                    let mesh = Shell {}
+                    mesh.update(part,texture,opt)
+                    f.shell(mesh,view,texture,mv,transform,mat,i,lit)
+                }
+                mat.pick_only = true
+                mat.solid = false
+            }
+            for j in 0..6u64 {
+                let q = part.faces[j]
+                mat.id = surface_id(i,j,accessory)
+                if lit {
+                    let normal = view.normals.transform_vector3(transform.transform_vector3(q.normal()))
+                    mat.front = entity_light(normal,opt)
+                    mat.back = entity_light(normal.neg(),opt)
+                }
+                f.quad(q.transformed(mv), view.projection, texture, mat)
+            }
+        }
+    }
+}
+
+priv fn Frame.shell(mut f: Frame, shell: Shell, view: View, texture: image.Image, mv: math.Mat4,
+    pose: math.Mat4, base: Material, index: u64, lit: bool) {
+    let mat = base
+    mat.masked = true
+    mat.solid = false
+    for wall in shell.faces {
+        mat.id = surface_id(index,wall.face,false)
+        if lit {
+            let n = view.normals.transform_vector3(pose.transform_vector3(wall.normal))
+            mat.front = entity_light(n,view.options)
+        }
+        f.quad(wall.quad.transformed(mv),view.projection,texture,mat)
+    }
+}
+
+pub fn prepare_shells(mut shells: Vec<Shell>, model: Model, texture: image.Image, opt: ViewOptions, patch: Option<Face> = .None) {
+    if !opt.layers || !model.player() { return }
+    while shells.len() < model.parts.len() { shells.push(Shell {}) }
+    for i in 0..model.parts.len() {
+        if raised_part(model.parts[i],opt) { shells[i].update(model.parts[i],texture,opt,patch) }
+    }
+}

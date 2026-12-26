@@ -1,0 +1,294 @@
+namespace skin
+
+@derive(Copy, Eq)
+pub struct Rect { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect { Rect { x,y,w,h } }
+pub fn Rect.right(r: Rect) -> f32 { r.x + r.w }
+pub fn Rect.bottom(r: Rect) -> f32 { r.y + r.h }
+pub fn Rect.cx(r: Rect) -> f32 { r.x + r.w*0.5 }
+pub fn Rect.cy(r: Rect) -> f32 { r.y + r.h*0.5 }
+pub fn Rect.contains(r: Rect, x: f32, y: f32) -> bool { x >= r.x && y >= r.y && x < r.right() && y < r.bottom() }
+pub fn Rect.values(r: Rect) -> [f32;4] { [r.x,r.y,r.w,r.h] }
+pub fn Rect.inset(r: Rect, d: f32) -> Rect { rect(r.x+d,r.y+d,r.w-2.0*d,r.h-2.0*d) }
+
+pub fn packed(c: [u8;4]) -> u32 { (c[0].to_u32()<<16) | (c[1].to_u32()<<8) | c[2].to_u32() }
+pub fn rgba(c: u32, a: u8 = 255) -> [u8;4] { [((c>>16)&255).to_u8(),((c>>8)&255).to_u8(),(c&255).to_u8(),a] }
+pub fn setting_color(v: Vec<u8>, fallback: u32) -> [u8;4] {
+    if v.len() < 3 { return rgba(fallback) }
+    [v[0],v[1],v[2],if v.len() > 3 { v[3] } else { 255 }]
+}
+
+@derive(Copy, Eq)
+pub struct Theme {
+    pub dark: bool = false
+    pub panel: u32 = 0xffffff
+    pub sidebar: u32 = 0xffffff
+    pub status: u32 = 0xffffff
+    pub surface: u32 = 0xf6f6f6
+    pub canvas: u32 = 0xf0f0f0
+    pub line: u32 = 0xe5e5e5
+    pub input: u32 = 0xadadad
+    pub thumb: u32 = 0xffffff
+    pub track: u32 = 0x808080
+    pub contrast: u32 = 0xffffff
+    pub primary: u32 = 0x474747
+    pub primary_over: u32 = 0x404040
+    pub primary_down: u32 = 0x393939
+    pub primary_text: u32 = 0xffffff
+    pub text: u32 = 0x0a0a0a
+    pub muted: u32 = 0x737373
+    pub hover: u32 = 0xececec
+    pub selected: u32 = 0xe0e0e0
+    pub accent: u32 = 0x474747
+    pub active: u32 = 0x0a0a0a
+    pub danger: u32 = 0xb32828
+}
+
+pub fn shade_between(a: u32, b: u32, amount: f32) -> u32 {
+    packed(float_pixel(rgb_vec(a).lerp(rgb_vec(b),amount)))
+}
+
+priv fn contrast(a: u32, b: u32) -> f32 {
+    let c1 = ui.Color.from_rgb(a,1.0)
+    let c2 = ui.Color.from_rgb(b,1.0)
+    let l = c1.r*0.2126+c1.g*0.7152+c1.b*0.0722
+    let r = c2.r*0.2126+c2.g*0.7152+c2.b*0.0722
+    (l.max(r)+0.05)/(l.min(r)+0.05)
+}
+
+pub fn theme(s: Settings) -> Theme {
+    let t = Theme {}
+    let gray = s.theme == "gray" || s.theme == "grey"
+    if s.theme == "dark" || gray {
+        t = Theme {
+            dark:true, panel:0x0a0a0a, sidebar:0x0a0a0a, status:0x0a0a0a
+            surface:0x2d2d2d, canvas:0x181818, line:0x262626, text:0xfafafa
+            input:0x6c6c6c, thumb:0xf5f5f5, track:0x777777, contrast:0x000000
+            muted:0xa3a3a3, hover:0x404040, selected:0x2b2b2b, accent:0xcacaca, danger:0xff9290
+        }
+        if gray {
+            t.panel = 0x313338
+            t.sidebar = 0x2b2d31
+            t.status = 0x1e1f22
+            t.surface = 0x383a40
+            t.canvas = 0x3b3d42
+            t.line = 0x404249
+            t.input = 0x6d6f78
+            t.hover = 0x404249
+            t.selected = 0x424558
+            t.text = 0xdbdee1
+            t.muted = 0xb5bac1
+            t.accent = 0x949cf7
+        }
+    }
+    let ink = if t.dark { 0xffffffu32 } else { 0u32 }
+    if s.accent_color is .Some(v) {
+        let rgba = setting_color(v,t.accent)
+        let color = shade_between(t.surface,packed(rgba),rgba[3].to_f32()/255.0)
+        for step in 0..21u32 {
+            t.accent = shade_between(color,ink,step.to_f32()/20.0)
+            if contrast(t.accent,t.contrast) >= 5.5 && contrast(t.accent,t.surface) >= 3.0 { break }
+        }
+        t.selected = shade_between(t.panel,t.accent,0.17)
+    }
+    t.active = t.text
+    t.primary = t.accent
+    t.primary_text = t.contrast
+    t.primary_over = shade_between(t.primary,ink,0.10)
+    t.primary_down = shade_between(t.primary,ink,0.18)
+    if gray && s.accent_color.is_none() {
+        t.primary = 0x5865f2
+        t.primary_text = 0xffffff
+        t.primary_over = 0x4752c4
+        t.primary_down = 0x3c45a5
+    }
+    t
+}
+
+@derive(Copy, Eq)
+pub struct Sprite {
+    pub handle: u64 = 0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub revision: u64 = 0
+    pub density: f32 = 1.0
+    pub monochrome: bool = false
+}
+
+pub struct Control {
+    pub box: Rect
+    pub id: str
+    pub arg: u64 = 0
+    pub tip: str = ""
+    pub widget: Option<u64> = .None
+}
+
+pub struct Ui {
+    cursors: [u64;12] = [0;12]
+    held_mods: u16 = 0
+    pub hint: Tooltip = Tooltip {}
+    pub window: u64
+    pub id: u32
+    pub renderer: u64
+    pub gpu: Gpu = Gpu {}
+    pub workspace: Workspace = Workspace {}
+    pub kit: Toolkit = Toolkit.new(1,1.0,1.0)
+    ops: Vec<Operation> = []
+    cache: ChromeCache = ChromeCache {}
+    uploads: u64 = 0
+    heads: Map<str,Vec<u8>> = []
+    checker_colors: [u32;2] = [0;2]
+    masks: [u64;33] = [0;33]
+    clip_stack: Vec<Rect> = []
+    shot: image.Image = blank(0,0)
+    pub root: str
+    pub classic: bool = false
+    pub language: str = ""
+    pub dictionary: Map<str,str> = Map.new<str,str>()
+    pub pixel_scale: f32 = 1.0
+    pub scale: f32 = 1.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub mx: f32 = -1.0
+    pub my: f32 = -1.0
+    pub colors: Theme = Theme {}
+    pub controls: Vec<Control> = []
+    pub sprites: Map<str,Sprite> = Map.new<str,Sprite>()
+    priv fonts: Map<u32,u64> = Map.new<u32,u64>()
+    priv labels: Map<str,Sprite> = Map.new<str,Sprite>()
+    widths: Map<str,f32> = Map.new<str,f32>()
+    clipped_labels: Map<str,ClippedLabel> = Map.new<str,ClippedLabel>()
+    priv regular: str
+    priv bold: str
+}
+
+priv fn system_font(bold: bool) -> str needs { std.sys.Fs } fails { Error } {
+    let weight = if bold { "Bold" } else { "Regular" }
+    let win = if bold { "segoeuib" } else { "segoeui" }
+    let suffix = if bold { " Bold" } else { "" }
+    let dejavu = if bold { "-Bold" } else { "" }
+    for path in [
+        "/usr/share/fonts/noto/NotoSans-$weight.ttf", "/usr/share/fonts/truetype/noto/NotoSans-$weight.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-$weight.ttf", "/usr/share/fonts/truetype/liberation2/LiberationSans-$weight.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans$dejavu.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans$dejavu.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans$dejavu.ttf", "/usr/share/fonts/google-noto-vf/NotoSans[wght].ttf",
+        "C:/Windows/Fonts/$win.ttf", "C:/Windows/Fonts/arial.ttf",
+        "/System/Library/Fonts/Supplemental/Arial$suffix.ttf", "/System/Library/Fonts/Helvetica.ttc"
+    ] { if exists(path) { return path.clone() } }
+    fail problem("No supported system font found. Install Noto Sans, Liberation Sans or DejaVu Sans.")
+}
+
+pub fn Ui.create(root: str, title: str, w: i32, h: i32, preview: bool = false, setup: bool = false) -> Ui needs { Native, std.sys.Fs } fails { Error } {
+    let regular = system_font(false)?
+    let bold = system_font(true) ?? regular.clone()
+    let window = Native.window(nul(title),w,h,if setup { 0x2008 } else if preview { 0x12028 } else { 0x2028 })
+    if window == 0 { fail native_error("Could not open the editor window") }
+    // Preserve SDL's explicit driver override for testing and machines
+    // without Vulkan/Metal. Missing shader support falls back per window.
+    // Present SPIR-V through Vulkan on Windows if the user hasn't selected
+    // a backend. SDL can still pick its accelerated 2D path on older cards.
+    let prefer_vulkan = std.os.windows() && Native.hint(c"SDL_GPU_DRIVER") == 0
+    if prefer_vulkan { let _ = Native.set_hint(c"SDL_GPU_DRIVER",c"vulkan") }
+    let renderer = if Native.hint(c"SDL_RENDER_DRIVER") == 0 { Native.renderer_named(window,c"gpu") } else { 0u64 }
+    if prefer_vulkan { let _ = Native.reset_hint(c"SDL_GPU_DRIVER") }
+    if renderer == 0 { renderer = Native.renderer(window,0) }
+    if renderer == 0 {
+        Native.destroy_window(window)
+        fail native_error("Could not create the renderer")
+    }
+    let _ = Native.blend(renderer,1)
+    let _ = Native.min_size(window,if setup { w } else if preview { 190 } else { 700 },if setup { h } else if preview { 220 } else { 470 })
+    if (try read_file(join_path(root,"packaging/ae-skin-3d.png"))).ok() is .Some(bytes) {
+        if (try png(bytes)).ok() is .Some(img) {
+            let surface = Native.surface(img.w.to_i32(),img.h.to_i32(),RGBA32,img.pixels,img.w.to_i32()*4)
+            if surface != 0 { let _ = Native.set_icon(window,surface); Native.release_surface(surface) }
+        }
+    }
+    Ui { window,kit:Toolkit.new(Native.window_id(window),w.to_f32(),h.to_f32()),id: Native.window_id(window),renderer,gpu: if setup { Gpu {} } else { Gpu.open(renderer,root) },regular: move regular,bold: move bold,root: root.clone(),w: w.to_f32(),h: h.to_f32() }
+}
+
+pub fn Ui.cursor(mut host: Ui, kind: u32, window: u64 = 0) needs { Native } {
+    let target = if window != 0 { window } else { host.window }
+    if Native.mouse_focus() != target || kind.to_u64() >= host.cursors.len() { return }
+    let i = kind.to_u64()
+    if kind != 0 && host.cursors[i] == 0 { host.cursors[i] = Native.create_cursor(kind) }
+    let handle = if host.cursors[i] != 0 { host.cursors[i] } else { Native.system_cursor() }
+    if handle != 0 && Native.active_cursor() != handle { let _ = Native.select_cursor(handle) }
+}
+
+pub fn Ui.close(move ui: Ui) needs { Native } {
+    for cursor in ui.cursors {
+        if cursor != 0 {
+            if Native.active_cursor() == cursor { let _ = Native.select_cursor(Native.system_cursor()) }
+            Native.destroy_cursor(cursor)
+        }
+    }
+    ui.gpu.close()
+    for font in ui.fonts.values_view() { Native.close_font(font) }
+    // DestroyRenderer owns and destroys the textures that remain cached.
+    Native.destroy_renderer(ui.renderer)
+    Native.destroy_window(ui.window)
+}
+
+pub fn Ui.resize(mut ui: Ui, scale: f32, preview: bool = false) needs { Native } {
+    let w = 0i32
+    let h = 0i32
+    let _ = Native.size(ui.window,mut w,mut h)
+    // SDL input is in window points. GPU targets, glyphs and screenshots
+    // use physical pixels, including on a Retina display at 100% UI zoom.
+    let pixels = w
+    let rows = h
+    let _ = Native.pixel_size(ui.window,mut pixels,mut rows)
+    if w <= 0 || h <= 0 || pixels <= 0 || rows <= 0 { return }
+    ui.scale = if preview { 1.0 } else { scale }
+    let actual = ui.scale*pixels.to_f32()/w.to_f32()
+    if ui.pixel_scale != actual {
+        ui.pixel_scale = actual
+        ui.widths.clear()
+        ui.clipped_labels.clear()
+        for item in ui.labels.values_view() { Native.release(item.handle) }
+        ui.labels.clear()
+        for font in ui.fonts.values_view() { Native.close_font(font) }
+        ui.fonts.clear()
+    }
+    let _ = Native.set_scale(ui.renderer,ui.pixel_scale,ui.pixel_scale)
+    ui.w = (w.to_f32()/ui.scale).floor()
+    ui.h = (h.to_f32()/ui.scale).floor()
+}
+
+pub fn Ui.begin(mut ui: Ui, s: Settings) needs { Native } {
+    ui.controls.clear()
+    ui.cache.end = 0
+    ui.clip_stack.clear()
+    ui.colors = theme(s)
+    ui.classic = s.icons == "classic" || s.icons == "original"
+    if ui.labels.len() > 1536 {
+        for item in ui.labels.values_view() { Native.release(item.handle) }
+        ui.labels.clear()
+    }
+    ui.ink(ui.colors.panel)
+    let _ = Native.clear(ui.renderer)
+}
+
+fn Ui.ink(ui: Ui, rgb: u32, alpha: u8 = 255) needs { Native } {
+    let c = rgba(rgb,alpha)
+    let _ = Native.color(ui.renderer,c[0],c[1],c[2],alpha)
+}
+
+pub fn Ui.over(ui: Ui, r: Rect) -> bool { r.contains(ui.mx,ui.my) }
+
+pub fn Ui.action(mut ui: Ui, r: Rect, id: str, arg: u64 = 0, tip: str = "") {
+    let n = ui.clip_stack.len()
+    let hit = if n == 0 { r } else { r.intersection(ui.clip_stack[n-1]) }
+    if hit.w > 0.0 && hit.h > 0.0 { ui.controls.push(Control { box:hit,id:id.clone(),arg,tip:tip.clone() }) }
+}
+
+pub fn Ui.target(ui: Ui, x: f32, y: f32) -> Option<Control> {
+    let i = ui.controls.len()
+    while i > 0 {
+        i -= 1
+        if ui.controls[i].box.contains(x,y) { return .Some(ui.controls[i].clone()) }
+    }
+    .None
+}

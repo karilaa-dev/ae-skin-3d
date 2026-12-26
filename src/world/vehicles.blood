@@ -1,0 +1,68 @@
+namespace skin
+
+priv fn Chunk.block_model(mut chunk: Chunk, blocks: Blocks, state: BlockState, pose: math.Mat4, light: u8) fails { Error } {
+    let material = blocks.resolve(state)?
+    for group in material.groups {
+        if group.list.is_empty() { continue }
+        for face in group.list[0].faces {
+            let q = face.quad.transformed(pose)
+            let normal = q.normal()
+            if normal.length_sq() < 0.5 { continue }
+            let emit = std.num.min(15u32,std.num.max(material.emission,(light&15).to_u32())+face.emissive)
+            let bright = (light&240)|emit.to_u8()
+            let tint = face.tint.mul(entity_light(normal,ViewOptions {}))
+            chunk.faces.push(WorldFace { quad:q,light:bright,tint,kind:.Prop,translucent:face.translucent })
+        }
+    }
+}
+
+pub fn World.item_frame(w: World, mut piece: Chunk, blocks: Blocks, id: str, entity: Entity) fails { Error } {
+    let t = w.map.tags
+    let f = t.value(entity.data,"Facing",t.value(entity.data,"facing",2.0))
+    let face = if f < 0.0 || f >= 6.0 { 2u64 } else { f.to_u64() }
+    let rotation = match face {
+        0 => rx(-90.0), 1 => rx(90.0), 3 => ry(180.0), 4 => ry(90.0), 5 => ry(-90.0), _ => math.Mat4.IDENTITY,
+    }
+    let state = BlockState { name:id.clone() }
+    let item = t.find(entity.data,"Item") ?? (t.find(entity.data,"item") ?? entity.data)
+    let is_map = vanilla_name(t.text(item,"id")) == "filled_map"
+    state.properties.insert("map",if is_map { "true" } else { "false" })
+    let origin = entity.position
+    let light = w.light.at(block_at(origin.add(NEIGHBORS[face].point().scale(0.1))))
+    if id == "glow_item_frame" { light |= 15 }
+    let pose = math.Mat4.from_translation(origin).mul(rotation).mul(translate(-0.5,-0.5,-15.5/16.0))
+    piece.block_model(blocks,state,pose,light)?
+}
+
+priv fn Tags.cargo(t: Tags, tag: u64, id: str) -> Option<BlockState> {
+    if t.find(tag,"DisplayState") is .Some(data) {
+        if (try read_state(t,data)) is .Ok(state) { return .Some(state) }
+    }
+    let name = id.strip_suffix("_minecart") ?? { return .None }
+    let state = BlockState { name }
+    match state.name {
+        "hopper" => state.properties.insert("facing","down"),
+        "chest" => { state.properties.insert("facing","north"); state.properties.insert("type","single") },
+        "furnace" => {
+            state.properties.insert("facing","north")
+            state.properties.insert("lit",if t.value(tag,"Fuel") > 0.0 { "true" } else { "false" })
+        },
+        "command_block" => { state.properties.insert("facing","north"); state.properties.insert("conditional","false") },
+        "spawner" | "tnt" => {},
+        _ => { return .None },
+    }
+    .Some(move state)
+}
+
+pub fn Chunk.minecart(mut piece: Chunk, blocks: Blocks, t: Tags, id: str, e: Entity, light: u8) fails { Error } {
+    let .Some(cargo) = t.cargo(e.data,id) else { return }
+    let fallback = if t.find(e.data,"DisplayState").is_some() { 6.0f64 } else if id == "hopper_minecart" { 1.0 }
+        else if id == "chest_minecart" { 8.0 } else { 6.0 }
+    let offset = t.value(e.data,"DisplayOffset",fallback).clamp(-4096.0,4096.0).to_f32()
+    let (yaw,_) = t.entity_angles(e.data)
+    let pose = math.Mat4.from_translation(e.position.add(math.Vec3.Y.scale(0.375)))
+        .mul(ry(180.0-yaw)).mul(math.Mat4.from_scale(math.Vec3.splat(0.75)))
+        .mul(translate(-0.5,(offset-8.0)/16.0,0.5)).mul(ry(90.0))
+    piece.radius = piece.radius.max(offset.abs()/16.0+1.0)
+    piece.block_model(blocks,cargo,pose,light)?
+}

@@ -1,0 +1,119 @@
+namespace skin
+
+priv fn Editor.preview(e: Editor, x: u32, y: u32, paint: Paint, brush: Brush) -> Option<image.Image> {
+    let patch = e.preview_patch(x,y,paint,brush)
+    let .Some(preview) = patch else { return .None }
+    let out = e.docs[e.active].project.composite()
+    e.docs[e.active].project.compose_area(mut out,preview.area,patch)
+    .Some(move out)
+}
+
+priv fn click(mut e: Editor, x: u32, y: u32, paint: Paint, brush: Brush) {
+    e.begin()
+    let _ = e.paint(x, y, paint, brush)
+    e.end()
+}
+
+test "cross-document history tracks saved revisions, repeated dabs and resize" {
+    let e = Editor {}
+    let a = e.open("a", Project.new("base", blank(8, 8)), false, false)
+    let settings = Paint { primary: [220, 180, 139, 64] }
+    e.begin()
+    e.line([0, 0], [7, 7], settings, Brush {})
+    e.line([7, 7], [0, 0], settings, Brush {})
+    e.saved(0)
+    assert e.undo.len() == 1 && e.undo[0].pixels == 8
+    assert e.docs[0].sample(4, 4) == .Some(settings.primary)
+    let b = e.open("cape", Project.new("base", blank(8, 4)), false, false)
+    click(mut e, 2, 2, Paint {}, Brush {})
+    e.select(0)
+    click(mut e, 3, 3, Paint {}, Brush {})
+    assert e.replay(false) == .Some(a) && !e.docs[0].dirty()
+    assert e.replay(false) == .Some(b)
+    assert !e.resize(8, 4, true) && !e.resize(0, 1, true)
+    assert e.replay(true) == .Some(b)
+    assert e.resize(16, 8, true)
+    assert e.redo.is_empty()
+    assert e.replay(false) == .Some(b) && e.docs[1].width() == 8
+    assert e.replay(false) == .Some(b)
+    assert e.replay(false) == .Some(a)
+    assert e.docs[0].dirty() && e.docs[0].sample(4, 4) == .Some([0, 0, 0, 0])
+    e.close(1)
+    assert e.redo.len() == 1
+}
+
+test "a stamp outlives its preview tab and a noise preview predicts the next stroke" {
+    let e = Editor {}
+    let source: [u8; 4] = [81, 101, 147, 159]
+    let _ = e.open("a", Project.new("base", solid(source)), false, false)
+    let brush = Brush.new(3, true)
+    click(mut e, 3, 3, Paint { tool: .Stamp, shift: true }, brush)
+    assert !e.docs[0].edited
+    e.close(0)
+    let _ = e.open("b", Project.new("base", solid([43, 36, 88, 255])), false, false)
+    for tool in [Tool.Stamp, Tool.Noise, Tool.DodgeBurn, Tool.DarkenLighten, Tool.Eraser] {
+        let before = e.docs[0].project.composite()
+        let paint = Paint { tool }
+        let .Some(preview) = e.preview(3, 3, paint, brush) else { assert false; return }
+        assert preview.pixels != before.pixels
+        assert texel(preview, 2, 2) == texel(before, 2, 2)
+        assert !e.docs[0].dirty()
+        click(mut e, 3, 3, paint, brush)
+        assert e.docs[0].project.composite().pixels == preview.pixels
+        assert e.replay(false).is_some()
+        assert e.docs[0].project.composite().pixels == before.pixels
+    }
+}
+
+test "hidden layers and read-only documents cannot be painted" {
+    let e = Editor {}
+    let _ = e.open("a", Project.new("base", blank(8, 8)), true, false)
+    let next = e.docs[0].project.clone()
+    assert next.add("hat", solid([2, 4, 8, 255]))
+    next.layers[1].visible = false
+    assert e.commit("New layer", move next)
+    click(mut e, 2, 2, Paint {}, Brush {})
+    assert e.undo.len() == 1 && e.docs[0].sample(2, 2) == .Some([0, 0, 0, 0])
+    assert e.replay(false).is_some() && e.docs[0].project.layers.len() == 1
+    assert e.replay(true).is_some() && e.docs[0].project.layers.len() == 2
+    let _ = e.open("cape", Project.new("base", blank(8, 4)), false, true)
+    click(mut e, 1, 1, Paint { tool: .Fill }, Brush {})
+    assert !e.resize(4, 2, false) && !e.model("Players/Alex")
+    assert !e.docs[1].dirty() && e.undo.len() == 1
+}
+
+test "clipped previews equal a full layer dab for every brush tool and blend order" {
+    let src = blank(9,6)
+    for k in 0..54u64 {
+        put(mut src,k,[(k*4).to_u8(),(202-k).to_u8(),51,if k%4 == 0 { 0 } else { 151 }])
+    }
+    let brush = Brush { w:4,h:3,alpha:[255,162,0,33,44,51,255,0,240,250,200,83] }
+    let p = Project.new("base",src.clone())
+    assert p.add("ink",src.clone())
+    assert p.add("shade",src.clone())
+    p.active = 1
+    let e = Editor {}
+    let _ = e.open("a",move p,true,false)
+    click(mut e,5,3,Paint { tool:.Stamp,shift:true },brush)
+    let before = e.docs[0].project.composite()
+    for i in 0..3u64 {
+        e.docs[0].project.active = i
+        assert e.docs[0].project.composite().pixels == before.pixels
+        for tool in [Tool.Pencil,Tool.Stamp,Tool.Noise,Tool.DodgeBurn,Tool.DarkenLighten,Tool.Eraser,Tool.Fill] {
+            for shift in [false,true] {
+                let ink = Paint { tool,shift,primary:[24,53,88,150],secondary:[44,241,147,223] }
+                for xy in [[0u32,0],[8,5],[3,3],[8,1],[1,4]] {
+                    if tool == .Fill && shift { ink.face = .Some(Face { x:xy[0]/2,y:xy[1]/2,w:11,h:9 }) }
+                    let expected = e.docs[0].project.clone()
+                    let stroke = Stroke { seed:e.revision+1 }
+                    let stamp = e.stamp.clone()
+                    stroke.dab(mut expected.layers[i].texture,xy[0],xy[1],ink,brush,mut stamp,true)
+                    let full = expected.flatten(expected.preset("").visible)
+                    if e.preview(xy[0],xy[1],ink,brush) is .Some(result) { assert result.pixels == full.pixels }
+                    else { assert before.pixels == full.pixels }
+                }
+            }
+        }
+        assert e.docs[0].project.composite().pixels == before.pixels && !e.docs[0].dirty()
+    }
+}

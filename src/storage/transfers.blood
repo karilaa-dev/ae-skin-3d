@@ -1,0 +1,196 @@
+namespace skin
+
+/// A transfer stages the entire directory, including project data, exports
+/// and non-skin files. No symbolic links or special files are traversed.
+priv fn close_output(move output: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move output { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }
+}
+
+pub fn transfer_file(source: str, target: str, expected: std.sys.Stat) -> str needs { std.sys.Fs } fails { Error } {
+    let input = std.sys.Fs.open(source,.ReadNonBlockNoFollow) ?? { fail problem("Cannot open $source") }
+    defer std.sys.Fs.close_quiet(move input)
+    let stat = std.sys.Fs.stat_fd(input) ?? { fail problem("Cannot inspect $source") }
+    if stat.kind != .File || stat.file_id() != expected.file_id() || stat.len != expected.len {
+        fail problem("The source changed while it was being copied")
+    }
+    let output: Option<std.os.Fd> = if target.is_empty() { .None } else {
+        let mode = if std.os.windows() { 420u32 } else { stat.mode.to_u32()&511 }
+        .Some(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(target),.CreateNew,mode) ?? { fail problem("Cannot create $target") })
+    }
+    defer close_output(move output)
+    let hash = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(std.num.min(131072u64,stat.len))
+    let cursor = 0u64
+    while cursor < stat.len {
+        buf.clear()
+        let bytes = std.num.min(131072u64,stat.len-cursor)
+        let n = std.sys.Fs.read_at(input,cursor,bytes,mut buf) ?? { fail problem("Cannot read $source") }
+        if n == 0 || n != buf.len() { fail problem("The source changed while it was being copied") }
+        hash.update(buf.view_of())
+        if output is .Some(fd) {
+            std.sys.Fs.write_all(fd,buf.view_of()) ?? { fail problem("Cannot write $target") }
+        }
+        cursor += n
+    }
+    if output is .Some(fd) { std.sys.Fs.sync(fd,.Ordered) ?? { fail problem("Cannot finish copying $target") } }
+    let after = std.sys.Fs.stat_fd(input) ?? { fail problem("Cannot verify $source") }
+    if stat.len != after.len || stat.modified.ns != after.modified.ns { fail problem("The source changed during the transfer") }
+    std.enc.hex_32(hash.finish())
+}
+
+pub fn transferred_path(root: str, relative: str) -> str {
+    if relative.is_empty() || relative == "." { root.clone() } else { join_path(root,relative) }
+}
+
+priv fn transfer_tree(source: str, target: str) -> Map<str,str> needs { std.sys.Fs } fails { Error } {
+    let pending: Vec<str> = [""]
+    let contents: Map<str,str> = []
+    while !pending.is_empty() {
+        let rel = pending.pop() ?? { break }
+        let path = transferred_path(source,rel)
+        let dest = if target.is_empty() { "" } else { transferred_path(target,rel) }
+        let stat = std.sys.Fs.lstat(path) ?? { fail problem("Cannot inspect $path") }
+        match stat.kind {
+            .File => { contents.insert(move rel,transfer_file(path,dest,stat)?) },
+            .Dir => {
+                if !dest.is_empty() {
+                    std.sys.Fs.create_dir_mode(dest,stat.mode.to_u32()&511|448) ?? { fail problem("Cannot create $dest") }
+                }
+                let listing = std.sys.Fs.list_lossless(path) ?? { fail problem("Cannot list $path") }
+                if !listing.invalid.is_empty() { fail problem("This folder contains an unsupported file name") }
+                for file in listing.entries {
+                    let name = file.name
+                    if name == "." || name == ".." || name.is_empty() || name.contains("/") || (std.os.windows() && name.contains("\\")) {
+                        fail problem("Invalid child name in $path")
+                    }
+                    pending.push(if rel.is_empty() { name.clone() } else { join_path(rel,name) })
+                }
+                contents.insert(move rel,"folder")
+            },
+            _ => fail problem("Cannot copy a folder containing a symbolic link or special file"),
+        }
+    }
+    contents
+}
+
+priv fn verify_tree(path: str, snapshot: Map<str,str>) needs { std.sys.Fs } fails { Error } {
+    let current = transfer_tree(path,"")?
+    if current.len() != snapshot.len() { fail problem("The tree changed during the transfer") }
+    for name in snapshot.keys() {
+        if (current.get(name) ?? "") != (snapshot.get(name) ?? "") { fail problem("The contents changed during the transfer") }
+    }
+}
+
+priv fn transfer_stage(dir: str) -> str needs { Native,std.sys.Fs } fails { Error } {
+    let stage = join_path(dir,".ae-transfer-${Native.ticks_ns()}")
+    std.sys.Fs.create_dir_mode(stage,448) ?? { fail problem("Cannot stage a transfer in $dir") }
+    stage
+}
+
+priv fn clean_stage(dir: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(dir) ?? {}
+}
+
+/// Publish only a complete, verified tree. When the source and destination
+/// are on different volumes the original remains recoverable until commit.
+pub fn staged_transfer(source: str, dest: str, copy: bool) needs { Native,FileMove,std.sys.Fs } fails { Error } {
+    if within(dest,source) { fail problem("A folder cannot be placed inside itself") }
+    let stage = transfer_stage(parent(dest))?
+    defer clean_stage(stage)
+    let ready = join_path(stage,"contents")
+    let snapshot = transfer_tree(source,ready)?
+    verify_tree(ready,snapshot)?
+    if copy { move_exclusive(ready,dest)?; return }
+    let recovery = transfer_stage(parent(source))?
+    let backup = join_path(recovery,basename(source))
+    if (try move_exclusive(source,backup)) is .Err(err) {
+        clean_stage(recovery)
+        fail problem(err.message)
+    }
+    let publish = try {
+        verify_tree(backup,snapshot)?
+        move_exclusive(ready,dest)?
+    }
+    if publish is .Err(err) {
+        if (try move_exclusive(backup,source)).is_err() {
+            fail problem("Cannot restore $source. The original is preserved at $backup")
+        }
+        clean_stage(recovery)
+        fail problem(err.message)
+    }
+    clean_stage(recovery)
+}
+
+test "staged folder transfers preserve empty folders and hidden files and restore a conflicting move" {
+    provide { std.sys.Host,Native,FileMove } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let source = temp.join("Folder")?
+        let dest = temp.join("Copy")?
+        let moved = temp.join("Moved")?
+        ensure_dir(join_path(source,"empty"))?
+        let bytes = Vec.filled(302111u64,7u8)
+        bytes[200000] = 255
+        create_file(join_path(source,".hidden"),bytes)?
+        create_file(join_path(source,"empty.dat"),[])?
+        staged_transfer(source,dest,true)?
+        assert is_dir(join_path(dest,"empty")) && read_file(join_path(dest,".hidden"))? == bytes
+        assert (try staged_transfer(source,dest,false)).is_err()
+        assert read_file(join_path(source,".hidden"))? == bytes
+        assert (try staged_transfer(source,join_path(source,"empty/deeper"),true)).is_err()
+        staged_transfer(source,moved,false)?
+        assert !exists(source) && read_file(join_path(moved,".hidden"))? == bytes
+        assert (std.sys.Fs.list(temp.path())?).len() == 2
+        if !std.os.windows() {
+            std.sys.Fs.symlink(dest,join_path(moved,"outside"))?
+            assert (try staged_transfer(moved,source,true)).is_err()
+            assert !exists(source)
+        }
+    }
+}
+
+pub struct TransferredSkin {
+    pub relative: str
+    pub id: i64
+    pub encoded: [u8;32]
+}
+
+/// Resolve choices while every original is still present. Equal pixels
+/// alone cannot tell two differently assigned skins apart after a move.
+pub fn transfer_models(paths: Paths, source: str, kind: EntryKind) -> Vec<TransferredSkin> needs { std.sys.Fs } fails { Error } {
+    let result: Vec<TransferredSkin> = []
+    if kind == .Project { return result }
+    let files: Vec<str> = []
+    if kind == .Skin { files.push(source.clone()) }
+    else { for entry in scan([source.clone()]) { if entry.kind == .Skin { files.push(entry.path.clone()) } } }
+    for file in files {
+        let bytes = read_file(file)?
+        let img = skin_png(bytes) ?? { continue }
+        let info = identify(paths.database,file,bytes,img,"",0,paths.cache)?
+        let relative = if source == file { "" } else { std.path.relative_in(std.path.host_flavor(),source,file) }
+        result.push(TransferredSkin { relative,id:info.id,encoded:std.crypto.sha256(bytes) })
+    }
+    result
+}
+
+priv fn relocated(path: str, source: str, dest: str) -> str {
+    if path == source { return dest.clone() }
+    if !path.is_empty() && within(path,source) { return transferred_path(dest,std.path.relative_in(std.path.host_flavor(),source,path)) }
+    path.clone()
+}
+
+pub fn App.remap_files(mut a: App, source: str, dest: str) needs { std.sys.Fs } {
+    for doc in mut a.editor.docs {
+        if doc.read_only || !within(doc.path,source) { continue }
+        doc.path = relocated(doc.path,source,dest)
+        if (try std.sys.Fs.stat(doc.path)) is .Ok(stat) { doc.file_id = stat.file_id() }
+    }
+    a.browser.selection = relocated(a.browser.selection,source,dest)
+    a.browser.folder = relocated(a.browser.folder,source,dest)
+    a.folder = relocated(a.folder,source,dest)
+    let last = a.s.last_skin.clone() ?? ""
+    if !last.is_empty() { a.s.last_skin = .Some(relocated(last,source,dest)) }
+    a.config_dirty = true
+    a.shown_tab = 0
+    a.invalidate()
+}

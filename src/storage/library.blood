@@ -1,0 +1,276 @@
+namespace skin
+
+@derive(Copy, Eq)
+pub enum EntryKind { Folder, Skin, Project }
+
+pub struct Entry {
+    pub path: str
+    pub name: str
+    pub depth: u32
+    pub kind: EntryKind
+    pub id: Option<std.sys.FileId>
+    pub modified: i64
+    pub revision: str = ""
+    pub indexed: bool = false
+    pub model: str = ""
+    pub thumbnail: image.Image = blank(0, 0)
+    pub folders: u64 = 0
+    pub skins: u64 = 0
+    pub previews: Vec<u64> = []
+}
+
+pub fn project_folder(path: str) -> bool needs { std.sys.Fs } {
+    is_dir(path) && exists(join_path(path, MANIFEST))
+}
+
+priv fn scan_folder(mut out: Vec<Entry>, folder: str, depth: u32, mut visited: Set<str>, reverse: bool) needs { std.sys.Fs } {
+    if depth > 80 || std.tasks.scope_cancelled() || !visited.insert(folder.clone()) { return }
+    let st = std.sys.Fs.lstat(folder) ?? { return }
+    if st.kind != .Dir { return }
+    let kind: EntryKind = if project_folder(folder) { .Project } else { .Folder }
+    let file = if kind == .Project { std.sys.Fs.lstat(join_path(folder,MANIFEST)) ?? st } else { st }
+    out.push(Entry { path:folder.clone(),name:basename(folder),depth,kind,id:st.file_id(),modified:file.modified.ns,
+                     revision:if kind == .Project { std.enc.hex_str(file_revision(file)) } else { "" } })
+    if kind == .Project { return }
+    let children = std.sys.Fs.list(folder) ?? { return }
+    children.sort_by_key { entry => entry.name.lower() }
+    if reverse { children.reverse() }
+    for child in children {
+        if child.kind == .Dir && !child.hidden {
+            scan_folder(mut out, join_path(folder, child.name), depth + 1, mut visited,reverse)
+        }
+    }
+    for child in children {
+        if child.kind != .File || child.hidden || extension(child.name) != "png" { continue }
+        if std.tasks.scope_cancelled() { return }
+        let path = join_path(folder, child.name)
+        let info = std.sys.Fs.stat(path) ?? { continue }
+        out.push(Entry { path: move path, name: child.name.clone(), depth: depth + 1, kind: .Skin,
+                         id:info.file_id(),modified:info.modified.ns,revision:std.enc.hex_str(file_revision(info)) })
+    }
+}
+
+pub fn scan(folders: Vec<str>, reverse: bool = false) -> Vec<Entry> needs { std.sys.Fs } {
+    let out: Vec<Entry> = []
+    let visited: Set<str> = []
+    for root in folders {
+        let full = std.sys.Fs.resolve(root) ?? { continue }
+        scan_folder(mut out, full, 0, mut visited,reverse)
+    }
+    index_folders(mut out)
+    out
+}
+
+/// Compare the ordered filesystem snapshot only. Derived metadata such
+/// as the model and thumbnail can be newer than the worker's snapshot.
+fn same_library(previous: Vec<Entry>, current: Vec<Entry>) -> bool {
+    if previous.len() != current.len() { return false }
+    for i in 0..previous.len() {
+        let a = previous[i]
+        let b = current[i]
+        if a.path != b.path || a.depth != b.depth || a.kind != b.kind || a.id != b.id ||
+           a.modified != b.modified || a.revision != b.revision { return false }
+    }
+    true
+}
+
+/// The scan is in depth-first order. Count projects as a single skin and
+/// keep enough preview indices for the largest (5 by 5) gallery folder.
+priv fn index_folders(mut items: Vec<Entry>) {
+    let stack: Vec<u64> = []
+    for i in 0..items.len() {
+        while stack.len() > items[i].depth.to_u64() { let _ = stack.pop() ?? 0 }
+        if items[i].kind == .Folder {
+            if !stack.is_empty() { items[stack[stack.len()-1]].folders += 1 }
+            stack.push(i)
+        } else {
+            for folder in stack {
+                items[folder].skins += 1
+                if items[folder].previews.len() < 25 { items[folder].previews.push(i) }
+            }
+        }
+    }
+}
+
+pub fn filter_library(items: Vec<Entry>, query: str) -> Vec<u64> {
+    let needle = query.lower().trim()
+    let visible: Vec<u64> = []
+    if needle.is_empty() {
+        for i in 0..items.len() { visible.push(i) }
+        return visible
+    }
+    let wanted = Vec.filled(items.len(), false)
+    let stack: Vec<u64> = []
+    for i in 0..items.len() {
+        while stack.len() > items[i].depth.to_u64() { let _ = stack.pop() ?? 0 }
+        if items[i].name.lower().contains(needle) {
+            wanted[i] = true
+            for parent in stack { wanted[parent] = true }
+        }
+        if items[i].kind == .Folder { stack.push(i) }
+    }
+    for i in 0..items.len() { if wanted[i] { visible.push(i) } }
+    visible
+}
+
+pub fn refresh_paths(mut e: Editor, items: Vec<Entry>) needs { std.sys.Fs } {
+    for doc in mut e.docs {
+        if doc.file_id.is_none() || doc.read_only { continue }
+        if (try std.sys.Fs.lstat(doc.path)) is .Ok(st) {
+            if st.file_id() == doc.file_id { continue }
+        }
+        let candidate = ""
+        for item in items {
+            if item.id == doc.file_id && item.kind != .Folder {
+                if !candidate.is_empty() { candidate = ""; break }
+                candidate = item.path.clone()
+            }
+        }
+        if !candidate.is_empty() { doc.path = move candidate }
+    }
+}
+
+pub fn thumbnail(path: str, kind: EntryKind) -> image.Image needs { std.sys.Fs } fails { Error } {
+    let img = blank(0, 0)
+    if kind == .Project {
+        let bytes = read_file(join_path(path, MANIFEST), 16777216)?
+        let m = std.json.decode_bytes<Manifest>(bytes) ?? { fail problem("Invalid project") }
+        if m.layers.is_empty() { fail problem("Missing layer") }
+        let name = source_name(m, m.layers[0].id, .None)?
+        img = skin_png(read_file(join_path(path, name))?)?
+    } else { img = skin_png(read_file(path)?)? }
+    library_icon(img,kind == .Project)
+}
+
+/// Thumbnails always use the bottom layer, even if an outfit hides it.
+pub fn head_image(img: image.Image, size: u32 = 16) -> image.Image {
+    let unit = img.w/8
+    if unit == 0 || unit*2 > img.h { return blank(0,0) }
+    let face = blank(size,size)
+    let visible = false
+    for y in 0..size {
+        let py = unit+(2*y+1)*unit/(size*2)
+        for x in 0..size {
+            let px = unit+(2*x+1)*unit/(size*2)
+            let c = over(texel(img,px+4*unit,py),texel(img,px,py))
+            if c[3] != 0 { visible = true }
+            put(mut face,(y*size+x).to_u64(),c)
+        }
+    }
+    if visible { return face }
+    blank(0,0)
+}
+
+pub fn library_icon(img: image.Image, project: bool) -> image.Image {
+    let face = head_image(img)
+    if face.w > 0 { return face }
+    if project { return resized(img,16,16,true) ?? blank(1,1) }
+    blank(1,1)
+}
+
+pub fn open_document(mut e: Editor, paths: Paths, input: str, permanent: bool = true) needs { std.sys.Fs } fails { Error } {
+    let full = std.sys.Fs.resolve(input) ?? { fail problem("Cannot locate $input") }
+    let path = if basename(full) == MANIFEST { parent(full) } else { full.clone() }
+    e.end()
+    for i in 0..e.docs.len() {
+        if e.docs[i].path == path {
+            e.active = i
+            if permanent { e.docs[i].temporary = false }
+            return
+        }
+    }
+    let st = std.sys.Fs.stat(path) ?? { fail problem("Cannot open $path") }
+    let layered = st.kind == .Dir
+    let project = Project { layers: [] }
+    let hash = ""
+    let id: i64 = 0
+    if layered {
+        let loaded = load_project(path)?
+        project = move loaded.project
+        hash = move loaded.digest
+    } else {
+        let data = read_file(path)?
+        let img = skin_png(data)?
+        hash = digest(data)
+        let info = identify(paths.database, path, data, img, "", 0, paths.cache)?
+        id = info.id
+        project = Project.new("Base", move img)
+        project.model = move info.model
+    }
+    if !permanent {
+        if (e.docs.find_index { d => d.temporary && !d.pinned && !d.edited && !d.dirty() }) is .Some(old) { e.close(old) }
+    }
+    let _ = e.open(path, move project, layered, false)
+    let i = e.active
+    e.docs[i].temporary = !permanent
+    e.docs[i].file_id = st.file_id()
+    e.docs[i].digest = move hash
+    e.docs[i].database_id = id
+    e.docs[i].stored_model = e.docs[i].project.model.clone()
+}
+
+pub fn save_document(mut e: Editor, paths: Paths, i: u64) needs { std.sys.Fs } fails { Error } {
+    e.end()
+    if i >= e.docs.len() || e.docs[i].read_only { fail problem("This skin is read-only") }
+    let path = e.docs[i].path.clone()
+    if e.docs[i].layered {
+        e.docs[i].digest = save_project(path, e.docs[i].project, e.docs[i].digest)?
+    } else {
+        let bytes = encoded(e.docs[i].project.layers[0].texture)?
+        publish_skin(paths, e.docs[i], bytes)?
+        e.docs[i].digest = digest(bytes)
+        let info = identify(paths.database, path, bytes, e.docs[i].project.layers[0].texture, e.docs[i].project.model, e.docs[i].database_id)?
+        e.docs[i].database_id = info.id
+    }
+    e.docs[i].stored_model = e.docs[i].project.model.clone()
+    if (try std.sys.Fs.stat(path)).ok() is .Some(st) { e.docs[i].file_id = st.file_id() }
+    e.saved(i)
+}
+
+pub fn remember_model(mut doc: Document, paths: Paths) needs { std.sys.Fs } fails { Error } {
+    if doc.layered || doc.read_only || doc.path.is_empty() || doc.project.model == doc.stored_model { return }
+    let bytes = read_file(doc.path)?
+    if digest(bytes) != doc.digest { fail problem("Skin changed outside the editor") }
+    let img = skin_png(bytes)?
+    if img.w != doc.width() || img.h != doc.height() { return }
+    let info = identify(paths.database, doc.path, bytes, img, doc.project.model, doc.database_id, "", doc.stored_model)?
+    doc.database_id = info.id
+    doc.stored_model = doc.project.model.clone()
+}
+
+pub fn export_png(doc: Document, dest: str, overwrite: bool) needs { std.sys.Fs } fails { Error } {
+    if extension(dest) != "png" { fail problem("Choose a PNG filename") }
+    let folder = std.sys.Fs.resolve(parent(dest)) ?? { fail problem("Cannot access export folder") }
+    let dir = folder.clone()
+    loop {
+        if project_folder(dir) {
+            if !doc.layered || dir != doc.path || !is_dir(join_path(dir, "export")) ||
+                !(folder == join_path(dir, "export") || std.path.is_under_in(std.path.host_flavor(), folder, join_path(dir, "export"))) {
+                fail problem("Use the project's export folder or a path outside projects")
+            }
+            break
+        }
+        let next = std.path.parent_in(std.path.host_flavor(),dir) ?? { break }
+        if next == dir || next.is_empty() { break }
+        dir = move next
+    }
+    let hash = if overwrite && exists(dest) { digest(read_file(dest)?) } else { "" }
+    replace_file(dest, encoded(doc.project.composite())?, hash)?
+}
+
+test "gallery folder previews count nested skins, distinct roots and layered projects" {
+    let items: Vec<Entry> = []
+    for root in 0..2u64 {
+        items.push(Entry { path:"/root-$root",name:"Root",id:.None,depth:0,kind:.Folder,modified:0 })
+        items.push(Entry { path:"/root-$root/pack",name:"pack",id:.None,depth:1,kind:.Folder,modified:0 })
+        for skin in 0..27u64 {
+            items.push(Entry { path:"/root-$root/pack/$skin.png",name:"$skin.png",id:.None,depth:2,kind:.Skin,modified:0 })
+        }
+        items.push(Entry { path:"/root-$root/coat",name:"Coat",id:.None,depth:1,kind:.Project,modified:0 })
+    }
+    index_folders(mut items)
+    assert items[0].skins == 28 && items[0].folders == 1
+    assert items[1].skins == 27 && items[1].folders == 0
+    assert items[0].previews.len() == 25 && items[0].previews[0] == 2
+    assert items[30].skins == 28 && items[30].previews[0] == 32
+}

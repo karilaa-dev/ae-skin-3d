@@ -1,0 +1,125 @@
+namespace skin
+
+pub fn legacy_text(data: [u8]) -> str fails { Error } {
+    if data.len() >= 2 && data[0] == 255 && data[1] == 254 {
+        if data.len()%2 != 0 { fail problem("Incomplete UTF-16 file") }
+        let units: Vec<u16> = []
+        for i in 1..(data.len()/2) { units.push(std.bytes.load_u16_le(data,i*2)) }
+        return std.utf16.utf16_to_utf8_strict(units) ?? { fail problem("Invalid UTF-16 file") }
+    }
+    let text = std.text.from_utf8_slice(data) ?? { fail problem("Expected UTF-8 or UTF-16 text") }
+    text.trim_matches("\u{feff}")
+}
+
+pub struct Language {
+    pub strings: Map<str,str> = Map.new<str,str>()
+    pub file: str = ""
+}
+
+pub fn Language.parse(data: [u8], file: str = "") -> Language fails { Error } {
+    let lang = Language { file: file.clone() }
+    let header = false
+    for raw in legacy_text(data)?.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("//") { continue }
+        if !header {
+            if line != "MCSkin3D Language File" { fail problem("Invalid language catalog header") }
+            header = true
+            continue
+        }
+        let pair = line.split_once("=") ?? { fail problem("Missing language entry value") }
+        let text = pair.after.trim().trim_matches("\"").trim_matches("'").replace("\\r","\r").replace("\\n","\n")
+        lang.strings.insert(pair.before.trim(),move text)
+    }
+    if !lang.strings.contains("#Name") { fail problem("Missing catalog name") }
+    lang
+}
+
+pub fn Language.text(lang: Language, key: str) -> str { lang.strings.get(key) ?? "" }
+
+pub fn Language.encode(lang: Language) -> Vec<u8> fails { Error } {
+    if lang.text("#Name").trim().is_empty() { fail problem("Give the catalog a name") }
+    if lang.text("#Culture").trim().is_empty() { fail problem("Set the catalog culture") }
+    let data: Vec<u8> = [255,254]
+    let text = "MCSkin3D Language File\r\n"
+    let keys = lang.strings.keys()
+    keys.sort_by_key { key => key.clone() }
+    for key in keys {
+        let escaped = lang.text(key).replace("\r","\\r").replace("\n","\\n")
+        text.push("$key=$escaped\r\n")
+    }
+    for unit in std.utf16.utf8_to_utf16(text) {
+        data.push((unit&255).to_u8())
+        data.push((unit>>8).to_u8())
+    }
+    data
+}
+
+pub fn lookup_label(text: str) -> str {
+    let value = text.trim().lower()
+    while value.ends_with(".") || value.ends_with("…") {
+        value = value[0..value.prev_grapheme(value.len())].clone()
+    }
+    value
+}
+
+pub struct Languages {
+    pub base: Language = Language {}
+    pub catalogs: Map<str,Language> = Map.new<str,Language>()
+    pub names: Vec<str> = ["English"]
+}
+
+pub fn Languages.load(paths: Paths) -> Languages needs { std.sys.Fs } fails { Error } {
+    let base = Language.parse(read_file(join_path(paths.assets,"assets/Languages/English.lang"))?)?
+    let list = Languages { base: move base }
+    for file in asset_files(join_path(paths.data,"Languages"),["lang"]) {
+        let data = read_file(file.path,8388608) ?? { continue }
+        let lang = Language.parse(data,file.path) ?? { continue }
+        let name = lang.text("#Name").trim()
+        if name.is_empty() || name == "English" { continue }
+        if !list.catalogs.contains(name) { list.names.push(name.clone()) }
+        list.catalogs.insert(name.clone(),move lang)
+    }
+    list.names.sort_by_key { name => name.lower() }
+    list
+}
+
+pub fn Languages.for_culture(l: Languages, culture: str) -> Option<str> {
+    if culture.is_empty() { return .None }
+    for name in l.names {
+        let .Some(lang) = l.catalogs.lookup_str(name) else { continue }
+        if lang.text("#Culture").lower() == culture.lower() { return .Some(name.clone()) }
+    }
+    .None
+}
+
+pub fn Languages.translations(l: Languages, name: str) -> Map<str,str> {
+    let strings: Map<str,str> = []
+    let .Some(lang) = l.catalogs.lookup_str(name) else { return strings }
+    for key in l.base.strings.keys_view() {
+        if key.starts_with("#") { continue }
+        let .Some(value) = lang.strings.lookup_str(key) else { continue }
+        let label = lookup_label(l.base.text(key))
+        if !label.is_empty() && !value.is_empty() { strings.insert(move label,value.clone()) }
+    }
+    for (label,key) in [
+        ("3d","M_PERSPECTIVE"),("2d","M_TEXTURE"),("fill","T_TOOL_BUCKET"),("eyedropper","T_TOOL_DROPPER"),
+        ("dodge & burn","T_TOOL_DODGEBURN"),("darken & lighten","T_TOOL_DARKENLIGHTEN"),
+        ("duplicate","M_CLONE"),("duplicate skin","M_CLONE"),("reset camera","T_RESETCAMERA"),
+        ("checkerboard","M_ALPHACHECKER"),("texture overlay","M_OVERLAY"),("skin folders","M_SKINDIRS"),
+        ("3d skin layers","M_3D_SKIN_LAYERS"),("double resolution","T_INCRES"),("halve resolution","T_DECRES")
+    ] {
+        if lang.strings.lookup_str(key) is .Some(value) { if !value.is_empty() { strings.insert(label.clone(),value.clone()) } }
+    }
+    strings
+}
+
+test "language files support UTF-8 and legacy UTF-16 with escaped line breaks" {
+    let source = "// Comment\r\nMCSkin3D Language File\n#Name=Français\n#Culture=fr-FR\nGreeting=\"Salut = ami\\nÀ bientôt!\""
+    let lang = Language.parse(source)?
+    assert lang.text("Greeting") == "Salut = ami\nÀ bientôt!"
+    assert Language.parse(lang.encode()?)?.text("Greeting") == lang.text("Greeting")
+    assert (try Language.parse([255u8,254,61])).is_err()
+    assert (try Language.parse("Missing header")).is_err()
+    assert lookup_label("Reset camera…") == "reset camera"
+}

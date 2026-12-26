@@ -1,0 +1,641 @@
+namespace skin
+
+pub struct Gallery {
+    pub folder: str = ""
+    pub show_tree: bool = false
+    pub tree_scroll: f32 = 0.0
+    pub tree: Rect = rect(0.0,0.0,0.0,0.0)
+    pub folded: Set<str> = Set.new<str>()
+    pub reverse: bool = false
+    pub selection: str = ""
+    pub checked: Vec<str> = []
+    pub camera: Camera = Camera {}
+    pub preview: Rect = rect(0.0,0.0,0.0,0.0)
+    pub texture: image.Image = blank(0,0)
+    pub model: Model = Model {}
+    pub project: Option<Project> = .None
+    pub preset: Option<u64> = .None
+    pub maps: bool = false
+    pub head: bool = false
+    pub playing: bool = false
+    pub light: bool = true
+    pub guides: bool = false
+    pub outer: bool = true
+    pub shells: Vec<Shell> = []
+    pub grid: Rect = ZERO_RECT
+    pub grid_max: f32 = 0.0
+    pub roots: Rect = ZERO_RECT
+    pub root_scroll: f32 = 0.0
+    pub page_scroll: f32 = 0.0
+    pub page_max: f32 = 0.0
+    pub detail_scroll: f32 = 0.0
+    pub detail_max: f32 = 0.0
+    pub query: str = ""
+    pub select_first: bool = false
+    pub stacked: bool = false
+    pub detail: Rect = rect(0.0,0.0,0.0,0.0)
+    pub phase: f32 = 0.0
+    pub tick: u64 = 0
+    pub split: f32 = 0.0
+    pub sheet: Sheet = Sheet {}
+    pub selected_model: str = ""
+    pub filter: str = ""
+    pub choices: Vec<str> = []
+    pub index: Map<str,ModelHint> = Map.new<str,ModelHint>()
+    pub refresh: bool = true
+    map_revision: u64 = 0
+    pub keys: Map<u64,CardKey> = Map.new<u64,CardKey>()
+    list: GalleryList = GalleryList {}
+    previews: Vec<CardPreview> = []
+    next_preview: u64 = 0
+}
+
+/// Keep a small ring of HD cutouts for reverse scrolling and copies.
+/// A map is at most 256² RGBA, so even 32 maps use at most 8 MiB.
+struct CardPreview {
+    encoded: [u8;32]
+    model: str
+    maps: bool
+    image: image.Image
+}
+
+pub const CARD_SIZES: [str;4] = ["small","medium","large","extra_large"]
+
+@derive(Eq)
+struct GalleryQuery {
+    epoch: u64
+    folder: str
+    query: str
+    filter: str
+    reverse: bool
+    models: Vec<[str;2]> = []
+}
+
+struct GalleryList {
+    source: Option<GalleryQuery> = .None
+    items: Vec<u64> = []
+    folders: u64 = 0
+}
+
+@derive(Eq)
+pub struct CardKey {
+    path: str
+    file: Option<std.sys.FileId>
+    revision: str
+    model: str
+    maps: bool
+    document: u64 = 0
+    edit: u64 = 0
+}
+
+fn App.card_key(a: App, j: u64) -> CardKey {
+    let item = a.library[j]
+    let key = CardKey { path:item.path.clone(),file:item.id,revision:item.revision.clone(),
+                        model:item.model.clone(),maps:a.s.gallery_skin_maps }
+    for doc in a.editor.docs {
+        if item.path != doc.path { continue }
+        key.document = doc.id
+        key.edit = doc.revision
+        key.model = doc.project.model.clone()
+        break
+    }
+    key
+}
+
+priv fn gallery_entries(library: Vec<Entry>, docs: Vec<Document>, folder: str, filter: str, needle: str, reverse: bool) -> Vec<u64> {
+    let directories: Vec<u64> = []
+    let items: Vec<u64> = []
+    for j in 0..library.len() {
+        let entry = library[j]
+        if !needle.is_empty() {
+            if !folder.is_empty() && (folder == entry.path || !within(entry.path,folder)) { continue }
+            if !entry.name.lower().contains(needle) { continue }
+        } else if folder.is_empty() {
+            if entry.depth != 0 { continue }
+        } else if parent(entry.path) != folder { continue }
+        if entry.kind == .Folder {
+            directories.push(j)
+            continue
+        }
+        if !filter.is_empty() {
+            let id = entry.model.clone()
+            if (docs.find_index { doc => doc.path == entry.path }) is .Some(k) { id = docs[k].project.model.clone() }
+            if id != filter { continue }
+        }
+        items.push(j)
+    }
+    directories.sort_by_key { j => library[j].name.lower() }
+    items.sort_by_key { j => library[j].name.lower() }
+    if reverse { directories.reverse(); items.reverse() }
+    for j in items { directories.push(j) }
+    directories
+}
+
+/// Scrolling or animating the preview does not change the sorted results.
+/// An assignment in an open, unsaved document overrides the library index.
+fn App.update_gallery_list(mut a: App) {
+    let b = a.browser
+    let q = GalleryQuery { epoch:a.library_epoch,folder:b.folder.clone(),query:b.query.clone(),
+                           filter:b.filter.clone(),reverse:b.reverse }
+    if !q.filter.is_empty() {
+        for doc in a.editor.docs { q.models.push([doc.path.clone(),doc.project.model.clone()]) }
+    }
+    if b.list.source is .Some(old) { if q == old { return } }
+    let items = gallery_entries(a.library,a.editor.docs,q.folder,q.filter,q.query.trim().lower(),q.reverse)
+    let folders = 0u64
+    for i in items { if a.library[i].kind == .Folder { folders += 1 } }
+    a.browser.list = GalleryList { source:.Some(move q),items:move items,folders }
+}
+
+pub fn App.gallery_folder(mut a: App, path: str) {
+    a.browser.checked.clear()
+    a.browser.folder = path.clone()
+    a.selected = path.clone()
+    if !path.is_empty() { a.folder = path.clone() }
+    let folder = path.clone()
+    while !folder.is_empty() {
+        let _ = a.browser.folded.remove(folder)
+        if a.s.skin_directories.contains(folder) { break }
+        let next = parent(folder)
+        if next == folder { break }
+        folder = move next
+    }
+    a.browser.select_first = parent(a.browser.selection) != path
+    a.browser.page_scroll = 0.0
+    a.browser.detail_scroll = 0.0
+    a.gallery_scroll = 0.0
+}
+
+/// Show as many ancestors as will fit. The current folder and the up
+/// button remain accessible even on a narrow window or a deep path.
+pub fn App.gallery_trail(a: App, mut ui: Ui, box: Rect) needs { Native, std.sys.Fs } {
+    let t = ui.colors
+    let chain: Vec<u64> = []
+    let widths: Vec<f32> = []
+    let width = 0.0f32
+    let path = a.browser.folder.clone()
+    while !path.is_empty() {
+        let index = a.library.find_index { item => item.path == path && item.kind == .Folder } ?? { break }
+        let span = (ui.width(a.library[index].name,13,true)+16.0).min(174.0)
+        if width+span > box.w && !chain.is_empty() { break }
+        chain.push(index)
+        widths.push(span.min(box.w))
+        width += span+15.0
+        if a.library[index].depth == 0 { break }
+        path = parent(path)
+    }
+    if chain.is_empty() {
+        ui.text(if path.is_empty() { "Libraries" } else { basename(path) },box.x+4.0,box.cy(),t.text,13,true,box.w)
+        return
+    }
+    let x = box.x
+    let k = chain.len()
+    while k > 0 {
+        k -= 1
+        let j = chain[k]
+        let item = rect(x,box.y,widths[k],box.h)
+        if k > 0 {
+            if ui.over(item) { ui.rounded(item,t.hover) }
+            ui.action(item,"gallery-parent",j,a.library[j].path)
+            ui.icon("chevron-right",rect(item.right(),box.y,15.0,box.h),t.muted,12.0)
+        }
+        ui.text(a.library[j].name,x+5.0,box.cy(),if k == 0 { t.text } else { t.muted },13,false,item.w-9.0)
+        x += widths[k]+15.0
+    }
+}
+
+priv fn App.folder_heads(mut a: App, mut ui: Ui, j: u64, slot: u64, box: Rect) needs { Native, std.sys.Fs } {
+    let t = ui.colors
+    let n = match a.s.gallery_card_size { "small" => 2u64, "large" => 4, "extra_large" => 5, _ => 3 }
+    let count = std.num.min(n*n,a.library[j].previews.len())
+    let area = box.inset(1.0)
+    if count == 0 {
+        ui.icon("folder",area,t.muted,area.h.min(24.0))
+        return
+    }
+    // Use the actual number of children, including a full-sized single
+    // face and a partially filled final row for non-square counts.
+    let columns = count.to_f32().sqrt().ceil().to_u64()
+    let rows = (count+columns-1)/columns
+    let step_x = (area.w+3.0)/columns.to_f32()
+    let step_y = (area.h+3.0)/rows.to_f32()
+    for k in 0..count {
+        let x = area.x+step_x*(k%columns).to_f32()
+        let y = area.y+step_y*(k/columns).to_f32()
+        let tile = rect(x,y,step_x-3.0,step_y-3.0)
+        ui.rounded(tile,t.hover,3.0)
+        let child = a.library[j].previews[k]
+        a.library_head(mut ui,child,"folder-$slot-$k",fit(tile,1.0,1.0))
+    }
+}
+
+pub fn App.gallery_select(mut a: App, index: u64) needs { std.sys.Fs } fails { Error } {
+    let project: Option<Project> = .None
+    let name = ""
+    let texture = blank(0,0)
+    let model = ""
+    if index >= a.library.len() { return }
+    name = a.library[index].path.clone()
+    if a.library[index].kind == .Folder {
+        a.gallery_folder(name)
+        return
+    }
+    a.selected = name.clone()
+    a.folder = parent(name)
+    if (a.editor.docs.find_index { doc => doc.path == name }) is .Some(i) {
+        texture = a.editor.docs[i].project.composite()
+        model = a.editor.docs[i].project.model.clone()
+        if a.editor.docs[i].layered {
+            let stack = a.editor.docs[i].project
+            project = .Some(Project { model:model.clone(),layers:stack.layers.clone(),active:stack.active,presets:stack.presets.clone() })
+        }
+    } else if a.library[index].kind == .Project {
+        let data = project_preview(name)?
+        model = data.model.clone()
+        texture = data.composite()
+        project = .Some(move data)
+    } else {
+        let bytes = read_file(name)?
+        texture = skin_png(bytes)?
+        let identity = identify(a.paths.database,name,bytes,texture,"",0,a.paths.cache)?
+        model = identity.model.clone()
+    }
+    let shape = a.get_model(model) ?? a.get_model(STEVE)?
+    a.browser.select_first = false
+    a.browser.selection = move name
+    a.browser.model = move shape
+    a.browser.texture = move texture
+    a.gallery_revision += 1
+    a.browser.shells.clear()
+    a.browser.project = move project
+    a.browser.preset = .None
+    a.browser.selected_model = model.clone()
+    if a.library[index].model != model {
+        a.library[index].model = model.clone()
+        if !a.browser.filter.is_empty() { a.browser.list.source = .None }
+    }
+    a.browser.reset_view()
+    a.redraw = true
+}
+
+pub fn App.open_gallery(mut a: App) needs { std.sys.Fs } fails { Error } {
+    a.gallery = !a.gallery
+    a.hover = .None
+    a.invalidate()
+    if !a.gallery { return }
+    a.browser.index = indexed_models(a.paths.database) ?? []
+    let current = if a.browser.selection.is_empty() { a.path() } else { a.browser.selection.clone() }
+    let selected = a.library.find_index { item => item.path == current && item.kind != .Folder }
+    if (a.library.find_index { item => item.kind == .Folder && item.path == a.browser.folder }).is_none() {
+        let folder = if selected.is_some() { parent(current) }
+                     else if !a.s.skin_directories.is_empty() { a.s.skin_directories[0].clone() } else { "" }
+        a.gallery_folder(folder)
+    }
+    if selected is .Some(i) { a.gallery_select(i)? }
+    else { a.browser.select_first = true }
+}
+
+pub fn App.gallery_command(mut a: App, id: str, arg: u64) needs { Native, std.sys.Fs } fails { Error } {
+    match id {
+        "gallery" => a.open_gallery()?,
+        "gallery-tree" => { a.browser.show_tree = !a.browser.show_tree },
+        "gallery-fold" => {
+            if arg >= a.library.len() { return }
+            let path = a.library[arg].path.clone()
+            if !a.browser.folded.remove(path) { let _ = a.browser.folded.insert(move path) }
+        },
+        "gallery-close" => { a.gallery = false; a.invalidate() },
+        "gallery-folder-menu" => {
+            if arg < a.library.len() && a.library[arg].kind == .Folder {
+                a.folder = a.library[arg].path.clone()
+                a.selected = a.folder.clone()
+                a.show_menu("context")
+            }
+        },
+        "gallery-parent" => {
+            if arg < a.library.len() && a.library[arg].kind == .Folder {
+                let path = a.library[arg].path.clone()
+                a.gallery_folder(path)
+            }
+        },
+        "gallery-open" => {
+            if !a.browser.selection.is_empty() {
+                let path = a.browser.selection.clone()
+                a.open_file(path,true)?
+                a.gallery = false
+            }
+        },
+        "gallery-shape" => {
+            a.browser.maps = arg == 2
+            a.browser.head = arg == 1
+            a.browser.reset_view()
+        },
+        "gallery-reset" => a.browser.reset_view(),
+        "gallery-play" => {
+            a.browser.playing = !a.browser.playing
+            a.browser.tick = Native.ticks()
+            a.browser.phase = 0.0
+            a.browser.refresh = true
+        },
+        "gallery-outer" => { a.browser.outer = !a.browser.outer; a.browser.refresh = true },
+        "gallery-item" => {
+            a.selected = a.browser.selection.clone()
+            a.folder = parent(a.selected)
+            a.show_menu("context")
+        },
+        "gallery-guides" => { a.browser.guides = !a.browser.guides; a.browser.refresh = true },
+        "gallery-light" => { a.browser.light = !a.browser.light; a.browser.refresh = true },
+        "model-filter" => { a.filter_models(); a.show_menu("models-filter") },
+        "gallery-filter" => {
+            if arg > a.browser.choices.len() { return }
+            a.browser.checked.clear()
+            a.browser.filter = if arg == 0 { "" } else { a.browser.choices[arg-1].clone() }
+            a.browser.select_first = true
+            a.gallery_scroll = 0.0
+        },
+        "card-model" => { a.gallery_select(arg)?; a.show_menu("gallery-choices") },
+        "gallery-assign" => a.change_gallery_model(arg)?,
+
+        "gallery-sort" => { a.browser.reverse = !a.browser.reverse; a.gallery_scroll = 0.0 },
+        "gallery-size" => {
+            if arg < 4 {
+                a.s.gallery_card_size = CARD_SIZES[arg].clone()
+                a.gallery_scroll = 0.0
+                a.changed()
+            }
+        },
+        "gallery-maps" => { a.s.gallery_skin_maps = !a.s.gallery_skin_maps; a.changed() },
+        "gallery-preset" => {
+            if a.browser.project is .Some(p) {
+                if arg < p.presets.len() {
+                    a.browser.texture = p.flatten(p.presets[arg].visible)
+                    a.browser.preset = .Some(arg)
+                } else { a.browser.texture = p.composite(); a.browser.preset = .None }
+                a.gallery_revision += 1
+                a.browser.shells.clear()
+                a.browser.refresh = true
+            }
+        },
+        "gallery-model" => a.show_menu("gallery-choices"),
+        _ => {},
+    }
+}
+
+pub fn App.gallery_menu(a: App, mut m: Menu) {
+    if a.popup == "gallery-view" {
+        m.width = 172.0
+        for k in 0..4u64 {
+            m.item(["Small cards","Medium cards","Large cards","Extra large cards"][k],"gallery-size",k,a.s.gallery_card_size == CARD_SIZES[k])
+        }
+        m.rule()
+        m.item("Show 2D skin maps","gallery-maps",0,a.s.gallery_skin_maps)
+    } else if a.browser.project is .Some(p) {
+        m.item("Current layers","gallery-preset",p.presets.len(),a.browser.preset.is_none())
+        for k in 0..p.presets.len() { m.item(p.presets[k].name,"gallery-preset",k,a.browser.preset == .Some(k)) }
+    }
+}
+
+pub fn fit(area: Rect, w: f32, h: f32) -> Rect {
+    let scale = (area.w/w.max(1.0)).min(area.h/h.max(1.0))
+    rect(area.cx()-w*scale*0.5,area.cy()-h*scale*0.5,w*scale,h*scale)
+}
+
+priv fn App.card_image(mut a: App, j: u64) -> image.Image needs { std.sys.Fs } fails { Error } {
+    let img = blank(0,0)
+    let id = STEVE.clone()
+    let path = a.library[j].path.clone()
+    if (a.editor.docs.find_index { doc => doc.path == path }) is .Some(i) {
+        img = a.editor.docs[i].project.composite()
+        id = a.editor.docs[i].project.model.clone()
+    } else if a.library[j].kind == .Project {
+        let p = project_preview(path)?
+        img = p.composite()
+        id = p.model.clone()
+    } else {
+        let data = read_file(path)?
+        let encoded = std.crypto.sha256(data)
+        id = a.library[j].model.clone()
+        if id.is_empty() { id = a.gallery_hint(path,encoded)? ?? "" }
+        let maps = a.s.gallery_skin_maps
+        for item in a.browser.previews {
+            if item.encoded == encoded && item.model == id && item.maps == maps {
+                a.library[j].model = id.clone()
+                return item.image.clone()
+            }
+        }
+        img = skin_png(data)?
+        if id.is_empty() { id = detect_model(data,img) }
+        a.library[j].model = id.clone()
+        let thumb = gallery_thumbnail(img,id,maps)
+        if img.w >= 256 {
+            let entry = CardPreview { encoded,model:move id,maps,image:thumb.clone() }
+            if a.browser.previews.len() < 32 { a.browser.previews.push(move entry) }
+            else {
+                a.browser.previews[a.browser.next_preview] = move entry
+                a.browser.next_preview = (a.browser.next_preview+1)%32
+            }
+        }
+        return thumb
+    }
+    if a.library[j].model.is_empty() { a.library[j].model = id.clone() }
+    gallery_thumbnail(img,id,a.s.gallery_skin_maps)
+}
+
+pub fn App.gallery_card(mut a: App, mut ui: Ui, j: u64, slot: u64, box: Rect, area: Rect) needs { Native, std.sys.Fs } {
+    let t = ui.colors
+    let folder = a.library[j].kind == .Folder
+    let title = if a.library[j].kind == .Skin { stem(a.library[j].name) } else { a.library[j].name.clone() }
+    let path = a.library[j].path.clone()
+    let checked = a.browser.checked.contains(path)
+    let active = checked || path == a.browser.selection || path == a.drag_over
+    ui.rounded(box,if active { t.accent } else { t.line },6.0)
+    ui.rounded(box.inset(1.0),if active { t.selected } else if ui.over(box) { t.hover } else { t.panel },5.0)
+    let well = rect(box.x+1.0,box.y+1.0,box.w-2.0,box.h-50.0)
+    let thumb = well.inset(6.0)
+    ui.rounded(well,t.surface,5.0)
+    ui.fill(rect(well.x,well.bottom()-5.0,well.w,5.0),t.surface)
+    ui.fill(rect(well.x,well.bottom(),well.w,1.0),t.line)
+    if folder {
+        a.folder_heads(mut ui,j,slot,thumb)
+    } else {
+        let key = a.card_key(j)
+        let sprite = "card-$slot"
+        let retained = if a.browser.keys.lookup(slot) is .Some(old) { old == key } else { false }
+        if !retained || !ui.sprites.contains(sprite) {
+            let img = a.card_image(j) ?? blank(0,0)
+            // A newly discovered card can get its model from the same
+            // decode as the thumbnail. A broken preview may still have
+            // a readable manifest or a saved model assignment.
+            if a.library[j].model.is_empty() { a.library[j].model = a.gallery_model(j) ?? "Unknown" }
+            if key.model.is_empty() { key.model = a.library[j].model.clone() }
+            if img.w > 0 { let _ = ui.upload(sprite,img) }
+            else { ui.drop_sprite(sprite); ui.sprites.insert(sprite.clone(),Sprite {}) }
+            a.browser.keys.insert(slot,move key)
+        }
+        let image = ui.sprites.get(sprite) ?? Sprite {}
+        if image.handle != 0 { ui.blit(image,fit(thumb,image.w,image.h)) }
+        else { ui.icon("image",thumb,t.muted,24.0) }
+        if a.library[j].kind == .Project {
+            ui.icon("project",rect(well.right()-23.0,well.y+8.0,15.0,15.0),t.primary,15.0)
+        }
+    }
+    let label_width = box.w-if folder { 50.0f32 } else { 14.0f32 }
+    let label = ui.shortened(title,label_width,12)
+    let start = if folder { 22.0f32 } else { 7.0f32 }
+    ui.text(label,box.x+start,well.bottom()+14.0,t.text,12,false,label_width)
+    let y = box.y.max(area.y)
+    ui.action(rect(box.x,y,box.w,box.bottom().min(area.bottom())-y),"card",j,title)
+    if !folder && (checked || !a.browser.checked.is_empty() || ui.over(box)) {
+        let tick = rect(box.x+8.0,box.y+7.0,16.0,16.0)
+        ui.rounded(tick,if checked { t.accent } else { t.muted },3.0)
+        if checked { ui.icon("check",tick,0xffffff,12.0) } else { ui.rounded(tick.inset(1.0),t.panel,2.0) }
+        ui.action(tick,"gallery-check",j,"Select")
+    }
+    if folder {
+        let count = a.library[j].skins
+        let sub = a.library[j].folders
+        let summary = if count == 1 { "1 skin" } else { "$count skins" }
+        if sub > 0 { summary.push(if sub == 1 { " · 1 folder" } else { " · $sub folders" }) }
+        else if count == 0 { summary = ui.tr("Empty") }
+        ui.icon("folder",rect(box.x+7.0,well.bottom()+5.0,12.0,18.0),t.muted,12.0)
+        ui.icon_button(rect(box.right()-25.0,well.bottom()+5.0,18.0,18.0),"more","gallery-folder-menu","Folder actions",false,j,true,13.0)
+        ui.text(summary,box.x+7.0,box.bottom()-15.0,t.muted,11,false,box.w-14.0)
+    } else {
+        let name = a.gallery_model(j) ?? ""
+        let line = rect(box.x+6.0,box.bottom()-24.0,box.w-12.0,21.0)
+        if ui.over(line) { ui.rounded(line,t.selected) }
+        ui.text(card_model_title(name),line.x+1.0,line.cy(),t.muted,11,false,line.w-2.0)
+        if line.y >= area.y && line.bottom() <= area.bottom() { ui.action(line,"card-model",j,"Choose a model") }
+    }
+}
+
+pub fn App.gallery_down(mut a: App, ui: Ui, e: Event, id: str, arg: u64) needs { Native, std.sys.Fs } fails { Error } {
+    if id == "gallery-orbit" {
+        if e.clicks > 1 { a.browser.reset_view(); return }
+        a.drag = if a.browser.maps { "gallery-sheet" } else if e.button == 2 || e.shift { "gallery-pan" } else { "gallery-orbit" }
+        return
+    }
+    if e.button == 3 {
+        if (id == "card" || id == "gallery-node") && arg < a.library.len() {
+            a.selected = a.library[arg].path.clone()
+            a.folder = if a.library[arg].kind == .Folder { a.selected.clone() } else { parent(a.selected) }
+        } else {
+            a.selected = ""
+            if !a.browser.folder.is_empty() { a.folder = a.browser.folder.clone() }
+        }
+        a.popup_at = rect(ui.mx,ui.my,0.0,0.0)
+        a.show_menu("context")
+        return
+    }
+    if id == "gallery-space" { return }
+    if (id == "card" || id == "gallery-node") && arg < a.library.len() && a.library[arg].kind == .Folder {
+        a.start_folder_drag(ui,arg)
+        return
+    }
+    if id == "gallery-check" || e.ctrl && id == "card" {
+        if arg < a.library.len() { a.browser.toggle_check(a.library[arg].path) }
+        return
+    }
+    a.gallery_select(arg)?
+    if e.clicks > 1 { a.gallery_command("gallery-open",arg)? }
+    else if id == "card" {
+        a.drag_path = a.browser.selection.clone()
+        a.drag = "start-entry"
+        a.drag_box = rect(ui.mx,ui.my,1.0,1.0)
+    }
+}
+
+test "gallery search stays inside the selected folder and keeps folders first under model filtering" {
+    let root = join_path("Skins","Pack")
+    let rival = join_path("Skins","Pack2")
+    let nested = join_path(root,"Sub")
+    let entries: Vec<Entry> = [
+        Entry { path:root.clone(),name:"Pack",depth:1,kind:.Folder,id:.None,modified:0 },
+        Entry { path:nested.clone(),name:"Sub",depth:2,kind:.Folder,id:.None,modified:0 },
+        Entry { path:join_path(nested,"Eclipse.png"),name:"Eclipse",depth:3,kind:.Skin,id:.None,modified:0,model:ALEX.clone() },
+        Entry { path:join_path(root,"Alpha.png"),name:"Alpha",depth:2,kind:.Skin,id:.None,modified:0,model:ALEX.clone() },
+        Entry { path:join_path(root,"Wolf.png"),name:"Wolf",depth:2,kind:.Skin,id:.None,modified:0,model:"Mobs/Wolf" },
+        Entry { path:join_path(root,"Coat"),name:"Coat",depth:2,kind:.Project,id:.None,modified:0,model:ALEX.clone() },
+        Entry { path:join_path(rival,"Eclipse.png"),name:"Eclipse",depth:2,kind:.Skin,id:.None,modified:0,model:ALEX.clone() },
+    ]
+    let result = gallery_entries(entries,[],root,ALEX,"",true)
+    assert result.len() == 3 && result[0] == 1 && result[1] == 5 && result[2] == 3
+    result = gallery_entries(entries,[],root,ALEX,"eclipse",false)
+    assert result.len() == 1 && result[0] == 2
+    assert gallery_entries(entries,[],root,"Mobs/Wolf","eclipse",false).is_empty()
+    let b = Gallery { choices:["Mobs/Wolf","Custom/Wolf",ALEX.clone()] }
+    assert b.filter_label(ALEX) == "Alex" && b.filter_label("Mobs/Wolf") == "Wolf · Mobs"
+    assert card_model_title("Players/Alex (Minimal)") == "Slim"
+}
+
+test "HD card previews follow file contents, per-file model hints, maps and unsaved layers" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let paths = Paths { config:"",data:"",database:"",cache:"",assets:"" }
+        let a = App { paths:move paths,s:Settings { gallery_skin_maps:false },catalog:[],grass:blank(0,0) }
+        let img = blank(256,256)
+        put(mut img,40+256*40,[255,10,20,255])
+        let bytes = encoded(img)?
+        for name in ["First.png","Copy.png"] {
+            let file = temp.join(name)?
+            create_file(file,bytes)?
+            a.library.push(Entry { path:file.clone(),name:name.clone(),kind:.Skin,depth:1,id:.None,modified:0 })
+            a.browser.index.insert(file.clone(),ModelHint { model:ALEX.clone(),encoded:digest(bytes),id:1,revision:"",native:"" })
+        }
+        let first = a.card_image(0)?
+        assert first.pixels == gallery_thumbnail(img,ALEX,false).pixels && a.library[0].model == ALEX
+        let second = a.card_image(1)?
+        assert second.pixels == first.pixels && a.browser.previews.len() == 1
+        a.library[1].model = STEVE.clone()
+        let _ = a.card_image(1)?
+        assert a.browser.previews.len() == 2
+        a.s.gallery_skin_maps = true
+        assert a.card_image(1)?.pixels == gallery_thumbnail(img,STEVE,true).pixels && a.browser.previews.len() == 3
+        let path = a.library[1].path.clone()
+        let replacement = blank(256,256)
+        replace_file(path,encoded(replacement)?,digest(bytes))?
+        a.library[1].model = ""
+        assert a.card_image(1)?.pixels == replacement.pixels && a.library[1].model == STEVE
+        let _ = a.editor.open(path,Project.new("Base",img.clone()),false,false)
+        assert a.card_image(1)?.pixels == img.pixels
+    }
+}
+
+test "gallery results follow filtering, file replacement and unsaved document models" {
+    let paths = Paths { config:"",data:"",database:"",cache:"",assets:"" }
+    let a = App { paths:move paths,s:Settings {},catalog:[],grass:blank(0,0) }
+    let root = "Skins"
+    for label in ["Beta","Alpha"] {
+        a.library.push(Entry { path:join_path(root,label),name:label.clone(),depth:1,
+                               kind:.Skin,model:STEVE.clone(),modified:0,id:.None })
+    }
+    a.browser.folder = root.clone()
+    a.update_gallery_list()
+    assert a.browser.list.items.len() == 2 && a.browser.list.items[0] == 1
+    a.browser.reverse = true
+    a.update_gallery_list()
+    assert a.browser.list.items[0] == 0
+    a.browser.query = "  alpha "
+    a.update_gallery_list()
+    assert a.browser.list.items.len() == 1 && a.browser.list.items[0] == 1
+    a.browser.filter = ALEX.clone()
+    a.update_gallery_list()
+    assert a.browser.list.items.is_empty()
+    let original = a.card_key(1)
+    let _ = a.editor.open(a.library[1].path,Project.new("Base",blank(64,64)),false,false)
+    let active = a.card_key(1)
+    assert original != active
+    a.editor.docs[0].project.model = ALEX.clone()
+    a.update_gallery_list()
+    assert a.card_key(1) != active && a.browser.list.items.len() == 1
+    a.editor.close(0)
+    a.update_gallery_list()
+    assert a.card_key(1) == original && a.browser.list.items.is_empty()
+    a.library[1].revision = "replacement"
+    assert a.card_key(1) != original
+    a.library[1].model = ALEX.clone()
+    a.library_epoch += 1
+    a.update_gallery_list()
+    assert a.browser.list.items.len() == 1
+}

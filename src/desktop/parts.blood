@@ -1,0 +1,122 @@
+namespace skin
+
+pub struct PartsPanel {
+    pub open: bool = false
+    pub locked: bool = false
+    pub box: Rect = rect(0.0,0.0,0.0,0.0)
+    pub scroll: f32 = 0.0
+    pub armor: image.Image = blank(0,0)
+}
+
+pub fn armor_mask(root: str) -> image.Image needs { std.sys.Fs } {
+    let mask = blank(64,32)
+    for file in ["iron_layer_2.png","iron_layer_1.png"] {
+        let bytes = read_file(join_path(root,"assets/armor/$file")) ?? { continue }
+        let layer = png(bytes) ?? { continue }
+        if layer.w != 64 || layer.h != 32 { continue }
+        for i in 0..2048u64 {
+            let c = pixel_at(layer,i)
+            if c[3] > 0 { put(mut mask,i,c) }
+        }
+    }
+    mask
+}
+
+priv const PART_NAMES: [str;12] = [
+    "Head","Torso","Left arm","Right arm","Left leg","Right leg",
+    "Hat","Jacket","Left sleeve","Right sleeve","Left trouser layer","Right trouser layer"
+]
+
+// Front faces are monochrome diagrams, with a 24-point hit area for
+// every limb. The right side of the player is on the viewer's left.
+priv fn face_mark(k: u64, x: u32, y: u32) -> bool {
+    match k {
+        0 => (y == 1 && x >= 1 && x < 4) || (y == 2 && x >= 4 && x < 7)
+             || (y == 4 && (x == 1 || x == 2 || x == 5 || x == 6)) || (y == 6 && (x == 3 || x == 4)),
+        1 => (y == 0 && (x == 2 || x == 5)) || (y == 1 && (x == 3 || x == 4))
+             || (y == 9 && x >= 1 && x < 5) || (y == 10 && (x == 5 || x == 6)),
+        2 | 3 => y == 4 && x < 3,
+        _ => y == 10 && x >= 1,
+    }
+}
+
+priv fn App.figure(a: App, mut host: Ui, center: f32, top: f32, outer: bool) needs { Native } {
+    let t = host.colors
+    let slim = a.model.id == ALEX || a.model.id == "Players/Alex (Minimal)"
+    let cells = [[0i32,0],[0,24],[24,24],[-24,24],[12,48],[-12,48]]
+    let u = [8u32,20,44,44,4,4]
+    for k in 0..6u64 {
+        let index = k+if outer { 6 } else { 0 }
+        let hit = rect(center+cells[k][0].to_f32()-12.0,top+cells[k][1].to_f32(),24.0,24.0)
+        let part = a.model.parts.find_index { p => p.kind == PART_KINDS[index] }
+        let visible = if part is .Some(id) { a.model.parts[id].visible } else { false }
+        let hover = part.is_some() && host.over(hit)
+        let mirror = k == 2 || k == 4
+        let inset = if slim && (k == 2 || k == 3) { 3.0f32 } else { 0.0f32 }
+        let shape = if k == 0 { rect(center-if outer { 10.0f32 } else { 9.0f32 },top+if outer { 9.0f32 } else { 5.0f32 },if outer { 20.0f32 } else { 18.0f32 },18.0) }
+                    else if k == 1 { hit.inset(1.0) }
+                    else { rect(hit.x+if mirror { 1.0f32 } else { 13.0+inset },hit.y+1.0,10.0-inset,22.0) }
+        let tone = if hover { if t.dark { 0xe0e0e0u32 } else { 0x343434u32 } }
+                   else if outer { if t.dark { 0xc9c9c9u32 } else { 0x626262u32 } }
+                   else if t.dark { 0xb5b5b5u32 } else { 0x707070u32 }
+        let w = if k < 2 { 8u32 } else { 4u32 }
+        let h = if k == 0 { 8u32 } else { 12u32 }
+        if outer || visible {
+            for y in 0..h {
+                let y1 = (shape.y+shape.h*y.to_f32()/h.to_f32()).round()
+                let y2 = (shape.y+shape.h*(y+1).to_f32()/h.to_f32()).round()
+                for x in 0..w {
+                    let sx = if mirror { w-x-1 } else { x }
+                    if outer {
+                        let sy = if k == 0 { y+8 } else { y+20 }
+                        if texel(a.parts.armor,u[k]+sx,sy)[3] == 0 || (!visible && (x+y)%2 == 1) { continue }
+                    } else if face_mark(k,sx,y) { continue }
+                    let x1 = (shape.x+shape.w*x.to_f32()/w.to_f32()).round()
+                    let x2 = (shape.x+shape.w*(x+1).to_f32()/w.to_f32()).round()
+                    host.fill(rect(x1,y1,x2-x1,y2-y1),tone,if part.is_some() { 255 } else { 82 })
+                }
+            }
+        } else { host.border(shape,t.muted,if part.is_some() { 192 } else { 70 }) }
+        if part is .Some(id) { host.action(hit,"part",id,PART_NAMES[index]) }
+    }
+}
+
+pub fn App.draw_parts(mut a: App, mut host: Ui) needs { Native, std.sys.Fs } {
+    if !a.has_doc() { return }
+    let t = host.colors
+    let player = a.model.player()
+    if player && a.parts.armor.w == 0 { a.parts.armor = armor_mask(a.paths.assets) }
+    let names: Set<str> = []
+    let unique: Vec<u64> = []
+    if !player {
+        for j in 0..a.model.parts.len() {
+            if names.insert(a.model.parts[j].name.clone()) { unique.push(j) }
+        }
+    }
+    let w = if player { 166.0f32 } else { 248.0f32 }
+    let rows = std.num.min(unique.len(),std.num.min(14u64,((host.h-205.0)/30.0).to_u64()))
+    let h = if player { 112.0f32 } else { 42.0+rows.to_f32()*30.0 }
+    let r = rect(a.parts.box.x.clamp(7.0,host.w-w-7.0),a.parts.box.y.clamp(38.0,host.h-h-33.0),w,h)
+    a.parts.box = r
+    host.popup(r)
+    host.action(r,"ignore")
+    let lock = rect(if player { r.cx()-12.0 } else { r.right()-32.0 },r.y+6.0,24.0,24.0)
+    host.icon_button(lock,if a.parts.locked { "lock" } else { "unlock" },"parts-lock","Keep visible parts open",a.parts.locked,0,true,16.0)
+    if player {
+        for k in 0..2u64 {
+            let center = r.x+45.0+76.0*k.to_f32()
+            host.center(host.tr(if k == 0 { "Base" } else { "Outer" }),rect(center-24.0,r.y+7.0,48.0,22.0),t.text,12)
+            a.figure(mut host,center,r.y+31.0,k == 1)
+        }
+    } else {
+        host.text(host.tr("Visible parts"),r.x+14.0,r.y+18.0,t.text)
+        a.parts.scroll = a.parts.scroll.clamp(0.0,(unique.len()-rows).to_f32())
+        let start = a.parts.scroll.to_u64()
+        for j in 0..rows {
+            let index = unique[start+j]
+            let part = a.model.parts[index]
+            let row = rect(r.x+8.0,r.y+33.0+30.0*j.to_f32(),w-16.0,29.0)
+            host.toggle(row,part.name,"part",part.visible,index)
+        }
+    }
+}

@@ -1,0 +1,105 @@
+namespace skin
+
+@derive(Show, Eq)
+pub struct Error { pub message: str }
+
+pub fn problem(message: str) -> Error { Error { message: message.clone() } }
+
+pub fn read_file(path: str, limit: u64 = 134217728) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, limit) ?? { fail problem("Cannot read $path") }
+    std.bytes.Bytes.into_vec(move data)
+}
+
+pub fn digest(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) ?? { return false }
+    st.kind is .Dir
+}
+
+pub fn ensure_dir(path: str) needs { std.sys.Fs } fails { Error } {
+    if !exists(path) { std.sys.Fs.make_dir_all(path) ?? { fail problem("Cannot create $path") } }
+    if !is_dir(path) { fail problem("Expected a folder at $path") }
+}
+
+pub fn file_matches(path: str, expected: str) -> bool needs { std.sys.Fs } {
+    let bytes = read_file(path) ?? { return false }
+    digest(bytes) == expected
+}
+
+/// A new destination must never overwrite a racing writer. Link the complete
+/// adjacent staging file under its final name, then drop the temporary name.
+pub fn create_file(path: str, data: [u8]) needs { std.sys.Fs } fails { Error } {
+    let temp = std.sys.AtomicFile.create(path, 420) ?? { fail problem("Cannot stage $path") }
+    defer std.sys.AtomicFile.abort(move temp)
+    temp.write_all(data) ?? { fail problem("Cannot write $path") }
+    std.sys.Fs.link_os(temp.temp_path(), std.path.OsPath.from_str(path)) ?? { fail problem("Could not create $path without replacing a file") }
+}
+
+pub fn replace_file(path: str, data: [u8], expected: str) needs { std.sys.Fs } fails { Error } {
+    if expected.is_empty() { create_file(path, data)?; return }
+    let temp = std.sys.AtomicFile.create(path, 420) ?? { fail problem("Cannot stage $path") }
+    temp.write_all(data) ?? {
+        std.sys.AtomicFile.abort(move temp)
+        fail problem("Cannot write $path")
+    }
+    if !file_matches(path, expected) {
+        std.sys.AtomicFile.abort(move temp)
+        fail problem("File changed on disk. Reopen $path before saving.")
+    }
+    std.sys.AtomicFile.commit(move temp) ?? { fail problem("Cannot publish $path") }
+}
+
+pub fn safe_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 192 || name.ends_with(".") || name.trim() != name { return false }
+    for ch in name.chars() {
+        if ch < 32 || ch == '/' || ch == '\\' || ch == ':' || ch == '*' || ch == '?' || ch == '"' || ch == '<' || ch == '>' || ch == '|' { return false }
+    }
+    let stem = std.text.ascii_upper_str(name.split(".")[0].trim())
+    if stem.is_empty() || stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" { return false }
+    if stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.byte(3) >= '0' && stem.byte(3) <= '9' { return false }
+    true
+}
+
+pub fn safe_stem(name: str, fallback: str) -> str {
+    let stem = ""
+    let n: u64 = 0
+    for ch in name.chars() {
+        if n == 48 { break }
+        if std.text.is_alphanumeric(ch) || ch == ' ' || ch == '-' || ch == '_' {
+            std.text.push_scalar(mut stem, ch)
+        } else { stem.push("_") }
+        n += 1
+    }
+    if stem.trim().is_empty() { fallback.clone() } else { stem.trim() }
+}
+
+// Blood's plain path functions use POSIX rules even on Windows. Join filesystem
+// paths in the same form as Fs.resolve, including paths from portable manifests.
+pub fn join_path(base: str, child: str) -> str {
+    let flavor = std.path.host_flavor()
+    if std.os.windows() && child.contains("/") {
+        return std.path.join_in(flavor,base,child.replace("/","\\"))
+    }
+    std.path.join_in(flavor,base,child)
+}
+
+pub fn extension(path: str) -> str { std.text.ascii_lower_str(std.path.extension_in(std.path.host_flavor(),path) ?? "") }
+pub fn basename(path: str) -> str { std.path.file_name_in(std.path.host_flavor(),path) ?? path.clone() }
+pub fn parent(path: str) -> str { std.path.parent_in(std.path.host_flavor(),path) ?? "." }
+
+test "native library and update paths round-trip with spaces and multiple components" {
+    let root = if std.os.windows() { "C:\\My Skins" } else { "/My Skins" }
+    let file = join_path(root,"Folder 1/Alex.Slim.PNG")
+    assert file == (if std.os.windows() { "C:\\My Skins\\Folder 1\\Alex.Slim.PNG" } else { "/My Skins/Folder 1/Alex.Slim.PNG" })
+    assert parent(parent(file)) == root
+    assert stem(file) == "Alex.Slim" && extension(file) == "png"
+    assert basename(file) == "Alex.Slim.PNG" && within(file,root)
+    assert join_path(root,std.path.relative_in(std.path.host_flavor(),root,file)) == file
+    if std.os.windows() {
+        assert parent("\\\\server\\share\\Skins\\A.png") == "\\\\server\\share\\Skins"
+        assert !within("C:\\My Skins Backup\\Alex.png",root)
+    }
+}

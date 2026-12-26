@@ -1,0 +1,92 @@
+namespace skin
+
+pub fn smoothstep(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = ((x-lo)/(hi-lo)).clamp(0.0,1.0)
+    t*t*(3.0-2.0*t)
+}
+
+priv fn sky_fog(ray: math.Vec3) -> f32 {
+    if ray.y <= 0.0 { return 1.0 }
+    let x = ray.x.abs()
+    let z = ray.z.abs()
+    let edge = x.max(z) + 0.41421356*x.min(z)
+    let rim = (edge/(32.0*ray.y.max(0.00001))).min(1.0)
+    ((16.0+496.25*rim)/128.0).min(1.0)
+}
+
+priv fn sunset_blend(ray: math.Vec3, east: f32, alpha: f32) -> f32 {
+    if alpha < 0.001 { return 0.0 }
+    let y = 3.0f32*ray.y/alpha
+    let center = (east*ray.x-y)/100.0
+    if center <= 0.0 { return 0.0 }
+    let a = ray.z.abs().max(y.abs())
+    let b = ray.z.abs().min(y.abs())
+    let edge = (a+0.19891237*b).max(0.84775907*a+0.5664545*b)/120.0
+    alpha*center/(center+edge)
+}
+
+priv fn sparkle(x: f32, y: f32) -> bool {
+    let u = x.floor()
+    let v = y.floor()
+    if (x-u-0.5).abs() >= 0.115 || (y-v-0.5).abs() >= 0.115 { return false }
+    let n = u.to_i32().cast_unsigned().wrapping_mul(1597334677) ^ v.to_i32().cast_unsigned().wrapping_mul(3812015801)
+    n = (n ^ (n >> 16)).wrapping_mul(2246822519)
+    (n ^ (n >> 13)) >= 4123168603
+}
+
+pub fn rgb_float(c: [u8;4]) -> math.Vec3 {
+    math.Vec3.new(c[0].to_f32(),c[1].to_f32(),c[2].to_f32()).scale(1.0/255.0)
+}
+
+pub fn float_pixel(c: math.Vec3) -> [u8;4] {
+    let v = c.max(math.Vec3.ZERO).min(math.Vec3.ONE).scale(255.0).round()
+    [v.x.to_u8(),v.y.to_u8(),v.z.to_u8(),255]
+}
+
+pub fn sky_pixel(src: image.Image, day: Day, fog: math.Vec3, eye: math.Vec3, ray: math.Vec3) -> [u8;4] {
+    let sky = day.sky.lerp(fog,sky_fog(ray))
+    sky = sky.lerp(day.sunset,sunset_blend(ray,if day.sun.x < 0.0 { -1.0 } else { 1.0 },day.opacity))
+    let forward = ray.dot(day.sun)
+    let tangent = -day.sun.y*ray.x + day.sun.x*ray.y
+    let width = (if forward > 0.0 { 0.6f32 } else { 0.4f32 }) * forward.abs().max(0.001)
+    let u = 0.5f32 + (if forward > 0.0 { ray.z } else { -ray.z })/width
+    let v = 0.5f32 + tangent/width
+    if u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0 {
+        let start = if forward > 0.0 { 0u32 } else { 32u32 }
+        let c = texel(src,start+(u*32.0).to_u32(),256+(v*32.0).to_u32())
+        sky = sky.add(rgb_float(c).scale(c[3].to_f32()/255.0))
+    }
+    if day.stars > 0.0 && ray.y > 0.0 && sparkle(ray.z.atan2(tangent)*98.0,forward.clamp(-1.0,1.0).asin()*98.0) {
+        sky = sky.add(math.Vec3.splat(day.stars*smoothstep(0.0,0.15,ray.y)))
+    }
+    if ray.y.abs() > 0.0001 {
+        let distance = (128.33-eye.y)/ray.y
+        if distance > 0.0 && distance < 620.0 {
+            let x = (((eye.x+distance*ray.x)/12.0).floor().to_i32() & 255).to_u32()
+            let z = (((eye.z+distance*ray.z+3.96)/12.0).floor().to_i32() & 255).to_u32()
+            let cloud = texel(src,x,z)
+            let tint = rgb_vec(0x191926).lerp(math.Vec3.ONE,day.sky.z)
+            let alpha = 0.8f32*cloud[3].to_f32()/255.0*(1.0-smoothstep(450.0,620.0,distance))
+            sky = sky.lerp(rgb_float(cloud).mul(tint),alpha)
+        }
+    }
+    float_pixel(sky)
+}
+
+pub fn Frame.sky(mut f: Frame, view: View, src: image.Image, day: Day) {
+    if src.w < 256 || src.h < 288 { return }
+    let inverse = view.world_eye.try_inverse() ?? { return }
+    let eye = inverse.transform_point3(math.Vec3.ZERO)
+    let forward = inverse.transform_vector3(math.Vec3.NEG_Z).normalize_or_zero()
+    let fog = day.fog(forward.x)
+    if f.live { f.geometry.sky(view,inverse,eye,fog,day); return }
+    let step = inverse.transform_vector3(math.Vec3.X).scale(1.0 / view.world_projection.focal)
+    for y in 0..f.pixels.h {
+        let base = inverse.transform_vector3(view.world_projection.ray(0.5,y.to_f32()+0.5))
+        let row = y.to_u64()*f.pixels.w.to_u64()
+        for x in 0..f.pixels.w {
+            let ray = base.add(step.scale(x.to_f32())).normalize_or_zero()
+            put(mut f.pixels,row+x.to_u64(),sky_pixel(src,day,fog,eye,ray))
+        }
+    }
+}

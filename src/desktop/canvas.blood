@@ -1,0 +1,571 @@
+namespace skin
+
+pub const DIVIDER: f32 = 7.0
+
+@derive(Copy)
+pub struct SplitDrag {
+    pub start: math.Vec2 = math.Vec2.ZERO
+    pub fraction: f32 = 0.5
+}
+
+pub fn SplitDrag.fraction_at(d: SplitDrag, side: str, x: f32, y: f32, bounds: Rect) -> f32 {
+    let movement = if side == "left" || side == "right" { (x-d.start.x)/(bounds.w-DIVIDER).max(1.0) }
+                   else { (y-d.start.y)/(bounds.h-DIVIDER).max(1.0) }
+    let signed = if side == "right" || side == "bottom" { -movement } else { movement }
+    (d.fraction+signed).clamp(0.15,0.85)
+}
+
+/// In split view the fraction always belongs to the 3D preview.
+pub fn App.layout_canvas(mut a: App, bounds: Rect) -> Rect {
+    let v = bounds
+    let f = bounds
+    let divider = rect(0.0,0.0,0.0,0.0)
+    if a.placement.active || a.walk.active.is_some() { f.w = 0.0 }
+    else if a.detached || a.s.view_mode == "texture" { v.w = 0.0 }
+    else if a.s.view_mode == "hybrid" {
+        let side = a.s.preview_side.clone()
+        if side == "left" || side == "right" {
+            v.w = ((bounds.w-DIVIDER)*a.s.preview_fraction).round()
+            f.w -= v.w+DIVIDER
+            if side == "right" { v.x += f.w+DIVIDER } else { f.x += v.w+DIVIDER }
+            divider = rect(v.right().min(f.right()),v.y,DIVIDER,v.h)
+        } else {
+            v.h = ((bounds.h-DIVIDER)*a.s.preview_fraction).round()
+            f.h -= v.h+DIVIDER
+            if side == "bottom" { v.y += f.h+DIVIDER } else { f.y += v.h+DIVIDER }
+            divider = rect(v.x,v.bottom().min(f.bottom()),v.w,DIVIDER)
+        }
+    } else { f.w = 0.0 }
+    if a.volume.values() != v.values() || a.flat.values() != f.values() { a.render = true }
+    a.volume = v
+    a.flat = f
+    divider
+}
+
+/// Lay out in pane coordinates. Adding and then subtracting the window
+/// offset can round an exact half pixel down and move a guide or a label.
+priv fn App.local_sheet(a: App, other: bool) -> SheetView {
+    let i = a.editor.active
+    let cape = a.paired() && (a.pair.editing_cape != other)
+    let w = if other { a.pair.texture.w } else { a.editor.docs[i].width() }
+    let h = if other { a.pair.texture.h } else { a.editor.docs[i].height() }
+    let base = if other { a.pair.other.w } else { a.model.w }
+    let rows = if other { a.pair.other.h } else { a.model.h }
+    let total_w = if a.paired() { std.num.max(a.model.w,a.pair.other.w) } else { base }
+    let total_h = if a.paired() { a.model.h+a.pair.other.h+2 } else { a.model.h }
+    let margin = if a.layered() { 0.70f32 } else { 1.0f32 }
+    let zoom = (a.flat.w*0.86/total_w.to_f32()).min(a.flat.h*0.84/total_h.to_f32())*margin*a.sheet.zoom
+    let width = base.to_f32()*zoom
+    let x = a.flat.w*0.5+a.sheet.offset.x-width*0.5
+    let y = (a.flat.h-total_h.to_f32()*zoom)*0.5+a.sheet.offset.y
+    if a.paired() && !cape {
+        let cape_h = if a.pair.editing_cape { a.model.h } else { a.pair.other.h }
+        y += (cape_h+2).to_f32()*zoom
+    }
+    SheetView { x,y,w,h,pixel:width/w.to_f32(),row:rows.to_f32()*zoom/h.to_f32() }
+}
+
+priv fn SheetView.in_pane(view: SheetView, pane: Rect) -> SheetView {
+    let out = view
+    out.x += pane.x
+    out.y += pane.y
+    out
+}
+
+pub fn App.sheet_view(a: App) -> SheetView { a.local_sheet(false).in_pane(a.flat) }
+
+pub fn App.sheet_pixel(a: App, x: f32, y: f32, other: bool = false) -> Option<[u32;2]> {
+    a.local_sheet(other).at(x-a.flat.x,y-a.flat.y)
+}
+
+pub fn App.pick(a: App, x: f32, y: f32, sample: bool) -> Option<Hit> {
+    if !a.has_doc() || a.gallery { return .None }
+    if a.flat.contains(x,y) {
+        let .Some(t) = a.sheet_pixel(x,y) else { return .None }
+        return .Some(Hit { x: t[0], y: t[1], part: std.u64.MAX, face: 0, accessory: false })
+    }
+    if !a.volume.contains(x,y) { return .None }
+    let fx = (x-a.volume.x)*a.frame.width().to_f32()/a.volume.w
+    let fy = (y-a.volume.y)*a.frame.height().to_f32()/a.volume.h
+    a.pick_model(fx.to_i32(),fy.to_i32(),sample)
+}
+
+pub fn App.pick_model(a: App, x: i32, y: i32, sample: bool) -> Option<Hit> {
+    if a.frame.live || a.frame.geometry.terrain.is_some() {
+        let p = a.probe(x,y)
+        return decode_hit(if sample { p.sample } else { p.paint })
+    }
+    a.frame.hit(x,y,sample)
+}
+
+pub fn App.probe(a: App, x: i32, y: i32) -> Probe {
+    let initial = Probe {}
+    if a.frame.geometry.terrain is .Some(t) {
+        if a.world is .Some(w) {
+            if a.textures is .Some(assets) { initial = t.probe(w,assets,x,y) }
+        }
+    }
+    if a.paired() && a.pair.editing_cape {
+        return a.frame.geometry.probe(x,y,a.pair.texture,a.image,a.grass,initial)
+    }
+    a.frame.geometry.probe(x,y,a.image,a.pair.texture,a.grass,initial)
+}
+
+/// Read the original pixel, including a cape or a reference on a different
+/// layer. Lighting, brush previews and the current paint target do not alter it.
+pub fn App.sample_hit(mut a: App, hit: Hit, secondary: bool) {
+    let other = a.paired() && hit.accessory != a.pair.editing_cape
+    let i = if other {
+        let id = if hit.accessory { a.pair.cape } else { a.pair.player }
+        let .Some(slot) = a.editor.index_of(id) else { return }
+        slot
+    } else { a.editor.active }
+    if a.editor.docs[i].sample(hit.x,hit.y) is .Some(color) {
+        if color[3] != 0 { a.picked(color,secondary) }
+    }
+}
+
+pub fn App.sample_pane(mut a: App, x: f32, y: f32, secondary: bool) {
+    if !a.has_doc() { return }
+    if a.flat.contains(x,y) {
+        let sheet = a.local_sheet(false)
+        let px = x-a.flat.x
+        let py = y-a.flat.y
+        if a.layered() {
+            if a.editor.docs[a.editor.active].project.reference_color(sheet,px,py) is .Some(color) {
+                a.picked(color,secondary)
+                return
+            }
+        }
+        if sheet.at(px,py) is .Some(t) {
+            a.sample_hit(Hit { x:t[0],y:t[1],part:0,face:0,accessory:a.pair.editing_cape },secondary)
+        } else if a.paired() {
+            if a.sheet_pixel(x,y,true) is .Some(t) {
+                a.sample_hit(Hit { x:t[0],y:t[1],part:0,face:0,accessory:!a.pair.editing_cape },secondary)
+            }
+        }
+    } else if a.pick(x,y,true) is .Some(hit) {
+        a.sample_hit(hit,secondary)
+    }
+}
+
+pub fn App.hit_face(a: App, hit: Hit) -> Option<Face> {
+    let i = a.editor.active
+    let w = a.editor.docs[i].width()
+    let h = a.editor.docs[i].height()
+    if hit.part >= a.model.parts.len() { return a.model.face(hit.x,hit.y,w,h) }
+    .Some(a.model.parts[hit.part].faces[hit.face].bounds(w,h))
+}
+
+pub fn App.refresh_hover(mut a: App) {
+    if a.paint.tool is .Dropper | .Camera && a.preview_area.empty() { a.redraw = true }
+    else { a.touch() }
+}
+
+pub fn App.point(mut a: App, x: f32, y: f32) {
+    let pixel: Option<[u32;2]> = .None
+    let face: Option<Face> = .None
+    let cube = a.volume.contains(x,y) && a.nav.hit(a.camera,x,y).is_some()
+    if !cube && !a.placement.active && a.drag.is_empty() && a.popup.is_empty() && a.dialog.is_empty() && a.paint.tool != .Camera && !(a.pane == "notes" && a.flat.contains(x,y)) {
+        if a.pick(x,y,a.paint.tool == .Dropper) is .Some(hit) {
+            pixel = .Some([hit.x,hit.y])
+            if a.limit_face && a.paint.tool == .Fill { face = a.hit_face(hit) }
+        }
+    }
+    if pixel != a.hover || face != a.face {
+        a.hover = pixel
+        a.face = face
+        // The eyedropper only updates the coordinates and selected color.
+        // Its hover never changes the composed image or the raised mesh.
+        a.refresh_hover()
+    }
+}
+
+pub fn App.apply_point(mut a: App, x: f32, y: f32) {
+    let ink = a.ink()
+    let .Some(hit) = a.pick(x,y,ink.tool == .Dropper) else { a.last_texel = .None; return }
+    let t = [hit.x,hit.y]
+    if a.last_texel == .Some(t) { return }
+    if ink.tool == .Fill { ink.face = if a.limit_face { a.hit_face(hit) } else { .None } }
+    let i = a.editor.active
+    let w = a.editor.docs[i].width()
+    let h = a.editor.docs[i].height()
+    let area = a.brush.footprint(hit.x,hit.y,w,h)
+    if hit.part == std.u64.MAX && a.last_texel.is_some() && ink.tool != .Dropper {
+        let start = a.last_texel ?? t
+        a.editor.line(start,t,ink,a.brush)
+        area = area.union(a.brush.footprint(start[0],start[1],w,h))
+    } else if a.editor.paint(hit.x,hit.y,ink,a.brush) is .Some(c) {
+        a.picked(c,ink.shift)
+    }
+    a.last_texel = .Some(t)
+    if ink.tool == .Fill { a.invalidate() }
+    else if ink.tool != .Dropper { a.touch(area) }
+}
+
+pub fn App.stroke(mut a: App, x: f32, y: f32) {
+    if a.volume.contains(a.last_x,a.last_y) {
+        let dx = x-a.last_x
+        let dy = y-a.last_y
+        let n = dx.abs().max(dy.abs()).ceil().clamp(1.0,4096.0).to_u32()
+        for j in 1u32..n {
+            let u = j.to_f32()/n.to_f32()
+            a.apply_point(a.last_x+dx*u,a.last_y+dy*u)
+        }
+    }
+    a.apply_point(x,y)
+}
+
+pub fn App.sync_texture(mut a: App) {
+    if !a.image_dirty { return }
+    let doc = a.editor.docs[a.editor.active]
+    let update = a.dirty_area
+    if doc.width() != a.image.w || doc.height() != a.image.h { update = .None }
+    if update is .Some(area) {
+        // Restore the last hover before compositing the next one. The
+        // intervening pixels need no work, even when the pointer jumps.
+        let restore = area.union(a.preview_area)
+        doc.project.compose_area(mut a.image,restore)
+        update = .Some(restore)
+    } else { a.image = doc.project.composite() }
+    a.preview_area = EMPTY_FACE
+    if a.hover is .Some(t) {
+        let preview = a.editor.preview_patch(t[0],t[1],a.ink(),a.brush)
+        if preview is .Some(patch) {
+            a.preview_area = patch.area
+            doc.project.compose_area(mut a.image,a.preview_area,preview)
+            if update is .Some(area) { update = .Some(area.union(a.preview_area)) }
+        }
+    }
+    a.image_dirty = false
+    a.dirty_area = .None
+    if update is .Some(r) { if r.empty() { return } }
+    a.image_area = update
+    a.image_revision += 1
+}
+
+pub fn App.options(a: App) -> ViewOptions {
+    let opt = view_options(a.s)
+    opt.world = a.world.is_some()
+    if a.placement.active { opt.anchor = .Some(a.placement.anchor) }
+    else if a.hand && a.dialog != "scenes" { opt.hand = if a.s.first_person_left_hand { .Left } else { .Right } }
+    if a.walk_view() is .Some(view) {
+        opt.walk = .Some(view)
+        opt.feet = world_point(view.feet)
+        opt.left_arm = a.s.first_person_left_hand
+        if view.perspective != .Eyes {
+            opt.hand = .None
+            if a.world is .Some(world) {
+                if a.textures is .Some(t) { opt.clearance = world.camera_clearance(view,t,a.s.scene_show_mobs) }
+            }
+        }
+    }
+    opt.edit_accessory = a.paired() && a.pair.editing_cape
+    opt.swing = a.swing
+    opt.phase = a.phase
+    opt.stride = a.stride
+    opt.spread = a.spread
+    opt
+}
+
+priv fn App.scene_geometry(mut a: App, mut f: Frame, resident: bool = false) {
+    let width = f.width()
+    let height = f.height()
+    let opt = a.options()
+    let day = Day.at(a.s.scene_time)
+    f.crosshair = opt.hand != .None
+    if a.world is .Some(world) { world.illuminate(mut opt,day,a.s.scene_light_locked) }
+    let camera = if a.dialog == "scenes" { a.scenes.camera } else { a.camera }
+    let view = if opt.edit_accessory { View.new(a.pair.other,camera,opt,width,height) }
+               else { View.new(a.model,camera,opt,width,height) }
+    if a.world is .Some(world) {
+        if a.textures is .Some(assets) {
+            f.sky(view,assets.sky,day)
+            f.terrain(view,world,assets,day,a.s.scene_show_mobs,resident)
+            if a.placement.active { a.placement.view = .Some(view) }
+        }
+    } else if a.s.grass { f.grass(view,a.grass) }
+    if a.shell_revision != a.image_revision {
+        let patch: Option<Face> = if a.shell_revision+1 == a.image_revision { a.image_area } else { .None }
+        if opt.edit_accessory {
+            if patch.is_none() { prepare_shells(mut a.shells,a.pair.other,a.pair.texture,opt) }
+        } else { prepare_shells(mut a.shells,a.model,a.image,opt,patch) }
+        a.shell_revision = a.image_revision
+    }
+    if opt.edit_accessory {
+        f.model(view,a.pair.other,a.pair.texture,false,a.shells)
+        f.model(view,a.pair.accessory,a.image,true)
+    } else {
+        f.model(view,a.model,a.image,false,a.shells)
+        if a.paired() { f.model(view,a.pair.accessory,a.pair.texture,true) }
+    }
+}
+
+/// The main and detached preview are mutually exclusive. Move the scratch
+/// storage out while building the scene so both can reuse the last frame.
+pub fn App.render_frame(mut a: App, mut ui: Ui, width: u32, height: u32) needs { Native } {
+    let frame = std.mem.replace(mut a.frame,Frame.new(0,0,[0;4]))
+    let background = setting_color(a.s.background_color,0x87ceeb)
+    frame.begin(ui.gpu.device != 0,width,height,background)
+    a.scene_geometry(mut frame,ui.gpu.landscape != 0)
+    if frame.live && !ui.gpu.draw(ui.renderer,frame.geometry,a) {
+        ui.gpu.close()
+        let limit = (3072.0f32/width.to_f32()).min(2048.0/height.to_f32()).min(1.0)
+        frame.begin(false,(width.to_f32()*limit).max(1.0).to_u32(),(height.to_f32()*limit).max(1.0).to_u32(),background)
+        a.scene_geometry(mut frame)
+    }
+    if frame.crosshair && !frame.live { invert_crosshair(mut frame.pixels) }
+    a.frame = move frame
+}
+
+pub fn App.show_frame(a: App, mut ui: Ui, bounds: Rect, refresh: bool) needs { Native } {
+    if a.frame.live {
+        ui.blit(ui.gpu.surface,bounds)
+        if a.frame.crosshair { ui.ops.push(.Crosshair { box:bounds }) }
+    }
+    else { ui.picture("volume",a.frame.pixels,bounds,refresh) }
+}
+
+pub fn Ui.checker(mut ui: Ui, area: Rect, cell: f32, c1: u32, c2: u32) needs { Native } {
+    ui.fill(area,c1)
+    let rows = (area.h/cell).ceil().to_u32()
+    let cols = (area.w/cell).ceil().to_u32()
+    for y in 0..rows {
+        let sy = area.y+y.to_f32()*cell
+        let x = y%2
+        while x < cols {
+            let sx = area.x+x.to_f32()*cell
+            ui.fill(rect(sx,sy,(area.right()-sx).min(cell),(area.bottom()-sy).min(cell)),c2)
+            x += 2
+        }
+    }
+}
+
+pub fn Ui.sheet_grid(mut ui: Ui, r: Rect, box: Rect, view: SheetView, c: [u8;4]) needs { Native } {
+    if view.pixel.min(view.row)*ui.pixel_scale <= 1.0 {
+        ui.fill(box,packed(c),c[3])
+        return
+    }
+    let color = packed(c)
+    for x in 0..view.w {
+        let px = (box.x+x.to_f32()*view.pixel).round()
+        if px >= r.x && px <= r.right() { ui.line(px,box.y,px,box.bottom(),color,c[3]) }
+    }
+    for y in 0..view.h {
+        let py = (box.y+y.to_f32()*view.row).round()
+        if py >= r.y && py <= r.bottom() { ui.line(box.x,py,box.right(),py,color,c[3]) }
+    }
+}
+
+priv fn SheetView.bounds(v: SheetView) -> Rect {
+    rect(v.x,v.y,v.width(),v.row*v.h.to_f32())
+}
+
+priv fn App.sheet_background(a: App, mut host: Ui) needs { Native } {
+    if a.s.checkerboard && a.s.checkerboard_colors.len() >= 2 {
+        let c1 = setting_color(a.s.checkerboard_colors[0],0x7f7f7f)
+        let c2 = setting_color(a.s.checkerboard_colors[1],0x505050)
+        host.checker_sheet(a.flat,packed(c1),packed(c2))
+    } else { host.fill(a.flat,packed(setting_color(a.s.background_color,0x87ceeb))) }
+}
+
+/// Nearest sampling at an integral texture coordinate selects the following
+/// texel. Interpolation of a quad may instead reach a value just below it.
+/// Bias the sampled rectangle by a float rounding unit, without moving the
+/// grid, guides or hit targets. Cap the correction even at extreme zoom.
+pub fn Rect.point_sampled(r: Rect) -> Rect {
+    let dx = ((r.x.abs()+r.w)*std.f32.EPSILON).min(0.001)
+    let dy = ((r.y.abs()+r.h)*std.f32.EPSILON).min(0.001)
+    rect(r.x-dx,r.y-dy,r.w,r.h)
+}
+
+/// Both atlases keep their model proportions, including when the source
+/// resolution differs from the model's UV dimensions. Cache guides separately.
+priv fn App.draw_atlas(a: App, mut host: Ui, other: bool, stamp: str) -> str needs { Native } {
+    let area = a.flat
+    let local = a.local_sheet(other)
+    let v = local.in_pane(area)
+    let box = v.bounds()
+    let sample = box.point_sampled()
+    if a.layered() {
+        host.clip(box)
+        a.sheet_background(mut host)
+        host.unclip()
+    }
+    let refresh = a.sheet_revision != a.image_revision
+    if other { host.picture("paired",a.pair.texture,sample,refresh) }
+    else {
+        let patch: Option<Face> = if a.sheet_revision+1 == a.image_revision { a.image_area } else { .None }
+        host.picture("sheet",a.image,sample,refresh,255,patch)
+    }
+    if a.s.grid { host.sheet_grid(area,box,v,setting_color(a.s.grid_color,0xffffff)) }
+    let key = ""
+    if a.s.texture_overlay {
+        if a.s.overlay.is_some() && a.guide.w > 0 {
+            key = a.s.overlay.clone() ?? ""
+            host.picture(if other { "paired-overlay" } else { "sheet-guide" },a.guide,sample,stamp != key)
+        } else {
+            let model = if other { a.pair.other.id.clone() } else { a.model.id.clone() }
+            let line = color_hex(setting_color(a.s.guide_line_color,0xffffff))
+            let text = color_hex(setting_color(a.s.guide_text_color,0xffffff))
+            let name = if other { "paired-guide" } else { "auto-guide" }
+            let w = area.w.round().to_u32()
+            let h = area.h.round().to_u32()
+            key = "$model/${local.x}/${local.y}/${local.w}/${local.h}/${v.pixel}/${v.row}/$w/$h/$line/$text/${a.s.guide_line_size}/${a.s.guide_text_size}"
+            if (stamp != key || !host.sprites.contains(name)) && w <= 8192 && h <= 8192 {
+                let surface = if other { dynamic_guides(a.pair.other,a.tiny,a.s,local,w,h) }
+                              else { dynamic_guides(a.model,a.tiny,a.s,local,w,h) }
+                let _ = host.upload(name,surface)
+            }
+            if w <= 8192 && h <= 8192 { host.blit(host.sprites.get(name) ?? Sprite {},area) }
+        }
+    }
+    if !other && a.layered() { host.border(box,0x78879d,200); a.draw_notes(mut host,v) }
+    if a.paired() {
+        if !other { host.border(box.inset(-1.0),0xf3b730) }
+        let cape = other != a.pair.editing_cape
+        let label = if cape { "Cape" } else { "Skin" }
+        let name = "sheet-label-$label"
+        if !host.sprites.contains(name) {
+            let image = blank(40,11)
+            guide_label(mut image,a.tiny,label,[0,0,40,11],[255;4],1)
+            let _ = host.upload(name,image)
+        }
+        let y = if cape { box.y-11.0 } else { box.bottom()+2.0 }
+        host.blit(host.sprites.get(name) ?? Sprite {},rect(box.x,y,40.0,11.0))
+    }
+    key
+}
+
+priv fn App.draw_sheet(mut a: App, mut ui: Ui) needs { Native } {
+    ui.clip(a.flat)
+    if a.layered() { ui.fill(a.flat,0x383c45) } else { a.sheet_background(mut ui) }
+    if a.paired() { a.pair_guide_stamp = a.draw_atlas(mut ui,true,a.pair_guide_stamp) }
+    a.guide_stamp = a.draw_atlas(mut ui,false,a.guide_stamp)
+    a.sheet_revision = a.image_revision
+    ui.unclip()
+}
+
+/// Honor supersampling on high-density screens. The CPU fallback also
+/// keeps per-pixel paint and sampling buffers, so bound its working set.
+pub fn Ui.preview_scale(host: Ui, w: f32, h: f32, percent: u32) -> f32 needs { Native } {
+    let scale = host.pixel_scale*percent.to_f32()/100.0
+    if host.gpu.device == 0 { return scale.min(3072.0/w).min(2048.0/h) }
+    let limit = Native.read_number(Native.renderer_props(host.renderer),c"SDL.renderer.max_texture_size",8192)
+    let maximum = if limit > 0 { limit.to_f32().min(8192.0) } else { 8192.0f32 }
+    scale.min(maximum/w.max(h))
+}
+
+pub fn App.draw_canvas(mut a: App, mut ui: Ui, r: Rect) needs { Native, std.sys.Fs } {
+    // The explorer draws its one-point border over the left edge of the pane.
+    let bounds = r
+    if !a.placement.active && a.sidebar && r.x > 0.0 {
+        bounds.x -= 1.0
+        bounds.w += 1.0
+    }
+    let divider = a.layout_canvas(bounds)
+    if !a.has_doc() {
+        ui.fill(r,packed(setting_color(a.s.background_color,0x87ceeb)))
+        let label = ui.tr("Select a skin to preview")
+        let hint = rect(r.x+11.0,r.y+12.0,ui.width(label)+18.0,30.0)
+        ui.rounded(hint,ui.colors.panel,5.0)
+        ui.center(label,hint,ui.colors.text)
+        return
+    }
+    a.sync_texture()
+    ui.clip(if a.capture.is_empty() { r } else { bounds })
+    if a.volume.w > 0.0 && a.volume.h > 0.0 {
+        if a.render {
+            let scale = ui.preview_scale(a.volume.w,a.volume.h,a.s.preview_resolution)
+            let w = (scale*a.volume.w).round().max(1.0).to_u32()
+            let h = (scale*a.volume.h).round().max(1.0).to_u32()
+            let start = Native.ticks_ns()
+            a.render_frame(mut ui,w,h)
+            a.render_micros = (Native.ticks_ns()-start)/1000
+        }
+        a.show_frame(mut ui,a.volume,a.render)
+    }
+    if a.flat.w > 0.0 && a.flat.h > 0.0 { a.draw_sheet(mut ui) }
+    a.view_cube(mut ui)
+    if !a.capture.is_empty() { ui.ops.push(.Capture { box:bounds,divider }) }
+    if a.placement.active { a.placement_ui(mut ui) }
+    if divider.w > 0.0 {
+        ui.fill(divider,if ui.over(divider) || a.drag == "view-divider" { ui.colors.accent } else { ui.colors.line })
+        let grip = if divider.w == DIVIDER { rect(divider.cx()-1.5,divider.cy()-15.0,3.0,30.0) }
+                   else { rect(divider.cx()-15.0,divider.cy()-1.5,30.0,3.0) }
+        ui.rounded(grip,ui.colors.muted,1.5)
+        ui.action(divider,"view-divider")
+    }
+    ui.unclip()
+    a.render = false
+}
+
+test "hybrid drags measure relative motion and preserve the model share on all sides" {
+    let d = SplitDrag { start:math.Vec2.new(35.0,90.0),fraction:0.35 }
+    let area = rect(0.0,0.0,807.0,407.0)
+    assert d.fraction_at("top",35.0,90.0,area) == d.fraction
+    assert (d.fraction_at("left",115.0,90.0,area)-0.45).abs() < 0.0001
+    assert (d.fraction_at("bottom",35.0,130.0,area)-0.25).abs() < 0.0001
+    assert d.fraction_at("right",-550.0,90.0,area) == 0.85
+    assert d.fraction_at("top",35.0,-400.0,area) == 0.15
+}
+
+test "hybrid guide coordinates and brush hits agree at the middle of odd-sized panes" {
+    let paths = Paths { config:"",data:"",database:"",cache:"",assets:"." }
+    let a = App { paths:move paths,s:Settings { view_mode:"hybrid" },catalog:[],grass:blank(0,0) }
+    let _ = a.editor.open("Example.png",Project.new("Base",blank(64,64)),false,false)
+    let _ = a.layout_canvas(rect(259.0,152.0,911.0,597.0))
+    let v = a.local_sheet(false)
+    assert v.x+32.0*v.pixel == 455.5 && v.y+32.0*v.row == 147.5
+    assert a.sheet_pixel(a.flat.cx(),a.flat.cy()) == .Some([32,32])
+    assert a.sheet_pixel(a.flat.cx()-0.01,a.flat.cy()-0.01) == .Some([31,31])
+}
+
+test "resized skin maps the whole texture onto its model atlas" {
+    let v = SheetView { x:10.0,y:20.0,w:96,h:128,pixel:4.0,row:3.0 }
+    assert v.bounds().w == v.bounds().h
+    assert v.at(202.0,212.0) == .Some([48,64])
+    assert v.at(393.99,403.99) == .Some([95,127])
+    assert v.at(202.0,404.0).is_none()
+}
+
+test "partial texture updates restore hover, include interpolated strokes and respect a full refresh" {
+    let paths = Paths { config:"",data:"",database:"",cache:"",assets:"." }
+    let a = App { paths:move paths,s:Settings { view_mode:"texture" },catalog:[],grass:blank(0,0) }
+    let base = blank(64,64)
+    put(mut base,0,[17,66,182,0])
+    let p = Project.new("Base",base.clone())
+    assert p.add("Top",blank(64,64))
+    let _ = a.editor.open("Test",move p,true,false)
+    let _ = a.layout_canvas(rect(0.0,0.0,800.0,600.0))
+    let v = a.local_sheet(false)
+    a.paint = Paint { primary:[101,43,209,176] }
+    a.brush = Brush.new(4,false)
+    a.sync_texture()
+    assert a.image.pixels == base.pixels && a.image_area.is_none()
+    a.point(v.x+v.pixel*0.5,v.y+v.row*0.5)
+    a.sync_texture()
+    assert a.image_area == .Some(Face { x:0,y:0,w:2,h:2 })
+    assert texel(a.image,0,0) == a.paint.primary
+    a.point(v.x+v.pixel*12.5,v.y+v.row*13.5)
+    a.sync_texture()
+    assert a.image_area == .Some(Face { x:0,y:0,w:14,h:15 })
+    assert texel(a.image,0,0) == [17,66,182,0]
+    a.point(-1.0,-1.0)
+    a.sync_texture()
+    assert a.image.pixels == base.pixels
+    a.editor.begin()
+    a.apply_point(v.x+v.pixel*30.5,v.y+v.row*26.5)
+    a.sync_texture()
+    a.apply_point(v.x+v.pixel*1.5,v.y+v.row*4.5)
+    a.apply_point(v.x+v.pixel*56.5,v.y+v.row*14.5)
+    a.sync_texture()
+    assert a.image_area == .Some(Face { x:0,y:2,w:58,h:26 })
+    assert a.image.pixels == a.editor.docs[0].project.composite().pixels
+    a.editor.end()
+    assert a.editor.replay(false).is_some()
+    a.invalidate()
+    a.touch(Face { x:2,y:3,w:1,h:1 })
+    a.sync_texture()
+    assert a.image.pixels == base.pixels && a.image_area.is_none()
+}

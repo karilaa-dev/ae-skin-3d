@@ -1,0 +1,248 @@
+namespace skin
+
+@derive(Copy)
+pub struct WalkInput {
+    pub forward: bool = false
+    pub back: bool = false
+    pub left: bool = false
+    pub right: bool = false
+    pub crouch: bool = false
+    pub sprint: bool = false
+    pub jump: bool = false
+    pub swinging: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Perspective { Eyes, Behind, Front }
+
+@derive(Copy)
+pub struct WalkView {
+    pub feet: [f64;3]
+    pub perspective: Perspective
+    pub heading: math.Vec2
+    pub body: f32
+    pub eye: f32
+    pub phase: f32
+    pub amplitude: f32
+    pub gait: f32
+    pub stride: f32
+    pub age: f32
+    pub crouching: bool
+    pub fov: f32
+}
+
+@derive(Copy)
+pub struct Walker {
+    pub feet: [f64;3]
+    pub velocity: [f64;3] = [0.0;3]
+    pub look: math.Vec2 = math.Vec2.ZERO
+    pub perspective: Perspective = .Eyes
+    pub grounded: bool = false
+    pub flying: bool = false
+    pub noclip: bool = false
+    pub sprinting: bool = false
+    pub crouching: bool = false
+    entry: [f64;3]
+    previous: [f64;3]
+    accumulated: u64 = 0
+    age: u64 = 0
+    eye: f32 = 1.62
+    old_eye: f32 = 1.62
+    body: f32 = 0.0
+    old_body: f32 = 0.0
+    fov: f32 = 1.0
+    old_fov: f32 = 1.0
+    bob: f32 = 0.0
+    old_bob: f32 = 0.0
+    distance: f32 = 0.0
+    step: f32 = 0.0
+    stride: f32 = 0.0
+    old_stride: f32 = 0.0
+    gait: f32 = 0.0
+    fall: f64 = 0.0
+    jump_delay: u32 = 0
+    flight_window: u32 = 0
+    sprint_window: u32 = 0
+    forward_held: bool = false
+    pending_jump: bool = false
+    switch_flight: bool = false
+}
+
+pub fn wrap_angle(a: f32) -> f32 { (a+std.f32.PI).rem_euclid(std.f32.TAU)-std.f32.PI }
+
+pub fn Walker.new(w: World, feet: [f64;3], look: math.Vec2) -> Walker {
+    let p = Walker { feet,entry: feet,previous: feet,look,body: look.x,old_body: look.x }
+    p.crouching = !w.can_fit(feet)
+    if p.crouching { p.eye = 1.27; p.old_eye = p.eye }
+    p.grounded = w.move_player(feet,[0.0,-0.00001,0.0],false,0.0,p.crouching).grounded
+    if p.grounded { p.velocity[1] = -0.0784 }
+    p
+}
+
+pub fn Walker.jump(mut p: Walker) {
+    p.pending_jump = true
+    if p.noclip { return }
+    if p.flight_window > 0 {
+        p.switch_flight = !p.switch_flight
+        p.flight_window = 0
+    } else { p.flight_window = 7 }
+}
+
+pub fn Walker.toggle_noclip(mut p: Walker, world: World) {
+    if p.noclip {
+        let .Some(feet) = world.walk_spawn(p.feet) else { return }
+        p.feet = feet
+        p.previous = feet
+        p.crouching = !world.can_fit(feet)
+    }
+    p.noclip = !p.noclip
+    p.flying = p.noclip
+    p.grounded = false
+    p.velocity = [0.0;3]
+    p.fall = 0.0
+    p.switch_flight = false
+    p.flight_window = 0
+}
+
+pub fn Walker.view(p: Walker) -> WalkView {
+    let alpha = p.accumulated.to_f64()/50.0
+    let a = alpha.to_f32()
+    let position = p.previous
+    for i in 0..3u64 { position[i] += (p.feet[i]-position[i])*alpha }
+    WalkView {
+        feet: position,perspective: p.perspective,heading: p.look
+        body: p.old_body+wrap_angle(p.body-p.old_body)*a,eye: p.old_eye+(p.eye-p.old_eye)*a
+        phase: -std.f32.PI*(p.distance+p.step*a),amplitude: p.old_bob+(p.bob-p.old_bob)*a
+        gait: p.gait-p.stride*(1.0-a),stride: p.old_stride+(p.stride-p.old_stride)*a
+        crouching: p.crouching,fov: p.old_fov+(p.fov-p.old_fov)*a,age: p.age.to_f32()+a
+    }
+}
+
+pub fn Walker.pause(mut p: Walker) {
+    let view = p.view()
+    let reset = Walker { feet: view.feet,previous: view.feet,entry: p.entry,look: p.look,
+        eye: view.eye,old_eye: view.eye,body: view.body,old_body: view.body,gait: view.gait,fov: view.fov,old_fov: view.fov,
+        perspective: p.perspective,noclip: p.noclip,flying: p.flying,grounded: p.grounded,crouching: p.crouching,age: p.age }
+    if reset.grounded { reset.velocity[1] = -0.0784 }
+    p = reset
+}
+
+priv fn Walker.animate(mut p: Walker, movement: [f64;3], swing: bool) {
+    let dx = movement[0]
+    let dz = movement[2]
+    let dist = dx.hypot(dz).to_f32()
+    p.step = dist*0.6
+    p.distance += p.step
+    p.old_stride = p.stride
+    p.stride += ((dist*4.0).min(1.0)-p.stride)*0.4
+    p.gait += p.stride
+    p.age += 1
+    let target = p.body
+    if swing { target = p.look.x }
+    else if dist > 0.05 {
+        target = dz.atan2(dx).to_f32()-std.f32.HALF_PI
+        if wrap_angle(p.look.x-target).abs() > 95.0*DEGREE { target -= std.f32.PI }
+    }
+    p.old_body = p.body
+    p.body += wrap_angle(target-p.body)*0.3
+    let head = wrap_angle(p.look.x-p.body)
+    p.body = wrap_angle(p.body+head-head.clamp(-50.0*DEGREE,50.0*DEGREE))
+}
+
+priv fn button_axis(positive: bool, negative: bool) -> f64 {
+    if positive == negative { 0.0 } else if positive { 1.0 } else { -1.0 }
+}
+
+priv fn Walker.tick(mut p: Walker, world: World, keys: WalkInput) {
+    p.previous = p.feet
+    p.old_eye = p.eye
+    p.old_bob = p.bob
+    p.old_fov = p.fov
+    let horizontal = p.velocity[0].hypot(p.velocity[2])
+    let bob = if p.grounded && !p.flying { horizontal.min(0.1).to_f32() } else { 0.0f32 }
+    p.bob += (bob-p.bob)*0.4
+    let toggled = p.switch_flight
+    if toggled { p.flying = !p.flying; p.switch_flight = false }
+    if p.flight_window > 0 { p.flight_window -= 1 }
+    p.crouching = (!p.flying && keys.crouch) || (!p.noclip && p.crouching && !world.can_fit(p.feet))
+    let eye = if p.crouching { 1.27f32 } else { 1.62f32 }
+    p.eye += (eye-p.eye)*0.5
+    let sneaking = p.crouching && !p.flying
+    if horizontal < 0.003 { p.velocity[0] = 0.0; p.velocity[2] = 0.0 }
+    if p.velocity[1].abs() < 0.003 { p.velocity[1] = 0.0 }
+    if p.jump_delay > 0 { p.jump_delay -= 1 }
+    if !keys.jump { p.jump_delay = 0 }
+    if keys.crouch { p.sprint_window = 0 }
+    else if p.sprint_window > 0 { p.sprint_window -= 1 }
+    let forward = keys.forward && !keys.back
+    if forward && !p.forward_held && !sneaking && (p.grounded || p.flying) {
+        if p.sprint_window > 0 { p.sprinting = true }
+        else { p.sprint_window = 7 }
+    }
+    p.forward_held = forward
+    p.sprinting = forward && (p.sprinting || (keys.sprint && !sneaking))
+    let (sin,cos) = p.look.x.to_f64().sin_cos()
+    if p.grounded && ((p.flying && toggled) || (!p.flying && keys.jump && p.jump_delay == 0)) {
+        p.velocity[1] = p.velocity[1].max(0.42)
+        p.jump_delay = 10
+        if p.sprinting { p.velocity[0] -= sin*0.2; p.velocity[2] += cos*0.2 }
+    }
+    if p.flying { p.velocity[1] += 0.15*button_axis(keys.jump,keys.crouch) }
+    let friction = if p.grounded { world.friction(p.feet) } else { 1.0f64 }
+    let acceleration = if p.sprinting { 0.026f64 } else { 0.02f64 }
+    if p.grounded {
+        acceleration = if p.sprinting { 0.13 } else { 0.1 }
+        if friction > 0.6 { acceleration *= 0.216/(friction*friction*friction) }
+    } else if p.flying { acceleration = if p.sprinting { 0.1 } else { 0.05 } }
+    let x = button_axis(keys.left,keys.right)
+    let z = button_axis(keys.forward,keys.back)
+    let length = x.hypot(z)
+    let scale = if sneaking { 0.294f64 } else { 0.98f64 }
+    if length*scale > 1.0 { scale = 1.0/length }
+    let dx = (x*cos-z*sin)*scale
+    let dz = (z*cos+x*sin)*scale
+    p.velocity[0] += dx*acceleration
+    p.velocity[2] += dz*acceleration
+    let delta = if keys.crouch && !p.flying { world.sneak(p.feet,p.velocity,p.grounded,p.fall) } else { p.velocity }
+    let movement = if p.noclip {
+        let feet = p.feet
+        for i in 0..3u64 { feet[i] += delta[i] }
+        PlayerMove { feet,displacement: delta }
+    } else { world.move_player(p.feet,delta,p.grounded,STEP_HEIGHT,p.crouching) }
+    let displacement = movement.displacement
+    p.animate(displacement,keys.swinging)
+    p.feet = movement.feet
+    p.grounded = movement.grounded
+    for i in 0..3u64 { if movement.blocked[i] { p.velocity[i] = 0.0 } }
+    if p.sprinting && (movement.blocked[0] || movement.blocked[2]) {
+        let actual = displacement[0].hypot(displacement[2])
+        p.sprinting = actual > 0.00316228 && (dx*displacement[0]+dz*displacement[2]) > (8.0f64*DEGREE.to_f64()).cos()*actual*dx.hypot(dz)
+    }
+    p.velocity[0] *= friction*0.91
+    p.velocity[2] *= friction*0.91
+    if p.flying { p.velocity[1] = delta[1]*0.6; p.flying = !p.grounded }
+    else { p.velocity[1] = (p.velocity[1]-0.08)*0.98 }
+    if p.grounded || p.flying { p.fall = 0.0 } else { p.fall += (-displacement[1]).max(0.0) }
+    let target = (if p.sprinting { 1.15f32 } else { 1.0f32 })*(if p.flying { 1.1f32 } else { 1.0f32 })
+    p.fov += (target-p.fov)*0.5
+    let bottom = if world.flat || world.map.count == 0 { -4.0f64 } else { world.map.min.y.to_f64() }
+    if !p.noclip && p.feet[1] < bottom-64.0 {
+        let perspective = p.perspective
+        p = Walker.new(world,p.entry,p.look)
+        p.perspective = perspective
+    }
+}
+
+/// Physics runs at 20 Hz. Camera and avatar interpolation use the fraction of
+/// the next tick. Limit catch-up after a window drag or suspended computer.
+pub fn Walker.advance(mut p: Walker, world: World, elapsed_ms: u64, input: WalkInput) {
+    p.accumulated += std.num.min(elapsed_ms,500)
+    p.pending_jump = p.pending_jump || input.jump
+    while p.accumulated >= 50 {
+        p.accumulated -= 50
+        let keys = input
+        keys.jump = keys.jump || p.pending_jump
+        p.pending_jump = false
+        p.tick(world,keys)
+    }
+}

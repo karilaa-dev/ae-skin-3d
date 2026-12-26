@@ -1,0 +1,284 @@
+namespace skin
+
+@derive(Copy)
+pub struct Parameters {
+    compact: bool = false
+    named: bool = true
+    folded: bool = false
+    wrap: bool = false
+    lighting: bool = false
+    model_width: f32 = 90.0
+}
+
+pub fn App.tool_width(a: App, compact: bool) -> f32 {
+    if a.walk.active.is_some() { return 280.0 }
+    let tool = a.paint.tool
+    let width = 30.0f32+TOOL_NAMES[tool_index(tool)].len().to_f32()*7.5
+    if tool == .Dropper && !std.os.linux() {
+        return width+142.0+if compact { 0.0 } else { 266.0 }
+    }
+    if tool is .Camera | .Dropper { return width+128.0 }
+    if tool != .Fill { width += 130.0+if compact { 66.0 } else { 172.0 } }
+    if tool is .Pencil | .Stamp | .DodgeBurn | .DarkenLighten { width += 106.0 }
+    if tool is .DodgeBurn | .DarkenLighten { width += 146.0 }
+    if tool is .Fill | .Noise | .DodgeBurn | .DarkenLighten { width += if compact { 234.0 } else { 304.0 } }
+    width
+}
+
+pub fn App.parameters(a: App, room: f32) -> Parameters {
+    let light = a.current_view() != 1 && a.s.minecraft_lighting
+    let model = 55.0f32+if a.model.name.is_empty() { 37.5f32 } else { a.model.name.len().to_f32()*7.5 }
+    let hand = if a.hand { 274.0f32 } else { 0.0f32 }
+    let available = room-28.0
+    let full = model+38.0+hand+if light { 379.0f32 } else { 0.0f32 }
+    let small = model+38.0+hand+if light || a.hand { 9.0f32 } else { 0.0f32 } +
+        if light { if a.world.is_some() { 100.0f32 } else { 76.0f32 } } else { 0.0f32 }
+    let folded = a.world.is_some() || a.tool_width(false)+full > available
+    let compact = folded && a.tool_width(false)+small > available
+    let named = !compact || a.tool_width(true)+small <= available
+    let wrap = !named && a.tool_width(true)+small-model+49.0 > available
+    Parameters { compact, folded, named:named || wrap, wrap, lighting:light, model_width:if named || wrap { (model-2.5).clamp(86.0,172.0) } else { 49.0 } }
+}
+
+pub fn Ui.outline_input(mut host: Ui, box: Rect, active: bool = false) needs { Native } {
+    host.rounded(box,if active { host.colors.accent } else { host.colors.input },6.0)
+    host.rounded(box.inset(1.0),host.colors.panel,5.0)
+}
+
+pub fn App.spinner(a: App, mut host: Ui, r: Rect, id: u64) needs { Native, std.sys.Fs } {
+    let v = a.value_range(id)
+    if a.field == "edit-number" && a.number_id == id {
+        a.text_field(mut host,r,"edit-number",a.input.value)
+        return
+    }
+    host.outline_input(r)
+    let w = if r.w < 80.0 { 0.0f32 } else { 22.0f32 }
+    if w > 0.0 {
+        host.icon_button(rect(r.x+1.0,r.y+1.0,w,r.h-2.0),"minus","decrement","Decrease",false,id,v.value>v.low,12.0)
+        host.icon_button(rect(r.right()-w-1.0,r.y+1.0,w,r.h-2.0),"plus","increment","Increase",false,id,v.value<v.high,12.0)
+    }
+    let center = rect(r.x+w,r.y+1.0,r.w-w*2.0,r.h-2.0)
+    let label = if id < 4 { "${v.value}" } else { "${v.value}${v.unit}" }
+    host.center(label,center,host.colors.text,13)
+    host.action(center,"number",id,"Enter a value from ${v.low} to ${v.high}")
+}
+
+pub fn App.parameter_value(a: App, mut host: Ui, bounds: Rect, id: u64) needs { Native, std.sys.Fs } {
+    let v = a.value_range(id)
+    let spin = bounds.w.min(104.0)
+    let track = bounds.w-spin-16.0
+    if track > 16.0 {
+        let value = (v.value-v.low).to_f32()/(v.high-v.low).to_f32()
+        host.slider(rect(bounds.x,bounds.y,track,bounds.h),value,"slider",id)
+    }
+    a.spinner(mut host,rect(bounds.right()-spin,bounds.y,spin,bounds.h),id)
+}
+
+pub fn App.model_control(a: App, mut host: Ui, r: Rect, named: bool, floating: bool = false) needs { Native, std.sys.Fs } {
+    let icon = if a.model.id.starts_with(ALEX) { "alex" } else if a.model.player() { "steve" } else { "model" }
+    let t = host.colors
+    if floating {
+        host.button(r,"","model",0,a.popup == "model")
+    } else {
+        host.box_button(r,"","model")
+    }
+    host.icon(icon,rect(r.x+8.0,r.y,16.0,r.h),t.text,15.0)
+    if named {
+        let label = if a.model.name.is_empty() { "Model" } else { a.model.name.clone() }
+        let shown = host.shortened(label,r.w-51.0)
+        host.text(shown,r.x+30.0,r.cy(),t.text,13,false,r.w-50.0)
+    }
+    host.icon("chevron-down",rect(r.right()-20.0,r.y,12.0,r.h),t.muted,12.0)
+    host.icon_button(rect(r.right()+8.0,r.cy()-15.0,30.0,30.0),"parts","parts","Body parts",a.parts.open,0,a.has_doc())
+}
+
+pub fn App.brush_control(a: App, mut host: Ui, shape: Rect, stepper: Rect, compact: bool) needs { Native, std.sys.Fs } {
+    let x = shape.x
+    let y = shape.y
+    host.rounded(shape,host.colors.canvas,6.0)
+    let left = x+2.0
+    for i in 0..2u64 {
+        let selected = a.brush_path.is_empty() && (i == 1) == a.s.brush_circle
+        let key = if i == 0 { "square" } else { "circle" }
+        let text = if i == 0 { "Square" } else { "Circle" }
+        let cell = rect(left,y+2.0,if compact { 30.0f32 } else if i == 0 { 84.0f32 } else { 74.0f32 },24.0)
+        if compact { host.icon_button(cell,key,"brush-shape",text,selected,i,true,15.0,true) }
+        else { host.labeled(cell,key,text,"brush-shape",i,selected,.Segment) }
+        left = cell.right()+2.0
+    }
+    left = stepper.x
+    y = stepper.y
+    host.outline_input(stepper)
+    host.icon_button(rect(left+1.0,y+1.0,21.0,26.0),"minus","smaller","Smaller brush ([)",false,0,a.brush.w>1,12.0)
+    let caption = if a.brush.w == a.brush.h { "${a.brush.w} px" } else { "${a.brush.w} × ${a.brush.h}" }
+    host.button(rect(left+22.0,y+1.0,46.0,26.0),caption,"brush-size")
+    host.icon_button(rect(left+60.0,y+1.0,14.0,26.0),"chevron-down","brush-size","Brush size",false,0,true,11.0)
+    host.icon_button(rect(left+83.0,y+1.0,22.0,26.0),"plus","larger","Larger brush (])",false,0,a.brush.w<256,12.0)
+}
+
+pub fn App.tool_controls(a: App, mut host: Ui, origin: Rect, rows: OptionRows, compact: bool) needs { Native, std.sys.Fs } {
+    let r = rows.heading.at_origin(origin)
+    let t = host.colors
+    if a.walk.active.is_some() {
+        host.icon("walk",rect(r.x,r.y,15.0,r.h),t.text,15.0)
+        let first = host.tr("WASD move · Ctrl sprint · Shift crouch/descend")
+        let second = host.tr("Space jump/rise · Double-tap Space to fly · Click to punch")
+        host.text(first,r.x+21.0,r.cy()-7.0,t.text,11,false,r.w-21.0)
+        host.text(second,r.x+21.0,r.cy()+7.0,t.text,11,false,r.w-21.0)
+        return
+    }
+    let tool = a.paint.tool
+    let note = a.layered() && a.pane == "notes"
+    let i = tool_index(tool)
+    let name = host.tr(if note { note_tool(a.notes.tool) } else { TOOL_NAMES[i].clone() })
+    let icon = if note { note_icon(a.notes.tool) } else { TOOL_ICONS[i].clone() }
+    host.icon(icon,rect(r.x,r.y,15.0,r.h),t.text,15.0)
+    host.text(name,r.x+21.0,r.cy(),t.text)
+    host.divider(r.right()-1.0,r.cy())
+    if rows.hint.w > 0.0 {
+        let hint = rows.hint.at_origin(origin)
+        let tip = host.shortened(host.tr(a.option_hint()),hint.w)
+        host.text(tip,hint.x,hint.cy(),t.muted)
+    }
+    if note { return }
+    if tool is .Camera | .Dropper {
+        if rows.mode.w > 0.0 { host.box_button(rows.mode.at_origin(origin),"Pick from screen","screen-color") }
+        return
+    }
+    if rows.mode.w > 0.0 {
+        let mode = rows.mode.at_origin(origin)
+        let half = (mode.w-6.0)*0.5
+        host.rounded(mode,t.canvas,6.0)
+        for j in 0..2u64 {
+            let label = if tool == .DodgeBurn { ["Dodge","Burn"][j] } else { ["Lighten","Darken"][j] }
+            host.press(rect(mode.x+2.0+(half+2.0)*j.to_f32(),mode.y+2.0,half,24.0),label,"shading",.Segment,j,a.paint.inverted == (j==1))
+        }
+    }
+    if rows.shape.w > 0.0 { a.brush_control(mut host,rows.shape.at_origin(origin),rows.stepper.at_origin(origin),compact) }
+    if rows.incremental.w > 0.0 {
+        let button = rows.incremental.at_origin(origin)
+        if a.ink().incremental { host.button(button,"Incremental","incremental",0,true) }
+        else { host.box_button(button,"Incremental","incremental") }
+    }
+    if rows.effect.w > 0.0 {
+        let effect = rows.effect.at_origin(origin)
+        if !compact {
+            let title = host.tr(a.value_range(EFFECT).label)
+            host.text(title,effect.x,effect.cy(),t.text)
+            let offset = host.width(title)+6.0
+            effect.x += offset
+            effect.w -= offset
+        }
+        if effect.w >= 60.0 { a.parameter_value(mut host,effect,EFFECT) }
+    }
+}
+
+pub fn App.hand_controls(a: App, mut host: Ui, x: f32, y: f32, room: f32) needs { Native, std.sys.Fs } {
+    let width = (room-100.0).clamp(64.0,166.0)
+    let step = (width-4.0)*0.5
+    host.rounded(rect(x,y,width,28.0),host.colors.canvas,6.0)
+    for j in 0..2u64 {
+        let label = if step < 68.0 { ["Left","Right"][j] } else { ["Left hand","Right hand"][j] }
+        host.press(rect(x+2.0+j.to_f32()*step,y+2.0,step-2.0,24.0),label,"set-hand",.Segment,j,a.s.first_person_left_hand == (j==0))
+    }
+    if room-width > 52.0 {
+        let box = rect(x+width+4.0,y,room-width-4.0,28.0)
+        host.box_button(box,"","fov")
+        let label = if box.w > 75.0 { "FOV ${a.s.first_person_fov}°" } else { "${a.s.first_person_fov}°" }
+        host.text(label,box.x+9.0,box.cy(),host.colors.text)
+        host.icon("chevron-down",rect(box.right()-23.0,y,13.0,28.0),host.colors.muted,12.0)
+    }
+}
+
+pub fn App.detail_row(mut a: App, mut host: Ui, r: Rect, p: Parameters, rows: OptionRows) needs { Native, std.sys.Fs } {
+    let t = host.colors
+    host.fill(r,t.panel)
+    a.options_scroll = a.options_scroll.min((rows.width-r.w+20.0).max(0.0))
+    let origin = rect(r.x+10.0-a.options_scroll,r.y+6.0,rows.width,rows.height)
+    host.clip(r)
+    a.tool_controls(mut host,origin,rows,p.compact)
+    let scene = rows.scene.at_origin(origin)
+    let x = scene.x
+    let y = scene.y
+    a.model_control(mut host,rect(x,y,p.model_width,28.0),p.named)
+    x += p.model_width+38.0
+    if a.hand || p.lighting { host.divider(x+8.0,y+14.0); x += 17.0 }
+    if a.hand {
+        a.hand_controls(mut host,x,y,266.0)
+        x += 274.0
+    }
+    if p.lighting {
+        if p.folded {
+            let box = rect(x,y,scene.right()-x,28.0)
+            host.box_button(box,"","quick-light")
+            host.icon("brightness",rect(x+7.0,y,15.0,28.0),t.text,15.0)
+            host.text(if a.world.is_some() { day_clock(a.s.scene_time) } else { "${a.s.light_level}" },x+27.0,y+14.0,t.text)
+            host.icon("chevron-down",rect(box.right()-19.0,y,12.0,28.0),t.muted,12.0)
+        } else {
+            host.icon("brightness",rect(x,y,15.0,28.0),t.text,15.0)
+            a.parameter_value(mut host,rect(x+21.0,y,226.0,28.0),BRIGHTNESS)
+            let toggle = rect(x+255.0,y,105.0,28.0)
+            if a.s.light_surroundings { host.button(toggle,"Surroundings","surroundings",0,true) }
+            else { host.box_button(toggle,"Surroundings","surroundings") }
+        }
+    }
+    host.unclip()
+    host.fill(rect(r.x,r.bottom()-1.0,r.w,1.0),t.line)
+}
+
+pub fn App.fov_menu(mut a: App, mut host: Ui) needs { Native,std.sys.Fs } {
+    let t = host.colors
+    let w = 282.0f32
+    let x = (a.popup_at.right()-w).clamp(6.0,host.w-w-6.0)
+    let y = if a.popup_at.bottom()+115.0 <= host.h { a.popup_at.bottom() } else { a.popup_at.y-112.0 }
+    let box = rect(x,y,w,112.0)
+    a.popup_bounds = box
+    host.action(rect(0.0,0.0,host.w,host.h),"dismiss")
+    host.popup(box)
+    host.action(box,"ignore")
+    host.text(host.tr("First-person field of view"),x+14.0,y+22.0,t.text)
+    a.parameter_value(mut host,rect(x+14.0,y+41.0,226.0,28.0),FOV)
+    host.text(host.tr("Right-drag to look around while painting"),x+14.0,y+89.0,t.muted,13,false,w-24.0)
+}
+
+pub fn App.accessories(a: App, mut host: Ui, r: Rect) needs { Native, std.sys.Fs } {
+    let t = host.colors
+    host.fill(r,t.panel)
+    let x = r.x+10.0
+    let y = r.y+6.0
+    let narrow = r.w < 660.0
+    let extra = if a.pair.elytra { if narrow { 148.0f32 } else { 252.0f32 } } else { 0.0f32 }
+    let available = ((r.w-extra-if narrow { 220.0f32 } else { 318.0f32 })*0.5).clamp(44.0,175.0)
+    for j in 0..2u64 {
+        let index = a.editor.index_of(if j == 0 { a.pair.player } else { a.pair.cape })
+        let title = if index is .Some(i) { stem(a.editor.docs[i].path) } else if j == 0 { "Choose skin" } else { "Choose cape" }
+        let width = (host.width(title)+38.0).max(66.0).min(available)
+        let label = host.shortened(title,width-26.0)
+        host.box_button(rect(x,y,width,28.0),"",if j == 0 { "skin-slot" } else { "cape-slot" })
+        host.text(label,x+9.0,y+14.0,t.text,13,false,width-26.0)
+        host.icon("chevron-down",rect(x+width-20.0,y,13.0,28.0),t.muted,12.0)
+        x += width+8.0
+    }
+    let cape = a.editor.index_of(a.pair.cape)
+    let editable = if cape is .Some(i) { !a.editor.docs[i].read_only } else { false }
+    if narrow {
+        host.icon_button(rect(x,y,30.0,28.0),"steve","edit-slot","Edit skin",!a.pair.editing_cape,0)
+        host.icon_button(rect(x+34.0,y,30.0,28.0),"capes","edit-slot","Edit cape",a.pair.editing_cape,1,editable)
+        x += 70.0
+    } else {
+        if !a.pair.editing_cape { host.button(rect(x,y,74.0,28.0),"Edit skin","edit-slot",0,true) }
+        else { host.box_button(rect(x,y,74.0,28.0),"Edit skin","edit-slot") }
+        if a.pair.editing_cape { host.button(rect(x+82.0,y,80.0,28.0),"Edit cape","edit-slot",1,true) }
+        else { host.box_button(rect(x+82.0,y,80.0,28.0),"Edit cape","edit-slot",false,editable,1) }
+        x += 170.0
+    }
+    host.rounded(rect(x,y,111.0,28.0),t.canvas,6.0)
+    host.press(rect(x+2.0,y+2.0,51.0,24.0),"Cape","accessory-mode",.Segment,0,!a.pair.elytra)
+    host.press(rect(x+53.0,y+2.0,56.0,24.0),"Elytra","accessory-mode",.Segment,1,a.pair.elytra)
+    x += 119.0
+    if a.pair.elytra {
+        if x+145.0 < r.right() { host.text("Spread",x,y+14.0,t.text); x += 52.0 }
+        if x+40.0 < r.right() { a.parameter_value(mut host,rect(x,y,(r.right()-x-8.0).min(226.0),28.0),SPREAD) }
+    }
+    host.fill(rect(r.x,r.bottom()-1.0,r.w,1.0),t.line)
+}

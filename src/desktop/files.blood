@@ -1,0 +1,306 @@
+namespace skin
+
+pub fn discover_models(mut catalog: Vec<ModelEntry>, dir: str, prefix: str = "", depth: u32 = 0) needs { std.sys.Fs } {
+    if depth > 32 || !is_dir(dir) { return }
+    let entries = std.sys.Fs.list(dir) ?? { return }
+    for entry in entries {
+        let path = join_path(dir,entry.name)
+        if entry.kind == .Dir { discover_models(mut catalog,path,"$prefix${entry.name}/",depth+1); continue }
+        let ext = extension(path)
+        if entry.kind != .File || (ext != "xml" && ext != "tcn") { continue }
+        let alias = "$prefix${stem(entry.name)}"
+        let model = load_model(path,alias) ?? { continue }
+        for id in ["$prefix${model.name}",alias.clone()] {
+            if (catalog.find_index { item => item.id == id }).is_none() {
+                catalog.push(ModelEntry { id: id.clone(), path: path.clone() })
+            }
+        }
+    }
+}
+
+pub fn App.project_from_skin(mut a: App, path: str) needs { Native,FileMove,std.sys.Fs } fails { Error } {
+    if path.is_empty() || extension(path) != "png" { return }
+    a.editor.end()
+    let project = a.project_source(path)?
+    let dir = checked_folder(a.s.skin_directories,parent(path)) ?? {
+        if a.s.skin_directories.is_empty() { fail problem("Choose a library folder first") }
+        a.s.skin_directories[0].clone()
+    }
+    let file = create_project(a.s.skin_directories,dir,"${stem(path)} Project",project)?
+    a.open_file(file,true)?
+    a.pane = "layers"
+    a.gallery = false
+    let _ = a.folded.remove(dir)
+    a.refresh()
+}
+
+/// Resolve the menu target by path. An open source contributes its unsaved
+/// pixels. A closed one can be read without changing tabs or the current undo.
+pub fn App.project_source(a: App, path: str) -> Project needs { std.sys.Fs } fails { Error } {
+    for doc in a.editor.docs {
+        if doc.path == path && !doc.layered && !doc.read_only {
+            let p = Project.new(stem(path),doc.project.composite())
+            p.model = doc.project.model.clone()
+            return p
+        }
+    }
+    let temp = Editor {}
+    open_document(mut temp,a.paths,path)?
+    if temp.docs[0].layered { fail problem("Select a PNG skin to convert") }
+    let p = Project.new(stem(path),temp.docs[0].project.composite())
+    p.model = temp.docs[0].project.model.clone()
+    p
+}
+
+pub fn App.create_new(mut a: App, kind: str, name: str) needs { Native,FileMove, std.sys.Fs } fails { Error } {
+    let id = a.chosen_model.clone()
+    let dir = a.prompt.source.clone()
+    let model = a.get_model(id)?
+    let p = Project.new("Base",model.base(a.template)?)
+    p.model = id.clone()
+    let file = ""
+    if kind == "new" {
+        let title = if extension(name) == "png" { stem(name) } else { name.clone() }
+        file = import_skin(a.s.skin_directories,dir,title,encoded(p.layers[0].texture)?)?
+    } else {
+        file = create_project(a.s.skin_directories,dir,name,p)?
+    }
+    a.open_file(file,true)?
+    if kind == "new" {
+        let i = a.editor.active
+        a.editor.docs[i].project.model = id.clone()
+        remember_model(mut a.editor.docs[i],a.paths)?
+        a.sync_document()?
+    } else { a.pane = "layers" }
+    a.s.use_texture_bases = a.template
+    a.changed()
+    let _ = a.folded.remove(a.folder)
+    a.refresh()
+    if a.gallery {
+        a.gallery_folder(dir)
+        if (a.library.find_index { entry => entry.path == file }) is .Some(index) { a.gallery_select(index)? }
+    }
+}
+
+pub fn App.set_model(mut a: App, ui: Ui, id: str) needs { std.sys.Fs, Native } fails { Error } {
+    let i = a.editor.active
+    let model = a.get_model(id)?
+    a.chosen_model = id.clone()
+    if !a.has_doc() || a.editor.docs[i].read_only { return }
+    let w = a.editor.docs[i].width()
+    let h = a.editor.docs[i].height()
+    if (w.to_f64()/h.to_f64()-model.w.to_f64()/model.h.to_f64()).abs() > 0.01 {
+        a.begin_resize(ui,model.w,model.h,true)
+        return
+    }
+    if a.editor.docs[i].layered {
+        if a.editor.model(id) { a.sync_document()? }
+    } else {
+        let path = a.editor.docs[i].path.clone()
+        let from = a.editor.docs[i].project.model.clone()
+        assign_model(mut a.editor,a.paths,path,from,id)?
+        a.sync_document()?
+    }
+}
+
+pub fn App.apply_resize(mut a: App, w: u32, h: u32, scale: bool, model: str) needs { std.sys.Fs } fails { Error } {
+    if !a.has_doc() { return }
+    a.editor.end()
+    let i = a.editor.active
+    if a.editor.docs[i].read_only { fail problem("This skin is read-only") }
+    if a.editor.docs[i].width() == w && a.editor.docs[i].height() == h {
+        let from = a.editor.docs[i].project.model.clone()
+        let path = a.editor.docs[i].path.clone()
+        assign_model(mut a.editor,a.paths,path,from,model)?
+    } else if a.editor.docs[i].layered {
+        if !a.editor.resize(w,h,scale,model) { fail problem("Could not resize the layers to those dimensions") }
+    } else {
+        // A PNG resize commits to disk immediately. Stage the write before
+        // publishing the change to the viewport or the undo stack.
+        let p = a.editor.docs[i].resized_project(w,h,scale,model)?
+        let staged = a.editor.docs[i].clone()
+        staged.project = move p
+        let temp = Editor { docs: [move staged] }
+        save_document(mut temp,a.paths,0)?
+        let result = temp.docs.pop() ?? { fail problem("Missing resized texture") }
+        a.editor.docs[i].digest = move result.digest
+        a.editor.docs[i].database_id = result.database_id
+        a.editor.docs[i].stored_model = move result.stored_model
+        a.editor.docs[i].file_id = result.file_id
+        if !a.editor.commit("Resize",move result.project) { fail problem("Could not resize this texture") }
+        a.editor.saved(i)
+        a.rescan = true
+    }
+    a.sync_document()?
+}
+
+pub fn App.import_model(mut a: App, ui: Ui, path: str) needs { Native, std.sys.Fs } fails { Error } {
+    let ext = extension(path)
+    if ext != "xml" && ext != "tcn" { fail problem("Select a Techne XML or TCN model") }
+    let _ = load_model(path,stem(path))?
+    let root = join_path(a.paths.data,"Models/Custom")
+    ensure_dir(root)?
+    let dest = available_path(root,stem(path),".$ext")?
+    create_file(dest,read_file(path,67108864)?)?
+    let id = "Custom/${stem(dest)}"
+    a.catalog.push(ModelEntry { id: id.clone(), path: dest.clone() })
+    if a.dialog == "new" || a.dialog == "project" { a.chosen_model = id.clone() }
+    else if a.gallery { a.change_gallery_model(a.catalog.len()-1)? }
+    else { a.set_model(ui,id)? }
+}
+
+pub fn App.import_pngs(mut a: App, files: Vec<str>, dir: str) needs { std.sys.Fs } fails { Error } {
+    let last = ""
+    for path in files {
+        let bytes = read_file(path)?
+        last = import_skin(a.s.skin_directories,dir,stem(path),bytes)?
+        a.rescan = true
+    }
+    if !last.is_empty() { a.open_file(last,true)?; a.refresh() }
+}
+
+pub fn App.save_as(mut a: App) needs { Native, ui.desktop.Host, std.sys.Fs } fails { Error } {
+    if !a.has_doc() { return }
+    let i = a.editor.active
+    let path = a.path()
+    let folder = if a.editor.docs[i].layered { join_path(path,"export") }
+                 else if a.editor.docs[i].read_only { a.folder.clone() } else { parent(path) }
+    if a.editor.docs[i].layered { ensure_dir(folder)? }
+    let name = if a.editor.docs[i].layered { "${basename(path)}.png" } else { basename(path) }
+    let .Some(file) = one_file("Save as PNG",["png"],folder,name)? else { return }
+    let dest = if extension(file) == "" { "$file.png" } else { file.clone() }
+    if dest == path {
+        if a.editor.docs[i].read_only { fail problem("Choose a new file for the copy") }
+        a.save(false)?
+        return
+    }
+    for doc in a.editor.docs {
+        if doc.path == dest { fail problem("Close the destination tab before replacing its file") }
+    }
+    export_png(a.editor.docs[i],dest,true)?
+    if !a.editor.docs[i].layered {
+        let model = a.editor.docs[i].project.model.clone()
+        let data = read_file(dest)?
+        let _ = identify(a.paths.database,dest,data,a.editor.docs[i].project.layers[0].texture,model)?
+    }
+    a.rescan = true
+    a.message("Saved ${basename(dest)}")
+}
+
+pub fn save_bytes(file: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    let before = if exists(file) { digest(read_file(file)?) } else { "" }
+    replace_file(file,bytes,before)?
+}
+
+pub fn App.file_command(mut a: App, ui: Ui, id: str) needs { Native,FileMove, ui.desktop.Host, std.sys.Fs } fails { Error } {
+    let current = a.path()
+    let selected = a.selected.clone()
+    match id {
+        "new" | "project" => {
+            a.chosen_model = if a.model.id.is_empty() { STEVE.clone() } else { a.model.id.clone() }
+            let title = if id == "new" { "New skin" } else { "New project" }
+            let model = a.chosen_model.clone()
+            let name = document_name(model,id == "project")
+            a.ask(ui,id,title,"",if id == "new" { "Create skin" } else { "Create project" },.Some(name))
+            a.picker = ModelPicker {}
+            a.popup_scroll = 0.0
+            a.template = a.s.use_texture_bases
+            a.prompt.source = a.folder.clone()
+            a.creation_model(model)?
+        },
+        "convert" => a.project_from_skin(current)?,
+        "folder-plus" => {
+            a.ask(ui,id,"New folder",a.folder,"Create folder",.Some(""))
+            a.prompt.source = a.folder.clone()
+        },
+        "save-as" => a.save_as()?,
+        "import" => {
+            let files = choose(Picker { title: "Import skins", multiple: true, extensions: ["png"] })?
+            let dir = a.folder.clone()
+            a.import_pngs(files,dir)?
+        },
+        "import-model" => {
+            if one_file("Import Techne model",["xml","tcn"])? is .Some(path) { a.import_model(ui,path)? }
+        },
+        "clone" => a.organize(selected,parent(selected),basename(selected),true)?,
+        "rename" | "delete" => {
+            let stamp = item_stamp(selected)?
+            let folder = is_dir(selected)
+            let name = if folder { basename(selected) } else { stem(selected) }
+            if id == "rename" {
+                a.ask(ui,id,"Rename $name","","Rename",.Some(name.clone()))
+                a.input.select(name.len(),name.len())
+            } else {
+                let detail = if folder { "The folder and its contents will be moved to the trash." } else { "The skin and its unsaved edits will be removed from the library." }
+                a.ask(ui,id,"Delete $name?",ui.tr(detail),"Move to trash")
+            }
+            a.prompt.source = selected.clone()
+            a.prompt.source_stamp = move stamp
+        },
+        "move" => a.begin_move(ui,[selected.clone()],a.folder)?,
+        "unregister" => {
+            a.ask(ui,id,"Remove library folder?","The files in $selected will stay on disk.","Remove")
+            a.prompt.source = selected.clone()
+        },
+        "reveal" => {
+            let dir = if is_dir(selected) { selected.clone() } else { parent(selected) }
+            let url = if std.os.windows() { "file:///" } else { "file://" }
+            std.enc.push_percent(mut url,dir.replace("\\","/"),.Path)
+            if !Native.open_url(nul(url)) { fail problem("Could not open the file manager") }
+        },
+        "resize" => {
+            if !a.has_doc() { return }
+            let i = a.editor.active
+            if a.editor.docs[i].read_only { fail problem("Official capes are read-only") }
+            a.begin_resize(ui,a.editor.docs[i].width(),a.editor.docs[i].height(),false)
+        },
+        "brush-file" => {
+            if one_file("Choose a brush",["png"])? is .Some(file) {
+                a.load_brush(file)?
+            }
+        },
+        "palette-in" => {
+            if one_file("Import palette",["act","aco","swtch","gpl"])? is .Some(file) {
+                a.import_palette(file)?
+            }
+        },
+        "palette-out" => {
+            let name = safe_stem(a.palette.name,"Swatches")
+            if one_file("Export palette",["act","aco","swtch","gpl"],"","$name.swtch")? is .Some(file) {
+                let data = a.palette.encode(extension(file)) ?? { fail problem("Use an ACT, ACO, SWTCH or GPL filename") }
+                save_bytes(file,data)?
+            }
+        },
+        _ => {},
+    }
+}
+
+pub fn App.import_player(mut a: App, dir: str, skin: Download) needs { std.sys.Fs } fails { Error } {
+    let file = import_skin(a.s.skin_directories,dir,skin.name,skin.data)?
+    a.open_file(file,true)?
+    let i = a.editor.active
+    a.editor.docs[i].project.model = skin.model.clone()
+    remember_model(mut a.editor.docs[i],a.paths)?
+    a.sync_document()?
+    let _ = a.folded.remove(dir)
+    a.refresh()
+    if a.gallery { a.browser.selection = file.clone(); a.browser.refresh = true }
+}
+
+pub fn App.show_palette(mut a: App, move p: Palette, keep: bool) {
+    if keep { a.s.park_palette(a.palette) }
+    a.palette = move p
+    a.selected_swatch = .None
+    a.swatches.secondary = .None
+    a.swatches.scroll = 0.0
+    a.swatches.open = true
+    a.swatch_scroll = 0.0
+    a.save_palette()
+}
+
+pub fn App.import_palette(mut a: App, file: str) needs { std.sys.Fs } fails { Error } {
+    let p = Palette.decode(extension(file),read_file(file,16777216)?) ?? { fail problem("Unsupported palette") }
+    let label = if p.name.trim().is_empty() { stem(file) } else { p.name.clone() }
+    p.name = a.s.free_palette_name(label,a.palette.name)
+    a.show_palette(move p,true)
+}

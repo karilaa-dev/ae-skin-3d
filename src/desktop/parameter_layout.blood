@@ -1,0 +1,125 @@
+namespace skin
+
+/// Tool controls are indivisible. On the compact options bar a group can
+/// start another row. The scene controls always finish at the right edge.
+pub struct OptionRows {
+    pub height: f32 = 40.0
+    pub width: f32 = 0.0
+    pub heading: Rect = ZERO_RECT
+    pub mode: Rect = ZERO_RECT
+    pub shape: Rect = ZERO_RECT
+    pub stepper: Rect = ZERO_RECT
+    pub incremental: Rect = ZERO_RECT
+    pub effect: Rect = ZERO_RECT
+    pub hint: Rect = ZERO_RECT
+    pub scene: Rect = ZERO_RECT
+}
+
+@derive(Copy)
+priv struct OptionLine {
+    room: f32
+    wrap: bool
+    x: f32 = 0.0
+    y: f32 = 0.0
+    h: f32 = 0.0
+    width: f32 = 0.0
+}
+
+priv fn OptionLine.place(mut line: OptionLine, w: f32, h: f32 = 28.0) -> Rect {
+    if line.wrap && line.x > 0.0 && line.x+w > line.room {
+        line.x = 0.0
+        line.y += line.h+8.0
+        line.h = 0.0
+    }
+    let r = rect(line.x,line.y,w,h)
+    line.width = line.width.max(r.right())
+    line.x = r.right()+8.0
+    line.h = line.h.max(h)
+    r
+}
+
+pub fn App.option_hint(a: App) -> str {
+    if a.layered() && a.pane == "notes" { return "Right-drag to pan, scroll to zoom" }
+    if a.paint.tool == .Dropper { return "Click for primary, Shift-click for secondary" }
+    if a.hand { return "Drag to look around" }
+    if a.current_view() == 1 { return "Drag to pan, scroll to zoom" }
+    "Drag to orbit, middle-drag to pan, scroll to zoom"
+}
+
+pub fn App.option_rows(a: App, mut host: Ui, room: f32, p: Parameters, floating: bool = false) -> OptionRows needs { Native } {
+    let scene = if floating { 0.0f32 } else { p.model_width+38.0 }
+    if !floating {
+        if a.hand || p.lighting { scene += 9.0 }
+        if a.hand { scene += 274.0 }
+        if p.lighting { scene += if !p.folded { 368.0f32 } else if a.world.is_some() { 100.0f32 } else { 76.0f32 } }
+    }
+    let out = OptionRows {}
+    let line = OptionLine { room,wrap:p.wrap }
+    let free = if p.wrap || floating { room } else { room-scene-8.0 }
+    let tool = a.paint.tool
+    let note = a.layered() && a.pane == "notes"
+    let hint = note || (tool is .Camera | .Dropper)
+    if a.walk.active.is_some() {
+        out.heading = line.place(free.min(354.0))
+    } else {
+        let name = if note { note_tool(a.notes.tool) } else { TOOL_NAMES[tool_index(tool)].clone() }
+        let title_width = 30.0+host.width(host.tr(name))
+        let label_height = if p.wrap && hint { 21.0f32 } else { 28.0f32 }
+        out.heading = line.place(title_width,label_height)
+        if hint {
+            let pick = !note && tool == .Dropper && !std.os.linux()
+            if pick { out.mode = line.place(134.0) }
+            if !pick || !p.compact {
+                let size = if p.wrap { room } else { free-line.x }
+                if p.wrap || floating { size = size.min(host.width(host.tr(a.option_hint()))) }
+                if size > 0.0 { out.hint = line.place(size,label_height) }
+            }
+        } else {
+            if tool is .DodgeBurn | .DarkenLighten {
+                out.mode = line.place(if tool == .DodgeBurn { 112.0 } else { 132.0 })
+            }
+            if tool != .Fill {
+                out.shape = line.place(if p.compact { 66.0 } else { 164.0 })
+                out.stepper = line.place(106.0)
+            }
+            if tool is .Pencil | .Stamp | .DodgeBurn | .DarkenLighten { out.incremental = line.place(95.0) }
+            if tool is .Fill | .Noise | .DodgeBurn | .DarkenLighten {
+                let width = 226.0f32
+                if !p.compact { width += host.width(host.tr(a.value_range(EFFECT).label))+6.0 }
+                if !p.wrap && !floating { width = width.min((free-line.x).max(0.0)) }
+                out.effect = line.place(width)
+            }
+        }
+    }
+    if !floating {
+        // The folded light button can give up its extra horizontal padding
+        // before sending the whole scene group to the next row.
+        let spare = room-line.x
+        if p.wrap && p.lighting && spare < scene && spare >= scene-6.0 { scene = spare }
+        let pos = line.place(scene,30.0)
+        out.scene = rect(pos.x.max(room-scene),pos.y,scene,28.0)
+    }
+    out.width = if floating { line.width } else { line.width.max(room) }
+    if line.y > 0.0 { out.height = line.y+line.h+13.0 }
+    out
+}
+
+pub fn Rect.at_origin(r: Rect, origin: Rect) -> Rect { rect(origin.x+r.x,origin.y+r.y,r.w,r.h) }
+
+test "wrapped option rows keep whole brush controls and allow the scene to share a short row" {
+    let line = OptionLine { room:525.0,wrap:true }
+    let _ = line.place(141.0)
+    let _ = line.place(132.0)
+    let _ = line.place(66.0)
+    let stepper = line.place(106.0)
+    let toggle = line.place(95.0)
+    let value = line.place(226.0)
+    let scene = line.place(212.0,30.0)
+    assert stepper.y == 0.0 && toggle.y == 36.0 && toggle.x == 0.0
+    assert value.y == 36.0 && scene.y == 72.0
+    line = OptionLine { room:320.0,wrap:true }
+    let _ = line.place(100.0)
+    let _ = line.place(174.0)
+    assert line.place(95.0).y == 36.0
+    assert line.place(212.0,30.0).y == 36.0
+}

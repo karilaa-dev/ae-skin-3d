@@ -1,0 +1,70 @@
+namespace skin
+
+/// Serde writes OsString as a tagged byte or UTF-16 array when the path
+/// isn't Unicode. A replacement character could identify a different file.
+/// Keep unavailable names in the original settings, out of the text UI.
+priv fn path_text(path: std.json.Value) -> Option<str> fails { Error } {
+    if path.is_str() { return path.as_str() }
+    if path.len() == 1 {
+        if (try path.get("Unix")).ok() is .Some(raw) {
+            let bytes = std.json.decode<Vec<u8>>(raw.encode()) ?? { fail problem("Invalid Unix path") }
+            if std.os.windows() || bytes.contains(0) { return .None }
+            return (try std.text.from_utf8_slice(bytes)).ok()
+        }
+        if (try path.get("Windows")).ok() is .Some(raw) {
+            let units = std.json.decode<Vec<u16>>(raw.encode()) ?? { fail problem("Invalid Windows path") }
+            if !std.os.windows() || units.contains(0) { return .None }
+            return (try std.utf16.utf16_to_utf8_strict(units)).ok()
+        }
+    }
+    fail problem("Invalid path in settings")
+}
+
+pub fn decode_settings(bytes: [u8], file: str) -> Settings fails { Error } {
+    if (try std.json.decode_bytes<Settings>(bytes)).ok() is .Some(value) { return value }
+    let fields = std.json.decode_bytes<Map<str,std.json.Value>>(bytes) ?? { fail problem("Invalid settings in $file") }
+    for key in ["last_skin","litematic_path"] {
+        let value = fields.lookup_str(key) ?? { continue }
+        if value.is_null() { continue }
+        let text = path_text(value)?
+        if text is .Some(path) { fields.insert(key.clone(),.Str(path.clone())) }
+        else { fields.insert(key.clone(),.Null) }
+    }
+    for key in ["skin_directories","imported_installations"] {
+        let values = fields.lookup_str(key) ?? { continue }
+        if !values.is_array() { fail problem("Invalid paths in $file") }
+        let paths = std.buf.new<std.json.Value>()
+        for i in 0..values.len() {
+            let raw = values.at(i) ?? { fail problem("Missing path in $file") }
+            if path_text(raw)? is .Some(path) { paths.push(.Str(path.clone())) }
+        }
+        fields.insert(key.clone(),.List { items:move paths })
+    }
+    std.json.decode<Settings>(std.json.encode(fields)) ?? { fail problem("Invalid settings in $file") }
+}
+
+pub fn retain_native_paths(old: Map<str,std.json.Value>, mut fields: Map<str,std.json.Value>) fails { Error } {
+    for key in ["last_skin","litematic_path"] {
+        let raw = old.lookup_str(key) ?? { continue }
+        if !raw.is_object() || path_text(raw)?.is_some() { continue }
+        let value = fields.lookup_str(key) ?? .Null
+        if value.is_null() { fields.insert(key.clone(),raw.clone()) }
+    }
+    for key in ["skin_directories","imported_installations"] {
+        let originals = old.lookup_str(key) ?? { continue }
+        let items = fields.lookup_str(key) ?? { continue }
+        let result = std.buf.new<std.json.Value>()
+        let next = 0u64
+        for i in 0..originals.len() {
+            let raw = originals.at(i) ?? { continue }
+            if raw.is_object() && path_text(raw)?.is_none() {
+                result.push(move raw)
+            } else if next < items.len() {
+                result.push(items.at(next) ?? { continue })
+                next += 1
+            }
+        }
+        for i in next..items.len() { result.push(items.at(i) ?? { continue }) }
+        fields.insert(key.clone(),.List { items:move result })
+    }
+}

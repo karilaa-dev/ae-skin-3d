@@ -1,0 +1,6 @@
+# Keep the Blood workspace and the hashes of its inputs identical on Windows.
+*.blood text eol=lf
+package.lock text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+tools/* text eol=lf

@@ -1,0 +1,149 @@
+namespace skin
+
+// The first four controls are the active RGB(A) or HSV(A) channels.
+pub const EFFECT: u64 = 4
+pub const BRIGHTNESS: u64 = 5
+pub const ANGLE: u64 = 6
+pub const FOV: u64 = 7
+pub const TIME_OF_DAY: u64 = 8
+pub const SPREAD: u64 = 9
+
+pub fn RangeSetting.number(r: RangeSetting, text: str) -> i32 fails { Error } {
+    let raw = text.trim()
+    if !r.unit.is_empty() { raw = (raw.strip_suffix(r.unit) ?? raw.clone()).trim() }
+    let x = std.num.parse_i32(raw) ?? (r.low-1)
+    if x < r.low || x > r.high { fail problem("Enter a whole number from ${r.low} to ${r.high}${r.unit}") }
+    x
+}
+
+pub fn App.value_range(a: App, id: u64, defaults: bool = false) -> RangeSetting {
+    if id < 4 {
+        let c = a.current()
+        if defaults {
+            let ink = Paint {}
+            c = if a.picking_secondary { ink.secondary } else { ink.primary }
+        }
+        if !a.hsv_channels || id == 3 {
+            return range_setting(["R","G","B","A"][id],0,255,c[id].to_i32())
+        }
+        let components = if defaults { hsv(c) } else { a.hsv }
+        if id == 0 { return range_setting("H",0,360,components[0].round().to_i32(),"°") }
+        return range_setting(if id == 1 { "S" } else { "V" },0,100,(components[id]*100.0).round().to_i32(),"%")
+    }
+    if id == SPREAD { return range_setting("Spread",0,100,if defaults { 0 } else { (a.spread*100.0).round().to_i32() },"%") }
+    if id == EFFECT {
+        let (label,amount) = match a.paint.tool {
+            .Fill => ("Threshold",if defaults { 0.0f32 } else { a.s.flood_fill_threshold }),
+            .Noise => ("Saturation",if defaults { 0.20f32 } else { a.s.noise_saturation }),
+            .DarkenLighten => ("Exposure",if defaults { 0.25f32 } else { a.s.darken_lighten_exposure }),
+            _ => ("Exposure",if defaults { 0.70f32 } else { a.s.dodge_burn_exposure }),
+        }
+        return range_setting(label,0,100,(amount*100.0).round().to_i32(),"%")
+    }
+    let key: u64 = match id { BRIGHTNESS => 7, ANGLE => 8, TIME_OF_DAY => 12, _ => 6 }
+    if defaults { Settings {}.range(key) } else { a.s.range(key) }
+}
+
+pub fn App.set_value(mut a: App, id: u64, x: i32) {
+    if id < 4 {
+        let c = a.current()
+        if id < 3 && a.hsv_channels {
+            let h = a.hsv
+            h[id] = if id == 0 { x.to_f64() } else { x.to_f64()/100.0 }
+            a.select_color(from_hsv(h[0],h[1],h[2],c[3]))
+            a.hsv = h
+        } else {
+            let old = a.hsv
+            c[id] = x.to_u8()
+            a.select_color(c)
+            if id == 3 { a.hsv = old }
+        }
+        return
+    }
+    match id {
+        EFFECT => {
+            let v = x.to_f32()/100.0
+            match a.paint.tool {
+                .Noise => { a.s.noise_saturation = v },
+                .DodgeBurn => { a.s.dodge_burn_exposure = v },
+                .DarkenLighten => { a.s.darken_lighten_exposure = v },
+                _ => { a.s.flood_fill_threshold = v },
+            }
+        },
+        BRIGHTNESS => { a.s.light_level = x.to_u32() },
+        ANGLE => { a.s.light_angle = x },
+        SPREAD => { a.spread = x.to_f32()/100.0; a.invalidate(); return },
+        FOV => { a.s.first_person_fov = x.to_u32() },
+        TIME_OF_DAY => { a.s.scene_time = x.to_u32() },
+        _ => { return },
+    }
+    a.changed()
+}
+
+pub fn App.value_slider(a: App, mut ui: Ui, r: Rect, id: u64, title_width: f32) needs { Native } {
+    let v = a.value_range(id)
+    let t = ui.colors
+    let label = match id { BRIGHTNESS => "Brightness", ANGLE => "Angle", FOV => "FOV", _ => v.label.clone() }
+    ui.text(label,r.x,r.cy(),if id < 4 { t.muted } else { t.text },if id < 4 { 12 } else { 13 },false,title_width)
+    let field = rect(r.right()-48.0,r.y+1.0,48.0,r.h-2.0)
+    let scale = rect(r.x+title_width,r.y,r.w-title_width-53.0,r.h)
+    if scale.w > 12.0 { ui.slider(scale,(v.value-v.low).to_f32()/(v.high-v.low).to_f32(),"slider",id) }
+    if a.field == "edit-number" && a.number_id == id { a.text_field(mut ui,field,"edit-number",a.input.value) }
+    else {
+        ui.rounded(field,if ui.over(field) { t.hover } else { t.surface },4.0)
+        ui.center("${v.value}${v.unit}",field,t.text,12)
+        ui.action(field,"number",id,"Enter a value from ${v.low} to ${v.high}")
+    }
+}
+
+pub fn App.input_value(mut a: App, ui: Ui, id: u64) needs { Native } {
+    let v = a.value_range(id)
+    a.number_id = id
+    a.focus(ui,"edit-number","${v.value}")
+}
+
+pub fn App.finish_value(mut a: App, ui: Ui) -> bool needs { Native } {
+    let k = a.number_id
+    let v = a.value_range(k)
+    match (try v.number(a.input.value)) {
+        .Ok(x) => { a.set_value(k,x); a.blur(ui); true },
+        .Err(err) => { a.message(err.message); a.input.select_all(); false },
+    }
+}
+
+pub fn App.reset_slider(mut a: App, id: str, key: u64) {
+    match id {
+        "slider" | "channel" => { let v = a.value_range(key,true); a.set_value(key,v.value); return },
+        "pref-range" => { a.s.set_range(key,Settings {}.range(key).value); a.guide_stamp = "" },
+        "pref-channel" => {
+            if a.prefs.color is .Some(i) {
+                a.drag = "pref-channel"
+                a.drag_arg = key
+                a.adjust_pref(Settings {}.pref_color(i)[key].to_f32()/255.0)
+                a.drag = ""
+            }
+        },
+        "scene-time" => { a.scenes.options.time = 6000; a.scenes.dirty = true; return },
+        "hue" => {
+            let old = a.hsv_channels
+            a.hsv_channels = true
+            let n: u64 = if a.s.square_color_picker { 0 } else { 2 }
+            let v = a.value_range(n,true)
+            a.set_value(n,v.value)
+            a.hsv_channels = old
+            return
+        },
+        _ => { return },
+    }
+    a.changed()
+}
+
+test "numeric editors accept whole units and reject invalid or out of range values" {
+    let exposure = range_setting("Exposure",0,100,70,"%")
+    assert exposure.number(" 7 % ")? == 7
+    assert (try exposure.number("7.0")).is_err()
+    assert (try exposure.number("101%")).is_err()
+    assert (try exposure.number("")).is_err()
+    assert Settings {}.range(8).number("-90°")? == -90
+    assert Settings {}.range(6).number("99")? == 99
+}

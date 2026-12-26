@@ -1,0 +1,158 @@
+namespace skin
+
+test "perspective raster interpolates texture coordinates, clips behind the eye and keeps blank paint targets" {
+    let frame = Frame.new(32, 32, [0,0,0,255])
+    let proj = Projection.new(32, 32, 90.0, 0.1)
+    let img = blank(2,2)
+    put(mut img, 0, [1,2,3,255])
+    let q = Quad { p: [
+        math.Vec3.new(-1.0,1.0,-1.0), math.Vec3.new(1.0,1.0,-1.0),
+        math.Vec3.new(1.0,-1.0,-1.0), math.Vec3.new(-1.0,-1.0,-1.0)
+    ], uv: [math.Vec2.ZERO, math.Vec2.X, math.Vec2.ONE, math.Vec2.Y] }
+    let mat = Material { id: surface_id(2, 4, true), editable: true }
+    frame.quad(q, proj, img, mat)
+    assert texel(frame.pixels, 3, 3) == [1,2,3,255]
+    assert frame.hit(3,3,true) == .Some(Hit { x: 0, y: 0, part: 2, face: 4, accessory: true })
+    assert frame.hit(28,28,true).is_none()
+    assert frame.hit(28,28) == .Some(Hit { x: 1, y: 1, part: 2, face: 4, accessory: true })
+    let clipped = Frame.new(32,32,[0,0,0,255])
+    q.p[1].z = 1.0
+    q.p[2].z = 1.0
+    clipped.quad(q, proj, img, mat)
+    assert clipped.hit(30,15).is_none()
+}
+
+priv fn fixture(name: str) -> image.Image needs { std.sys.Fs } fails { Error } {
+    skin_png(read_file("tests/fixtures/steve-$name-v2.1.0.0.png")?)?
+}
+
+priv fn differences(frame: image.Image, reference: image.Image, left: u32, top: u32, raised: bool = false) -> u64 {
+    let count = 0u64
+    for y in 0..reference.h {
+        for x in 0..reference.w {
+            let a = texel(frame, left + x, top + y)
+            let b = texel(reference,x,y)
+            // The historical capture uses unit normals on the striped walls.
+            // Accept the two shades produced by nonuniform layer scaling too.
+            if raised && b == [19,148,104,255] && a == [18,139,97,255] { continue }
+            if raised && b == [13,99,70,255] && a == [13,97,68,255] { continue }
+            for i in 0..3u64 {
+                if (a[i].to_i32() - b[i].to_i32()).abs() > 1 { count += 1; break }
+            }
+        }
+    }
+    count
+}
+
+test "renderer matches four reference crops" {
+    provide { std.sys.Host } {
+        let m = load_model("assets/Models/Players/Steve.xml", STEVE)?
+        let skin = m.base()?
+        let names = ["front","orbit","left","right"]
+        let left = [392u32,391,38,678]
+        let top = [141u32,144,414,414]
+        for i in 0..4u64 {
+            let h = if i < 2 { 575u32 } else { 591u32 }
+            let camera = Camera {}
+            if i == 1 { camera.orbit(930.0,130.0,48.0) }
+            let opts = ViewOptions { hand: if i == 2 { .Left } else if i == 3 { .Right } else { .None } }
+            let view = View.new(m,camera,opts,930,h)
+            let frame = Frame.new(930,h,[135,206,235,255])
+            frame.model(view,m,skin)
+            let reference = fixture(names[i])?
+            let delta = differences(frame.pixels,reference,left[i],top[i])
+            assert delta <= 32
+        }
+    }
+}
+
+test "raised skin walls match the reference in both mesh modes" {
+    provide { std.sys.Host } {
+        let model = load_model("assets/Models/Players/Steve.xml",STEVE)?
+        let img = skin_png(read_file("tests/fixtures/steve-striped-input.png")?)?
+        let expected = fixture("raised")?
+        let camera = Camera {}
+        camera.orbit(930.0,130.0,48.0)
+        let cache: Vec<Shell> = []
+        for fast in [true,false] {
+            let opt = ViewOptions { layers: true, fast_layers: fast }
+            let view = View.new(model,camera,opt,930,575)
+            let f = Frame.new(930,575,[135,206,235,255])
+            prepare_shells(mut cache,model,img,opt)
+            f.model(view,model,img,false,cache)
+            let delta = differences(f.pixels,expected,386,136,true)
+            assert delta <= 32
+        }
+    }
+}
+
+test "editing a raised layer keeps the same pixels and hits as rebuilding its mesh" {
+    provide { std.sys.Host } {
+        let model = load_model("assets/Models/Players/Steve.xml",STEVE)?
+        let cam = Camera { yaw:-0.4,pitch:0.1 }
+        let cache: Vec<Shell> = []
+        let img = blank(64,64)
+        for fast in [false,true] {
+            let opt = ViewOptions { layers:true,fast_layers:fast }
+            let view = View.new(model,cam,opt,160,140)
+            prepare_shells(mut cache,model,img,opt)
+            for xy in [[40u32,8],[41,8],[23,37],[42,8]] {
+                let patch = Face { x:xy[0],y:xy[1],w:1,h:1 }
+                for alpha in [255u8,187,132,0] {
+                    put(mut img,(xy[1]*64+xy[0]).to_u64(),[215,100,40,alpha])
+                    prepare_shells(mut cache,model,img,opt,.Some(patch))
+                    let warm = Frame.new(160,140,[0;4])
+                    let fresh = Frame.new(160,140,[0;4])
+                    warm.model(view,model,img,false,cache)
+                    fresh.model(view,model,img)
+                    assert warm.pixels.pixels == fresh.pixels.pixels
+                    for j in 0..model.parts.len() {
+                        if !raised_part(model.parts[j],opt) { continue }
+                        let check = Shell {}
+                        check.update(model.parts[j],img,opt)
+                        assert cache[j].faces.len() == check.faces.len()
+                    }
+                    for y in 0..35i32 {
+                        for x in 0..40i32 {
+                            assert warm.hit(4*x,4*y) == fresh.hit(4*x,4*y)
+                            assert warm.hit(4*x,4*y,true) == fresh.hit(4*x,4*y,true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "paint sees empty outer layers, a sample sees the chest, and a cape blocks edits from behind" {
+    provide { std.sys.Host } {
+        let m = load_model("assets/Models/Players/Steve.xml",STEVE)?
+        let atlas = blank(64,64)
+        let c = Camera {}
+        for raised in [false,true] {
+            let opt = ViewOptions { layers: raised }
+            let view = View.new(m,c,opt,400,400)
+            let f = Frame.new(400,400,[0,0,0,255])
+            f.model(view,m,atlas)
+            let .Some(hit) = f.hit(200,200) else { fail problem("Blank chest not editable") }
+            assert m.parts[hit.part].kind == "ChestArmor"
+            let .Some(sample) = f.hit(200,200,true) else { fail problem("No base sample") }
+            assert m.parts[sample.part].kind == "Chest"
+            assert m.parts[sample.part].faces[sample.face].bounds(64,64) == Face { x: 20, y: 20, w: 8, h: 12 }
+        }
+        for part in mut m.parts { part.visible = !part.overlay }
+        let cape = load_model("assets/Models/Players/Cape.xml",CAPE)?
+        let cloth = blank(64,32)
+        for i in 0..2048u64 { put(mut cloth,i,[255,255,255,255]) }
+        c.snap_direction(math.Vec3.Z)
+        for edit in [false,true] {
+            let view = View.new(m,c,ViewOptions { edit_accessory: edit },400,400)
+            let f = Frame.new(400,400,[0,0,0,255])
+            f.model(view,m,atlas)
+            f.model(view,cape,cloth,true)
+            assert f.hit(200,200).is_some() == edit
+            let .Some(h) = f.hit(200,200,true) else { fail problem("No cape sample") }
+            assert h.accessory
+        }
+    }
+}

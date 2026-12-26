@@ -1,0 +1,204 @@
+namespace skin
+
+// Keep controls and custom painting in one ordered display list. In particular
+// a dialog can cover a toolbar and a clipping rect can bisect a scrolling row.
+@derive(Copy, Eq)
+enum Operation {
+    Fill { box:Rect, color:u32, radius:f32, alpha:u8 }
+    Border { box:Rect, color:u32, alpha:u8 }
+    Line { from_x:f32, from_y:f32, to_x:f32, to_y:f32, color:u32, alpha:u8 }
+    Clip { box:Rect }
+    Unclip
+    Image { sprite:Sprite, box:Rect, tint:u32, alpha:u8, width:f32 }
+    Tile { sprite:Sprite, box:Rect }
+    Component { index:u64 }
+    Crosshair { box:Rect }
+    Capture { box:Rect, divider:Rect }
+}
+
+pub fn Ui.fill(mut ui: Ui, r: Rect, rgb: u32, alpha: u8 = 255) needs { Native } {
+    ui.rounded(r,rgb,0.0,alpha)
+}
+
+pub fn Ui.rounded(mut ui: Ui, r: Rect, rgb: u32, radius: f32 = 5.0, alpha: u8 = 255) needs { Native } {
+    if r.w > 0.0 && r.h > 0.0 && alpha > 0 { ui.ops.push(.Fill { box:r, color:rgb, radius, alpha }) }
+}
+
+pub fn Ui.line(mut ui: Ui, x: f32, y: f32, x2: f32, y2: f32, rgb: u32, alpha: u8 = 255) needs { Native } {
+    ui.ops.push(.Line { from_x:x, from_y:y, to_x:x2, to_y:y2, color:rgb, alpha })
+}
+
+pub fn Ui.border(mut ui: Ui, r: Rect, rgb: u32, alpha: u8 = 255) needs { Native } {
+    ui.ops.push(.Border { box:r, color:rgb, alpha })
+}
+
+pub fn Rect.intersection(r: Rect, other: Rect) -> Rect {
+    let x = r.x.max(other.x)
+    let y = r.y.max(other.y)
+    rect(x,y,(r.right().min(other.right())-x).max(0.0),(r.bottom().min(other.bottom())-y).max(0.0))
+}
+
+pub fn Ui.clip(mut ui: Ui, r: Rect) needs { Native } {
+    let n = ui.clip_stack.len()
+    let box = if n == 0 { r } else { r.intersection(ui.clip_stack[n-1]) }
+    ui.ops.push(.Clip { box })
+    ui.clip_stack.push(box)
+}
+
+pub fn Ui.unclip(mut ui: Ui) needs { Native } {
+    let _ = ui.clip_stack.pop() ?? { return }
+    if ui.clip_stack.is_empty() { ui.ops.push(.Unclip) }
+    else { ui.ops.push(.Clip { box:ui.clip_stack[ui.clip_stack.len()-1] }) }
+}
+
+pub fn Ui.blit(mut ui: Ui, sprite: Sprite, r: Rect, color: u32 = 0xffffff, alpha: u8 = 255, max_w: f32 = 0.0) needs { Native } {
+    if sprite.handle != 0 && r.w > 0.0 && r.h > 0.0 {
+        ui.ops.push(.Image { sprite, box:r, tint:color, alpha, width:max_w })
+    }
+}
+
+priv fn corner_mask(renderer: u64, radius: u32) -> u64 needs { Native } {
+    let size = radius*2+2
+    let image = blank(size,size)
+    let mid = size.to_f32()*0.5
+    for y in 0..size {
+        for x in 0..size {
+            let dx = ((x.to_f32()+0.5-mid).abs()-1.0).max(0.0)
+            let dy = ((y.to_f32()+0.5-mid).abs()-1.0).max(0.0)
+            let a = (radius.to_f32()+0.5-(dx*dx+dy*dy).sqrt()).clamp(0.0,1.0)
+            put(mut image,(y*size+x).to_u64(),[255,255,255,(a*255.0).round().to_u8()])
+        }
+    }
+    let handle = Native.texture(renderer,RGBA32,0,size.to_i32(),size.to_i32())
+    if handle != 0 {
+        let _ = Native.upload(handle,0,image.pixels,size.to_i32()*4)
+        let _ = Native.pixel_mode(handle,1)
+        let _ = Native.texture_blend(handle,1)
+    }
+    handle
+}
+
+priv fn Ui.paint_rect(mut host: Ui, box: Rect, color: u32, radius: f32, alpha: u8 = 255) needs { Native } {
+    if box.w <= 0.0 || box.h <= 0.0 { return }
+    let d = radius.min(box.w*0.5).min(box.h*0.5).clamp(0.0,32.0).floor()
+    if d >= 1.0 {
+        let i = d.to_u64()
+        if host.masks[i] == 0 { host.masks[i] = corner_mask(host.renderer,i.to_u32()) }
+        let mask = host.masks[i]
+        let rgb = rgba(color)
+        if mask != 0 {
+            let _ = Native.tint(mask,rgb[0],rgb[1],rgb[2])
+            let _ = Native.alpha(mask,alpha)
+            let _ = Native.nine(host.renderer,mask,0,d,d,d,d,1.0,box.values())
+            return
+        }
+    }
+    host.ink(color,alpha)
+    let _ = Native.fill(host.renderer,box.values())
+}
+
+priv fn Ui.paint_widget(mut host: Ui, index: u64) needs { Native } {
+    if index >= host.kit.display.widgets.len() { return }
+    let m = host.kit.display.widgets[index]
+    let t = host.colors
+    let kind = host.kit.model.items[index].kind
+    let icon = host.kit.model.items[index].icon
+    let size = host.kit.model.items[index].icon_size
+    let text = host.kit.model.items[index].caption
+    let active = host.kit.model.items[index].active
+    let enabled = host.kit.model.items[index].enabled
+    let r = m.bounds
+    let hovered = enabled && m.state & ui.engine.HOVER != 0
+    let down = enabled && m.state & ui.engine.PRESS != 0
+    let ink = m.color ?? t.text
+    if kind == .Segment && !active && !hovered { ink = t.muted }
+    let alpha = if enabled { 255u8 } else { 96u8 }
+    match kind {
+        .Switch => {
+            // Compact gallery and popover rows use eight points of padding.
+            // The settings list uses the kit's full sixteen-point inset.
+            let inset = if host.kit.model.items[index].bounds.h < 34.0 { 8.0f32 } else { 16.0f32 }
+            let track = rect(r.right()-inset-28.0,m.track.cy()-8.0,28.0,16.0)
+            let ratio = ((m.knob.cx()-m.track.x-m.track.h*0.5)/(m.track.w-m.track.h).max(1.0)).clamp(0.0,1.0)
+            let knob = rect(track.x+2.0+ratio*12.0,track.y+2.0,12.0,12.0)
+            host.paint_rect(track,if active { t.accent } else { t.track },8.0,alpha)
+            host.paint_rect(knob,t.thumb,6.0)
+            host.paint_image(text,rect(r.x+8.0,(r.cy()-text.h*0.5).round(),text.w,text.h),t.text,alpha,(track.x-r.x-16.0).max(1.0))
+            return
+        },
+        .Range => {
+            let track = m.track.inset(-1.0)
+            host.paint_rect(track,t.line,3.0)
+            if m.filled.w > 0.0 { host.paint_rect(m.filled.inset(-1.0),t.accent,3.0) }
+            let knob = m.knob.inset(1.0)
+            host.paint_rect(knob,if down || hovered { t.accent } else { t.input },knob.h*0.5)
+            host.paint_rect(knob.inset(1.0),t.thumb,knob.h*0.5-1.0)
+            return
+        },
+        .Default => {
+            host.paint_rect(r,t.line,m.radius)
+            host.paint_rect(r.inset(1.0),if down || active { t.selected } else if hovered { t.hover } else { t.panel },m.radius-1.0)
+            ink = t.text
+        },
+        .Danger => {
+            host.paint_rect(r,if down { 0xca2828 } else if hovered { 0xe73737 } else { 0xf84343 },m.radius,alpha)
+            ink = 0xffffff
+        },
+        .Primary => {
+            host.paint_rect(r,if down { t.primary_down } else if hovered { t.primary_over } else { t.primary },m.radius,alpha)
+            ink = t.primary_text
+        },
+        _ => {
+            let fill = r
+            let radius = m.radius
+            if kind == .Field && active { host.paint_rect(r.inset(-2.5),t.accent,radius+2.5,120) }
+            if m.border is .Some(c) {
+                host.paint_rect(r,c,radius)
+                fill = r.inset(1.0)
+                radius -= 1.0
+            }
+            if m.background is .Some(c) { host.paint_rect(fill,c,radius) }
+        },
+    }
+    if kind == .Field { return }
+    let gap = if icon.handle != 0 && text.handle != 0 { 6.0f32 } else { 0.0f32 }
+    let width = if icon.handle == 0 { 0.0f32 } else { size+gap }
+    let x = (r.cx()-(text.w+width)*0.5).max(r.x).round()
+    if icon.handle != 0 { host.paint_image(icon,rect(x,(r.cy()-size*0.5).round(),size,size),ink,alpha) }
+    if text.handle != 0 { host.paint_image(text,rect(x+width,(r.cy()-text.h*0.5).round(),text.w,text.h),ink,alpha,(r.w-width).max(1.0)) }
+}
+
+fn Ui.paint_operations(mut host: Ui, first: u64, end: u64) needs { Native } {
+    for i in first..end {
+        let op = host.ops[i]
+        match op {
+            .Fill { box,color,radius,alpha } => host.paint_rect(box,color,radius,alpha),
+            .Image { sprite,box,tint,alpha,width } => host.paint_image(sprite,box,tint,alpha,width),
+            .Component { index } => host.paint_widget(index),
+            .Tile { sprite,box } => { let _ = Native.repeat_image(host.renderer,sprite.handle,0,1.0,box.values()) },
+            .Border { box,color,alpha } => {
+                host.ink(color,alpha)
+                let _ = Native.outline(host.renderer,box.values())
+            },
+            .Line { from_x,from_y,to_x,to_y,color,alpha } => {
+                host.ink(color,alpha)
+                let _ = Native.line(host.renderer,from_x,from_y,to_x,to_y)
+            },
+            .Clip { box } => {
+                let r = [box.x.to_i32(),box.y.to_i32(),box.w.max(0.0).to_i32(),box.h.max(0.0).to_i32()]
+                let _ = Native.clip(host.renderer,.Some(r))
+            },
+            .Unclip => { let _ = Native.clip(host.renderer,.None) },
+            .Crosshair { box } => host.paint_crosshair(box),
+            .Capture { box,divider } => { host.shot = host.read_canvas(box,divider) ?? blank(0,0) },
+        }
+    }
+}
+
+pub fn Ui.end(mut host: Ui) needs { Native } {
+    host.kit.present(host.w,host.h,host.colors)
+    let first = host.paint_chrome()
+    host.paint_operations(first,host.ops.len())
+    host.ops.clear()
+    let _ = Native.present(host.renderer)
+}

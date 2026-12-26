@@ -1,0 +1,471 @@
+namespace skin
+
+/// All open skins, including a paired cape, share a single edit history.
+/// Widgets refer to library rows by index and documents by stable ID.
+pub struct App {
+    pub mac: MacBar = MacBar {}
+    pub updates: Updates = Updates {}
+    pub paths: Paths
+    pub catalog_editor: Catalog = Catalog {}
+    pub languages: Languages = Languages {}
+    pub s: Settings
+    pub editor: Editor = Editor {}
+    pub library: Vec<Entry> = []
+    pub waiting: Vec<u64> = []
+    pub reverse_sort: bool = false
+    pub library_epoch: u64 = 0
+    pub visible: Vec<u64> = []
+    pub folded: Set<str> = Set.new<str>()
+    pub selected: str = ""
+    pub folder: str = ""
+    pub query: str = ""
+    pub scroll: f32 = 0.0
+    pub gallery: bool = false
+    pub browser: Gallery = Gallery {}
+    pub gallery_scroll: f32 = 0.0
+    pub tab_scroll: f32 = 0.0
+    pub shown_tab: u64 = 0
+    pub catalog: Vec<ModelEntry>
+    pub model: Model = Model {}
+    pub pair: Pair = Pair {}
+    pub cape_choice: Option<u64> = .None
+    pub capes: Vec<Cape> = []
+    pub nav: Navigation = Navigation {}
+    pub camera: Camera = Camera {}
+    pub sheet: Sheet = Sheet {}
+    pub image: image.Image = blank(0,0)
+    pub image_dirty: bool = true
+    // None requests a complete rebuild. An empty patch only moves the
+    // preview. Each renderer can skip revisions while its pane is hidden.
+    dirty_area: Option<Face> = .None
+    preview_area: Face = EMPTY_FACE
+    image_area: Option<Face> = .None
+    pub image_revision: u64 = 0
+    pub split_drag: SplitDrag = SplitDrag {}
+    pub sheet_revision: u64 = 0
+    pub shell_revision: u64 = 0
+    pub gallery_revision: u64 = 0
+    pub dpi: f32 = 1.0
+    pub frame: Frame = Frame.new(0,0,[0,0,0,0])
+    pub shells: Vec<Shell> = []
+    pub grass: image.Image
+    pub guide: image.Image = blank(0,0)
+    pub guide_stamp: str = ""
+    pub pair_guide_stamp: str = ""
+    pub tiny: image.Image = blank(0,0)
+    pub placement: Placement = Placement {}
+    pub scenes: SceneBrowser = SceneBrowser {}
+    pub world_revision: u64 = 0
+    pub world: Option<World> = .None
+    pub assets: Option<WorldAssets> = .None
+    pub textures: Option<WorldTextures> = .None
+    pub pending_scene: str = ""
+    pub paint: Paint = Paint { tool:.Camera }
+    pub brush: Brush = Brush {}
+    pub brush_path: str = ""
+    pub picking_secondary: bool = false
+    pub hsv: [f64;3] = [0.0,0.0,1.0]
+    pub other_hsv: [f64;3] = [0.0,0.0,0.0]
+    pub ramps: Option<RampKey> = .None
+    pub strip_color: u32 = std.u32.MAX
+    pub cached_hue: f64 = -1.0
+    pub wheel: bool = false
+    pub library_height: f32 = 0.0
+    pub prefs: Preferences = Preferences {}
+    pub drag_path: str = ""
+    pub drag_source: u64 = 0
+    pub wayland: WaylandDrag = WaylandDrag {}
+    pub drops: Vec<str> = []
+    pub dropping: bool = false
+    pub drop_x: f32 = 0.0
+    pub drop_y: f32 = 0.0
+    pub drag_over: str = ""
+    pub hover_since: u64 = 0
+    pub palette: Palette = Palette {}
+    pub swatches: SwatchPanel = SwatchPanel {}
+    pub swatch_scroll: f32 = 0.0
+    pub pane: str = "colors"
+    pub notes: NoteState = NoteState {}
+    pub presets_scroll: f32 = 0.0
+    pub layers_scroll: f32 = 0.0
+    pub left: f32 = 260.0
+    pub requested_sidebar: f32 = 260.0
+    pub rows_scroll: f32 = 0.0
+    pub docks: FloatingScroll = FloatingScroll {}
+    pub tools_scroll: f32 = 0.0
+    pub options_scroll: f32 = 0.0
+    pub split: f32 = 0.0
+    pub color_scroll: f32 = 0.0
+    pub sidebar: bool = true
+    pub toolbar: bool = true
+    pub full: bool = false
+    pub walk: Walkthrough = Walkthrough {}
+    pub hand: bool = false
+    pub swing: f32 = 0.0
+    pub spread: f32 = 0.0
+    pub phase: f32 = 0.0
+    pub stride: f32 = 0.0
+    pub parts: PartsPanel = PartsPanel {}
+    pub popup: str = ""
+    pub picker: ModelPicker = ModelPicker {}
+    pub popup_at: Rect = rect(0.0,0.0,0.0,0.0)
+    pub popup_scroll: f32 = 0.0
+    pub popup_index: Option<u64> = .None
+    pub popup_arg: u64 = 0
+    pub popup_bounds: Rect = rect(0.0,0.0,0.0,0.0)
+    pub layers: LayerSelection = LayerSelection {}
+    pub selected_swatch: Option<u64> = .None
+    pub chosen_model: str = "Players/Steve"
+    pub template: bool = true
+    pub resize_scale: bool = true
+    pub modal_arg: u64 = 0
+    pub modal_text: str = ""
+    pub prompt: Prompt = Prompt {}
+    pub modal_error: str = ""
+    pub preview: Preview = Preview {}
+    pub detached: bool = false
+    pub dialog: str = ""
+    pub answer: str = ""
+    pub field: str = ""
+    pub input: ui.TextField = ui.TextField {}
+    pub player: str = ""
+    pub hsv_channels: bool = false
+    pub number_id: u64 = 0
+    pub render_micros: u64 = 0
+    pub drag: str = ""
+    pub drag_arg: u64 = 0
+    pub drag_box: Rect = rect(0.0,0.0,0.0,0.0)
+    pub last_x: f32 = 0.0
+    pub last_y: f32 = 0.0
+    pub limit_face: bool = false
+    pub last_texel: Option<[u32;2]> = .None
+    pub hover: Option<[u32;2]> = .None
+    pub face: Option<Face> = .None
+    pub volume: Rect = rect(0.0,0.0,0.0,0.0)
+    pub flat: Rect = rect(0.0,0.0,0.0,0.0)
+    pub notice: str = ""
+    pub notice_until: u64 = 0
+    pub title: str = ""
+    pub capture: str = ""
+    pub snapshot: image.Image = blank(0,0)
+    pub clipboard_active: bool = false
+    pub screen_picker: ScreenPicker = ScreenPicker {}
+    pub redraw: bool = true
+    pub render: bool = true
+    pub stopped: bool = false
+    pub config_dirty: bool = false
+    pub rescan: bool = false
+    check_library: bool = false
+}
+
+pub fn App.new(move paths: Paths, move settings: Settings) -> App needs { std.sys.Fs } fails { Error } {
+    ensure_dir(paths.data)?
+    let catalog = model_catalog(paths.assets)
+    discover_models(mut catalog,join_path(paths.data,"Models"))
+    let grass = skin_png(read_file(join_path(paths.assets,"assets/grass.png"))?)?
+    let a = App { paths: move paths, s: move settings, catalog: move catalog, grass: move grass }
+    a.languages = Languages.load(a.paths)?
+    a.template = a.s.use_texture_bases
+    a.capes = official_capes(a.paths.assets)?
+    a.brush = Brush.new(a.s.brush_size,a.s.brush_circle)
+    if a.s.swatches.is_empty() && a.s.swatch_palette.is_empty() {
+        let bytes = read_file(join_path(a.paths.assets,"assets/Quick Picks.swtch")) ?? []
+        a.palette = Palette.decode("swtch",bytes) ?? Palette {}
+        a.palette.name = "Quick Picks"
+    } else {
+        a.palette.name = if a.s.swatch_palette.is_empty() { "Palette" } else { a.s.swatch_palette.clone() }
+        for i in 0..a.s.swatches.len() {
+            let name = if i < a.s.swatch_names.len() { a.s.swatch_names[i].clone() } else { "" }
+            a.palette.colors.push(Swatch { name: move name, color: setting_color(a.s.swatches[i],0) })
+        }
+    }
+    a.tiny = skin_png(read_file(join_path(a.paths.assets,"assets/tinyfont.png"))?)?
+    a.load_guide()
+    a.refresh()
+    if !a.s.skin_directories.is_empty() { a.folder = a.s.skin_directories[0].clone() }
+    let last = a.s.last_skin.clone() ?? ""
+    let index = a.library.find_index { item => item.path == last && item.kind != .Folder }
+    if index.is_none() { index = a.library.find_index { item => item.kind != .Folder } }
+    if index is .Some(i) {
+        let path = a.library[i].path.clone()
+        if (try a.open_file(path,false)) is .Err(err) { a.notice = err.message.clone() }
+    }
+    let key = a.s.scene_key()
+    if key != "studio" { a.pending_scene = key.clone() }
+    a
+}
+
+pub fn App.has_doc(a: App) -> bool { a.editor.active < a.editor.docs.len() }
+
+pub fn App.path(a: App) -> str {
+    if !a.has_doc() { return "" }
+    a.editor.docs[a.editor.active].path.clone()
+}
+
+pub fn App.caption(a: App) -> str {
+    if !a.has_doc() { return "AE Skin 3D" }
+    "${basename(a.editor.docs[a.editor.active].path)} — AE Skin 3D"
+}
+
+pub fn App.message(mut a: App, text: str) needs { Native } {
+    a.notice = text.clone()
+    a.notice_until = Native.ticks() + 5500
+    a.redraw = true
+}
+
+/// Camera motion never changes the flattened pixels or raised-layer mesh.
+/// An editable stroke can change pixels before it receives a history ID.
+pub fn App.redraw_view(mut a: App) { a.redraw = true; a.render = true; a.preview.dirty = true }
+
+pub fn App.invalidate(mut a: App) {
+    a.image_dirty = true
+    a.dirty_area = .None
+    a.redraw_view()
+}
+
+fn App.touch(mut a: App, area: Face = EMPTY_FACE) {
+    if !a.image_dirty { a.dirty_area = .Some(area) }
+    else if a.dirty_area is .Some(old) { a.dirty_area = .Some(old.union(area)) }
+    a.image_dirty = true
+    a.redraw_view()
+}
+
+pub fn App.changed(mut a: App) {
+    a.config_dirty = true
+    a.invalidate()
+}
+
+pub fn App.store(mut a: App) needs { std.sys.Fs } fails { Error } {
+    if !a.config_dirty { return }
+    save_settings(a.paths.config,a.s)?
+    a.config_dirty = false
+}
+
+pub fn App.filter(mut a: App) {
+    a.visible.clear()
+    let folded: Option<u32> = .None
+    for i in filter_library(a.library,a.query) {
+        if folded is .Some(d) {
+            if a.library[i].depth > d { continue }
+            folded = .None
+        }
+        a.visible.push(i)
+        if a.query.is_empty() && a.library[i].kind == .Folder && a.folded.contains(a.library[i].path) {
+            folded = .Some(a.library[i].depth)
+        }
+    }
+    a.redraw = true
+}
+
+pub fn App.refresh(mut a: App) needs { std.sys.Fs } {
+    let items = scan(a.s.skin_directories,a.reverse_sort)
+    a.apply_scan(move items)
+}
+
+/// Preserve queued indexing, visible textures and the gallery's sorted
+/// result on a no-op check. Explicit refresh still rebuilds the list.
+fn App.apply_scan(mut a: App, move items: Vec<Entry>, check: bool = false) needs { std.sys.Fs } {
+    a.check_library = false
+    if check && same_library(a.library,items) {
+        // A failed database transaction leaves the affected rows unindexed.
+        // Retry once the previous queue has drained, without spinning on a
+        // persistent filesystem or database error.
+        if a.waiting.is_empty() {
+            for i in 0..a.library.len() {
+                if a.library[i].kind != .Folder && !a.library[i].indexed { a.waiting.push(i) }
+            }
+            a.waiting.reverse()
+        }
+        a.refresh_links()
+        return
+    }
+    let known: Map<str,ModelHint> = []
+    if a.library_epoch == 0 && exists(a.paths.database) {
+        known = indexed_models(a.paths.database) ?? []
+        if a.s.last_skin is .Some(last) {
+            if !exists(last) {
+                if known.lookup_str(last) is .Some(hint) {
+                    if moved_file(items,hint.native) is .Some(path) { a.s.last_skin = .Some(move path); a.config_dirty = true }
+                }
+            }
+        }
+    }
+    a.library_epoch += 1
+    a.waiting.clear()
+    let indices: Map<str,u64> = []
+    for i in 0..a.library.len() { indices.insert(a.library[i].path.clone(),i) }
+    for j in 0..items.len() {
+        if items[j].kind == .Folder { continue }
+        if indices.lookup(items[j].path) is .Some(i) {
+            let item = a.library[i]
+            if item.kind == items[j].kind && item.revision == items[j].revision && item.id == items[j].id {
+                items[j].thumbnail = item.thumbnail.clone()
+                items[j].model = item.model.clone()
+                items[j].indexed = item.indexed
+            }
+        } else if known.lookup_str(items[j].path) is .Some(hint) {
+            if items[j].id is .Some(id) {
+                if items[j].revision == hint.revision && hint.native == std.enc.hex_str(identity_key(id)) {
+                    items[j].model = hint.model.clone()
+                    items[j].indexed = true
+                }
+            }
+        }
+        if !items[j].indexed { a.waiting.push(j) }
+    }
+    a.waiting.reverse()
+    a.library = move items
+    if !a.browser.checked.is_empty() {
+        indices.clear()
+        for i in 0..a.library.len() {
+            if a.library[i].kind != .Folder { indices.insert(a.library[i].path.clone(),i) }
+        }
+        a.browser.checked.retain { path => indices.contains(path) }
+    }
+    a.refresh_links()
+    a.filter()
+    a.rescan = false
+}
+
+priv fn App.refresh_links(mut a: App) needs { std.sys.Fs } {
+    let old = a.path()
+    refresh_paths(mut a.editor,a.library)
+    let current = a.path()
+    if current != old {
+        if a.selected == old { a.selected = current.clone(); a.folder = parent(current) }
+        a.s.last_skin = .Some(current.clone())
+        a.config_dirty = true
+        a.redraw = true
+    }
+}
+
+pub fn App.load_guide(mut a: App) needs { std.sys.Fs } {
+    a.guide_stamp = ""
+    let name = a.s.overlay.clone() ?? { a.guide = blank(0,0); return }
+    a.guide = blank(0,0)
+    for item in a.overlays() {
+        if name == item.label || name == item.relative {
+            a.guide = skin_png(read_file(item.path) ?? []) ?? blank(0,0)
+            break
+        }
+    }
+}
+
+pub fn App.get_model(a: App, id: str) -> Model needs { std.sys.Fs } fails { Error } {
+    for item in a.catalog {
+        if item.id == id { return load_model(item.path,id)? }
+    }
+    fail problem("Missing model $id")
+}
+
+pub fn App.sync_document(mut a: App) needs { std.sys.Fs } fails { Error } {
+    a.hover = .None
+    if !a.layered() || a.layers.document != a.editor.docs[a.editor.active].id { a.layers = LayerSelection {} }
+    if a.layered() {
+        a.layers.document = a.editor.docs[a.editor.active].id
+        a.layers.sync(a.editor.docs[a.editor.active].project)
+    }
+    a.face = .None
+    a.drag = ""
+    a.invalidate()
+    if !a.has_doc() {
+        a.model = Model {}
+        a.pair = Pair {}
+        a.s.last_skin = .None
+        a.config_dirty = true
+        return
+    }
+    let i = a.editor.active
+    a.selected = a.editor.docs[i].path.clone()
+    if !a.editor.docs[i].read_only {
+        a.folder = parent(a.selected)
+        a.s.last_skin = .Some(a.selected.clone())
+    }
+    a.config_dirty = true
+    let id = a.editor.docs[i].project.model.clone()
+    if a.model.id != id {
+        a.model = a.get_model(id) ?? a.get_model(STEVE)?
+        a.shells.clear()
+    }
+    a.sync_pair()?
+    a.hand = a.s.view_mode == "first_person" && a.model.supports_first_person(a.editor.docs[i].width(),a.editor.docs[i].height())
+    if a.notes.document != a.editor.docs[i].id || (a.notes.selected ?? 0) >= a.editor.docs[i].project.notes.len() { a.notes.selected = .None }
+    if !a.editor.docs[i].layered { a.pane = "colors" }
+    else if a.pane == "colors" || a.pane == "explorer" { a.pane = "layers" }
+}
+
+pub fn App.open_file(mut a: App, path: str, permanent: bool) needs { std.sys.Fs } fails { Error } {
+    open_document(mut a.editor,a.paths,path,permanent || !a.s.preview_skin_tabs)?
+    a.sync_document()?
+    let id = a.editor.docs[a.editor.active].database_id
+    if id > 0 {
+        if (take_detection_notice(a.paths.database,id) ?? .None) is .Some(model) {
+            a.notice = "Switched ${stem(path)} to the ${basename(model)} model."
+            a.notice_until = 0
+        }
+    }
+}
+
+pub fn App.save(mut a: App, all: bool) needs { std.sys.Fs } fails { Error } {
+    for i in 0..a.editor.docs.len() {
+        if (all && a.editor.docs[i].dirty()) || (!all && i == a.editor.active) {
+            save_document(mut a.editor,a.paths,i)?
+            a.rescan = true
+        }
+    }
+    a.redraw = true
+}
+
+pub fn App.request_scene(mut a: App, key: str) {
+    a.pending_scene = ""
+    if key == "studio" {
+        a.world = .None
+        a.s.activate(key)
+        a.frame_skin()
+        a.changed()
+    } else if key != a.s.scene_key() || a.world.is_none() {
+        a.pending_scene = key.clone()
+        a.redraw = true
+    }
+}
+
+pub fn App.cancel_scene(mut a: App) {
+    a.pending_scene = ""
+    if a.world.is_none() && a.s.scene_key() != "studio" { a.s.activate("studio"); a.changed() }
+    a.redraw = true
+}
+
+pub fn App.install_scene(mut a: App, key: str, move world: World) {
+    let spawn = world.spawn
+    a.world_revision += 1
+    a.world = .Some(move world)
+    a.pending_scene = ""
+    a.s.activate(key)
+    if !a.s.scene_position_set && vector3(a.s.scene_position) == math.Vec3.ZERO {
+        a.s.scene_position = [spawn.x,spawn.y,spawn.z]
+    }
+    a.frame_skin()
+    a.changed()
+}
+
+pub fn App.current(a: App) -> [u8;4] { if a.picking_secondary { a.paint.secondary } else { a.paint.primary } }
+
+pub fn App.select_color(mut a: App, color: [u8;4]) {
+    if a.picking_secondary { a.paint.secondary = color } else { a.paint.primary = color }
+    a.hsv = remembered_hsv(color,a.hsv)
+    if a.hover.is_some() { a.refresh_hover() }
+    else { a.redraw = true }
+}
+
+pub fn App.ink(a: App) -> Paint {
+    let ink = a.paint
+    ink.face = a.face
+    ink.threshold = a.s.flood_fill_threshold
+    ink.noise = a.s.noise_saturation
+    match ink.tool {
+        .DodgeBurn => { ink.incremental = a.s.dodge_burn_incremental; ink.exposure = a.s.dodge_burn_exposure },
+        .DarkenLighten => { ink.incremental = a.s.darken_lighten_incremental; ink.exposure = a.s.darken_lighten_exposure },
+        _ => { ink.incremental = a.s.pencil_incremental },
+    }
+    ink
+}

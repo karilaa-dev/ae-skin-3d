@@ -1,0 +1,101 @@
+namespace skin
+
+priv fn painting_uv(atlas: math.Vec2, tile: Vec<u32>, start: math.Vec2, size: math.Vec2) -> [math.Vec2;4] {
+    let origin = math.Vec2.new(tile[0].to_f32(),tile[1].to_f32())
+    let scale = math.Vec2.new(tile[2].to_f32(),tile[3].to_f32())
+    let uv = [math.Vec2.Y,math.Vec2.ONE,math.Vec2.X,math.Vec2.ZERO]
+    for j in 0..4u64 {
+        let point = start.add(uv[j].mul(size))
+        let inset = math.Vec2.splat(0.5).sub(uv[j]).scale(0.002)
+        uv[j] = origin.add(point.mul(scale)).add(inset).div(atlas)
+    }
+    uv
+}
+
+priv fn painting_normal(t: Tags, tag: u64) -> math.Vec3 {
+    let yaw = 0.0f64
+    let rotation = t.list(tag,"Rotation")
+    if !rotation.is_empty() && t.items[rotation[0]].number.is_finite() { yaw = t.items[rotation[0]].number }
+    let dir = (yaw/90.0).round()
+    for field in ["facing","Facing","Direction"] {
+        if t.find(tag,field).is_none() { continue }
+        dir = match t.text(tag,field) {
+            "south" => 0.0, "west" => 1.0,"north" => 2.0,"east" => 3.0,
+            _ => t.value(tag,field,dir)
+        }
+        break
+    }
+    [math.Vec3.Z,math.Vec3.NEG_X,math.Vec3.NEG_Z,math.Vec3.X][dir.rem_euclid(4.0).to_u64()]
+}
+
+priv fn Chunk.art_face(mut chunk: Chunk, p: [math.Vec3;4], uv: [math.Vec2;4], light: u8) {
+    chunk.faces.push(WorldFace { quad: Quad { p,uv },kind: .Entity,light })
+}
+
+/// Hanging entities are centered on the 1/16 block frame. Emit one front
+/// and back tile per occupied block, with a thin strip on the perimeter.
+pub fn World.painting(w: World, mut chunk: Chunk, atlas: math.Vec2, art: Map<str,Vec<Vec<u32>>>, entity: Entity) {
+    let tags = w.map.tags
+    let raw = tags.text(entity.data,"variant",tags.text(entity.data,"Motive","kebab"))
+    let key = (raw.strip_prefix("minecraft:") ?? raw.clone()).lower()
+    if key.starts_with("_") { return }
+    let name = match key {
+        "skullandroses" => "skull_and_roses", "burningskull" => "burning_skull",
+        "donkeykong" => "donkey_kong", _ => key.clone(),
+    }
+    let .Some(entry) = art.lookup_str(name) else { return }
+    let .Some(back) = art.lookup_str("_back") else { return }
+    if entry.len() != 2 || entry[0].len() != 4 || entry[1].len() != 2 || back.is_empty() || back[0].len() != 4 { return }
+    let width = entry[1][0]
+    let height = entry[1][1]
+    if width == 0 || width > 16 || height == 0 || height > 16 { return }
+    let n = painting_normal(tags,entity.data)
+    let right = math.Vec3.Y.cross(n)
+    let extent = right.scale(width.to_f32()).add(math.Vec3.Y.scale(height.to_f32()))
+    let first = entity.position.sub(extent.scale(0.5)).add(n.scale(1.0/32.0))
+    let delta = n.scale(-1.0/16.0)
+    let step = math.Vec2.new(1.0/width.to_f32(),1.0/height.to_f32())
+    let reverse = painting_uv(atlas,back[0],math.Vec2.ZERO,math.Vec2.ONE)
+    let border = painting_uv(atlas,back[0],math.Vec2.ZERO,math.Vec2.new(1.0,1.0/16.0))
+    for j in 0..height {
+        for i in 0..width {
+            let bl = first.add(right.scale(i.to_f32())).add(math.Vec3.Y.scale(j.to_f32()))
+            let br = bl.add(right)
+            let tl = bl.add(math.Vec3.Y)
+            let tr = br.add(math.Vec3.Y)
+            let light = w.light.at(block_at(bl.add(tr).scale(0.5).add(n.scale(0.01))))
+            let start = math.Vec2.new(i.to_f32(),(height-1-j).to_f32()).mul(step)
+            let surface = painting_uv(atlas,entry[0],start,step)
+            chunk.art_face([bl,br,tr,tl],surface,light)
+            chunk.art_face([br.add(delta),bl.add(delta),tl.add(delta),tr.add(delta)],reverse,light)
+            if i == 0 { chunk.art_face([bl.add(delta),bl,tl,tl.add(delta)],border,light) }
+            if i+1 == width { chunk.art_face([br,br.add(delta),tr.add(delta),tr],border,light) }
+            if j == 0 { chunk.art_face([bl.add(delta),br.add(delta),br,bl],border,light) }
+            if j+1 == height { chunk.art_face([tl,tr,tr.add(delta),tl.add(delta)],border,light) }
+        }
+    }
+}
+
+test "paintings import old motives, alternate facing tags and per-cell lighting" {
+    provide { std.sys.Host } {
+        let art = std.json.decode_bytes<Map<str,Vec<Vec<u32>>>>(world_asset(".","paintings.json")?)?
+        let map = Schematic {}
+        map.tags.items = [Tag { name: "",kind:10,end:4 },Tag { name:"id",kind:8,text:"minecraft:painting",end:2 },
+                          Tag { name:"Motive",kind:8,text:"DonkeyKong",end:3 },Tag { name:"Facing",kind:1,number:2.0,end:4 }]
+        let field = LightField { origin:pos(-2,0,-1),dx:4,dy:3,dz:1,values:Vec.filled(12,240) }
+        field.values[3] = 13
+        let w = World { map:move map,types:[],light:move field }
+        let center = math.Vec3.new(0.0,1.5,0.0)
+        let entity = Entity { position:center,data:0 }
+        let chunk = Chunk { center }
+        w.painting(mut chunk,math.Vec2.splat(2048.0),art,entity)
+        assert chunk.faces.len() == 38
+        assert chunk.faces[0].light == 13 && chunk.faces[4].light == 240
+        assert chunk.faces[0].quad.normal().z < -0.99
+        assert chunk.faces[0].quad.p[0].z == -1.0/32.0
+        w.map.tags.items[2].text = "minecraft:kebab"
+        w.map.tags.items[3].text = "east"
+        w.painting(mut chunk,math.Vec2.splat(2048.0),art,entity)
+        assert chunk.faces.len() == 44 && chunk.faces[38].quad.normal().x > 0.99
+    }
+}

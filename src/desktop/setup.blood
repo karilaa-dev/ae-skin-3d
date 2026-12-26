@@ -1,0 +1,236 @@
+namespace skin
+
+priv fn choose_folders() -> Vec<str> needs { Native, ui.desktop.Host } fails { Error } {
+    choose(Picker { title:"Open Folder",folder:true,multiple:true })?
+}
+
+priv fn include_folders(mut s: Settings, selected: Vec<str>) -> u64 needs { std.sys.Fs } {
+    let invalid = 0u64
+    for path in selected {
+        let dir = std.sys.Fs.resolve(path) ?? { invalid += 1; continue }
+        if !is_dir(dir) { invalid += 1; continue }
+        if !s.skin_directories.contains(dir) { s.skin_directories.push(move dir) }
+    }
+    invalid
+}
+
+pub fn add_folders(mut s: Settings) -> bool needs { Native, ui.desktop.Host, std.sys.Fs } fails { Error } {
+    let count = s.skin_directories.len()
+    let _ = include_folders(mut s,choose_folders()?)
+    s.skin_directories.len() != count
+}
+
+const FOLDER_ROWS: u64 = 4
+
+struct Setup {
+    layout: bool = false
+    offset: u64 = 0
+    focus: Option<u64> = .None
+    message: str = ""
+    dropping: bool = false
+    drops: Vec<str> = []
+}
+
+fn last_offset(count: u64) -> u64 {
+    count-std.num.min(count,FOLDER_ROWS)
+}
+
+priv fn Setup.scroll(mut page: Setup, count: u64, amount: i64) {
+    let limit = last_offset(count)
+    page.offset = std.num.clamp(page.offset.to_i64()+amount,0,limit.to_i64()).to_u64()
+    page.focus = .None
+}
+
+priv fn Setup.include(mut page: Setup, mut s: Settings, paths: Vec<str>) needs { std.sys.Fs } {
+    if paths.is_empty() { return }
+    let before = s.skin_directories.len()
+    let invalid = include_folders(mut s,paths)
+    let count = s.skin_directories.len()
+    if count > before { page.offset = last_offset(count) }
+    page.focus = .None
+    page.message = if invalid > 0 { "Choose accessible folders. Individual files can be opened in the editor." }
+                   else if before == count { "These folders are already in the list." }
+                   else { "" }
+}
+
+priv fn Setup.key(mut page: Setup, mut s: Settings, controls: Vec<Control>, e: Event) -> Option<Control> {
+    let count = s.skin_directories.len()
+    if e.scancode == 43 && !controls.is_empty() {
+        let n = controls.len()
+        let i = page.focus ?? (if e.shift { 0u64 } else { n-1 })
+        page.focus = .Some((i+if e.shift { n-1 } else { 1 })%n)
+    } else if page.layout && (e.scancode == 79 || e.scancode == 80) {
+        let right = e.scancode == 79
+        s.layout = if right { "floating" } else { "toolbars" }
+        page.focus = .Some(if right { 1 } else { 0 })
+    } else if !page.layout && e.scancode >= 74 && e.scancode <= 82 {
+        let rows = FOLDER_ROWS.to_i64()
+        let delta = match e.scancode {
+            74 => -count.to_i64(),75 => -rows,77 => count.to_i64(),
+            78 => rows,81 => 1,82 => -1,_ => 0,
+        }
+        if delta != 0 { page.scroll(count,delta) }
+    } else if !e.repeat {
+        if e.key == 27 || (page.layout && e.key == 8) {
+            return .Some(Control { box:ZERO_RECT,id:if page.layout { "back" } else { "quit" } })
+        }
+        let enter = e.key == 13 || e.scancode == 88
+        if enter || e.key == 32 {
+            if page.focus is .Some(index) {
+                if index < controls.len() {
+                    let item = controls[index]
+                    // Enter selects a focused alternative before it opens
+                    // the editor. Arrow keys already select as they move.
+                    let selected = item.id == "layout" && (item.arg == 1) == (s.layout == "floating")
+                    if !enter || !selected { return .Some(item.clone()) }
+                }
+            }
+            if enter {
+                let id = if page.layout { "start" } else if count == 0 { "add" } else { "next" }
+                return .Some(Control { box:ZERO_RECT,id:move id })
+            }
+        }
+    }
+    .None
+}
+
+priv fn Setup.action(mut page: Setup, mut s: Settings, ui: Ui, item: Control)
+    -> Option<bool> needs { Native, ui.desktop.Host, std.sys.Fs } fails { Error } {
+    page.message = ""
+    match item.id {
+        "quit" => { return .Some(false) },
+        "add" => {
+            let result = try choose_folders()
+            let _ = Native.raise_window(ui.window)
+            page.include(mut s,result?)
+        },
+        "remove" => {
+            let _ = s.skin_directories.remove(item.arg) ?? ""
+            page.scroll(s.skin_directories.len(),0)
+        },
+        "layout" => { s.layout = if item.arg == 0 { "toolbars" } else { "floating" } },
+        "back" | "next" => {
+            page.layout = item.id == "next" && !s.skin_directories.is_empty()
+            page.focus = .None
+            let title = if page.layout { "Choose a layout" } else { "Choose skin folders" }
+            let _ = Native.set_title(ui.window,nul(title))
+        },
+        "start" => {
+            if s.skin_directories.is_empty() { return .None }
+            for path in s.skin_directories {
+                if !is_dir(path) {
+                    page.layout = false
+                    page.focus = .None
+                    let _ = Native.set_title(ui.window,nul("Choose skin folders"))
+                    fail problem("Folder unavailable. Remove or reconnect ${basename(path)}.")
+                }
+            }
+            return .Some(true)
+        },
+        _ => {},
+    }
+    .None
+}
+
+pub fn setup(paths: Paths, mut s: Settings) -> bool needs { Native, ui.desktop.Host, std.sys.Fs } fails { Error } {
+    let ui = Ui.create(paths.assets,"Choose skin folders",584,476,false,true)?
+    defer Ui.close(move ui)
+    let page = Setup {}
+    ui.setup_art()
+    ui.resize(1.0,true)
+    ui.setup_page(s,page)
+    let _ = Native.show(ui.window)
+    loop {
+        let e = ui.event(1000) ?? { continue }
+        if e.kind == QUIT || e.kind == CLOSE { return false }
+        if e.window != 0 && e.window != ui.id { continue }
+        let command: Option<Control> = .None
+        if e.kind == RESIZED || e.kind == EXPOSED { ui.resize(1.0,true) }
+        else if e.kind == KEY_DOWN { command = page.key(mut s,ui.controls,e) }
+        else if e.kind == BLUR || e.kind == LEAVE {
+            ui.cancel_pointer()
+            ui.mx = -1.0
+            ui.my = -1.0
+        } else if e.kind == MOTION || e.kind == DOWN || e.kind == UP {
+            ui.mx = e.x/ui.scale
+            ui.my = e.y/ui.scale
+            if e.kind == DOWN { page.focus = .None }
+            if ui.route_pointer(e) == .Activated { command = ui.target(ui.mx,ui.my) }
+        } else if !page.layout && e.kind == WHEEL && e.dy != 0.0 {
+            page.scroll(s.skin_directories.len(),if e.dy < 0.0 { 1 } else { -1 })
+        } else if !page.layout && e.kind == DROP_BEGIN {
+            page.dropping = true
+            page.drops.clear()
+        } else if !page.layout && e.kind == DROP_FILE {
+            if page.dropping { page.drops.push(e.text.clone()) }
+            else { page.include(mut s,[e.text.clone()]) }
+        } else if !page.layout && e.kind == DROP_COMPLETE {
+            page.dropping = false
+            let dropped = std.mem.replace(mut page.drops,[])
+            page.include(mut s,dropped)
+        } else { continue }
+        if command is .Some(item) {
+            ui.cancel_pointer()
+            match try page.action(mut s,ui,item) {
+                .Err(err) => { page.message = err.message.clone() },
+                .Ok(.Some(false)) => { return false },
+                .Ok(.Some(true)) => {
+                    if (try save_settings(paths.config,s)) is .Err(err) { page.message = err.message.clone() }
+                    else { return true }
+                },
+                .Ok(.None) => {},
+            }
+        }
+        ui.setup_page(s,page)
+    }
+}
+
+test "first-run folders retain selection order, ignore duplicates and reveal the final row" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let s = Settings {}
+        let page = Setup {}
+        let paths: Vec<str> = []
+        for i in 0..6u64 {
+            let folder = temp.join("Pack $i")?
+            ensure_dir(folder)?
+            paths.push(move folder)
+        }
+        page.include(mut s,paths)
+        assert s.skin_directories == paths && page.offset == 2
+        assert page.message.is_empty()
+        page.include(mut s,[paths[0].clone(),join_path(paths[0],".")])
+        assert s.skin_directories.len() == 6 && !page.message.is_empty()
+        page.include(mut s,[temp.join("missing")?])
+        assert s.skin_directories == paths && page.message.starts_with("Choose accessible")
+        page.scroll(6,10)
+        assert page.offset == 2
+        page.scroll(6,-10)
+        assert page.offset == 0
+        assert last_offset(0) == 0 && last_offset(4) == 0
+    }
+}
+
+test "setup keyboard actions keep the same defaults as clicking" {
+    let page = Setup {}
+    let s = Settings {}
+    let enter = Event { kind:KEY_DOWN,key:13,window:1 }
+    let controls: Vec<Control> = [Control { box:ZERO_RECT,id:"layout" },Control { box:ZERO_RECT,id:"layout",arg:1 }]
+    assert (page.key(mut s,[],enter) ?? { fail problem("browse") }).id == "add"
+    s.skin_directories.push("Skins")
+    assert (page.key(mut s,[],enter) ?? { fail problem("next") }).id == "next"
+    page.layout = true
+    let _ = page.key(mut s,controls,Event { kind:KEY_DOWN,scancode:79,window:1 })
+    assert s.layout == "floating" && page.focus == .Some(1)
+    assert (page.key(mut s,controls,enter) ?? { fail problem("open") }).id == "start"
+    let _ = page.key(mut s,controls,Event { kind:KEY_DOWN,scancode:80,window:1 })
+    assert s.layout == "toolbars"
+    let _ = page.key(mut s,controls,Event { kind:KEY_DOWN,scancode:43,window:1 })
+    let choose = page.key(mut s,controls,enter) ?? { fail problem("select focused layout") }
+    assert choose.id == "layout" && choose.arg == 1 && s.layout == "toolbars"
+    let back = page.key(mut s,controls,Event { kind:KEY_DOWN,key:27,window:1 })
+    assert (back ?? { fail problem("back") }).id == "back"
+    enter.repeat = true
+    assert page.key(mut s,controls,enter).is_none()
+}

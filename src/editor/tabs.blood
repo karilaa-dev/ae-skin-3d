@@ -1,0 +1,78 @@
+namespace skin
+
+/// Pinned tabs lead the strip. Both groups retain their opening order.
+/// A read-only reference can fill a cape slot without becoming an editor tab.
+pub fn Editor.tabs(e: Editor) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for pinned in [true,false] {
+        for i in 0..e.docs.len() {
+            if !e.docs[i].read_only && e.docs[i].pinned == pinned { order.push(i) }
+        }
+    }
+    order
+}
+
+pub fn Editor.toggle_pin(mut e: Editor, index: u64) {
+    if index >= e.docs.len() || e.docs[index].read_only { return }
+    e.docs[index].temporary = false
+    e.docs[index].pinned = !e.docs[index].pinned
+}
+
+/// Snapshot document IDs, not shifting vector positions, for confirmation.
+pub fn Editor.close_targets(e: Editor, which: str, tab: u64) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    if tab >= e.docs.len() || e.docs[tab].read_only { return ids }
+    let after = false
+    for i in e.tabs() {
+        let close = if which == "close-tab" { i == tab } else if e.docs[i].pinned { false } else {
+            match which {
+                "close-others" => i != tab,
+                "close-right" => after,
+                "close-saved" => !e.docs[i].dirty(),
+                "close-all" => true,
+                _ => false,
+            }
+        }
+        if close { ids.push(e.docs[i].id) }
+        if i == tab { after = true }
+    }
+    ids
+}
+
+pub fn Editor.close_tabs(mut e: Editor, ids: Vec<u64>) {
+    e.end()
+    let n = e.docs.len()
+    while n > 0 {
+        n -= 1
+        if ids.contains(e.docs[n].id) { e.close(n) }
+    }
+    if !e.docs.is_empty() && e.docs[e.active].read_only {
+        let order = e.tabs()
+        if !order.is_empty() { e.select(order[0]) }
+        else { while !e.docs.is_empty() { e.close(e.docs.len()-1) } }
+    }
+}
+
+test "pinned tabs lead display order and survive group close regardless of preview state" {
+    let e = Editor {}
+    let a = e.open("one",Project.new("Base",blank(2,2)),false,false)
+    let b = e.open("two",Project.new("Base",blank(2,2)),false,false)
+    let c = e.open("three",Project.new("Base",blank(2,2)),false,false)
+    let _ = e.open("reference",Project.new("Base",blank(2,2)),false,true)
+    e.docs[1].temporary = true
+    e.toggle_pin(1)
+    assert e.tabs() == [1u64,0,2]
+    assert !e.docs[1].temporary
+    e.select(2)
+    assert e.resize(4,4,true)
+    assert !e.docs[2].pinned
+    assert e.close_targets("close-tab",1) == [b]
+    assert e.close_targets("close-right",1) == [a,c]
+    assert e.close_targets("close-others",0) == [c]
+    assert e.close_targets("close-saved",2) == [a]
+    let targets = e.close_targets("close-all",1)
+    e.close_tabs(targets)
+    assert e.docs.len() == 2 && e.docs[e.active].id == b && e.undo.is_empty()
+    e.close_tabs([b])
+    assert e.docs.is_empty()
+}

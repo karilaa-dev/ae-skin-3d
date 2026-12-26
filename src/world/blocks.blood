@@ -1,0 +1,291 @@
+namespace skin
+
+pub const NEIGHBORS: [Pos; 6] = [
+    Pos { x:0,y:-1,z:0 }, Pos { x:0,y:1,z:0 }, Pos { x:0,y:0,z:-1 },
+    Pos { x:0,y:0,z:1 }, Pos { x:-1,y:0,z:0 }, Pos { x:1,y:0,z:0 }
+]
+
+pub fn position_seed(p: Pos) -> u32 {
+    let n = p.x.cast_unsigned().wrapping_mul(0x1f1f1f1f) ^ p.z.cast_unsigned().wrapping_mul(0x4b1d5b39) ^ p.y.cast_unsigned().wrapping_mul(0x632be5ab)
+    n = (n ^ (n >> 16)).wrapping_mul(0x85ebca6b)
+    n ^ (n >> 13)
+}
+
+pub fn world_asset(root: str, file: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let bytes = read_file(join_path(root,"assets/world/$file"),33554432)?
+    if extension(file) != "gz" { return bytes }
+    std.compress.gzip.decompress(bytes,67108864) ?? { fail problem("Invalid compressed asset $file") }
+}
+
+/// The model table is indexed once. Decode only the variants actually
+/// referenced by a scene, keeping the source sprite indices for water.
+pub struct Blocks {
+    pub atlas: math.Vec2
+    pub rules: Map<str,std.json.Value>
+    pub defaults: Map<str,Map<str,str>>
+    pub data: Vec<u8>
+    pub offsets: Vec<u64>
+    pub fluid: [u64; 5]
+}
+
+pub fn Blocks.load(root: str, atlas: math.Vec2) -> Blocks needs { std.sys.Fs } fails { Error } {
+    let data = world_asset(root,"models.bin.gz")?
+    if data.len() < 12 { fail problem("Invalid block model table") }
+    let sprites = std.bytes.load_u16_le(data,0).to_u64()
+    let cursor = 2 + sprites*8
+    if cursor + 10 > data.len() { fail problem("Truncated sprite list") }
+    let fluid = [0u64; 5]
+    for i in 0..5u64 {
+        fluid[i] = std.bytes.load_u16_le(data,cursor+i*2).to_u64()
+        if fluid[i] >= sprites { fail problem("Invalid fluid texture") }
+    }
+    cursor += 10
+    let offsets: Vec<u64> = []
+    while cursor < data.len() {
+        if cursor + 3 > data.len() { fail problem("Truncated block model") }
+        offsets.push(cursor)
+        cursor += 3 + 44*std.bytes.load_u16_le(data,cursor).to_u64()
+    }
+    if cursor != data.len() { fail problem("Truncated block faces") }
+    let rules = std.json.decode_bytes<Map<str,std.json.Value>>(world_asset(root,"states.json.gz")?) ?? { fail problem("Invalid block rules") }
+    let defaults = std.json.decode_bytes<Map<str,Map<str,str>>>(world_asset(root,"defaults.json.gz")?) ?? { fail problem("Invalid block defaults") }
+    Blocks { atlas, data: move data, rules: move rules, defaults: move defaults, offsets: move offsets, fluid }
+}
+
+pub fn Blocks.uv(lib: Blocks, sprite: u64, u: f32, v: f32) -> math.Vec2 {
+    let start = sprite*8 + 2
+    if start + 8 > lib.data.len() { return math.Vec2.ZERO }
+    let x = std.bytes.load_u16_le(lib.data,start).to_f32()
+    let y = std.bytes.load_u16_le(lib.data,start+2).to_f32()
+    let w = std.bytes.load_u16_le(lib.data,start+4).to_f32()
+    let h = std.bytes.load_u16_le(lib.data,start+6).to_f32()
+    math.Vec2.new((x+u.clamp(0.0001,0.9999)*w)/lib.atlas.x,(y+v.clamp(0.0001,0.9999)*h)/lib.atlas.y)
+}
+
+priv fn matches_rule(predicate: std.json.Value, state: BlockState) -> bool {
+    let .Object { keys, values } = predicate else { return false }
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key == "OR" || key == "AND" {
+            let .List { items } = values[i] else { return false }
+            let any = key == "OR"
+            let result = !any
+            for item in items.view_of() {
+                if matches_rule(item,state) == any { result = any; break }
+            }
+            if !result { return false }
+        } else {
+            let expected = values[i].as_str() ?? { return false }
+            let actual = state.properties.get(key) ?? { return false }
+            let negative = expected.starts_with("!")
+            let choices = expected.strip_prefix("!") ?? expected.clone()
+            let found = for choice in choices.split("|") { if choice == actual { break true } } else { false }
+            if negative == found { return false }
+        }
+    }
+    true
+}
+
+@derive(Copy)
+pub struct BlockFace {
+    pub quad: Quad
+    pub tint: math.Vec3
+    pub shade: f32
+    pub dir: u64
+    pub cull: u64
+    pub planar: bool
+    pub boundary: bool
+    pub emissive: u32
+    pub translucent: bool
+}
+
+pub struct Variant {
+    pub weight: u32
+    pub faces: Vec<BlockFace> = []
+    pub opaque: bool
+    pub full: bool
+    pub ambient_occlusion: bool
+}
+
+pub struct Variants { pub list: Vec<Variant> = [], pub total: u32 = 0 }
+
+pub fn Variants.choice(group: Variants, seed: u32) -> u64 {
+    if group.list.len() < 2 || group.total == 0 { return 0 }
+    let pick = seed % group.total
+    for i in 0..group.list.len() {
+        if pick < group.list[i].weight { return i }
+        pick -= group.list[i].weight
+    }
+    0
+}
+
+pub struct BlockType {
+    pub name: str
+    pub groups: Vec<Variants> = []
+    pub opaque: bool = false
+    pub full: bool = false
+    pub emission: u32 = 0
+    pub fullbright: bool = false
+    pub darkens: bool = false
+    pub barriers: u8 = 0
+    pub liquid: u32 = 0
+    pub level: u32 = 0
+    pub merge: bool = false
+}
+
+pub fn nearest_side(n: math.Vec3) -> u64 {
+    let a = n.abs()
+    if a.y > a.z && a.y > a.x { return if n.y < 0.0 { 0 } else { 1 } }
+    if a.z > a.x { return if n.z < 0.0 { 2 } else { 3 } }
+    if n.x < 0.0 { 4 } else { 5 }
+}
+
+priv fn coordinate(bytes: [u8], offset: u64) -> f32 { std.bytes.load_i16_le(bytes,offset).to_f32() / 4096.0 }
+
+priv fn Blocks.variant(lib: Blocks, id: u64, weight: u32, tint: math.Vec3) -> Variant fails { Error } {
+    if id >= lib.offsets.len() { fail problem("Missing block variant $id") }
+    let start = lib.offsets[id]
+    let flags = lib.data[start+2]
+    let out = Variant { weight, opaque: flags & 1 != 0, full: flags & 4 != 0, ambient_occlusion: flags & 2 != 0 }
+    let count = std.bytes.load_u16_le(lib.data,start).to_u64()
+    let shades = [0.5f32,1.0,0.8,0.8,0.6,0.6]
+    for j in 0..count {
+        let offset = start+3+44*j
+        let sprite = std.bytes.load_u16_le(lib.data,offset+40).to_u64()
+        let p = [math.Vec3.ZERO;4]
+        let uv = [math.Vec2.ZERO;4]
+        for i in 0..4u64 {
+            let v = offset+6*i
+            let t = offset+24+4*i
+            p[i] = math.Vec3.new(coordinate(lib.data,v),coordinate(lib.data,v+2),coordinate(lib.data,v+4))
+            uv[i] = lib.uv(sprite,coordinate(lib.data,t),coordinate(lib.data,t+2))
+        }
+        let cull = lib.data[offset+42]
+        let lighting = lib.data[offset+43]
+        let quad = Quad { p, uv }
+        let dir = nearest_side(quad.normal())
+        let side = ((lighting >> 1) & 7).to_u64()
+        let plane = if dir < 2 { p[0].y } else if dir < 4 { p[0].z } else { p[0].x }
+        let planar = true
+        for v in p {
+            let value = if dir < 2 { v.y } else if dir < 4 { v.z } else { v.x }
+            if (value-plane).abs() >= 0.0001 { planar = false }
+        }
+        let boundary = planar && (if dir%2 == 0 { plane < 0.0001 } else { plane > 0.9999 })
+        out.faces.push(BlockFace {
+            quad, tint: if lighting & 1 != 0 { tint } else { math.Vec3.ONE }
+            shade: shades[if side == 0 || side > 6 { dir } else { side-1 }], dir, cull: (cull & 7).to_u64()
+            planar, boundary, emissive: (lighting >> 4).to_u32(), translucent: cull & 8 != 0
+        })
+    }
+    out
+}
+
+priv fn level(state: BlockState, key: str) -> u32 { std.num.min(std.num.parse_u32(state.property(key)) ?? 0,15) }
+
+priv fn block_tint(name: str, state: BlockState) -> math.Vec3 {
+    match name {
+        "water" | "bubble_column" | "water_cauldron" => rgb_vec(0x3f76e4),
+        "spruce_leaves" => rgb_vec(0x619961),
+        "birch_leaves" => rgb_vec(0x80a755),
+        "lily_pad" => rgb_vec(0x208030),
+        "vine" | "oak_leaves" | "jungle_leaves" | "acacia_leaves" | "dark_oak_leaves" | "mangrove_leaves" => rgb_vec(0x77ab2f),
+        "leaf_litter" => rgb_vec(0xa37546),
+        "attached_melon_stem" | "attached_pumpkin_stem" => rgb_vec(0xe0c71c),
+        "melon_stem" | "pumpkin_stem" => {
+            let age = std.num.min(level(state,"age"),7).to_f32()
+            math.Vec3.new(age*32.0,255.0-age*8.0,age*4.0).scale(1.0 / 255.0)
+        },
+        "redstone_wire" => {
+            let power = level(state,"power").to_f32() / 15.0
+            math.Vec3.new(if power == 0.0 { 0.3 } else { 0.4+power*0.6 }, (power*power*0.7-0.5).max(0.0),0.0)
+        },
+        "large_fern" | "tall_grass" | "fern" | "short_grass" | "potted_fern" | "bush" | "grass_block" |
+            "pink_petals" | "wildflowers" | "sugar_cane" => rgb_vec(0x91bd59),
+        _ => math.Vec3.ONE,
+    }
+}
+
+priv fn emission(name: str, state: BlockState) -> u32 {
+    let default_lit = name == "campfire" || name == "soul_campfire" || name == "redstone_torch" || name == "redstone_wall_torch"
+    let lit = state.property("lit",if default_lit { "true" } else { "false" }) == "true"
+    if name.ends_with("copper_lantern") { return 15 }
+    if lit {
+        if name.ends_with("candle_cake") { return 3 }
+        if name.ends_with("candle") { return 3*std.num.clamp(level(state,"candles"),1,4) }
+        if name.ends_with("copper_bulb") {
+            if name.contains("exposed") { return 12 }
+            if name.contains("weathered") { return 8 }
+            if name.contains("oxidized") { return 4 }
+            return 15
+        }
+    }
+    match name {
+        "light" => level(state,"level"),
+        "glowstone" | "sea_lantern" | "shroomlight" | "jack_o_lantern" | "beacon" | "conduit" | "lava" |
+            "lantern" | "fire" | "ochre_froglight" | "verdant_froglight" | "pearlescent_froglight" |
+            "lava_cauldron" | "end_gateway" | "end_portal" => 15,
+        "respawn_anchor" => 15 * std.num.min(level(state,"charges"),4) / 4,
+        "sea_pickle" => if state.property("waterlogged") == "false" { 0 } else { 3+3*std.num.clamp(level(state,"pickles"),1,4) },
+        "redstone_ore" | "deepslate_redstone_ore" => if lit { 9 } else { 0 },
+        "crying_obsidian" | "soul_fire" | "soul_lantern" | "soul_torch" | "soul_wall_torch" => 10,
+        "enchanting_table" | "ender_chest" | "glow_lichen" => 7,
+        "sculk_catalyst" => 6, "amethyst_cluster" => 5,
+        "large_amethyst_bud" | "ice_crystal" => 4, "medium_amethyst_bud" | "firefly_bush" => 2,
+        "brown_mushroom" | "brewing_stand" | "end_portal_frame" | "dragon_egg" | "small_amethyst_bud" |
+            "sculk_sensor" | "calibrated_sculk_sensor" => 1,
+        "campfire" | "redstone_lamp" => if lit { 15 } else { 0 },
+        "torch" | "wall_torch" | "end_rod" | "copper_torch" | "copper_wall_torch" => 14,
+        "furnace" | "smoker" | "blast_furnace" => if lit { 13 } else { 0 },
+        "nether_portal" => 11, "soul_campfire" => if lit { 10 } else { 0 },
+        "redstone_torch" | "redstone_wall_torch" => if lit { 7 } else { 0 },
+        "magma_block" => 3,
+        "cave_vines" | "cave_vines_plant" => if state.property("berries") == "true" { 14 } else { 0 },
+        _ => 0,
+    }
+}
+
+pub fn Blocks.resolve(lib: Blocks, input: BlockState) -> BlockType fails { Error } {
+    let name = input.name.strip_prefix("minecraft:") ?? input.name.clone()
+    let state = input.clone()
+    if lib.defaults.get_cloned(name) is .Some(defaults) {
+        for (k,v) in move defaults.into_entries() {
+            if !state.properties.contains(k) { state.properties.insert(move k,move v) }
+        }
+    }
+    let liquid = if name == "lava" { 2u32 } else if name == "water" || name == "bubble_column" || name == "kelp" || name == "kelp_plant" || name == "seagrass" || name == "tall_seagrass" || state.property("waterlogged") == "true" { 1u32 } else { 0u32 }
+    let item = BlockType { name: name.clone(), emission: emission(name,state), liquid, level: level(state,"level"),
+        merge: name.ends_with("glass") || name.ends_with("glass_pane") || name == "ice" || name == "slime_block" || name == "honey_block" }
+    if name == "air" || name == "water" || name == "lava" || name == "bubble_column" { return item }
+    let rules = lib.rules.get(name) ?? (lib.rules.get("_missing") ?? { fail problem("Missing fallback block") })
+    let .List { items } = rules else { fail problem("Invalid rules for $name") }
+    for rule in items.view_of() {
+        let predicate = rule.at(0) ?? { continue }
+        if !matches_rule(predicate,state) { continue }
+        let variants = rule.at(1) ?? { continue }
+        let .List { items: options } = variants else { continue }
+        let group = Variants {}
+        let opaque = true
+        let full = true
+        for pair in options.view_of() {
+            let model = pair.at(0) ?? { continue }
+            let count = pair.at(1) ?? { continue }
+            let id = model.as_u64() ?? { continue }
+            let weight = std.num.clamp(count.as_u64() ?? 1,1,65535).to_u32()
+            let variant = lib.variant(id,weight,block_tint(name,state))?
+            if !variant.opaque { opaque = false }
+            if !variant.full { full = false }
+            group.total += weight
+            group.list.push(move variant)
+        }
+        if !group.list.is_empty() {
+            if opaque { item.opaque = true }
+            if full { item.full = true }
+            item.groups.push(move group)
+        }
+    }
+    item.darkens = item.full && !name.ends_with("glass") && name != "barrier"
+    item.fullbright = name == "magma_block" || (name.ends_with("sculk_sensor") && state.property("sculk_sensor_phase") == "active")
+    item.barriers = item.surface_mask()
+    item
+}

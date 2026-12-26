@@ -1,0 +1,56 @@
+namespace skin
+
+/// Historical settings encode each inactive palette as a list of
+/// [ [red, green, blue, alpha], name ] pairs.
+pub fn Settings.park_palette(mut s: Settings, palette: Palette) {
+    if palette.name.is_empty() { return }
+    let entries: Vec<Vec<std.json.Value>> = []
+    for sw in palette.colors {
+        let items = std.buf.filled<std.json.Value>(4,.Null)
+        for i in 0..4u64 { items[i] = std.json.Value.from_u64(sw.color[i].to_u64()) }
+        entries.push([.List { items: move items },.Str(sw.name.clone())])
+    }
+    s.saved_palettes.insert(palette.name.clone(),move entries)
+}
+
+pub fn Settings.palette_names(s: Settings) -> Vec<str> {
+    let names = s.saved_palettes.keys()
+    names.sort_by_key { name => name.lower() }
+    names
+}
+
+pub fn Settings.take_palette(mut s: Settings, name: str) -> Palette fails { Error } {
+    let p = Palette { name: name.clone() }
+    let .Some(entries) = s.saved_palettes.lookup_str(name) else { fail problem("Unknown palette") }
+    for row in entries {
+        if row.len() != 2 || !row[0].is_array() || row[0].len() != 4 { fail problem("Invalid palette entry") }
+        let color = [0u8;4]
+        for i in 0..4u64 {
+            let item = row[0].at(i) ?? { fail problem("Missing palette component") }
+            let value = item.as_u64() ?? 256
+            if value > 255 { fail problem("Invalid palette component") }
+            color[i] = value.to_u8()
+        }
+        p.colors.push(Swatch { color, name: row[1].as_str() ?? "" })
+    }
+    let _ = s.saved_palettes.remove(name)
+    p
+}
+
+pub fn Settings.free_palette_name(s: Settings, label: str, current: str) -> str {
+    let n = 1u64
+    let name = label.clone()
+    while name == current || s.saved_palettes.contains(name) { n += 1; name = "$label ($n)" }
+    name
+}
+
+test "named palettes round trip through legacy RGBA and name tuples" {
+    let s = Settings {}
+    let palette = Palette { name: "Clouds",colors: [Swatch { name: "Mist",color: [0,16,255,88] }] }
+    s.park_palette(palette)
+    assert std.json.encode(s.saved_palettes) == "{\"Clouds\":[[[0,16,255,88],\"Mist\"]]}"
+    assert s.free_palette_name("Clouds","Clouds (2)") == "Clouds (3)"
+    let restored = std.json.decode<Settings>(std.json.encode(s))?
+    assert restored.take_palette("Clouds")? == palette
+    assert restored.saved_palettes.is_empty()
+}

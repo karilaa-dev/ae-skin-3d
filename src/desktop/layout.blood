@@ -1,0 +1,168 @@
+namespace skin
+
+// The desktop shell supplies logical window dimensions. Blood UI resolves
+// the available space after the fixed chrome, including responsive wrapping.
+@derive(Copy, Eq)
+pub struct WorkspaceSpec {
+    width: f32, height: f32
+    sidebar: f32 = 260.0
+    color_height: f32 = 0.0
+    menus: bool = true
+    floating: bool = false
+    tools: bool = true
+    project: bool = false
+    paired: bool = false
+    placement: bool = false
+    gallery: bool = false
+    parameters: f32 = 40.0
+}
+
+pub const ZERO_RECT: Rect = Rect { x:0.0,y:0.0,w:0.0,h:0.0 }
+
+@derive(Copy)
+pub struct Workspace {
+    spec: Option<WorkspaceSpec> = .None
+    menus: Rect = ZERO_RECT, body: Rect = ZERO_RECT, status: Rect = ZERO_RECT
+    sidebar: Rect = ZERO_RECT, library: Rect = ZERO_RECT, colors: Rect = ZERO_RECT
+    header: Rect = ZERO_RECT, header_limit: f32 = 0.0
+    tabs: Rect = ZERO_RECT, toolbar: Rect = ZERO_RECT, parameters: Rect = ZERO_RECT
+    accessories: Rect = ZERO_RECT, canvas: Rect = ZERO_RECT
+}
+
+pub fn sidebar_width(w: f32, desired: f32, project: bool) -> f32 {
+    let low = if project { 256.0f32.min(w*0.39) } else { 201.0f32.min(w*0.30) }
+    desired.clamp(low,520.0f32.min((w-400.0).max(w*0.43))).round()
+}
+
+pub fn picker_side(w: f32, h: f32) -> f32 {
+    ((w-24.0).min(h*0.34).min(320.0)-22.0).max(0.0).floor()
+}
+
+pub fn color_panel_size(s: WorkspaceSpec) -> f32 {
+    let available = s.height-26.0-if s.menus { 32.0f32 } else { 0.0f32 }
+    let explorer_min = if s.project { 302.0f32.min(available*0.45) } else { 100.0f32.min(available*0.35) }
+    let width = s.sidebar-1.0
+    let field = picker_side(width,s.height)
+    let above_fold = 36.0f32 + 10.0 + 75.0 + 10.0 + field + 10.0
+    let values = if width-24.0 < 204.0 { 60.0f32 } else { 28.0f32 }
+    let full = above_fold + values + 10.0 + 114.0 + 12.0
+    let max_h = full.min((available-explorer_min).max(0.0))
+    if s.color_height <= 0.0 { max_h } else { s.color_height.clamp(above_fold.min(max_h),max_h) }
+}
+
+pub fn wrap_tools(room: f32) -> bool { room < 486.0+50.0+35.0+30.0 }
+
+pub fn toolbar_height(room: f32) -> f32 {
+    if room < 496.0 { 103.0 }
+    else if wrap_tools(room) { 73.0 }
+    else { 44.0 }
+}
+
+priv fn WorkspaceSpec.header_height(s: WorkspaceSpec) -> f32 {
+    if s.gallery { return 0.0 }
+    let h = if s.placement { 44.0f32 } else { 36.0f32 }
+    if !s.placement && s.tools && !s.floating { h += toolbar_height(s.width-s.sidebar)+s.parameters }
+    if s.paired && !s.placement { h += 40.0 }
+    h
+}
+
+priv fn WorkspaceSpec.visible_header(s: WorkspaceSpec) -> f32 {
+    let body = s.height-26.0-if s.menus { 32.0f32 } else { 0.0f32 }
+    if s.height < 560.0 { s.header_height().min((body*0.73).max(0.0)) } else { s.header_height() }
+}
+
+priv fn workspace_view(s: WorkspaceSpec, mut v: ui.View<u64>) {
+    v.col("editor",ui.Box.fill()) { mut v =>
+        if s.menus { v.spacer("menus",.Fill,.Fixed(32.0)) }
+        v.row("body",ui.Box.fill()) { mut v =>
+            if s.sidebar > 0.0 && !s.gallery {
+                v.col("sidebar",ui.Box { w:.Fixed(s.sidebar), h:.Fill }) { mut v =>
+                    v.spacer("explorer",.Fill,.Fill)
+                    if !s.placement { v.spacer("colors",.Fill,.Fixed(color_panel_size(s))) }
+                }
+            }
+            v.col("main",ui.Box.fill()) { mut v =>
+                if !s.gallery {
+                    v.col("header",ui.Box { h:.Fixed(s.visible_header()) }) { mut v =>
+                        if !s.placement { v.spacer("tabs",.Fill,.Fixed(36.0)) }
+                        if s.placement || s.tools && !s.floating {
+                            let h = if s.placement { 44.0f32 } else { toolbar_height(s.width-s.sidebar) }
+                            v.spacer("toolbar",.Fill,.Fixed(h))
+                            if !s.placement { v.spacer("parameters",.Fill,.Fixed(s.parameters)) }
+                        }
+                        if s.paired && !s.placement { v.spacer("accessories",.Fill,.Fixed(40.0)) }
+                    }
+                }
+                v.spacer("canvas",.Fill,.Fill)
+            }
+        }
+        v.spacer("status",.Fill,.Fixed(26.0))
+    }
+}
+
+pub fn from_ui(r: ui.Rect) -> Rect { rect(r.x,r.y,r.w,r.h) }
+
+impl ui.engine.Backend for Workspace {
+    fn projects_paint() -> bool { false }
+    fn fullscreen(mut _layout: Workspace) {}
+    fn access(mut _layout: Workspace, _access: ui.engine.Access) {}
+    fn present(mut layout: Workspace, _decl: ui.engine.Decl, shown: ui.engine.Shown, _out: ui.engine.Projected, _kind: ui.engine.FrameKind) {
+        let root = ui.key("editor")
+        let body = root.child("body")
+        let sidebar = body.child("sidebar")
+        let main = body.child("main")
+        let header = main.child("header")
+        for i in 0..shown.id.len() {
+            let id = shown.id[i]
+            let box = from_ui(shown.presented[i])
+            if id == root.child("menus") { layout.menus = box }
+            else if id == root.child("status") { layout.status = box }
+            else if id == body { layout.body = box }
+            else if id == sidebar { layout.sidebar = box }
+            else if id == sidebar.child("explorer") { layout.library = box }
+            else if id == sidebar.child("colors") { layout.colors = box }
+            else if id == header { layout.header = box }
+            else if id == header.child("tabs") { layout.tabs = box }
+            else if id == header.child("toolbar") { layout.toolbar = box }
+            else if id == header.child("parameters") { layout.parameters = box }
+            else if id == header.child("accessories") { layout.accessories = box }
+            else if id == main.child("canvas") { layout.canvas = box }
+        }
+    }
+}
+
+pub fn Workspace.update(mut layout: Workspace, spec: WorkspaceSpec) {
+    if layout.spec == .Some(spec) { return }
+    layout = Workspace { spec:.Some(spec),header_limit:spec.header_height()-spec.visible_header() }
+    let scene = ui.Scene.open<u64>(24,spec.width,spec.height)
+    let _ = scene.step_with(spec,mut layout,ui.OutlineText {},workspace_view)
+}
+
+test "workspace matches the editor's fixed rows, responsive tools and color picker" {
+    let w = Workspace {}
+    let s = WorkspaceSpec { width:1170.0, height:775.0 }
+    w.update(s)
+    assert w.canvas.values() == [260.0,152.0,910.0,597.0]
+    assert w.colors.values() == [0.0,231.0,260.0,518.0]
+    assert w.library.h == 199.0
+    assert w.status.y == 749.0
+    s.width = 845.0
+    s.height = 575.0
+    w.update(s)
+    assert w.canvas.y == 181.0 && w.library.h == 100.0
+    s.width = 710.0
+    w.update(s)
+    assert w.toolbar.h == 103.0 && w.canvas.y == 211.0
+    s.width = 585.0
+    s.height = 387.0
+    s.parameters = 151.0
+    w.update(s)
+    assert w.header_limit > 49.0 && w.canvas.h > 88.0
+    assert w.tabs.h == 36.0 && w.toolbar.h == 103.0 && w.parameters.h == 151.0
+    s.floating = true
+    w.update(s)
+    assert w.canvas.y == 68.0
+    s.menus = false
+    w.update(s)
+    assert w.canvas.y == 36.0
+}

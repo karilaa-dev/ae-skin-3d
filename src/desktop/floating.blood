@@ -1,0 +1,192 @@
+namespace skin
+
+/// The four groups scroll independently at large interface zoom. Keep the
+/// same button sizes and use the same clip for rendering and hit testing.
+pub struct ScrollGroup {
+    box: Rect = ZERO_RECT
+    offset: f32 = 0.0
+    limit: f32 = 0.0
+}
+
+priv fn ScrollGroup.fit(mut group: ScrollGroup, box: Rect, span: f32, vertical: bool = false) -> f32 {
+    group.box = box
+    group.limit = (span-if vertical { box.h } else { box.w }).max(0.0)
+    group.offset = group.offset.clamp(0.0,group.limit)
+    group.offset
+}
+
+priv fn ScrollGroup.scroll(mut group: ScrollGroup, host: Ui, step: f32) -> bool {
+    if !host.over(group.box) { return false }
+    group.offset = (group.offset-step*45.0).clamp(0.0,group.limit)
+    true
+}
+
+pub struct FloatingScroll {
+    view: ScrollGroup = ScrollGroup {}
+    options: ScrollGroup = ScrollGroup {}
+    dock: ScrollGroup = ScrollGroup {}
+    display: ScrollGroup = ScrollGroup {}
+}
+
+pub fn FloatingScroll.wheel(mut bars: FloatingScroll, host: Ui, e: Event) -> bool {
+    let step = if e.dx != 0.0 { e.dx } else { e.dy }
+    bars.display.scroll(host,e.dy) || bars.dock.scroll(host,step) || bars.options.scroll(host,step) || bars.view.scroll(host,step)
+}
+
+// The floating layout reuses exactly the same actions and parameter controls
+// as the toolbar. Only the grouping and available space differ.
+priv fn Ui.pill(mut host: Ui, box: Rect) needs { Native } {
+    host.rounded(rect(box.x-4.0,box.y,box.w+8.0,box.h+7.0),0x18202b,13.0,10)
+    host.rounded(rect(box.x-2.0,box.y+1.0,box.w+4.0,box.h+3.0),0x18202b,11.0,16)
+    host.rounded(box,host.colors.line,10.0)
+    host.rounded(box.inset(1.0),shade_between(host.colors.panel,host.colors.surface,0.56),9.0)
+    host.action(box,"panel")
+}
+
+priv fn App.floating_view(mut a: App, mut host: Ui, r: Rect) needs { Native, std.sys.Fs } {
+    let top = r.y+10.0
+    let model_w = (host.width(a.model.name)+58.0).clamp(92.0,r.w*0.42)
+    let model = rect(r.x+9.0,top,model_w+40.0,38.0)
+    host.pill(model)
+    a.model_control(mut host,rect(model.x+4.0,top+4.0,model_w,30.0),true,true)
+    let corner = if a.hand { 0.0f32 } else if a.current_view() == 1 { 38.0f32 } else { 118.0f32 }
+    let side = model.w.max(corner)
+    let free = r.w-2.0*(side+16.0)
+    let hand = if a.hand { 283.0f32 } else { 0.0f32 }
+    let named = free >= 332.0+hand
+    let extra = if a.current_view() == 2 { 16.0f32 } else { 0.0f32 }
+    let width = (if named { 314.0f32 } else { 134.0f32 })+extra+hand
+    let centered = free >= 150.0+hand
+    let stacked = !centered && r.w-model.w-corner-32.0 < 150.0+hand
+    let x = if centered { r.cx()-width*0.5 } else if stacked { r.x+10.0 }
+        else { model.right()+6.0+(r.w-model.w-corner-32.0-width)*0.5 }
+    let box = rect(x.round(),top+if stacked { 44.0 } else { 0.0 },width.min(r.w-20.0),38.0)
+    host.pill(box)
+    host.clip(box.inset(1.0))
+    let left = box.x+4.0-a.docks.view.fit(box,width)
+    let y = box.y+4.0
+    for i in 0..4u64 {
+        let w = if named { [55.0f32,55.0,78.0,112.0][i] } else { 30.0f32 }
+        let cell = rect(left,y,w,30.0)
+        let id = if i == 3 { "hand" } else { "mode" }
+        let active = a.current_view() == i
+        let enabled = i != 3 || a.supports_hands()
+        if named { host.labeled(cell,MODE_ICONS[i],MODE_NAMES[i],id,i,active,.Action,enabled) }
+        else { host.icon_button(cell,MODE_ICONS[i],id,MODE_NAMES[i],active,i,enabled) }
+        left += w+2.0
+        if i == 2 && active {
+            host.icon_button(rect(left-2.0,y,16.0,30.0),"chevron-down","layout","Preview layout",false,0,true,12.0)
+            left += 16.0
+        }
+    }
+    if a.hand {
+        host.divider(left+6.0,box.cy())
+        a.hand_controls(mut host,left+15.0,y+1.0,266.0)
+    }
+    host.unclip()
+}
+
+priv fn App.floating_tools(mut a: App, mut host: Ui, r: Rect) needs { Native, std.sys.Fs } {
+    let span = 9.0*32.0+95.0
+    let w = span.min(r.w-20.0)
+    let dock = rect((r.cx()-w*0.5).floor(),r.bottom()-48.0,w,38.0)
+    host.pill(dock)
+    host.clip(dock.inset(1.0))
+    let start = dock.x-a.docks.dock.fit(dock,span)
+    host.tool_strip(a,start+4.0,dock.y+4.0,32.0,false)
+    let inks = rect(start+span-76.0,dock.y+5.0,68.0,28.0)
+    host.divider(inks.x-9.0,dock.cy())
+    host.rounded(inks,host.colors.line,5.0)
+    let inside = inks.inset(1.0)
+    for i in 0..2u64 {
+        let c = if i == 0 { a.paint.primary } else { a.paint.secondary }
+        let fill = rect(inside.x+33.0*i.to_f32(),inside.y,33.0,inside.h)
+        if c[3] < 255 { host.checker(fill,5.0,0xffffff,0xb8b8b8) }
+        host.fill(fill,packed(c),c[3])
+    }
+    let swap = rect(inks.cx()-8.5,inks.cy()-8.5,17.0,17.0)
+    host.rounded(swap,host.colors.line,4.0)
+    host.rounded(swap.inset(1.0),host.colors.panel,3.0)
+    host.icon("swap",swap,host.colors.text,12.0)
+    host.action(inks,"swap",0,"Swap colors (S)")
+    host.unclip()
+    let compact = a.tool_width(false)+40.0 > r.w
+    let rows = a.option_rows(mut host,r.w-40.0,Parameters { compact },true)
+    let width = (rows.width+20.0).min(r.w-20.0)
+    let bar = rect((r.cx()-width*0.5).floor(),dock.y-44.0,width,38.0)
+    host.pill(bar)
+    host.clip(bar.inset(1.0))
+    let x = bar.x+10.0-a.docks.options.fit(bar,rows.width+20.0)
+    a.tool_controls(mut host,rect(x,bar.y+5.0,rows.width,28.0),rows,compact)
+    host.unclip()
+}
+
+pub fn App.floating_controls(mut a: App, mut ui: Ui, canvas: Rect) needs { Native, std.sys.Fs } {
+    if !a.has_doc() { return }
+    a.floating_view(mut ui,canvas)
+    a.floating_tools(mut ui,canvas)
+    let texture = a.current_view() == 1
+    let top = canvas.y+if texture { 10.0f32 } else { 128.0/ui.scale }
+    let walk = a.can_walk()
+    let n = if texture { 2.0f32 } else if a.s.skin_layers_mod { 4.0f32 } else { 3.0f32 }
+    let extra = if texture { 0.0f32 } else if walk { 111.0f32 } else { 79.0f32 }
+    let total = n*32.0+6.0+extra
+    let h = total.min((canvas.bottom()-top-98.0).max(38.0))
+    let box = rect(canvas.right()-48.0,top,38.0,h)
+    ui.pill(box)
+    let x = box.x+4.0
+    let y = top+4.0-a.docks.display.fit(box,total,true)
+    if !texture && a.s.minecraft_lighting {
+        let level = rect(box.x-59.0,top+32.0,53.0,38.0)
+        ui.pill(level)
+        ui.labeled(level.inset(4.0),"brightness",if a.world.is_some() { day_clock(a.s.scene_time) } else { "${a.s.light_level}" },"quick-light",0,a.popup == "quick-light",.Action)
+    }
+    ui.clip(box.inset(1.0))
+    for i in 0..4u64 {
+        if i == 0 && !a.s.skin_layers_mod || texture && i < 2 { continue }
+        ui.icon_button(rect(x,y,30.0,30.0),DISPLAY_ICONS[i],DISPLAY_ACTIONS[i],DISPLAY_NAMES[i],a.display_on(i))
+        y += 32.0
+    }
+    if texture { ui.unclip(); return }
+    ui.fill(rect(x+5.0,y+6.0,20.0,1.0),ui.colors.line)
+    y += 15.0
+    if walk { ui.icon_button(rect(x,y,30.0,30.0),"walk","walk","Walk around the scene",a.walk.active.is_some()); y += 32.0 }
+    ui.icon_button(rect(x,y,30.0,30.0),"reset","reset-angle","Reset camera")
+    ui.icon_button(rect(x,y+32.0,30.0,30.0),"screenshot","copy-shot","Copy screenshot")
+    ui.unclip()
+}
+
+pub fn App.light_panel(mut a: App, mut host: Ui) needs { Native, std.sys.Fs } {
+    let timed = a.world.is_some()
+    let locked = timed && a.s.scene_light_locked
+    let w = 250.0f32
+    let h = if timed { if locked { 170.0f32 } else { 208.0f32 } } else { 117.0f32 }
+    let right = a.popup_at.right()
+    let left = if a.s.layout == "floating" { a.popup_at.x-w-6.0 } else { right-w }
+    let top = if a.popup_at.bottom()+h+6.0 <= host.h { a.popup_at.bottom()+4.0 } else { a.popup_at.y-h-4.0 }
+    let box = rect(left.clamp(6.0,host.w-w-6.0),top.clamp(6.0,host.h-h-6.0),w,h)
+    a.popup_bounds = box
+    host.action(rect(0.0,0.0,host.w,host.h),"dismiss")
+    host.popup(box)
+    host.action(box,"ignore")
+    let x = box.x+12.0
+    let y = box.y+21.0
+    let span = w-24.0
+    host.text(host.tr("Lighting"),x,y,host.colors.text)
+    y += 29.0
+    if timed {
+        host.text(host.tr("Time of day (ticks)"),x,y,host.colors.text)
+        let clock = day_clock(a.s.scene_time)
+        host.text(clock,x+span-host.width(clock),y,host.colors.text)
+        a.parameter_value(mut host,rect(x,y+15.0,span,28.0),TIME_OF_DAY)
+        host.time_choices(rect(x,y+51.0,span,28.0),a.s.scene_time,"time-choice")
+        host.toggle(rect(x,y+85.0,span,28.0),"Lock lighting to scene","scene-lock",a.s.scene_light_locked)
+        if locked { return }
+        y += 122.0
+    }
+    if timed { a.parameter_value(mut host,rect(x,y,span,28.0),BRIGHTNESS) }
+    else {
+        a.value_slider(mut host,rect(x,y-8.0,span,28.0),BRIGHTNESS,76.0)
+        host.toggle(rect(x,y+28.0,span,28.0),"Surroundings","surroundings",a.s.light_surroundings)
+    }
+}

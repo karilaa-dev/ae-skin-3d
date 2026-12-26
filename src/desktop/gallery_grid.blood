@@ -1,0 +1,225 @@
+namespace skin
+
+pub fn gallery_card_side(size: str) -> f32 {
+    match size { "small" => 96.0, "large" => 168.0, "extra_large" => 224.0, _ => 128.0 }
+}
+
+pub fn gallery_width(viewport: f32, tree: f32, choice: f32) -> f32 {
+    let desired = if choice > 0.0 { choice } else { (viewport*0.39).clamp(320.0,460.0) }
+    desired.round().clamp(260.0,(viewport-tree-200.0).max(260.0))
+}
+
+priv fn App.gallery_header(a: App, mut host: Ui, r: Rect, tree: bool) needs { Native,std.sys.Fs } {
+    let t = host.colors
+    let title = host.tr("Gallery")
+    let y = r.y+14.0
+    host.text(title,r.x+16.0,y+14.0,t.text,20)
+    let x = r.x+host.width(title,20)+30.0
+    host.divider(x,y+14.0)
+    if r.w >= 565.0 {
+        host.labeled(rect(x+12.0,y,108.0,28.0),"sidebar","Folder tree","gallery-tree",0,tree,.Action)
+    } else { host.icon_button(rect(x+10.0,y,30.0,28.0),"sidebar","gallery-tree","Folder tree",tree) }
+    for j in 0..5u64 {
+        let id = ["new","project","folder-plus","import","download"][j]
+        host.icon_button(rect(r.right()-311.0+j.to_f32()*30.0,y,30.0,28.0),id,id,
+                       ["New skin","New project","New folder","Import skins","Import player"][j])
+    }
+    host.divider(r.right()-154.0,y+14.0)
+    host.labeled(rect(r.right()-145.0,y,129.0,28.0),"arrow-left","Back to editor","gallery-close")
+    host.fill(rect(r.x,r.bottom()-1.0,r.w,1.0),t.line)
+}
+
+priv fn App.gallery_filters(a: App, mut host: Ui, area: Rect) -> f32 needs { Native,std.sys.Fs } {
+    let t = host.colors
+    let n = a.browser.list.items.len()
+    let folders = a.browser.list.folders
+    let skins = n-folders
+    let summary = if folders == 1 { "1 folder · " } else if folders > 1 { "$folders folders · " } else { "" }
+    summary.push(if skins == 1 { "1 skin" } else { "$skins skins" })
+    let sw = host.width(summary,12)
+    let x = area.x+12.0
+    let right = area.right()-12.0
+    let up = !a.browser.folder.is_empty() && !a.s.skin_directories.contains(a.browser.folder)
+    if up {
+        let parent_path = parent(a.browser.folder)
+        if (a.library.find_index { item => item.path == parent_path }) is .Some(j) {
+            host.labeled(rect(x,area.y+8.0,55.0,24.0),"arrow-up","Up","gallery-parent",j)
+        }
+    }
+    let start = x+if up { 64.0f32 } else { 0.0f32 }
+    a.gallery_trail(mut host,rect(start,area.y+5.0,(right-start-sw-10.0).max(30.0),28.0))
+    host.text(summary,right-sw,area.y+19.0,t.muted,12)
+    let y = area.y+37.0
+    let width = right-x
+    // The search input grows to use the first line after the buttons
+    // that fit alongside its 110px minimum have been placed.
+    let reserved = gallery_filter_width(width)
+    let find = rect(x,y+2.0,width-reserved,24.0)
+    let active = a.field == "search"
+    host.widget(Widget { bounds:find,label:"Filter skins…",kind:.Field,active },"search")
+    host.icon("search",rect(x+8.0,find.y,15.0,24.0),t.muted,14.0)
+    host.input_contents(rect(x+18.0,find.y,find.w-38.0,24.0),if active { field_text(a.input) } else { a.browser.query },
+                        host.tr("Filter skins…"),field_cursor(a.input),active)
+    if !a.browser.query.is_empty() { host.icon_button(rect(find.right()-23.0,find.y,22.0,24.0),"x","clear-search","Clear search",false,0,true,12.0) }
+    let left = find.right()+8.0
+    if left+106.0 > right+0.5 { left = x; y += 36.0 }
+    let label = if a.browser.filter.is_empty() { "All models" } else { a.browser.filter_label(a.browser.filter) }
+    host.labeled(rect(left,y,106.0,28.0),"model",label,"model-filter",0,!a.browser.filter.is_empty())
+    left += 114.0
+    if left+106.0 > right+0.5 { y += 36.0; left = x }
+    host.labeled(rect(left,y,106.0,28.0),if a.browser.reverse { "sort-desc" } else { "sort-asc" },
+                 if a.browser.reverse { "Name Z–A" } else { "Name A–Z" },"gallery-sort")
+    left += 114.0
+    if left+69.0 > right+0.5 { y += 36.0; left = x }
+    host.labeled(rect(left,y,69.0,28.0),"gallery","View","gallery-view")
+    host.fill(rect(area.x,y+36.0,area.w,1.0),t.line)
+    y+37.0
+}
+
+priv fn gallery_filter_width(width: f32) -> f32 {
+    let used = 0.0f32
+    for button in [106.0f32,106.0,69.0] {
+        if width < 110.0+used+button+8.0 { break }
+        used += button+8.0
+    }
+    used
+}
+
+priv fn App.gallery_roots(mut a: App, mut host: Ui, area: Rect) needs { Native,std.sys.Fs } {
+    let strip = rect(area.x+12.0,area.y+8.0,area.w-24.0,24.0)
+    a.browser.roots = strip
+    let length = 0.0f32
+    let widths: Vec<f32> = []
+    for root in a.s.skin_directories {
+        let width = (host.width(basename(root))+38.0).min(strip.w)
+        widths.push(width)
+        length += width+4.0
+    }
+    a.browser.root_scroll = a.browser.root_scroll.clamp(0.0,(length-strip.w).max(0.0))
+    let x = strip.x-a.browser.root_scroll
+    host.clip(strip)
+    for i in 0..a.s.skin_directories.len() {
+        let root = a.s.skin_directories[i]
+        if (a.library.find_index { item => item.depth == 0 && item.path == root }) is .Some(j) {
+            let selected = within(a.browser.folder,root) || a.drag_over == root
+            host.labeled(rect(x,strip.y,widths[i],24.0),"library",basename(root),"gallery-parent",j,selected)
+        }
+        x += widths[i]+4.0
+    }
+    host.unclip()
+}
+
+priv fn App.select_gallery_item(mut a: App) needs { std.sys.Fs } {
+    if !a.browser.select_first { return }
+    a.browser.select_first = false
+    let first: Option<u64> = .None
+    for i in a.browser.list.items {
+        if a.library[i].kind == .Folder { continue }
+        if a.library[i].path == a.browser.selection && a.browser.texture.w > 0 { return }
+        if first.is_none() { first = .Some(i) }
+    }
+    if first is .Some(j) {
+        if (try a.gallery_select(j)).is_err() { a.browser.texture = blank(0,0) }
+    } else if !a.browser.filter.is_empty() || !exists(a.browser.selection) {
+        a.browser.texture = blank(0,0)
+        a.browser.project = .None
+        a.browser.selection = ""
+        a.browser.playing = false
+    }
+}
+
+pub fn App.draw_gallery(mut a: App, mut host: Ui, r: Rect) needs { Native, std.sys.Fs } {
+    let t = host.colors
+    host.fill(r,t.panel)
+    let stacked = r.w < 740.0
+    let tree = a.browser.show_tree && !stacked
+    a.gallery_header(mut host,rect(r.x,r.y,r.w,57.0),tree)
+    let viewport = rect(r.x,r.y+57.0,r.w,r.h-57.0)
+    host.clip(viewport)
+    a.browser.stacked = stacked
+    a.browser.page_max = if stacked { (780.0-viewport.h).max(0.0) } else { 0.0 }
+    a.browser.page_scroll = a.browser.page_scroll.clamp(0.0,a.browser.page_max)
+    let top = viewport.y-a.browser.page_scroll
+    let height = if stacked { 320.0f32 } else { viewport.h }
+    let sidebar = if tree { 210.0f32 } else { 0.0f32 }
+    a.browser.tree = rect(r.x,top,sidebar,height)
+    if tree { a.gallery_tree(mut host,a.browser.tree) }
+    let width = if stacked { 0.0f32 } else { gallery_width(r.w,sidebar,a.browser.split) }
+    if !stacked && a.browser.split == 0.0 { a.browser.split = width }
+    let column = rect(r.x+sidebar,top,r.w-sidebar-width,height)
+    a.update_gallery_list()
+    a.select_gallery_item()
+    let count = a.browser.list.items.len()
+    a.browser.roots = ZERO_RECT
+    if !tree && a.s.skin_directories.len() > 1 {
+        a.gallery_roots(mut host,column)
+        column.y += 32.0
+        column.h -= 32.0
+    }
+    let start_y = a.gallery_filters(mut host,column)
+    let area = rect(column.x,start_y,column.w,(column.bottom()-start_y).max(0.0))
+    a.browser.grid = area.intersection(viewport)
+    let side = gallery_card_side(a.s.gallery_card_size).min(area.w-24.0)
+    let cell = side+8.0
+    let columns = ((area.w-16.0)/cell).floor().max(1.0).to_u64()
+    let rows = (count+columns-1)/columns
+    let content = rows.to_f32()*cell+16.0+if a.browser.checked.is_empty() { 0.0 } else { 58.0 }
+    a.browser.grid_max = (content-area.h).max(0.0)
+    a.gallery_scroll = a.gallery_scroll.clamp(0.0,a.browser.grid_max)
+    let start = ((a.gallery_scroll-12.0).max(0.0)/cell).floor().to_u64()*columns
+    let span = (area.h/cell+3.0).to_u64()*columns
+    let end = std.num.min(count,start+span)
+    // Never reuse a texture still referenced by this frame's display list.
+    // Absolute row positions keep overlapping cards resident across scrolls.
+    let slots = std.num.max(64u64,span)
+    host.clip(area)
+    host.action(area,"gallery-space")
+    if count == 0 { host.center("No matching items",area,t.muted,15) }
+    for k in start..end {
+        let x = area.x+12.0+cell*(k%columns).to_f32()
+        let y = area.y+12.0+cell*(k/columns).to_f32()-a.gallery_scroll
+        let box = rect(x,y,side,side)
+        if box.bottom() > area.y && box.y < area.bottom() {
+            let j = a.browser.list.items[k]
+            a.gallery_card(mut host,j,k%slots,box,area)
+        }
+    }
+    host.unclip()
+    if content > area.h {
+        host.rounded(rect(area.right()-6.0,area.y+area.h*a.gallery_scroll/content,4.0,area.h*area.h/content),t.muted,2.0,118)
+    }
+    if !a.browser.checked.is_empty() {
+        let count = a.browser.checked.len()
+        let info = if count == 1 { host.tr("item selected") } else { host.tr("items selected") }
+        let bar = rect(area.x+12.0,area.bottom()-52.0,area.w-24.0,40.0)
+        host.popup(bar)
+        host.text("$count $info",bar.x+12.0,bar.cy(),t.text,13,false,bar.w-178.0)
+        host.box_button(rect(bar.right()-157.0,bar.y+6.0,83.0,28.0),"Move to…","gallery-move",true)
+        host.button(rect(bar.right()-68.0,bar.y+6.0,60.0,28.0),"Clear","gallery-clear")
+    }
+    let detail = if stacked { rect(r.x,top+320.0,r.w,460.0) } else { rect(r.right()-width,top,width,height) }
+    a.browser.detail = detail.intersection(viewport)
+    host.clip(detail)
+    let full = detail.h.max(451.0+gallery_modes_height(detail.w-32.0,a.browser.maps))
+    a.browser.detail_max = full-detail.h
+    a.browser.detail_scroll = a.browser.detail_scroll.clamp(0.0,a.browser.detail_max)
+    a.gallery_detail(mut host,rect(detail.x,detail.y-a.browser.detail_scroll,detail.w,full))
+    host.unclip()
+    host.unclip()
+    if !stacked {
+        let divider = rect(detail.x-4.0,top,8.0,height)
+        if host.over(divider) || a.drag == "gallery-divider" { host.fill(divider,t.accent,120) }
+        host.action(divider,"gallery-divider",0,"Drag to resize the preview")
+    }
+}
+
+test "gallery uses fixed cards and leaves room for the folder tree" {
+    assert gallery_card_side("medium") == 128.0
+    assert gallery_filter_width(416.0) == 305.0
+    assert gallery_filter_width(350.0) == 228.0
+    assert gallery_filter_width(310.0) == 114.0
+    assert gallery_filter_width(220.0) == 0.0
+    assert gallery_width(1170.0,0.0,0.0) == 456.0
+    assert gallery_width(805.0,210.0,0.0) == 320.0
+    assert gallery_width(805.0,210.0,500.0) == 395.0
+}

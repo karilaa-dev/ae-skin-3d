@@ -1,0 +1,122 @@
+namespace skin
+
+pub struct Navigation {
+    pub box: Rect = rect(0.0,0.0,0.0,0.0)
+    pub target: math.Vec3 = math.Vec3.ZERO
+    pub start: math.Vec2 = math.Vec2.ZERO
+    pub velocity: math.Vec2 = math.Vec2.ZERO
+    pub moved_at: u64 = 0
+    pub last_tick: u64 = 0
+    pub last: str = ""
+    pub labels: image.Image = blank(0,0)
+}
+
+pub fn Navigation.hit(n: Navigation, camera: Camera, x: f32, y: f32) -> Option<CubeHit> {
+    let r = n.box
+    if !r.contains(x,y) { return .None }
+    camera.cube().hit((x-r.cx())*4.0/r.w,(y-r.cy())*4.0/r.h)
+}
+
+pub fn App.view_cube(mut a: App, mut ui: Ui) needs { Native, std.sys.Fs } {
+    let v = a.volume
+    a.nav.box = rect(0.0,0.0,0.0,0.0)
+    if v.w <= 0.0 || v.h <= 0.0 || a.placement.active { return }
+    // Cube size follows the window points, independently of interface zoom.
+    let side = (v.w*0.45).min(120.0/ui.scale)
+    if !a.hand && a.has_doc() {
+        let box = rect(v.right()-side,v.y,side,side)
+        a.nav.box = box
+        if a.nav.labels.w == 0 {
+            let file = join_path(a.paths.assets,"assets/icons/original/cube_sides.png")
+            a.nav.labels = png(read_file(file) ?? []) ?? blank(1,1)
+        }
+        let hover = math.Vec3.ZERO
+        if a.capture.is_empty() && a.dialog.is_empty() && a.popup.is_empty() && a.drag.is_empty() {
+            if a.nav.hit(a.camera,ui.mx,ui.my) is .Some(hit) { hover = hit.direction }
+        }
+        let size = (box.w*ui.pixel_scale).round().to_u32()
+        let key = "$size/${a.camera.yaw}/${a.camera.pitch}/${hover.x}/${hover.y}/${hover.z}/${ui.colors.accent}/${ui.colors.panel}"
+        if a.nav.last != key || !ui.sprites.contains("orientation") {
+            let img = a.camera.cube().paint(a.nav.labels,size,ui.colors,hover)
+            let _ = ui.upload("orientation",img)
+            a.nav.last = move key
+        }
+        ui.blit(ui.sprites.get("orientation") ?? Sprite {},box)
+    }
+}
+
+pub fn App.navigation(a: App, mut ui: Ui, floating: bool) needs { Native, std.sys.Fs } {
+    let v = a.volume
+    if floating || !a.toolbar || v.w < 100.0 || v.h < 46.0 { return }
+    let walk = a.can_walk()
+    let width = if walk { 100.0f32 } else { 70.0f32 }
+    let r = rect(v.right()-width-10.0,v.bottom()-46.0,width,36.0)
+    ui.popup(r)
+    let x = r.x+4.0
+    if walk { ui.icon_button(rect(x,r.y+3.0,30.0,30.0),"walk","walk","Walk around the scene",a.walk.active.is_some()); x += 31.0 }
+    ui.icon_button(rect(x,r.y+3.0,30.0,30.0),"reset-angle","reset-angle","Reset camera")
+    ui.icon_button(rect(x+31.0,r.y+3.0,30.0,30.0),"screenshot","copy-shot","Copy screenshot")
+}
+
+pub fn App.camera_drag(a: App) -> bool {
+    match a.drag {
+        "rotate" | "zoom" | "zoom-sheet" | "pan" | "pan-sheet" | "cube" => true,
+        _ => false,
+    }
+}
+
+pub fn App.move_camera(mut a: App, host: Ui, dx: f32, dy: f32) {
+    let scale = host.pixel_scale
+    match a.drag {
+        "rotate" => {
+            if a.hand && !a.placement.active { a.camera.turn(dx*scale,dy*scale) }
+            else { a.camera.orbit(a.volume.w,dx,dy) }
+        },
+        "zoom" => a.camera.zoom(-dy*scale/16.0),
+        "pan" => a.camera.pan(dx*scale,dy*scale),
+        "zoom-sheet" => {
+            let at = math.Vec2.new(host.mx-a.flat.cx(),host.my-a.flat.cy())
+            a.sheet.zoom_about(at,-dy*scale/16.0)
+            a.redraw = true
+            return
+        },
+        "pan-sheet" => {
+            a.sheet.offset = a.sheet.offset.add(math.Vec2.new(dx,dy))
+            a.redraw = true
+            return
+        },
+        _ => { return },
+    }
+    a.redraw_view()
+}
+
+priv fn edge_velocity(at: f32, size: f32, velocity: f32) -> f32 {
+    if (at <= 5.0 && velocity < 0.0) || (at >= size-5.0 && velocity > 0.0) { velocity } else { 0.0 }
+}
+
+/// Holding the pointer still at a pane edge continues the last outward
+/// movement. Ordinary editing keeps an absolute pointer on every platform.
+pub fn App.continue_drag(mut a: App, host: Ui) -> bool needs { Native } {
+    if !a.s.infinite_mouse || !a.camera_drag() || a.drag == "cube" { return false }
+    let area = if a.drag == "pan-sheet" || a.drag == "zoom-sheet" { a.flat } else { a.volume }
+    let scale = host.pixel_scale
+    let dx = edge_velocity((a.last_x-area.x)*scale,area.w*scale,a.nav.velocity.x)
+    let dy = edge_velocity((a.last_y-area.y)*scale,area.h*scale,a.nav.velocity.y)
+    if (dx == 0.0 || a.drag == "zoom" || a.drag == "zoom-sheet") && dy == 0.0 { return false }
+    let now = Native.ticks()
+    let dt = (now-a.nav.last_tick).to_f32()
+    a.nav.last_tick = now
+    if now-a.nav.moved_at > 35 && dt > 0.0 {
+        let delta = (dt*0.06).min(2.0)/scale
+        a.move_camera(host,dx*delta,dy*delta)
+    }
+    true
+}
+
+test "infinite mouse continues outward only at the pane edge" {
+    assert edge_velocity(5.0,900.0,-4.0) == -4.0
+    assert edge_velocity(6.0,900.0,-4.0) == 0.0
+    assert edge_velocity(-1.0,900.0,1.0) == 0.0
+    assert edge_velocity(896.0,900.0,-2.0) == 0.0
+    assert edge_velocity(897.0,900.0,3.0) == 3.0
+}

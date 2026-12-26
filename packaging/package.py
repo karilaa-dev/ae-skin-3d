@@ -6,10 +6,11 @@ import shutil
 import subprocess
 import tempfile
 import time
-import tomllib
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+from build_info import ROOT, SDK, VERSION
+from resources import copy_resources
+
 APP_NAME = "AE Skin 3D"
 BUNDLE_ID = "org.furryllc.aeskin3d"
 
@@ -23,6 +24,7 @@ def build_app(app, executable, version):
 
     resources = contents / "Resources"
     resources.mkdir()
+    copy_resources(resources)
     # Existing releases look for these exact bundle and icon paths when validating updates.
     # Finder localizes the matching on-disk bundle name via InfoPlist.strings.
     shutil.copyfile(ROOT / "packaging/ae-skin-3d.icns", resources / "MCSkin3D.icns")
@@ -32,7 +34,7 @@ def build_app(app, executable, version):
         plistlib.dump({"CFBundleDisplayName": APP_NAME, "CFBundleName": APP_NAME}, strings)
 
     # Apple's version fields require numeric components. The executable retains
-    # the full Cargo version, including prerelease identifiers and build metadata.
+    # the full package version, including prerelease identifiers and build metadata.
     bundle_version = version.partition("+")[0].partition("-")[0]
     with (contents / "Info.plist").open("wb") as info:
         plistlib.dump({
@@ -46,6 +48,7 @@ def build_app(app, executable, version):
             "CFBundleShortVersionString": bundle_version,
             "CFBundleVersion": bundle_version,
             "NSHighResolutionCapable": True,
+            "LSMinimumSystemVersion": "15.0",
             "CFBundleDocumentTypes": [{
                 "CFBundleTypeName": "PNG skin",
                 "CFBundleTypeRole": "Editor",
@@ -55,11 +58,29 @@ def build_app(app, executable, version):
         }, info)
 
 
+def embed_sdl(app, keychain, identity):
+    # Existing installers reject symbolic links anywhere inside the bundle.
+    # Ship the two arm64 libraries without the SDK frameworks' header links.
+    contents = app / "Contents"
+    binary = contents / "MacOS/ae-skin-3d"
+    libraries = contents / "Frameworks"
+    libraries.mkdir()
+    for name in ("SDL3", "SDL3_ttf"):
+        source = SDK / "lib" / f"lib{name}.dylib"
+        library = libraries / source.name
+        shutil.copyfile(source, library)
+        library.chmod(0o755)
+        subprocess.run(["install_name_tool", "-change", source,
+                        f"@loader_path/../Frameworks/{library.name}", binary], check=True)
+        subprocess.run(["install_name_tool", "-id", f"@rpath/{library.name}", library], check=True)
+        sign(library, keychain, identity)
+
+
 def sign(target, keychain, identity):
     options = ["--force"]
     if keychain:
         options += ["--keychain", keychain, "--sign", identity, "--timestamp"]
-        if target.suffix == ".app":
+        if target.suffix != ".dmg":
             options += ["--options", "runtime"]
         else:
             options += ["--identifier", BUNDLE_ID + ".dmg"]
@@ -111,13 +132,11 @@ def main():
     if bool(args.signing_keychain) != bool(args.signing_identity):
         parser.error("--signing-keychain and --signing-identity must be supplied together")
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    with (ROOT / "Cargo.toml").open("rb") as manifest:
-        version = tomllib.load(manifest)["package"]["version"]
-
     with tempfile.TemporaryDirectory(dir=args.output.parent) as scratch:
         stage = Path(scratch) / "volume"
         app = stage / "MCSkin3D.app"
-        build_app(app, args.binary, version)
+        build_app(app, args.binary, VERSION)
+        embed_sdl(app, args.signing_keychain, args.signing_identity)
         sign(app, args.signing_keychain, args.signing_identity)
         if args.signing_keychain:
             archive = Path(scratch) / "app.zip"

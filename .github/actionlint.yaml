@@ -1,0 +1,4 @@
+# The project's Apple Silicon signing runner uses this custom label.
+self-hosted-runner:
+  labels:
+    - xcode-27

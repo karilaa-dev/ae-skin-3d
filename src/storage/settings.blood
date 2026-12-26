@@ -1,0 +1,243 @@
+namespace skin
+
+pub struct Paths {
+    pub config: str
+    pub data: str
+    pub database: str
+    pub cache: str
+    pub assets: str
+}
+
+pub fn paths(root: str) -> Paths needs { std.sys.Env } fails { Error } {
+    let home = std.sys.home_dir() ?? { fail problem("No home folder") }
+    let config = join_path(std.sys.config_dir() ?? join_path(home, ".config"), "mcskin3d")
+    let data = join_path(std.sys.Env.var("XDG_DATA_HOME") ?? join_path(home, ".local/share"), "mcskin3d")
+    let local = join_path(home, ".local/share")
+    if std.os.macos() {
+        config = join_path(home, "Library/Application Support/org.MCSkin3D.MCSkin3D")
+        data = config.clone()
+        local = join_path(home, "Library/Application Support")
+    } else if std.os.windows() {
+        local = std.sys.Env.var("LOCALAPPDATA") ?? join_path(home, "AppData/Local")
+        config = join_path(std.sys.Env.var("APPDATA") ?? join_path(home, "AppData/Roaming"), "MCSkin3D/MCSkin3D/config")
+        data = join_path(local, "MCSkin3D/MCSkin3D/data")
+    }
+    Paths {
+        config: join_path(config, "settings.json"), data: data.clone()
+        database: join_path(data, "library.sqlite3")
+        cache: join_path(local, "MCSkin3D/ModelChoices"), assets: root.clone()
+    }
+}
+
+@derive(std.Json)
+pub struct SceneOptions {
+    pub time: u32 = 6000
+    pub position: Vec<f32> = [0.0, 0.0, 0.0]
+    pub position_set: bool = false
+    pub rotation: Vec<f32> = [0.0, 0.0, 0.0]
+    pub light_locked: bool = true
+    pub show_mobs: bool = true
+}
+
+@derive(std.Json)
+pub struct SceneEntry {
+    pub id: std.json.Value
+    @std.Json(omit_empty: true) pub display_name: Option<str> = .None
+    @std.Json(omit_empty: true) pub options: Option<SceneOptions> = .None
+}
+
+pub fn SceneEntry.key(entry: SceneEntry) -> str {
+    if entry.id.as_str() is .Some(builtin) { return builtin }
+    let field = entry.id.get("custom") ?? { return "" }
+    field.as_str() ?? ""
+}
+
+@derive(std.Json)
+pub struct Settings {
+    pub skin_directories: Vec<str> = []
+    pub imported_installations: Vec<str> = []
+    pub last_skin: Option<str> = .None
+    pub theme: str = "light"
+    pub accent_color: Option<Vec<u8>> = .None
+    pub interface_zoom: u32 = 100
+    pub layout: str = "toolbars"
+    pub icons: str = "lucid"
+    pub language: str = "English"
+    pub infinite_mouse: bool = true
+    pub render_benchmark: bool = false
+    pub use_texture_bases: bool = true
+    pub swatch_size: u32 = 24
+    pub explorer_row_height: u32 = 25
+    pub layer_fast_render: bool = true
+    pub saved_palettes: Map<str,Vec<Vec<std.json.Value>>> = Map.new<str,Vec<Vec<std.json.Value>>>()
+    pub preview_skin_tabs: bool = true
+    pub gallery_card_size: str = "medium"
+    pub gallery_skin_maps: bool = false
+    pub view_mode: str = "perspective"
+    pub preview_side: str = "top"
+    pub preview_fraction: f32 = 0.5
+    pub grass: bool = true
+    pub ghost: bool = false
+    pub checkerboard: bool = true
+    pub checkerboard_colors: Vec<Vec<u8>> = [[127, 127, 127, 255], [80, 80, 80, 255]]
+    pub grid: bool = false
+    pub grid_color: Vec<u8> = [255, 255, 255, 127]
+    pub guide_line_color: Vec<u8> = [255, 255, 255, 255]
+    pub guide_text_color: Vec<u8> = [255, 255, 255, 255]
+    pub guide_text_size: u32 = 1
+    pub guide_line_size: u32 = 1
+    pub preview_resolution: u32 = 100
+    pub background_color: Vec<u8> = [135, 206, 235, 255]
+    pub texture_overlay: bool = true
+    pub overlay: Option<str> = .None
+    pub transparency: str = "helmet"
+    pub minecraft_lighting: bool = true
+    pub smooth_lighting: bool = true
+    pub light_level: u32 = 15
+    pub light_angle: i32 = 0
+    pub light_surroundings: bool = true
+    pub first_person_fov: u32 = 70
+    pub first_person_left_hand: bool = false
+    pub skin_layers_mod: bool = true
+    pub skin_layers_3d: bool = false
+    pub layer_parts: u32 = 63
+    pub pixel_scale: f32 = 1.15
+    pub head_scale: f32 = 1.18
+    pub body_width: f32 = 1.05
+    pub scene: str = "studio"
+    pub scene_time: u32 = 6000
+    pub scene_light_locked: bool = true
+    pub scene_show_mobs: bool = true
+    pub scene_position: Vec<f32> = [0.0, 0.0, 0.0]
+    pub scene_position_set: bool = false
+    pub scene_rotation: Vec<f32> = [0.0, 0.0, 0.0]
+    pub scene_rotation_version: u32 = 0
+    pub scene_catalog: Vec<SceneEntry> = []
+    pub litematic_path: Option<str> = .None
+    pub square_color_picker: bool = true
+    pub brush_size: u32 = 1
+    pub brush_circle: bool = false
+    pub pencil_incremental: bool = false
+    pub dodge_burn_incremental: bool = false
+    pub darken_lighten_incremental: bool = false
+    pub dodge_burn_exposure: f32 = 0.70
+    pub darken_lighten_exposure: f32 = 0.25
+    pub noise_saturation: f32 = 0.20
+    pub flood_fill_threshold: f32 = 0.0
+    pub swatches: Vec<Vec<u8>> = []
+    pub swatch_names: Vec<str> = []
+    pub swatch_palette: str = ""
+    pub shortcuts: Map<str, str> = Map.new<str, str>()
+    pub auto_update: bool = true
+    @std.Json(omit_empty: true) pub update_channel: Option<str> = .None
+    pub skipped_update_version: Option<str> = .None
+}
+
+pub fn Settings.scene_key(s: Settings) -> str {
+    if s.scene == "litematica" { return s.litematic_path.clone() ?? "studio" }
+    s.scene.clone()
+}
+
+pub fn Settings.scene_index(s: Settings, key: str) -> Option<u64> {
+    s.scene_catalog.find_index { item => item.key() == key }
+}
+
+pub fn Settings.register(mut s: Settings, key: str) {
+    if key.is_empty() || s.scene_index(key).is_some() { return }
+    let id: std.json.Value = .Str(key.clone())
+    if key != "studio" && key != "superflat" && key != "plains" {
+        let custom = std.json.object()
+        custom.push("custom", .Str(key.clone()))
+        id = std.json.ObjectBuilder.finish(move custom)
+    }
+    s.scene_catalog.push(SceneEntry { id: move id })
+}
+
+pub fn Settings.activate(mut s: Settings, key: str) {
+    let current = s.scene_key()
+    if current == key { return }
+    s.register(key)
+    let .Some(index) = s.scene_index(key) else { return }
+    if s.scene_index(current) is .Some(old) {
+        s.scene_catalog[old].options = .Some(SceneOptions {
+            time: s.scene_time, position: s.scene_position.clone(), position_set: s.scene_position_set
+            rotation: s.scene_rotation.clone(), light_locked: s.scene_light_locked, show_mobs: s.scene_show_mobs
+        })
+    }
+    let opts = std.mem.replace(mut s.scene_catalog[index].options, .None) ?? SceneOptions {}
+    s.scene_time = opts.time % 24000
+    s.scene_rotation = if opts.rotation.len() == 3 { opts.rotation.clone() } else { [0.0, 0.0, 0.0] }
+    s.scene_position = if opts.position.len() == 3 { opts.position.clone() } else { [0.0, 0.0, 0.0] }
+    s.scene_position_set = opts.position_set
+    s.scene_light_locked = opts.light_locked
+    s.scene_show_mobs = opts.show_mobs
+    if key == "studio" || key == "superflat" || key == "plains" {
+        s.scene = key.clone()
+    } else {
+        s.scene = "litematica"
+        s.litematic_path = .Some(key.clone())
+    }
+}
+
+pub fn Settings.normalize(mut s: Settings) {
+    s.interface_zoom = std.num.clamp(s.interface_zoom, 75, 200)
+    s.swatch_size = std.num.clamp(s.swatch_size,11,128)
+    s.explorer_row_height = std.num.clamp(s.explorer_row_height,12,32766)
+    if s.icons == "original" { s.icons = "classic" }
+    if s.icons != "classic" { s.icons = "lucid" }
+    s.preview_fraction = std.num.clamp(s.preview_fraction, 0.15, 0.85)
+    s.layer_parts &= 63
+    s.guide_text_size = std.num.clamp(s.guide_text_size,1,16)
+    s.guide_line_size = std.num.clamp(s.guide_line_size,1,16)
+    s.preview_resolution = std.num.clamp(s.preview_resolution,50,200)
+    if !s.skin_layers_mod { s.skin_layers_3d = false }
+    s.pixel_scale = std.num.clamp(s.pixel_scale, 1.001, 1.4)
+    s.head_scale = std.num.clamp(s.head_scale, 1.001, 1.25)
+    s.body_width = std.num.clamp(s.body_width, 1.001, 1.4)
+    s.first_person_fov = std.num.clamp(s.first_person_fov, 30, 110)
+    s.light_level = std.num.min(s.light_level, 15)
+    s.light_angle %= 180
+    if s.light_angle > 90 { s.light_angle -= 180 }
+    if s.light_angle < -90 { s.light_angle += 180 }
+    s.brush_size = std.num.clamp(s.brush_size, 1, 256)
+    s.dodge_burn_exposure = std.num.clamp(s.dodge_burn_exposure, 0.0, 1.0)
+    s.darken_lighten_exposure = std.num.clamp(s.darken_lighten_exposure, 0.0, 1.0)
+    s.noise_saturation = std.num.clamp(s.noise_saturation, 0.0, 1.0)
+    s.flood_fill_threshold = std.num.clamp(s.flood_fill_threshold, 0.0, 1.0)
+    s.scene_time %= 24000
+    if s.scene_rotation.len() != 3 { s.scene_rotation = [0.0, 0.0, 0.0] }
+    if s.scene_position.len() != 3 { s.scene_position = [0.0, 0.0, 0.0] }
+    if s.checkerboard_colors.len() != 2 { s.checkerboard_colors = Settings {}.checkerboard_colors }
+    s.restore_scenes()
+}
+
+pub fn load_settings(path: str) -> Settings needs { std.sys.Fs } fails { Error } {
+    let settings = Settings {}
+    if exists(path) {
+        let bytes = read_file(path, 16777216)?
+        settings = decode_settings(bytes,path)?
+    }
+    settings.normalize()
+    settings
+}
+
+/// Merge known keys so settings owned by other versions survive a round trip.
+pub fn save_settings(path: str, settings: Settings) needs { std.sys.Fs } fails { Error } {
+    ensure_dir(parent(path))?
+    let fields: Map<str, std.json.Value> = []
+    let hash = ""
+    if exists(path) {
+        let data = read_file(path, 16777216)?
+        fields = std.json.decode_bytes<Map<str, std.json.Value>>(data) ?? { fail problem("Invalid settings in $path") }
+        hash = digest(data)
+    }
+    let known = std.json.decode<Map<str, std.json.Value>>(std.json.encode(settings)) ?? { fail problem("Cannot encode settings") }
+    retain_native_paths(fields,mut known)?
+    // An absent channel inherits the build's default. Clear an old explicit
+    // choice before merging, since the encoder omits the inherited value.
+    let _ = fields.remove("update_channel")
+    let _ = fields.remove("layer_distance")
+    let _ = fields.remove("multisamples")
+    for (key, value) in move known.into_entries() { fields.insert(move key, move value) }
+    replace_file(path, std.json.encode_pretty(fields), hash)?
+}

@@ -1,0 +1,73 @@
+namespace skin
+
+test "settings restore independent locations and retain unrelated preferences" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("settings.json")?
+        std.sys.write_text(path, r#"{"extra":{"hello":42},"skin_directories":["a","b"],"first_person_fov":200,"skin_layers_mod":false,"skin_layers_3d":true}"#)?
+        let s = load_settings(path)?
+        assert s.first_person_fov == 110 && !s.skin_layers_3d && s.brush_size == 1
+        assert s.preview_side == "top" && s.preview_fraction == 0.5
+        s.activate("a.litematic")
+        s.scene_rotation[0] = 60.0
+        s.scene_position_set = true
+        s.scene_time = 18000
+        s.activate("plains")
+        s.scene_time = 12000
+        save_settings(path, s)?
+        let other = load_settings(path)?
+        assert other.scene_time == 12000
+        other.activate("a.litematic")
+        assert other.scene_rotation[0] == 60.0 && other.scene_position_set
+        assert other.scene_time == 18000
+        let text = std.sys.Fs.read_text(path)?
+        assert std.json.Cursor.new(text).field("extra")?.field("hello")?.as_u64()? == 42
+    }
+}
+
+test "the default update channel stays absent when saved over an explicit choice" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("settings.json")?
+        let s = Settings { update_channel:.Some("nightly") }
+        save_settings(path,s)?
+        assert load_settings(path)?.channel() == "nightly"
+        s.update_channel = .None
+        save_settings(path,s)?
+        assert !std.sys.Fs.read_text(path)?.contains("update_channel")
+        assert load_settings(path)?.update_channel.is_none()
+    }
+}
+
+test "settings preserve native path records without losing Unicode directories" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("settings.json")?
+        let json = r#"{"theme":"dark","skin_directories":["Skins",{"Unix":[47,254]},"Étoiles"],
+            "last_skin":{"Unix":[47,254,47,65]},"imported_installations":[{"Windows":[55296]}],
+            "litematic_path":{"Windows":[55296]},"scene_catalog":[{"id":{"custom":{"Unix":[255]}}}],
+            "extra":{"keep":true},"layer_distance":2,"multisamples":4}"#
+        std.sys.write_text(file,json)?
+        let s = load_settings(file)?
+        assert s.theme == "dark" && s.skin_directories.len() == 2 && s.skin_directories[1] == "Étoiles"
+        assert s.last_skin.is_none() && s.imported_installations.is_empty() && s.litematic_path.is_none()
+        s.interface_zoom = 130
+        s.skin_directories[0] = "Replacement"
+        for _ in 0..2u64 { save_settings(file,s)? }
+        let data = std.json.Value.parse(std.sys.Fs.read_text(file)?)?
+        assert data.get("last_skin")?.encode() == r#"{"Unix":[47,254,47,65]}"#
+        assert data.get("skin_directories")?.encode() == r#"["Replacement",{"Unix":[47,254]},"Étoiles"]"#
+        assert data.get("litematic_path")?.encode() == r#"{"Windows":[55296]}"#
+        assert data.get("imported_installations")?.encode() == r#"[{"Windows":[55296]}]"#
+        assert data.get("scene_catalog")?.at(0)?.get("id")?.encode() == r#"{"custom":{"Unix":[255]}}"#
+        assert data.get("extra")?.get("keep")?.as_bool() == .Some(true)
+        assert (try data.get("multisamples")).is_err() && (try data.get("layer_distance")).is_err()
+        let reload = load_settings(file)?
+        assert reload.interface_zoom == 130 && reload.skin_directories[0] == "Replacement"
+        std.sys.write_text(file,r#"{"skin_directories":[{"Unix":[800]}]}"#)?
+        assert (try load_settings(file)).is_err()
+    }
+}

@@ -1,0 +1,260 @@
+namespace skin
+
+pub fn scale_value(x: i32) -> str {
+    let n = "${x+10000}"
+    let fraction = n[2..5].clone()
+    "${x/1000}.$fraction"
+}
+
+pub fn Ui.choice(mut host: Ui, r: Rect, title: str, names: [str], id: str, current: u64) needs { Native } {
+    let t = host.colors
+    let left = r.x+host.width(host.tr(title))+10.0
+    let width = 2.0f32
+    for i in 0..names.len { width += host.width(host.tr(names[i]))+20.0 }
+    let scale = ((r.right()-left)/width).min(1.0)
+    let x = r.right()-width*scale
+    host.text(host.tr(title),r.x,r.cy(),t.text)
+    host.rounded(rect(x,r.cy()-14.0,width*scale,28.0),t.canvas,6.0)
+    x += 2.0
+    for j in 0..names.len {
+        let size = (host.width(host.tr(names[j]))+20.0)*scale
+        host.press(rect(x,r.cy()-12.0,size-2.0,24.0),names[j],id,.Segment,j,current == j)
+        x += size
+    }
+}
+
+priv fn Ui.flag(mut host: Ui, r: Rect, title: str, id: str, on: bool, arg: u64 = 0, enabled: bool = true) needs { Native } {
+    let label = host.tr(title)
+    let caption = host.label(label,13,false)
+    let bounds = rect(r.x-8.0,r.cy()-19.0,r.w+24.0,38.0)
+    host.widget(Widget { bounds,label:move label,caption,kind:.Switch,active:on,enabled },id,arg)
+}
+
+priv fn App.setting(a: App, mut ui: Ui, r: Rect, label: str, key: u64, enabled: bool = true) needs { Native, std.sys.Fs } {
+    let t = ui.colors
+    let value = a.s.range(key)
+    let scale = key >= 9 && key <= 11
+    let box = rect(r.right()-104.0,r.cy()-14.0,104.0,28.0)
+    ui.text(ui.tr(label),r.x,r.cy(),if enabled { t.text } else { t.muted },13,false,r.w-116.0)
+    if !scale && enabled {
+        let x = box.x-116.0
+        let ratio = (value.value-value.low).to_f32()/(value.high-value.low).to_f32()
+        ui.slider(rect(x,r.cy()-13.0,110.0,26.0),ratio,"pref-range",key)
+    }
+    ui.outline_input(box)
+    if !enabled { ui.rounded(box.inset(1.0),t.canvas,5.0) }
+    ui.icon_button(rect(box.x+1.0,box.y+1.0,22.0,26.0),"minus","pref-less","Decrease",false,key,enabled && value.value > value.low,12.0)
+    ui.icon_button(rect(box.right()-23.0,box.y+1.0,22.0,26.0),"plus","pref-more","Increase",false,key,enabled && value.value < value.high,12.0)
+    let text = if scale { scale_value(value.value) } else { "${value.value}${value.unit}" }
+    ui.center(text,box,if enabled { t.text } else { t.muted })
+    if enabled { ui.action(rect(box.x+23.0,box.y,58.0,box.h),"pref-number",key) }
+}
+
+priv fn Ui.swatch_setting(mut host: Ui, r: Rect, s: Settings, key: u64) needs { Native } {
+    let t = host.colors
+    let c = s.pref_color(key)
+    let label = host.tr(COLOR_SETTINGS[key])
+    host.text(label,r.x,r.cy(),t.text)
+    let sw = rect(r.right()-20.0,r.cy()-10.0,20.0,20.0)
+    host.widget(Widget { bounds:sw.inset(-4.0),label:move label },"pref-color",key)
+    host.rounded(sw,shade_between(packed(c),t.text,0.32),6.0)
+    if c[3] < 255 { host.checker(sw.inset(2.0),4.0,0xffffff,0xb8b8b8) }
+    host.rounded(sw.inset(1.0),packed(c),5.0,c[3])
+}
+
+priv fn App.appearance(a: App, mut ui: Ui, r: Rect, row: u64) needs { Native, std.sys.Fs } {
+    let t = ui.colors
+    let s = a.s
+    match row {
+        0 => ui.choice(r,"Theme",["Light","Dark","Gray"],"pref-theme",match s.theme { "dark" => 1, "gray" => 2, _ => 0 }),
+        1 => {
+            ui.text(ui.tr("Accent color"),r.x,r.cy(),t.text)
+            let box = rect(r.right()-166.0,r.cy()-12.0,166.0,24.0)
+            ui.button(rect(box.x-72.0,r.cy()-14.0,68.0,28.0),if t.dark { "Default" } else { "Neutral" },"pref-neutral",0,s.accent_color.is_none())
+            ui.widget(Widget { bounds:box,kind:.Default,label:"Choose color…" },"pref-color")
+            let chip = rect(box.x+9.0,r.cy()-7.0,14.0,14.0)
+            ui.rounded(chip,t.input,3.0)
+            ui.rounded(chip.inset(1.0),if s.accent_color.is_some() { t.accent } else { t.panel },2.0)
+            ui.text(ui.tr("Choose color…"),box.x+31.0,r.cy(),t.muted)
+            ui.icon("chevron-down",rect(box.right()-22.0,box.y,12.0,24.0),t.muted,12.0)
+        },
+        2 => ui.choice(r,"Editor layout",["Toolbars","Floating canvas"],"pref-layout",if s.layout == "floating" { 1 } else { 0 }),
+        3 => ui.choice(r,"Icons",["Lucid","Classic"],"pref-icons",if s.icons == "classic" { 1 } else { 0 }),
+        4 => {
+            ui.text(ui.tr("Language"),r.x,r.cy(),t.text)
+            let w = (ui.width(s.language)+22.0).clamp(66.0,225.0)
+            if a.languages.names.len() > 1 {
+                ui.box_button(rect(r.right()-w,r.cy()-14.0,w,28.0),s.language,"language-choices")
+            } else { ui.press(rect(r.right()-w,r.cy()-13.0,w,26.0),s.language,"language-choices",.Segment,0,true) }
+        },
+        5 => {
+            let channel = s.channel()
+            ui.choice(r,"Update channel",["Stable","Pre-release","Nightly"],"pref-channel-update",match channel { "prerelease" => 1, "nightly" => 2, _ => 0 })
+        },
+        6 => ui.flag(r,"Check for updates at startup","auto-update",s.auto_update),
+        7 => {
+            ui.text(ui.tr("Keyboard shortcuts"),r.x,r.cy(),t.text)
+            ui.box_button(rect(r.right()-99.0,r.cy()-14.0,99.0,28.0),"Customize…","shortcuts")
+        },
+        _ => {},
+    }
+}
+
+priv fn App.canvas_setting(a: App, mut ui: Ui, r: Rect, i: u64) needs { Native, std.sys.Fs } {
+    let s = a.s
+    match i {
+        0 => ui.text(ui.tr("Color and texture guides"),r.x,r.cy(),ui.colors.text),
+        1 => ui.choice(r,"Color picker",["Square","Wheel"],"pref-picker",if s.square_color_picker { 0 } else { 1 }),
+        2 => ui.flag(r,"Pixel grid","grid",s.grid),
+        3 => ui.flag(r,"Checkerboard","checker",s.checkerboard),
+        4 => ui.flag(r,"Texture overlay","guide",s.texture_overlay),
+        5 | 6 | 7 | 8 | 9 | 10 => ui.swatch_setting(r,s,[1u64,5,6,2,3,4][i-5]),
+        11 => a.setting(mut ui,r,"Outline thickness",3),
+        12 => a.setting(mut ui,r,"Label size",4),
+        13 => a.setting(mut ui,r,"Grid opacity",13),
+        14 => ui.text(ui.tr("3D preview"),r.x,r.cy(),ui.colors.text),
+        15 => ui.flag(r,"Show grass beneath the model","grass",s.grass,0,a.world.is_none()),
+        16 => ui.flag(r,"Show mobs","show-mobs",s.scene_show_mobs,0,custom_scene(s.scene_key())),
+        17 => ui.flag(r,"Show hidden parts translucently","ghost",s.ghost),
+        18 => ui.choice(r,"Texture transparency",["Off","Model default","All parts"],"pref-transparency",match s.transparency { "off" => 0,"all" => 2,_ => 1 }),
+        19 => ui.choice(r,"First-person hand",["Left","Right"],"pref-left",if s.first_person_left_hand { 0 } else { 1 }),
+        20 => a.setting(mut ui,r,"First-person field of view",6),
+        21 => ui.flag(r,"Continue camera drag at viewport edges","pref-mouse",s.infinite_mouse),
+        22 => a.setting(mut ui,r,"3D render resolution",5),
+        23 => ui.flag(r,"Show render statistics","pref-benchmark",s.render_benchmark),
+        _ => {},
+    }
+}
+
+priv fn App.option_row(a: App, mut ui: Ui, r: Rect, i: u64) needs { Native, std.sys.Fs } {
+    let s = a.s
+    let t = ui.colors
+    let y = r.cy()-14.0
+    match a.prefs.page {
+        0 => a.appearance(mut ui,r,i),
+        1 => a.canvas_setting(mut ui,r,i),
+        2 => {
+            if i == 0 { ui.flag(r,"3D Skin Layers","pref-mod",s.skin_layers_mod) }
+            else { ui.labeled(rect(r.x,y,201.0,28.0),"external","Original mod on Modrinth","pref-original-mod",0,false,.Action) }
+        },
+        3 => match i {
+            0 => ui.flag(r,"Render outer skin layers in 3D","skin-layers",s.skin_layers_3d),
+            1 | 2 | 3 => a.setting(mut ui,r,["Jacket depth and limb thickness","Hat scale","Jacket width"][i-1],8+i,s.skin_layers_3d),
+            4 => ui.text(ui.tr("Raised parts"),r.x,r.cy(),t.text),
+            11 => ui.box_button(rect(r.x,y,130.0,28.0),"Restore defaults","pref-layers-default"),
+            _ => {
+                let k = i-5
+                let label = ["Hat","Jacket","Left sleeve","Right sleeve","Left trouser leg","Right trouser leg"][k]
+                ui.flag(r,label,"pref-part",s.layer_parts & (1u32 << k.to_u32()) != 0,k,s.skin_layers_3d)
+            },
+        },
+        4 => match i {
+            0 => ui.flag(r,"Minecraft lighting","lighting",s.minecraft_lighting),
+            1 => ui.flag(r,"Smooth lighting","smooth",s.smooth_lighting),
+            2 => {
+                if a.world.is_some() { ui.flag(r,"Lock lighting to scene","scene-lock",s.scene_light_locked,0,s.minecraft_lighting) }
+                else { a.setting(mut ui,r,"Light level",7,s.minecraft_lighting) }
+            },
+            _ => {
+                if a.world.is_some() { a.setting(mut ui,r,"Light level",7,s.minecraft_lighting && !s.scene_light_locked) }
+                else { ui.flag(r,"Apply light level to the sky and grass","surroundings",s.light_surroundings,0,s.minecraft_lighting) }
+            },
+        },
+        _ => {
+            if i == 0 { ui.flag(r,"Preview skins on single click","pref-tabs",s.preview_skin_tabs) }
+            else if i == 1 { ui.text(ui.tr("Skin folders"),r.x,r.cy(),t.text) }
+            else if i-2 < s.skin_directories.len() {
+                let path = s.skin_directories[i-2]
+                if ui.width(path) < r.w-84.0 { ui.text(path,r.x,r.cy(),t.text) }
+                else {
+                    ui.text(ui.shortened(parent(path),r.w-84.0),r.x,r.cy()-10.0,t.text)
+                    ui.text(ui.shortened(basename(path),r.w-84.0),r.x,r.cy()+10.0,t.text)
+                }
+                ui.box_button(rect(r.right()-72.0,y,72.0,28.0),"Remove","pref-remove",false,s.skin_directories.len()>1,i-2)
+            } else {
+                ui.box_button(rect(r.x,y,126.0,28.0),"Add skin folder…","pref-add")
+                ui.box_button(rect(r.x+130.0,y,215.0,28.0),"Import MCSkin3D installation…","pref-legacy")
+            }
+        },
+    }
+}
+
+priv fn App.shortcut_dialog(mut a: App, mut ui: Ui) needs { Native, std.sys.Fs } {
+    let box = ui.modal(524.0,(ui.h*0.8).min(620.0),"Keyboard shortcuts","pref-close-keys")
+    let area = rect(box.x+17.0,box.y+56.0,box.w-42.0,box.h-143.0)
+    let list = shortcuts()
+    let total = list.len().to_f32()*37.0
+    a.prefs.key_scroll = a.prefs.key_scroll.clamp(0.0,(total-area.h).max(0.0))
+    let t = ui.colors
+    ui.clip(area)
+    for i in 0..list.len() {
+        let r = rect(area.x,area.y+i.to_f32()*37.0-a.prefs.key_scroll,area.w,37.0)
+        if r.bottom() <= area.y || r.y >= area.bottom() { continue }
+        let recording = a.prefs.record == .Some(i)
+        let key = display_chord(list[i].binding(a.s))
+        let text = if recording { ui.tr("Press a key…") } else if key.is_empty() { ui.tr("Unassigned") } else { key.clone() }
+        ui.text(ui.tr(list[i].name),r.x,r.cy(),t.text,13,false,r.w-145.0)
+        let w = (ui.width(text)+23.0).max(98.0)
+        ui.box_button(rect(r.right()-w,r.cy()-14.0,w,28.0),text,"pref-record",recording,true,i)
+        ui.fill(rect(r.x,r.bottom()-1.0,r.w,1.0),t.line)
+    }
+    ui.unclip()
+    ui.text(ui.tr("Select a command to change its shortcut. Backspace clears it and Esc cancels."),area.x,box.bottom()-65.0,t.muted,12,false,area.w)
+    ui.box_button(rect(area.x,box.bottom()-45.0,122.0,28.0),"Restore defaults","pref-reset-all")
+    ui.box_button(rect(box.right()-71.0,box.bottom()-45.0,54.0,28.0),"Done","pref-close-keys",true)
+}
+
+pub fn App.draw_preferences(mut a: App, mut ui: Ui) needs { Native, std.sys.Fs } {
+    let t = ui.colors
+    if !a.prefs.shortcuts || a.prefs.nested {
+        let box = ui.modal(664.0f32.min(ui.w-24.0),478.0f32.min(ui.h-36.0),"Settings")
+        let area = rect(box.x+179.0,box.y+57.0,box.w-204.0,box.h-74.0)
+        let page = a.prefs.page
+        let y = area.y
+        for j in 0..6u64 {
+            if j == 3 && !a.s.skin_layers_mod { continue }
+            let nav = rect(box.x+17.0,y,150.0,28.0)
+            let label = ui.tr(PREF_PAGES[j])
+            ui.widget(Widget { bounds:nav,label:label.clone(),active:j==page },"pref-page",j)
+            ui.icon(["settings","grid","controls","skin-layers","lighting","library"][j],rect(nav.x+10.0,y,15.0,28.0),t.text,15.0)
+            ui.text(label,nav.x+31.0,nav.cy(),t.text,13,false,nav.w-36.0)
+            y += 32.0
+        }
+        let count = [8u64,24,2,12,4,3+a.s.skin_directories.len()][page]
+        let height = count.to_f32()*45.0-if page == 1 { 34.0f32 } else if page == 3 || page == 5 { 17.0f32 } else { 0.0f32 }
+        let max_scroll = (height-area.h).max(0.0)
+        a.prefs.scroll = a.prefs.scroll.clamp(0.0,max_scroll)
+        let top = area.y-a.prefs.scroll
+        ui.clip(area.inset(-1.0))
+        for i in 0..count {
+            let heading = page == 1 && (i == 0 || i == 14) || page == 3 && i == 4 || page == 5 && i == 1
+            let h = if heading { 28.0f32 } else { 45.0f32 }
+            let r = rect(area.x,top,area.w,h-if heading { 0.0f32 } else { 8.0f32 })
+            top += h
+            if r.bottom() <= area.y || r.y >= area.bottom() { continue }
+            a.option_row(mut ui,r,i)
+            if !heading && !(page == 5 && i+1 == count) {
+                ui.fill(rect(r.x,r.bottom()-1.0,r.w,1.0),t.line)
+            }
+        }
+        ui.unclip()
+        if max_scroll > 0.0 && ui.over(area) {
+            ui.rounded(rect(area.right()+6.0,area.y+a.prefs.scroll*area.h/height,5.0,area.h*area.h/height),t.muted,2.0,110)
+        }
+        if !a.modal_error.is_empty() { ui.text(a.modal_error,box.x+18.0,box.bottom()-12.0,t.danger,12,false,box.w-36.0) }
+    }
+    if a.prefs.shortcuts { a.shortcut_dialog(mut ui); return }
+    if a.prefs.color.is_none() && a.prefs.number.is_none() { return }
+    let color = a.prefs.color.is_some()
+    let box = ui.modal(399.0,if color { 368.0 } else { 178.0 },if color { "Choose color" } else { "Enter a value" },"pref-close-edit")
+    if a.prefs.color is .Some(key) {
+        a.color_panel(mut ui,rect(box.x+17.0,box.y+48.0,box.w-34.0,264.0),key)
+    }
+    if a.prefs.number is .Some(key) {
+        ui.text(a.s.range(key).label,box.x+17.0,box.y+76.0,t.text)
+        a.text_field(mut ui,rect(box.right()-146.0,box.y+61.0,129.0,30.0),"pref-value",a.input.value)
+    }
+    ui.box_button(rect(box.x+17.0,box.bottom()-45.0,102.0,28.0),"Default","pref-default")
+    ui.box_button(rect(box.right()-88.0,box.bottom()-45.0,71.0,28.0),"Apply","pref-apply",true)
+    if !a.modal_error.is_empty() { ui.text(a.modal_error,box.x+18.0,box.bottom()-64.0,t.danger,12,false,box.w-36.0) }
+}

@@ -1,0 +1,420 @@
+namespace skin
+
+pub fn App.set_tool(mut a: App, index: u64) {
+    if index >= 9 { return }
+    a.editor.end()
+    a.paint.tool = TOOLS[index]
+    a.invalidate()
+}
+
+pub fn App.set_brush(mut a: App, size: u32, circle: bool) {
+    a.brush = Brush.new(size,circle)
+    a.s.brush_size = a.brush.w
+    a.s.brush_circle = circle
+    a.brush_path = ""
+    a.changed()
+}
+
+pub fn App.set_mode(mut a: App, index: u64) {
+    if index >= 3 { return }
+    a.s.view_mode = MODES[index].clone()
+    a.hand = false
+    a.hover = .None
+    a.changed()
+}
+
+pub fn App.resize_texture(mut a: App, grow: bool) needs { std.sys.Fs } fails { Error } {
+    if !a.has_doc() { return }
+    let i = a.editor.active
+    let w = a.editor.docs[i].width()
+    let h = a.editor.docs[i].height()
+    if grow {
+        if w > 8192 || h > 8192 { fail problem("The texture is already at the size limit") }
+        w *= 2
+        h *= 2
+    } else {
+        w /= 2
+        h /= 2
+    }
+    let id = a.editor.docs[i].project.model.clone()
+    a.apply_resize(w,h,true,id)?
+}
+
+pub fn App.change_zoom(mut a: App, delta: i32) {
+    let level = if delta == 0 { 100u32 } else if delta < 0 { 75u32 } else { 200u32 }
+    for step in [75u32,90,100,110,125,150,175,200] {
+        if delta < 0 && step < a.s.interface_zoom { level = step }
+        if delta > 0 && step > a.s.interface_zoom { level = step; break }
+    }
+    a.s.interface_zoom = level
+    a.changed()
+}
+
+pub fn App.open_entry(mut a: App, index: u64, pinned: bool) needs { std.sys.Fs } fails { Error } {
+    if index >= a.library.len() { return }
+    let path = a.library[index].path.clone()
+    a.selected = path.clone()
+    if a.library[index].kind == .Folder {
+        a.folder = path.clone()
+        if !a.folded.remove(path) { let _ = a.folded.insert(path.clone()) }
+        a.filter()
+    } else {
+        a.open_file(path,pinned)?
+    }
+}
+
+pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native,FileMove, ui.desktop.Host, std.sys.Host } fails { Error } {
+    a.redraw = true
+    if id.starts_with("lang-") || a.dialog == "catalog" && (id == "cancel" || id == "quit") {
+        if (try a.catalog_action(mut ui,id,arg)) is .Err(err) { a.modal_error = err.message.clone() }
+        return
+    }
+    if id.starts_with("place-") { a.placement_action(ui,id,arg); return }
+    if id.starts_with("sc-") || id == "scene-browser" || id == "scene-settings" || id == "clock" {
+        if (try a.scene_action(ui,id,arg)) is .Err(err) { a.modal_error = err.message.clone() }
+        return
+    }
+    if id.starts_with("pref-") || id == "settings" || id == "shortcuts" || id == "layer-options" {
+        if (try a.preferences(ui,id,arg)) is .Err(err) { a.modal_error = err.message.clone() }
+        return
+    }
+    match id {
+        "tool" => a.set_tool(arg),
+        "mode" => { if arg != 1 { a.close_preview() }; a.set_mode(arg) },
+        "preview" => a.toggle_preview(ui)?,
+        "cycle" => {
+            let next = match a.current_view() { 0 => 1u64, 1 => 2, _ => 0 }
+            if next != 1 { a.close_preview() }
+            a.set_mode(next)
+        },
+        "walk" => a.start_walk(ui)?,
+        "hand" => {
+            if a.has_doc() && a.model.supports_first_person(a.editor.docs[a.editor.active].width(),a.editor.docs[a.editor.active].height()) {
+                a.close_preview()
+                a.hand = true
+                a.s.view_mode = if a.hand { "first_person" } else { "perspective" }
+                a.changed()
+            }
+        },
+        "refresh" => a.refresh(),
+        "quick-new" => {
+            a.chosen_model = if a.has_doc() { a.model.id.clone() } else { STEVE.clone() }
+            a.prompt.source = a.folder.clone()
+            a.template = a.s.use_texture_bases
+            let name = "New Skin ${basename(a.chosen_model)}"
+            a.create_new("new",name)?
+        },
+        "close-window" => a.close_request(ui,"quit",0)?,
+        "show-mobs" => { a.s.scene_show_mobs = !a.s.scene_show_mobs; a.changed() },
+        "auto-update" => { a.s.auto_update = !a.s.auto_update; a.changed() },
+        "updates" => {
+            a.updates.manual = true
+            a.message("Checking for updates…")
+        },
+        "skip-update" => {
+            if a.dialog == "release" {
+                a.s.skipped_update_version = .Some(a.prompt.skip.clone())
+                a.changed()
+                a.dismiss(ui)
+            }
+        },
+        "github" | "planet" => {
+            let url = match id {
+                "planet" => "https://www.planetminecraft.com/mod/mcskin3d/",
+                _ => "https://github.com/karilaa-dev/ae-skin-3d",
+            }
+            if !Native.open_url(nul(url)) { fail problem("Could not open the web browser") }
+        },
+        "entry" => a.open_entry(arg,false)?,
+        "tab" => { a.editor.select(arg); a.sync_document()? },
+        "tabs-back" => { a.tab_scroll -= 146.0 },
+        "tabs-next" => { a.tab_scroll += 146.0 },
+        "save" | "save-all" => { a.save(id == "save-all")?; a.message("Saved") },
+        "undo" | "redo" => {
+            if a.editor.replay(id == "redo").is_some() {
+                a.sync_document()?
+                remember_model(mut a.editor.docs[a.editor.active],a.paths)?
+            }
+        },
+        "open" => {
+            if one_file("Open skin or project",["png","json"],a.folder)? is .Some(file) { a.open_file(file,true)? }
+        },
+        "download" => a.ask(ui,id,"Download player skin","","Download skin",.Some("")),
+        "folder-open" => {
+            if add_folders(mut a.s)? { a.changed(); a.refresh() }
+        },
+        "double" | "halve" => a.resize_texture(id == "double")?,
+        "larger" => a.set_brush(a.brush.w+1,a.s.brush_circle),
+        "smaller" => a.set_brush(a.brush.w-1,a.s.brush_circle),
+        "set-hand" => { a.s.first_person_left_hand = arg == 0; a.changed() },
+        "shading" => { a.paint.inverted = arg == 1; a.invalidate() },
+        "brush-shape" => a.set_brush(a.brush.w,arg == 1),
+        "set-channels" => { a.hsv_channels = arg == 1 },
+        "increment" | "decrement" => {
+            let range = a.value_range(arg)
+            a.set_value(arg,std.num.max(range.low,std.num.min(range.high,range.value+if id == "increment" { 1i32 } else { -1i32 })))
+        },
+        "brush" => a.set_brush(a.brush.w,!a.s.brush_circle),
+        "incremental" => {
+            match a.paint.tool {
+                .DodgeBurn => { a.s.dodge_burn_incremental = !a.s.dodge_burn_incremental },
+                .DarkenLighten => { a.s.darken_lighten_incremental = !a.s.darken_lighten_incremental },
+                _ => { a.s.pencil_incremental = !a.s.pencil_incremental },
+            }
+            a.changed()
+        },
+        "screenshot" | "copy-shot" => {
+            if a.has_doc() && !a.gallery { a.hover = .None; a.capture = id.clone(); a.invalidate() }
+        },
+        "screen-color" => a.pick_screen()?,
+        "reset-angle" => { a.frame_skin(); a.sheet = Sheet {} },
+        "ink" => { a.choose_ink(arg == 1) },
+        "swap" => {
+            let c = a.paint.primary
+            a.paint.primary = a.paint.secondary
+            a.paint.secondary = c
+            std.mem.swap(mut a.hsv,mut a.other_hsv)
+            a.invalidate()
+        },
+        "swatch" => a.pick_swatch(arg,false),
+        "swatch-lock" => { a.swatches.locked = !a.swatches.locked },
+        "saved-colors" => { a.swatches.open = !a.swatches.open },
+        "add-swatch" | "add-primary" => {
+            a.palette.colors.push(Swatch { color: if id == "add-primary" { a.paint.primary } else { a.current() } })
+            a.swatches.open = true
+            a.swatches.scroll = 10000000.0
+            a.selected_swatch = .Some(a.palette.colors.len()-1)
+            a.save_palette()
+        },
+        "channels" => { a.hsv_channels = !a.hsv_channels },
+        "color-options" => { a.s.square_color_picker = !a.s.square_color_picker; a.changed() },
+        "project-explorer" => { a.pane = if a.pane == "explorer" { "layers" } else { "explorer" } },
+        "presets-pane" => { a.pane = "presets" },
+        "note-edit-item" | "note-delete-item" => {
+            a.notes.selected = .Some(arg)
+            a.note_command(ui,if id == "note-edit-item" { "note-rename" } else { "note-delete" },arg)?
+        },
+        "note-reset" => { a.sheet = Sheet {}; a.invalidate() },
+        "layer-edit" => {
+            a.select_layer(arg,false,false)
+            a.layer_command(ui,"layer-rename",arg)?
+        },
+        "layers-pane" => { a.sidebar = true; a.pane = "layers" },
+        "clear-search" => {
+            if a.gallery { a.browser.query = ""; a.gallery_scroll = 0.0; a.browser.select_first = true }
+            else { a.query = ""; a.filter() }
+        },
+        "sidebar" => { a.sidebar = !a.sidebar; a.invalidate() },
+        "toolbar" => { a.toolbar = !a.toolbar; a.invalidate() },
+        "fullscreen" => { a.full = !a.full; let _ = Native.fullscreen(ui.window,a.full); a.invalidate() },
+        "grass" => { a.s.grass = !a.s.grass; a.changed() },
+        "ghost" => { a.s.ghost = !a.s.ghost; a.changed() },
+        "checker" => { a.s.checkerboard = !a.s.checkerboard; a.changed() },
+        "guide" => { a.s.texture_overlay = !a.s.texture_overlay; a.changed() },
+        "grid" => { a.s.grid = !a.s.grid; a.changed() },
+        "body" => {
+            if arg < 12 {
+                for part in mut a.model.parts { if part.kind == PART_KINDS[arg] { part.visible = !part.visible } }
+                a.invalidate()
+            }
+        },
+        "transparency" | "opaque" | "helmet" | "all-transparency" => {
+            a.s.transparency = match id {
+                "opaque" => "off", "helmet" => "helmet", "all-transparency" => "all",
+                _ => match a.s.transparency { "off" => "helmet", "helmet" => "all", _ => "off" },
+            }
+            a.changed()
+        },
+        "lighting" => {
+            a.s.minecraft_lighting = !a.s.minecraft_lighting
+            if a.s.minecraft_lighting && a.world.is_some() { a.s.scene_light_locked = true }
+            a.changed()
+        },
+        "scene-lock" => { a.s.scene_light_locked = !a.s.scene_light_locked; a.changed() },
+        "time-choice" => { a.s.scene_time = arg.to_u32()%24000; a.changed() },
+        "surroundings" => { a.s.light_surroundings = !a.s.light_surroundings; a.changed() },
+        "skin-layers" => { a.s.skin_layers_3d = !a.s.skin_layers_3d; a.s.skin_layers_mod = true; a.changed() },
+        "zoom-in" => a.change_zoom(10),
+        "zoom-out" => a.change_zoom(-10),
+        "zoom-reset" => a.change_zoom(0),
+        "quit" | "close-tab" | "close-saved" | "close-others" | "close-right" | "close-all" => a.close_request(ui,id,arg)?,
+        "dismiss" => { a.popup = "" },
+        "ignore" => {},
+        "cancel" => {
+            if a.dialog == "move" && a.prompt.transfer.new_folder { a.move_resume(ui) }
+            else { a.dismiss(ui) }
+        },
+        "destination" | "destination-fold" | "destination-new" | "destination-up" => a.move_action(ui,id,arg),
+        "gallery-clear" => a.browser.checked.clear(),
+        "gallery-move" => {
+            let dest = if !a.browser.folder.is_empty() { a.browser.folder.clone() } else { a.folder.clone() }
+            a.begin_move(ui,a.browser.checked.clone(),dest)?
+        },
+        "accept" => {
+            if (try a.accept(ui)) is .Err(err) { a.modal_error = err.message.clone() }
+        },
+        "discard" => { a.discard()?; a.dismiss(ui) },
+        "template" => { a.template = arg == 0 },
+        "scale" => { a.resize_scale = arg == 0 },
+        "fit-canvas" => {
+            a.resize_scale = false
+            if (try a.accept(ui)) is .Err(err) { a.modal_error = err.message.clone(); a.resize_scale = true }
+        },
+        "new" | "project" | "convert" | "import" | "import-model" | "folder-plus" | "move" | "clone" | "rename" |
+        "delete" | "unregister" | "reveal" | "resize" | "save-as" | "palette-in" | "palette-out" | "brush-file" => a.file_command(ui,id)?,
+        "notes" | "note-tool" | "note-add" | "note-select" | "note-delete" | "note-rename" | "note-show" | "note-import" |
+        "note-visible" | "note-grow" | "note-shrink" => a.note_command(ui,id,arg)?,
+        "layer-plus" | "layer-rename" | "layer-delete" | "layer-clone" | "layer-arrow-up" | "layer-arrow-down" |
+        "layer-merge" | "layer-move" | "layer-visible" | "import-layers" | "preset-save" | "preset-apply" |
+        "preset-rename" | "preset-replace" | "preset-delete" => a.layer_command(ui,id,arg)?,
+        "pin" => { a.editor.toggle_pin(arg); a.shown_tab = 0 },
+        "keep-tab" => { if arg < a.editor.docs.len() { a.editor.docs[arg].temporary = false } },
+        "tab-convert" | "entry-convert" => {
+            let path = if id == "entry-convert" { a.selected.clone() } else {
+                if arg >= a.editor.docs.len() { return }
+                a.editor.docs[arg].path.clone()
+            }
+            a.project_from_skin(path)?
+        },
+        "reverse-sort" => { a.reverse_sort = !a.reverse_sort; a.refresh() },
+        "row-larger" => { a.s.explorer_row_height = std.num.min(a.s.explorer_row_height+1,32766); a.changed() },
+        "row-smaller" => { a.s.explorer_row_height = std.num.max(a.s.explorer_row_height-1,12); a.changed() },
+        "swatch-larger" => { a.s.swatch_size = std.num.min(a.s.swatch_size+1,128); a.changed() },
+        "swatch-smaller" => { a.s.swatch_size = std.num.max(a.s.swatch_size-1,11); a.changed() },
+        "switch-palette" => {
+            let names = a.s.palette_names()
+            if arg < names.len() {
+                let p = a.s.take_palette(names[arg])?
+                a.show_palette(move p,true)
+            }
+        },
+        "new-palette" => {
+            let name = a.s.free_palette_name("Palette",a.palette.name)
+            a.ask(ui,id,"New palette","The current palette will stay in Saved colors.","Create",.Some(move name))
+        },
+        "rename-palette" => a.ask(ui,id,"Rename palette","Enter a name for this palette.","Rename",.Some(a.palette.name.clone())),
+        "delete-palette" => a.ask(ui,id,"Delete palette?","Delete ${a.palette.name} and its saved colors?","Delete"),
+        "update-swatch" => {
+            if a.selected_swatch is .Some(k) {
+                if k < a.palette.colors.len() { a.palette.colors[k].color = a.paint.primary; a.save_palette() }
+            }
+        },
+        "rename-swatch" => {
+            if a.selected_swatch is .Some(k) {
+                if k < a.palette.colors.len() { a.ask(ui,id,"Rename swatch","Color name","Rename",.Some(a.palette.colors[k].name.clone()),k) }
+            }
+        },
+        "remove-swatch" => {
+            if a.selected_swatch is .Some(k) {
+                let _ = a.palette.colors.try_remove(k)
+                a.selected_swatch = .None
+                if a.swatches.secondary is .Some(k2) {
+                    if k2 == k { a.swatches.secondary = .None }
+                    else if k2 > k { a.swatches.secondary = .Some(k2-1) }
+                }
+                a.save_palette()
+            }
+        },
+        "edit-swatches" => { a.swatches.edit = !a.swatches.edit },
+        "step-back" | "step-forward" => {
+            for _ in 0..arg {
+                if a.editor.replay(id == "step-forward").is_none() { break }
+                remember_model(mut a.editor.docs[a.editor.active],a.paths)?
+            }
+            a.sync_document()?
+        },
+        "arrange" => {
+            a.s.preview_side = if arg >= 4 { "top" } else { SIDES[arg].clone() }
+            if arg >= 4 { a.s.preview_fraction = 0.5 }
+            a.set_mode(2)
+        },
+        "parts" => {
+            if a.has_doc() {
+                a.parts.open = !a.parts.open
+                if a.parts.open {
+                    a.parts.box = rect(a.popup_at.x,a.popup_at.bottom()+10.0,0.0,0.0)
+                    a.parts.scroll = 0.0
+                }
+            }
+        },
+        "parts-lock" => { a.parts.locked = !a.parts.locked },
+        "part" => {
+            if arg < a.model.parts.len() {
+                let name = a.model.parts[arg].name.clone()
+                for part in mut a.model.parts { if part.name == name { part.visible = !part.visible } }
+                a.invalidate()
+            }
+        },
+        "show-all" | "hide-outer" => {
+            for part in mut a.model.parts { part.visible = id == "show-all" || !part.overlay }
+            a.invalidate()
+        },
+        "smooth" => { a.s.smooth_lighting = !a.s.smooth_lighting; a.changed() },
+        "change-model" | "template-model" => {
+            if arg < a.catalog.len() {
+                let name = a.catalog[arg].id.clone()
+                if id == "template-model" {
+                    if (try a.creation_model(name)) is .Err(err) { a.modal_error = err.message.clone() }
+                }
+                else {
+                    a.set_model(ui,name)?
+                    if a.gallery {
+                        a.browser.model = a.model.clone()
+                        a.browser.shells.clear()
+                        a.browser.keys.clear()
+                        a.browser.refresh = true
+                    }
+                }
+            }
+        },
+        "exact-size" => a.ask(ui,id,"Brush size","Enter a size from 1 to 256 pixels.","Apply",.Some("${a.brush.w}")),
+        "preset-size" => a.set_brush((((arg-1)%256)+1).to_u32(),arg > 256),
+        "inverse" => { a.paint.inverted = !a.paint.inverted; a.invalidate() },
+        "custom-brush" => {
+            let files = a.brush_files()
+            if arg < files.len() {
+                a.load_brush(files[arg].path)?
+            }
+        },
+        "dynamic-guides" => { a.s.overlay = .None; a.s.texture_overlay = true; a.load_guide(); a.changed() },
+        "overlay-file" => {
+            let files = a.overlays()
+            if arg < files.len() {
+                a.s.overlay = .Some(files[arg].label.clone())
+                a.load_guide()
+                a.s.texture_overlay = true
+                a.changed()
+            }
+        },
+        "capes" => a.show_capes(ui),
+        "clear-cape-search" => { a.input.set(""); a.popup_scroll = 0.0 },
+        "gallery" | "gallery-tree" | "gallery-fold" | "gallery-folder-menu" | "gallery-parent" | "gallery-close" | "gallery-open" | "gallery-sort" | "gallery-size" |
+        "gallery-outer" | "gallery-item" | "gallery-reset" | "gallery-play" | "gallery-light" | "gallery-guides" | "card-model" | "gallery-assign" |
+        "model-filter" | "gallery-filter" | "gallery-maps" | "gallery-shape" | "gallery-model" | "gallery-preset" => a.gallery_command(id,arg)?,
+        "skin-slot" | "cape-slot" | "accessory-mode" | "combine" | "select-slot" | "edit-slot" | "browse-cape" | "browse-skin" | "clear-cape" | "spread" | "use-cape" => a.pair_command(id,arg)?,
+        "place" => a.begin_placement(),
+        "cancel-loading" => a.cancel_scene(),
+        "scene" => {
+            if arg < a.s.scene_catalog.len() {
+                let key = a.s.scene_catalog[arg].key()
+                a.request_scene(key)
+            }
+        },
+        "scene-import" => { if one_file("Open Litematica scene",["litematic"])? is .Some(path) { a.request_scene(path) } },
+        "about" => a.ask(ui,id,"AE Skin 3D","Minecraft skin editor · Blood edition. Paint a skin, edit a layered project or preview a model in a scene.","Close"),
+        "credits" => a.credits(ui),
+        _ => a.show_menu(id,arg),
+    }
+}
+
+pub fn App.save_palette(mut a: App) {
+    a.s.swatches.clear()
+    a.s.swatch_names.clear()
+    a.s.swatch_palette = a.palette.name.clone()
+    for item in a.palette.colors {
+        let c = item.color
+        a.s.swatches.push([c[0],c[1],c[2],c[3]])
+        a.s.swatch_names.push(item.name.clone())
+    }
+    a.changed()
+}

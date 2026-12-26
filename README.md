@@ -6,7 +6,7 @@
 
 <p align="center">
   A fast, native desktop Minecraft skin editor for Windows, macOS, and Linux.<br />
-  Built in Rust as a modern port of <a href="https://github.com/karilaa-dev/mcskin3d/tree/e4b5a3b59663ed9e8a4b17f7a18eea08c2d55dae">MCSkin3D</a>.
+  Built in <a href="https://github.com/anomalyco/blood">Blood</a> as a modern port of <a href="https://github.com/karilaa-dev/mcskin3d/tree/e4b5a3b59663ed9e8a4b17f7a18eea08c2d55dae">MCSkin3D</a>.
 </p>
 
 <p align="center">
@@ -73,6 +73,8 @@ Choose **Stable**, **Pre-release**, or **Nightly** under **Settings → Appearan
 - **macOS** — Choose **Update and restart** to download and verify the update. A progress bar stays visible while the updater replaces the app in its current location and relaunches it. If the app is on a read-only disk image, install the updated DMG manually in Finder.
 - **Windows** — Choose **Update and restart** to download and launch the new executable in the same folder as the running one. The updater moves the previous executable into the `old` subfolder.
 - **Linux** — Open the release page from the update prompt, download the new AppImage, and make it executable as described above.
+
+Before installing an update, macOS and Windows check both its SHA-256 digest and its publisher signature. An unsigned build or one signed by a different publisher cannot replace the editor through the updater.
 
 If the new build fails to start on macOS or Windows, the updater restores and relaunches the previous version.
 
@@ -262,32 +264,61 @@ All shortcuts can be viewed and customized in **Keyboard shortcuts…** (**AE Sk
 
 ## Build from source
 
-Install [stable Rust](https://www.rust-lang.org/tools/install) and your platform's native build tools.
+Install [Blood](https://github.com/anomalyco/blood#get-started) at the version pinned in [package.blood](package.blood). The editor uses Blood UI for controls, SDL3 for windows and rendering, and SDL3_ttf for text.
 
 | Platform | Prerequisites |
 | --- | --- |
-| **Windows** | Visual Studio Build Tools (*Desktop development with C++* and the Windows SDK) with the MSVC Rust toolchain. |
-| **macOS** | Xcode and its command-line tools, with Metal development support enabled. |
-| **Linux** | A C/C++ compiler, `pkg-config`, `fontconfig`, X11/XCB, `xkbcommon`, Wayland, ALSA, OpenSSL dev libraries, and a Vulkan-capable driver. See [`.github/actions/build-desktop/action.yml`](.github/actions/build-desktop/action.yml) for the exact Ubuntu package list. |
+| **Windows x64** | Visual Studio with *Desktop development with C++*, the Windows SDK, LLVM (including LLD and `llvm-rc`), CMake and Python 3.13. Run `python packaging/dependencies.py sdl` to build the static libraries. |
+| **macOS 15+ on Apple Silicon** | Xcode Command Line Tools and Python 3.13. Run `python3 packaging/dependencies.py sdl` to prepare the arm64 libraries. |
+| **Linux x64** | Clang, GTK 3, Wayland, SDL3 and SDL3_ttf development packages, and a supported system font such as DejaVu Sans. The [desktop action](.github/actions/build-desktop/action.yml) includes the Ubuntu 24.04 dependencies and installation steps for the pinned SDL builds. |
 
-Run the editor:
+On Windows, run this script from the checkout root in PowerShell before the Blood commands. It selects the x64 SDK headers used by Blood UI for this shell.
 
-```sh
-cargo run --locked --release
-cargo run --locked --release -- "/path/to/skin.png"
+```powershell
+./tools/blood-ui-win.ps1
 ```
 
-Run the test suite:
+On Linux, set the compiler wrapper from the checkout root. It selects the Blood UI backend used by the editor.
 
 ```sh
-cargo test --workspace --locked
-# GPU viewport & picking tests (requires a graphics adapter):
-cargo test --locked -p mcskin-renderer --test viewport -- --ignored
+export BLOOD_CC="$PWD/tools/blood-ui-cc"
 ```
+
+On all platforms, fetch the locked dependencies and initialize the workspace once. Run the checks and start the editor with an optional skin path.
+
+```sh
+blood pkg fetch
+blood load .
+blood --frozen check
+blood --frozen test
+blood --frozen run --release
+blood --frozen run --release -- "/path/to/skin.png"
+```
+
+After editing source, use `blood check`, `blood test` and `blood run --release` to pick up changes. Development builds use the checkout's `assets/` directory. Set `AE_SKIN_ASSETS` to the checkout root when running a standalone development binary elsewhere.
+
+After editing GLSL in `assets/shaders/`, run `tools/compile-preview-shaders` with `glslc`, `spirv-val` and `spirv-cross` on your path. Commit the generated SPIR-V and Metal files alongside the source.
+
+### Testing downloads
+
+The [desktop workflow](.github/workflows/desktop.yml) builds each pull request for all three platforms. Windows and macOS launch the packaged editor in a fresh profile and check that the updater rejects builds without the release signature, even with the correct digest. The macOS test also checks cancellation. Signed release builds must complete replacement and restart. The Linux tests extract the AppImage and use Xvfb to exercise first launch, editing and the viewport with Vulkan and the OpenGL fallback.
+
+To repeat the Linux package tests on a machine with the [CI dependencies](.github/actions/build-desktop/action.yml), run the following from the checkout root.
+
+```sh
+mkdir -p target/release
+blood build --release -o target/release/ae-skin-3d
+bash packaging/package-appimage.sh target/release/ae-skin-3d dist/ae-skin-3d-linux-x86_64.AppImage
+bash tests/linux_package.sh dist/ae-skin-3d-linux-x86_64.AppImage
+```
+
+For a version bump, edit `version` in [package.blood](package.blood) and run `python3 packaging/build_info.py` to refresh the development defaults. Release tags must match that version with a leading `v`. CI writes the build channel and run number into its checkout before compiling.
 
 ---
 
 ## Release signing setup
+
+The updater requires the [Apple Developer ID team](src/storage/update_bundle.blood) and the [Azure Artifact Signing profile](src/storage/update_windows.blood) used by Furry LLC. The Windows check uses the [profile-specific EKU](https://learn.microsoft.com/en-us/azure/artifact-signing/concept-certificate-management) so routine certificate renewal keeps working. Before changing teams or profiles, ship a transition build signed by the existing publisher that accepts the new identity. Otherwise users will need to install the new version manually.
 
 In the repository's [deployment environments](https://github.com/karilaa-dev/ae-skin-3d/settings/environments), restrict `windows` to branch `main` and tags matching `v[0-9]*`. Set `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, and `AZURE_SUBSCRIPTION_ID` there. Store Apple signing credentials in `macos-signing` and allow all branches and pull requests in `linux`. The [desktop workflow](.github/workflows/desktop.yml) defines the required variables and secrets.
 

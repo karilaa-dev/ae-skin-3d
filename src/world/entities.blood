@@ -1,0 +1,388 @@
+namespace skin
+
+@derive(std.Json)
+priv struct EntityCatalog { vanilla: Map<str,std.json.Value>, techne: Map<str,std.json.Value> }
+
+priv fn entity_offsets(bytes: [u8]) -> Vec<u64> fails { Error } {
+    if bytes.len() < 2 { fail problem("Missing entity model count") }
+    let count = std.bytes.load_u16_le(bytes,0).to_u64()
+    let offsets: Vec<u64> = []
+    let cursor = 2u64
+    for _ in 0..count {
+        if cursor+14 > bytes.len() { fail problem("Invalid entity model") }
+        offsets.push(cursor)
+        let parts = std.bytes.load_u16_le(bytes,cursor+12).to_u64()
+        cursor += 14
+        for _ in 0..parts {
+            if cursor+15 > bytes.len() { fail problem("Invalid entity part") }
+            let quads = std.bytes.load_u16_le(bytes,cursor+13).to_u64()
+            cursor += 15 + quads*40
+        }
+    }
+    if cursor != bytes.len() { fail problem("Invalid entity geometry size") }
+    offsets
+}
+
+priv fn entity_f32(data: [u8], offset: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(data,offset)) }
+
+priv fn json_at(v: std.json.Value, i: u64) -> f32 {
+    let child = v.at(i) ?? { return 0.0 }
+    (child.as_f64() ?? 0.0).to_f32()
+}
+
+pub fn Tags.entity_angles(t: Tags, tag: u64) -> (f32,f32) {
+    let rotation = t.list(tag,"Rotation")
+    if rotation.is_empty() { rotation = t.list(tag,"rotation") }
+    let yaw = 0.0f32
+    let pitch = 0.0f32
+    if rotation.len() >= 2 {
+        let x = t.items[rotation[0]].number
+        let y = t.items[rotation[1]].number
+        if x.is_finite() && y.is_finite() { yaw = x.rem_euclid(360.0).to_f32(); pitch = y.rem_euclid(360.0).to_f32() }
+    }
+    (yaw,pitch)
+}
+
+priv fn Tags.baby(t: Tags, tag: u64) -> bool {
+    t.value(tag,"Age",t.value(tag,"age")) < 0.0 || t.value(tag,"Small",t.value(tag,"small")) > 0.0 ||
+        t.value(tag,"IsBaby",t.value(tag,"is_baby")) > 0.0
+}
+
+priv fn Tags.entity_scale(t: Tags, tag: u64, id: str) -> f32 {
+    let scale = 1.0f32
+    if id == "slime" || id == "magma_cube" { scale += t.value(tag,"Size",t.value(tag,"size")).clamp(0.0,126.0).to_f32() }
+    if id != "happy_ghast" && t.baby(tag) { scale *= 0.5 }
+    scale
+}
+
+priv fn entity_position(t: Tags, entity: Entity, id: str, anchor: f32, offset: f32) -> (math.Mat4,f32) {
+    let tag = entity.data
+    let (yaw,pitch) = t.entity_angles(tag)
+    let scale = t.entity_scale(tag,id)
+    let root = math.Mat4.from_translation(entity.position).mul(ry(-yaw-offset))
+        .mul(math.Mat4.from_scale(math.Vec3.new(scale,-scale,-scale))).mul(translate(0.0,-anchor,0.0))
+    (root,pitch)
+}
+
+@derive(Copy)
+priv struct SkinRect {
+    origin: math.Vec2
+    extent: math.Vec2
+    offset: math.Vec2
+    size: math.Vec2
+    atlas: math.Vec2
+}
+
+priv fn skin_rect(entry: std.json.Value, atlas: math.Vec2) -> SkinRect fails { Error } {
+    let r = entry.at(1) ?? { fail problem("Missing entity atlas coordinates") }
+    let source = entry.at(2) ?? .Null
+    let size = math.Vec2.new(json_at(r,2),json_at(r,3))
+    SkinRect {
+        origin: math.Vec2.new(json_at(r,0),json_at(r,1)), extent: size
+        offset: math.Vec2.new(json_at(source,2),json_at(source,3))
+        size: if source.is_null() { size } else { math.Vec2.new(json_at(source,0),json_at(source,1)) }
+        atlas
+    }
+}
+
+priv fn entity_face(mut chunk: Chunk, q: Quad, rect: SkinRect, pose: math.Mat4, kind: Surface, light: u8, tint: math.Vec3) {
+    let face = q.transformed(pose)
+    let normal = face.normal()
+    if normal.length_sq() < 0.5 { return }
+    let lo = math.Vec2.splat(1e9)
+    let hi = math.Vec2.splat(-1e9)
+    for j in 0..4u64 {
+        let p = q.uv[j].mul(rect.size).sub(rect.offset)
+        hi = hi.max(p)
+        lo = lo.min(p)
+        let inside = p.max(math.Vec2.splat(0.001)).min(rect.extent.sub(math.Vec2.splat(0.001)))
+        face.uv[j] = rect.origin.add(inside).div(rect.atlas)
+    }
+    if hi.x <= 0.0 || hi.y <= 0.0 || lo.x >= rect.extent.x || lo.y >= rect.extent.y { return }
+    chunk.faces.push(WorldFace { quad: face, light, tint: tint.mul(entity_light(normal,ViewOptions {})), kind })
+}
+
+priv fn standard_entity(mut piece: Chunk, assets: WorldAssets, data: [u8], offsets: Vec<u64>, entry: std.json.Value,
+    t: Tags, e: Entity, id: str, kind: Surface, light: u8, tint: math.Vec3, harness: bool = false) fails { Error } {
+    let index = json_at(entry,0).to_u64()
+    if index >= offsets.len() { fail problem("Missing entity mesh") }
+    let rect = skin_rect(entry,assets.entities)?
+    let at = offsets[index]
+    let (root,pitch) = entity_position(t,e,id,entity_f32(data,at),entity_f32(data,at+8))
+    if harness {
+        root = root.mul(translate(0.0,-0.5,0.0)).mul(math.Mat4.from_scale(math.Vec3.splat(0.9375))).mul(translate(0.0,0.5,0.0))
+    }
+    let count = std.bytes.load_u16_le(data,at+12).to_u64()
+    at += 14
+    for _ in 0..count {
+        let pose = root
+        if data[at] & 1 != 0 {
+            let pivot = math.Vec3.new(entity_f32(data,at+1),entity_f32(data,at+5),entity_f32(data,at+9))
+            pose = pose.mul(math.Mat4.from_translation(pivot)).mul(rx(pitch)).mul(math.Mat4.from_translation(pivot.neg()))
+        }
+        let n = std.bytes.load_u16_le(data,at+13).to_u64()
+        at += 15
+        for _ in 0..n {
+            let p = [math.Vec3.ZERO;4]
+            let uv = [math.Vec2.ZERO;4]
+            for i in 0..4u64 {
+                let v = at+i*6
+                let u = at+24+i*4
+                p[i] = math.Vec3.new(std.bytes.load_i16_le(data,v).to_f32(),std.bytes.load_i16_le(data,v+2).to_f32(),
+                    std.bytes.load_i16_le(data,v+4).to_f32()).scale(1.0/1024.0)
+                uv[i] = math.Vec2.new(std.bytes.load_u16_le(data,u).to_f32(),std.bytes.load_u16_le(data,u+2).to_f32()).scale(1.0/65535.0)
+            }
+            entity_face(mut piece,Quad { p,uv },rect,pose,kind,light,tint)
+            at += 40
+        }
+    }
+}
+
+priv fn armor_rotation(t: Tags, tag: u64, part: Part) -> math.Mat4 {
+    let key = match part.name {
+        "Left Side" | "Right Side" | "Waist" | "Body" => "Body",
+        "Base" => { return math.Mat4.IDENTITY },
+        _ => part.name.replace(" ",""),
+    }
+    let defaults = match key {
+        "RightArm" => math.Vec3.new(-15.0,0.0,10.0), "LeftArm" => math.Vec3.new(-10.0,0.0,-10.0),
+        "RightLeg" => math.Vec3.new(1.0,0.0,1.0), "LeftLeg" => math.Vec3.new(-1.0,0.0,-1.0),
+        _ => math.Vec3.ZERO,
+    }
+    let pose = t.find(tag,"Pose") ?? (t.find(tag,"pose") ?? { return orientation(defaults) })
+    let vector = t.list(pose,key)
+    if vector.is_empty() { vector = t.list(pose,part.name.lower().replace(" ","_")) }
+    if vector.len() != 3 { return orientation(defaults) }
+    let angles = [0.0f32;3]
+    for i in 0..3u64 {
+        let n = t.items[vector[i]].number
+        if !n.is_finite() { return orientation(defaults) }
+        angles[i] = n.rem_euclid(360.0).to_f32()
+    }
+    orientation(math.Vec3.new(angles[0],angles[1],angles[2]))
+}
+
+priv fn armor_stand(mut piece: Chunk, assets: WorldAssets, model: Model, entry: std.json.Value, t: Tags, e: Entity, light: u8) fails { Error } {
+    let (base,_) = entity_position(t,e,"armor_stand",model.bounds().ground/16.0,0.0)
+    let rect = skin_rect(entry,assets.entities)?
+    let arms = t.value(e.data,"ShowArms",t.value(e.data,"show_arms")) != 0.0
+    let plate = t.value(e.data,"NoBasePlate",t.value(e.data,"no_base_plate")) == 0.0
+    for part in model.parts {
+        if (part.name.ends_with("Arm") && !arms) || (part.name == "Base" && !plate) { continue }
+        let pose = base.mul(math.Mat4.from_scale(math.Vec3.splat(1.0/16.0))).mul(part.pose).mul(armor_rotation(t,e.data,part))
+        for q in part.faces { entity_face(mut piece,q,rect,pose,.Entity,light,math.Vec3.ONE) }
+    }
+}
+
+priv fn Tags.equipment(t: Tags, tag: u64, slot: str, index: u64) -> Option<u64> {
+    if t.find(tag,"equipment") is .Some(slots) {
+        if t.find(slots,slot) is .Some(stack) { return .Some(stack) }
+    }
+    let old = t.list(tag,"ArmorItems")
+    if index < old.len() { return .Some(old[index]) }
+    .None
+}
+
+priv fn armor_slot(name: str, index: u64) -> bool {
+    match index {
+        0 => name.ends_with("Leg"),
+        1 => name == "Body" || name.ends_with("Leg"),
+        2 => name == "Body" || name.ends_with("Arm"),
+        _ => name == "Head",
+    }
+}
+
+priv fn wearable(id: str) -> bool {
+    match id {
+        "armor_stand" | "zombie" | "husk" | "drowned" | "frostbite" | "skeleton" | "stray" |
+        "wither_skeleton" | "bogged" | "parched" | "piglin" | "piglin_brute" | "zombified_piglin" |
+        "zombie_villager" | "giant" => true,
+        _ => false,
+    }
+}
+
+priv fn draw_armor(mut piece: Chunk, assets: WorldAssets, table: EntityCatalog, mut model: Model,
+    t: Tags, e: Entity, id: str, root: math.Mat4, pitch: f32, kind: Surface, light: u8) needs { std.sys.Fs } fails { Error } {
+    if !wearable(id) { return }
+    let scale = match id { "wither_skeleton" => 1.2f32, "giant" => 6.0, _ => 1.0 }
+    let base = root.mul(translate(0.0,1.5,0.0)).mul(math.Mat4.from_scale(math.Vec3.splat(scale)))
+        .mul(translate(0.0,-1.5,0.0)).mul(math.Mat4.from_scale(math.Vec3.splat(1.0/16.0)))
+    for index in 0..4u64 {
+        let slot = ["feet","legs","chest","head"][index]
+        let suffix = ["_boots","_leggings","_chestplate","_helmet"][index]
+        let stack = t.equipment(e.data,slot,index) ?? { continue }
+        let material = vanilla_name(t.text(stack,"id")).strip_suffix(suffix) ?? { continue }
+        if material == "golden" { material = "gold" }
+        if material == "turtle" { material = "turtle_scute" }
+        let key = if index == 1 { "leggings/$material" } else { "armor/$material" }
+        let .Some(entry) = table.techne.lookup_str(key) else { continue }
+        let rect = skin_rect(entry,assets.entities)?
+        if model.parts.is_empty() {
+            let path = join_path(assets.root,"assets/Models/Players/Steve (Minimal).xml")
+            model = load_model(path,"Players/Steve (Minimal)")?
+        }
+        let tint = math.Vec3.ONE
+        if material == "leather" {
+            let dye = 0xa06540u32
+            if t.find(stack,"components") is .Some(data) {
+                dye = t.value(data,"minecraft:dyed_color",dye.to_f64()).clamp(0.0,16777215.0).to_u32()
+            }
+            tint = rgb_vec(dye)
+        }
+        for part in model.parts {
+            if !armor_slot(part.name,index) { continue }
+            let pose = base.mul(part.pose)
+            if id == "armor_stand" {
+                pose = pose.mul(armor_rotation(t,e.data,part))
+            } else if part.name == "Head" {
+                pose = pose.mul(rx(pitch))
+            } else if part.name.ends_with("Arm") {
+                match id {
+                    "zombie" | "drowned" | "husk" | "frostbite" | "zombified_piglin" | "giant" => pose = pose.mul(rx(-90.0)),
+                    _ => {},
+                }
+            }
+            let middle = part.origin.add(part.size.scale(0.5))
+            let diam = if index == 1 { 1.0f32 } else { 2.0 }
+            let factor = math.Vec3.ONE.add(math.Vec3.splat(diam).div(part.size.max(math.Vec3.ONE)))
+            pose = pose.mul(math.Mat4.from_translation(middle)).mul(math.Mat4.from_scale(factor))
+                .mul(math.Mat4.from_translation(middle.neg()))
+            for q in part.faces { entity_face(mut piece,q,rect,pose,kind,light,tint) }
+        }
+    }
+}
+
+priv fn entity_key(t: Tags, tag: u64, id: str) -> str {
+    if id.ends_with("_minecart") { return "minecart" }
+    let variant = vanilla_name(t.text(tag,"variant",t.text(tag,"Variant")))
+    let n = t.value(tag,"Variant",t.value(tag,"variant",if id == "horse" { 3.0 } else { 0.0 })).clamp(0.0,2147483647.0).to_u32()
+    match id {
+        "villager" | "zombie_villager" => {
+            let info = t.find(tag,"VillagerData") ?? (t.find(tag,"villager_data") ?? tag)
+            variant = vanilla_name(t.text(info,"type","plains"))
+        },
+        "boat" | "chest_boat" => {
+            let wood = vanilla_name(t.text(tag,"Type",t.text(tag,"type","oak")))
+            if wood == "bamboo" { return if id == "boat" { "bamboo_raft" } else { "bamboo_chest_raft" } }
+            return "${wood}_$id"
+        },
+        "happy_ghast" => { if t.baby(tag) { return "happy_ghast_baby" } },
+        "fox" | "mooshroom" => variant = vanilla_name(t.text(tag,"Type",t.text(tag,"type"))),
+        "axolotl" => { if variant.is_empty() && n < 5 { variant = ["","wild","gold","cyan","blue"][n.to_u64()].clone() } },
+        "parrot" => { if variant.is_empty() && n < 5 { variant = ["","blue","green","yellow_blue","grey"][n.to_u64()].clone() } },
+        "horse" => {
+            let color = (n&255).to_u64()
+            if color < 7 && variant.is_empty() { variant = ["white","creamy","chestnut","","black","gray","darkbrown"][color].clone() }
+        },
+        "llama" | "trader_llama" => {
+            if n > 0 && n < 4 { return "llama/${["","white","brown","gray"][n.to_u64()]}" }
+        },
+        "rabbit" => {
+            let rabbit = t.value(tag,"RabbitType",t.value(tag,"rabbit_type")).clamp(0.0,255.0).to_u64()
+            if rabbit < 6 { variant = ["","white","black","white_splotched","gold","salt"][rabbit].clone() }
+        },
+        "panda" => variant = t.text(tag,"MainGene",t.text(tag,"main_gene")),
+        "shulker" => {
+            let c = t.value(tag,"Color",t.value(tag,"color",16.0))
+            if c >= 0.0 && c < 16.0 { variant = DYE_NAMES[c.to_u64()].clone() }
+        },
+        "copper_golem" => variant = t.text(tag,"weather_state",t.text(tag,"WeatherState")),
+        _ => {},
+    }
+    if variant.is_empty() { return id.clone() }
+    "$id/$variant"
+}
+
+priv fn mount_skin(t: Tags, tag: u64) -> str {
+    let gear = t.find(tag,"equipment") ?? tag
+    let stack = t.find(gear,"body") ?? (t.find(tag,"body_armor_item") ?? { return "" })
+    let color = vanilla_name(t.text(stack,"id")).strip_suffix("_harness") ?? { return "" }
+    "harness/$color"
+}
+
+pub fn add_entities(mut w: World, assets: WorldAssets) needs { std.sys.Fs } fails { Error } {
+    if w.map.entities.is_empty() { return }
+    let table = std.json.decode_bytes<EntityCatalog>(world_asset(assets.root,"entities.json")?) ?? { fail problem("Invalid entity manifest") }
+    let data = world_asset(assets.root,"entity-models.bin.gz")?
+    let offsets = entity_offsets(data)?
+    let art = std.json.decode_bytes<Map<str,Vec<Vec<u32>>>>(world_asset(assets.root,"paintings.json")?) ?? { fail problem("Invalid painting manifest") }
+    let atlas = assets.entities
+    let stand = Model {}
+    let armor = Model {}
+    let no_floor = w.faces == 0
+    let pending: Vec<Entity> = []
+    for entity in w.map.entities {
+        pending.push(Entity { position:entity.position,data:entity.data })
+        while !pending.is_empty() {
+            let e = pending.pop() ?? { break }
+            let tags = w.map.tags
+            let id = vanilla_name(tags.text(e.data,"id"))
+            if id.contains("/") || id.is_empty() { continue }
+            let hidden = tags.value(e.data,"Invisible",tags.value(e.data,"invisible")) != 0.0
+            let piece = Chunk { center:e.position,radius:10.0 }
+            let seat = 0.0f32
+            if id == "painting" {
+                w.painting(mut piece,atlas,art,e)
+            } else if id == "item_frame" || id == "glow_item_frame" {
+                if !hidden { w.item_frame(mut piece,assets.blocks,id,e)? }
+            } else if id == "armor_stand" {
+                let entry = table.techne.get("armor_stand") ?? { continue }
+                if stand.parts.is_empty() {
+                    let path = join_path(assets.root,"assets/Models/Entities/Armor Stand.xml")
+                    stand = load_model(path,"Entities/Armor Stand")?
+                }
+                let bounds = stand.bounds()
+                let light = w.light.at(block_at(e.position.add(math.Vec3.Y)))
+                if !hidden { armor_stand(mut piece,assets,stand,entry,tags,e,light)? }
+                let (root,pitch) = entity_position(tags,e,id,bounds.ground/16.0,0.0)
+                draw_armor(mut piece,assets,table,mut armor,tags,e,id,root,pitch,.Entity,light)?
+                seat = 1.5*tags.entity_scale(e.data,id)
+            } else {
+                let key = entity_key(tags,e.data,id)
+                let vehicle = id == "minecart" || id.ends_with("_minecart") || id.ends_with("boat") || id.ends_with("raft")
+                let kind: Surface = if vehicle || id == "end_crystal" || id == "leash_knot" || id == "shulker_bullet" { .Entity } else { .Mob }
+                let selected = if table.vanilla.contains(key) { key.clone() } else { id.clone() }
+                if table.vanilla.lookup_str(selected) is .Some(entry) {
+                    let model = json_at(entry,0).to_u64()
+                    if model >= offsets.len() { fail problem("Missing entity mesh") }
+                    let start = offsets[model]
+                    let height = entity_f32(data,start+4)*tags.entity_scale(e.data,id)
+                    let light = w.light.at(block_at(e.position.add(math.Vec3.Y.scale(height*0.85))))
+                    match id {
+                        "allay" | "vex" | "glow_squid" | "blaze" | "magma_cube" => { light |= 15 },
+                        _ => {},
+                    }
+                    piece.radius = piece.radius.max(2.0*height)
+                    if !hidden {
+                        let outer = if id == "happy_ghast" && !tags.baby(e.data) { mount_skin(tags,e.data) } else { "${id}_outer" }
+                        let harness = outer.starts_with("harness/") && table.vanilla.contains(outer)
+                        standard_entity(mut piece,assets,data,offsets,entry,tags,e,id,kind,light,math.Vec3.ONE,harness)?
+                        if table.vanilla.lookup_str(outer) is .Some(second) {
+                            standard_entity(mut piece,assets,data,offsets,second,tags,e,id,kind,light,math.Vec3.ONE)?
+                        }
+                        if id == "sheep" && tags.value(e.data,"Sheared",tags.value(e.data,"sheared")) == 0.0 {
+                            if table.vanilla.lookup_str("sheep_wool") is .Some(wool) {
+                                standard_entity(mut piece,assets,data,offsets,wool,tags,e,id,kind,light,tags.dye_tint(e.data))?
+                            }
+                        }
+                        if key == "minecart" { piece.minecart(assets.blocks,tags,id,e,light)? }
+                    }
+                    let (root,pitch) = entity_position(tags,e,id,entity_f32(data,start),entity_f32(data,start+8))
+                    draw_armor(mut piece,assets,table,mut armor,tags,e,id,root,pitch,kind,light)?
+                    seat = if vehicle { 0.3 } else { height*0.75 }
+                }
+            }
+            // Passenger positions in schematic files refer to the source world.
+            // Anchor each rider to its mount in the imported coordinate system.
+            for passenger in tags.list(e.data,"Passengers") {
+                pending.push(Entity { position:e.position.add(math.Vec3.Y.scale(seat)),data:passenger })
+            }
+            if !piece.faces.is_empty() {
+                if no_floor && w.faces == 0 { w.spawn = e.position.add(math.Vec3.new(1.25,0.0,0.0)) }
+                w.faces += piece.faces.len()
+                if w.faces > 4000000 { fail problem("Too many entity faces") }
+                w.chunks.push(move piece)
+            }
+        }
+    }
+}

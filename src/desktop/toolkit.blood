@@ -1,0 +1,316 @@
+namespace skin
+
+/// Blood owns the retained control tree, pointer capture, keyboard focus,
+/// drag mapping and layout. The SDL backend composites it with the editor's
+/// texture sheets, GPU viewports and tool-specific paint in display order.
+@derive(Copy, Eq)
+pub enum WidgetKind { Action, Segment, Default, Primary, Danger, Switch, Range, Field }
+
+@derive(Eq)
+pub struct Widget {
+    kind: WidgetKind = .Action
+    bounds: Rect
+    label: str = ""
+    active: bool = false
+    enabled: bool = true
+    position: f32 = 0.0
+    caption: Sprite = Sprite {}
+    icon: Sprite = Sprite {}
+    icon_size: f32 = 16.0
+}
+
+@derive(Copy, Eq)
+pub struct Activation {
+    index: u64
+    value: f32 = 0.0
+}
+
+struct Controls {
+    items: Vec<Widget> = []
+    colors: Theme = Theme {}
+    dark: bool = false
+    result: Option<Activation> = .None
+}
+
+priv fn dispatch(mut s: Controls, move message: Activation, move commands: ui.Cmds<Activation>) -> ui.Cmds<Activation> {
+    s.result = .Some(message)
+    move commands
+}
+
+priv fn control_view(s: Controls, mut v: ui.View<Activation>) {
+    v.stack("window",ui.Box.fill()) { mut v =>
+        for i in 0..s.items.len() {
+            let item = s.items[i]
+            let r = item.bounds
+            let msg = Activation { index:i }
+            let h = match item.kind {
+                .Switch => 42.0f32, .Range => 24.0f32,
+                .Default | .Primary | .Danger => if r.h <= 29.0 { 26.0f32 } else { 32.0f32 },
+                _ => r.h,
+            }
+            let y = (r.cy()-h*0.5).max(0.0)
+            let x = r.x.max(0.0)
+            let slot = ui.Box {
+                w:.Fixed(x+r.w), h:.Fixed(y+h)
+                pad: ui.Insets { left:x, top:y, right:0.0, bottom:0.0 }
+            }
+            v.stack_ix(i,slot) { mut v =>
+                match item.kind {
+                    .Switch => ui.kit.switch_compact(mut v,"toggle",item.label,item.active,msg,if s.dark { .Dark } else { .Light }),
+                    .Range => {
+                        let spec = ui.kit.SliderSpec { width:r.w, disabled:!item.enabled }
+                        ui.kit.slider(mut v,"slider",item.label,item.position,spec,if s.dark { .Dark } else { .Light }, |value| { Activation { index:i,value } })
+                    },
+                    .Default | .Primary | .Danger => {
+                        let spec = ui.kit.ButtonStyle {
+                            size: if h == 26.0 { .Sm } else { .Md }
+                            kind: match item.kind { .Primary => .Primary, .Danger => .Danger, _ => .Secondary }
+                            disabled: !item.enabled, fill:true
+                        }
+                        ui.kit.button(mut v,"action",item.label,spec,if s.dark { .Dark } else { .Light },msg)
+                    },
+                    _ => {
+                        let theme = s.colors
+                        let field = item.kind == .Field
+                        let selected = item.active && item.kind == .Segment
+                        let bg = if selected || field { theme.panel } else { theme.selected }
+                        let style = v.style(ui.Style {
+                            bg:if item.active || field { .Some(ui.Color.from_rgb(bg,1.0)) } else { .Some(ui.Color.clear()) }
+                            hover_bg:if field || item.active { .None } else { .Some(ui.Color.from_rgb(theme.hover,1.0)) }
+                            pressed_bg:if field { .None } else { .Some(ui.Color.from_rgb(theme.selected,1.0)) }
+                            radius:if item.kind == .Segment { 4.0 } else { 6.0 }
+                            border_w:if field || selected { 1.0 } else { 0.0 }
+                            border:.Some(ui.Color.from_rgb(if field { if item.active { theme.accent } else { theme.input } } else { theme.line },1.0))
+                            color:.Some(ui.Color.from_rgb(theme.text,1.0))
+                            font:ui.Font.aligned(13.0,0,.Center), pad:ui.Insets.zero()
+                            skip_text_measure:true
+                        })
+                        if item.enabled {
+                            v.button_box("action",item.label,.Fill,.Fill,style,msg)
+                        } else {
+                            v.text_box("action",item.label,.Fill,.Fill,style)
+                            v.describe(ui.DISABLED,item.label)
+                        }
+                    },
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub struct WidgetPaint {
+    bounds: Rect = ZERO_RECT
+    track: Rect = ZERO_RECT
+    knob: Rect = ZERO_RECT
+    filled: Rect = ZERO_RECT
+    state: u8 = 0
+    radius: f32 = 0.0
+    background: Option<u32> = .None
+    border: Option<u32> = .None
+    color: Option<u32> = .None
+}
+
+priv fn ui_ink(color: Option<ui.Color>) -> Option<u32> {
+    let .Some(c) = color else { return .None }
+    if c.a == 0.0 { return .None }
+    .Some(packed([ui.linear_to_srgb_u8(c.r),ui.linear_to_srgb_u8(c.g),ui.linear_to_srgb_u8(c.b),255]))
+}
+
+struct Display {
+    widgets: Vec<WidgetPaint> = []
+}
+
+impl ui.engine.Backend for Display {
+    fn projects_paint() -> bool { false }
+    fn fullscreen(mut _d: Display) {}
+    fn access(mut _d: Display, _access: ui.engine.Access) {}
+    fn present(mut d: Display, _decl: ui.engine.Decl, shown: ui.engine.Shown, _out: ui.engine.Projected, _kind: ui.engine.FrameKind) {
+        d.widgets.clear()
+        let root = ui.key("window")
+        let slot = root.index(0)
+        let next = slot
+        for i in 0..shown.id.len() {
+            let id = shown.id[i]
+            if id == next {
+                slot = id
+                d.widgets.push(WidgetPaint {})
+                next = root.index(d.widgets.len())
+                continue
+            }
+            if d.widgets.is_empty() { continue }
+            let n = d.widgets.len()-1
+            let r = from_ui(shown.presented[i])
+            let toggle = slot.child("toggle")
+            let slider = slot.child("slider")
+            if id == slot.child("action") || id == toggle.child("action") || id == slider.child("action") {
+                let st = shown.style[i]
+                let state = shown.state[i]
+                let bg = st.bg
+                if state & ui.engine.HOVER != 0 && st.hover_bg.is_some() { bg = st.hover_bg }
+                if state & ui.engine.PRESS != 0 && st.pressed_bg.is_some() { bg = st.pressed_bg }
+                d.widgets[n].bounds = r
+                d.widgets[n].state = state
+                d.widgets[n].radius = st.radius
+                d.widgets[n].background = ui_ink(bg)
+                d.widgets[n].color = ui_ink(st.color)
+                if st.border_w > 0.0 { d.widgets[n].border = ui_ink(st.border) }
+            } else {
+                let track = toggle.child("overlay").child("track")
+                let visual = slider.child("visual")
+                let bar = visual.child("track_row").child("track")
+                if id == track || id == bar { d.widgets[n].track = r }
+                else if id == bar.child("fill") { d.widgets[n].filled = r }
+                else if id == track.child("rail").child("thumb") || id == visual.child("thumb_row").child("thumb") {
+                    d.widgets[n].knob = r
+                }
+            }
+        }
+    }
+}
+
+pub struct Toolkit {
+    revision: u64 = 0
+    scene: ui.Scene<Activation>
+    model: Controls = Controls {}
+    display: Display = Display {}
+    pending: Vec<Widget> = []
+    width: f32, height: f32
+    pub pressed: Option<u64> = .None
+    pub hover: Option<u64> = .None
+}
+
+pub fn Toolkit.new(id: u32, w: f32, h: f32) -> Toolkit {
+    Toolkit { scene:ui.Scene.open_in<Activation>(id.to_u64(),512,w,h),width:w,height:h }
+}
+
+pub fn Toolkit.input(mut kit: Toolkit, event: ui.Input) -> Option<Activation> {
+    kit.model.result = .None
+    kit.scene.input_with(mut kit.model,event,control_view,dispatch)
+    kit.model.result
+}
+
+pub fn Toolkit.present(mut kit: Toolkit, w: f32, h: f32, colors: Theme) {
+    if kit.width != w || kit.height != h {
+        kit.width = w
+        kit.height = h
+        let _ = kit.input(.Resize { width:w,height:h })
+    }
+    if kit.model.items != kit.pending || kit.model.colors != colors {
+        std.mem.swap(mut kit.model.items,mut kit.pending)
+        kit.revision += 1
+        kit.model.colors = colors
+        kit.model.dark = colors.dark
+        kit.scene.invalidate()
+    }
+    kit.pending.clear()
+    let _ = kit.scene.step_with(kit.model,mut kit.display,ui.OutlineText {},control_view)
+}
+
+test "Blood UI lays out the toolbar, slider and settings switch and captures activations" {
+    let k = Toolkit.new(1,800.0,600.0)
+    k.pending.push(Widget { bounds:rect(98.0,45.0,30.0,30.0),label:"Pencil" })
+    k.pending.push(Widget { kind:.Range, bounds:rect(120.0,100.0,176.0,24.0),label:"Level",position:0.5 })
+    k.pending.push(Widget { kind:.Switch, bounds:rect(40.0,148.0,370.0,42.0),label:"Lighting",active:true })
+    k.present(800.0,600.0,Theme {})
+    assert k.display.widgets.len() == 3
+    assert k.display.widgets[0].bounds == rect(98.0,45.0,30.0,30.0)
+    assert k.display.widgets[1].knob.cx() == 208.0
+    assert k.display.widgets[2].track.w == 36.0
+    let _ = k.input(.Down { x:105.0,y:60.0 })
+    assert k.input(.Up { x:105.0,y:60.0 }) == .Some(Activation { index:0 })
+    let _ = k.input(.Down { x:105.0,y:60.0 })
+    assert k.input(.Up { x:233.0,y:60.0 }).is_none()
+}
+
+@derive(Copy,Eq)
+pub enum PointerRoute { Editor, Captured, Activated }
+
+pub fn Ui.cancel_pointer(mut host: Ui) {
+    let _ = host.kit.input(.Cancel)
+    host.kit.hover = .None
+    host.kit.pressed = .None
+}
+
+/// Forward clicks through the retained tree. The editor still needs the
+/// original SDL button, click count, relative motion and modifiers for its
+/// brush, camera, context menus, text selection and file drags.
+pub fn Ui.route_pointer(mut host: Ui, e: Event) -> PointerRoute {
+    let x = host.mx
+    let y = host.my
+    let mut_index: Option<u64> = .None
+    if host.target(x,y) is .Some(target) { mut_index = target.widget }
+    if e.kind == MOTION {
+        if mut_index != host.kit.hover || host.kit.pressed.is_some() {
+            host.kit.hover = mut_index
+            let _ = host.kit.input(.Move { x,y })
+        }
+        if host.kit.pressed.is_some() { return .Captured }
+    }
+    if e.button != 1 { return .Editor }
+    if e.kind == DOWN {
+        let .Some(i) = mut_index else { return .Editor }
+        let kind = host.kit.model.items[i].kind
+        if kind == .Field || kind == .Range { return .Editor }
+        host.kit.pressed = .Some(i)
+        let _ = host.kit.input(.Down { x,y })
+        return .Captured
+    }
+    if e.kind == UP && host.kit.pressed.is_some() {
+        let pressed = std.mem.replace(mut host.kit.pressed,.None)
+        let result = host.kit.input(.Up { x,y })
+        if result is .Some(m) {
+            if pressed == mut_index && pressed == .Some(m.index) { return .Activated }
+        }
+        return .Captured
+    }
+    .Editor
+}
+
+pub fn control_ratio(width: f32, x: f32) -> f32 {
+    let spec = ui.kit.SliderSpec { width }
+    ui.kit.slider_from_ratio((x-8.0)/(width-16.0).max(1.0),spec)
+}
+
+/// Resolve the cursor against the same clipped regions that handle input.
+pub fn App.cursor_kind(a: App, host: Ui) -> u32 {
+    if a.walk.active.is_some() { return 0 }
+    if host.target(host.mx,host.my) is .Some(target) {
+        match target.id {
+            "sidebar-width" | "gallery-divider" => { return 7 },
+            "sidebar-split" => { return 8 },
+            "view-divider" => { return if a.s.preview_side == "left" || a.s.preview_side == "right" { 7 } else { 8 } },
+            "sc-orbit" | "gallery-orbit" => { return 11 },
+            _ => {},
+        }
+        if target.widget is .Some(index) {
+            if index < host.kit.pending.len() {
+                let w = host.kit.pending[index]
+                if !w.enabled { return 0 }
+                if w.kind == .Field { return 1 }
+                return 11
+            }
+        }
+        return 0
+    }
+    if a.gallery || !a.popup.is_empty() || !a.dialog.is_empty() || !a.has_doc() { return 0 }
+    if host.over(a.flat) || host.over(a.volume) {
+        if a.drag == "pan" || a.drag == "pan-sheet" { return 9 }
+        if a.paint.tool == .Camera || a.drag == "rotate" || a.nav.hit(a.camera,host.mx,host.my).is_some() { return 11 }
+        return 3
+    }
+    0
+}
+
+test "primary and secondary gestures follow the selected tool and pane" {
+    assert canvas_gesture(false,false,true,1,false) == "rotate"
+    assert canvas_gesture(false,false,true,1,true) == "pan"
+    assert canvas_gesture(false,false,true,3,false) == "zoom"
+    assert canvas_gesture(false,false,true,2,false) == "pan"
+    assert canvas_gesture(false,false,false,3,false) == "rotate"
+    assert canvas_gesture(false,false,false,2,false) == "zoom"
+    assert canvas_gesture(false,false,false,2,true) == "pan"
+    assert canvas_gesture(true,false,false,2,false) == "zoom-sheet"
+    assert canvas_gesture(true,false,false,2,true) == "pan-sheet"
+    assert canvas_gesture(false,true,true,3,false) == "rotate"
+}

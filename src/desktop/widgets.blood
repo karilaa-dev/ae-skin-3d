@@ -1,0 +1,221 @@
+namespace skin
+
+struct ClippedLabel { width: f32, text: str }
+
+priv fn Ui.font(mut ui: Ui, size: u32, bold: bool) -> u64 needs { Native } {
+    let key = if bold { 1000+size } else { size }
+    if ui.fonts.get_cloned(key) is .Some(font) { return font }
+    let name = if bold { ui.bold.clone() } else { ui.regular.clone() }
+    let font = Native.font(nul(name),size.to_f32()*ui.pixel_scale)
+    if font != 0 { ui.fonts.insert(key,font) }
+    font
+}
+
+pub fn Ui.width(mut ui: Ui, text: str, size: u32 = 13, bold: bool = false) -> f32 needs { Native } {
+    if text.is_empty() { return 0.0 }
+    let key = if text.len() <= 1024 { "$size/$bold/$text" } else { "" }
+    if !key.is_empty() {
+        if ui.widths.lookup_str(key) is .Some(width) { return width }
+    }
+    let w = 0i32
+    let h = 0i32
+    let font = ui.font(size,bold)
+    if font == 0 { return 0.0 }
+    if !Native.measure(font,text,mut w,mut h) { return 0.0 }
+    let width = w.to_f32()/ui.pixel_scale
+    if !key.is_empty() {
+        if ui.widths.len() >= 2048 { ui.widths.clear() }
+        ui.widths.insert(move key,width)
+    }
+    width
+}
+
+fn Ui.label(mut ui: Ui, text: str, size: u32, bold: bool, italic: bool = false) -> Sprite needs { Native } {
+    let key = "$size/$bold/$italic/$text"
+    if ui.labels.get_cloned(key) is .Some(sprite) { return sprite }
+    let font = ui.font(size,bold)
+    if font == 0 { return Sprite {} }
+    if italic { Native.font_style(font,2) }
+    let surface = Native.label(font,text,0xffffffff)
+    if italic { Native.font_style(font,0) }
+    if surface == 0 { return Sprite {} }
+    defer Native.release_surface(surface)
+    let texture = Native.from_surface(ui.renderer,surface)
+    if texture == 0 { return Sprite {} }
+    let sprite = Sprite { handle: texture,monochrome: true }
+    let _ = Native.texture_size(texture,mut sprite.w,mut sprite.h)
+    sprite.density = ui.pixel_scale
+    sprite.w /= ui.pixel_scale
+    sprite.h /= ui.pixel_scale
+    ui.labels.insert(move key,sprite)
+    sprite
+}
+
+pub fn Ui.paint_image(ui: Ui, sprite: Sprite, r: Rect, color: u32 = 0xffffff, alpha: u8 = 255, max_w: f32 = 0.0) needs { Native } {
+    if sprite.handle == 0 || r.w <= 0.0 || r.h <= 0.0 { return }
+    if sprite.monochrome {
+        let rgb = rgba(color)
+        let _ = Native.tint(sprite.handle,rgb[0],rgb[1],rgb[2])
+    }
+    let _ = Native.alpha(sprite.handle,alpha)
+    if max_w > 0.0 && r.w > max_w {
+        let source = [0.0f32,0.0,sprite.w*sprite.density*max_w/r.w,sprite.h*sprite.density]
+        let _ = Native.blit(ui.renderer,sprite.handle,.Some(source),[r.x,r.y,max_w,r.h])
+    } else {
+        let _ = Native.blit(ui.renderer,sprite.handle,.None,r.values())
+    }
+}
+
+pub fn Ui.text(mut ui: Ui, text: str, x: f32, center: f32, color: u32, size: u32 = 13, bold: bool = false, max_w: f32 = 0.0) needs { Native } {
+    if text.is_empty() { return }
+    let sprite = ui.label(text,size,bold)
+    ui.blit(sprite,rect(x.round(),(center-sprite.h*0.5).round(),sprite.w,sprite.h),color,255,max_w)
+}
+
+pub fn Ui.center(mut ui: Ui, text: str, r: Rect, color: u32, size: u32 = 13, bold: bool = false) needs { Native } {
+    if text.is_empty() || r.w <= 2.0 { return }
+    let sprite = ui.label(text,size,bold)
+    let x = (r.cx()-sprite.w*0.5).max(r.x)
+    ui.blit(sprite,rect(x.round(),(r.cy()-sprite.h*0.5).round(),sprite.w,sprite.h),color,255,r.w)
+}
+
+pub fn Ui.drop_sprite(mut ui: Ui, key: str) needs { Native } {
+    if ui.sprites.remove(key) is .Some(image) { Native.release(image.handle) }
+}
+
+pub fn Ui.upload(mut ui: Ui, key: str, img: image.Image, monochrome: bool = false, patch: Option<Face> = .None) -> Sprite needs { Native } {
+    if img.w == 0 || img.h == 0 { return Sprite {} }
+    let sprite = ui.sprites.get(key) ?? Sprite {}
+    let replace = sprite.handle == 0 || sprite.w != img.w.to_f32() || sprite.h != img.h.to_f32()
+    if replace {
+        ui.drop_sprite(key)
+        let handle = Native.texture(ui.renderer,RGBA32,1,img.w.to_i32(),img.h.to_i32())
+        if handle == 0 { return Sprite {} }
+        let _ = Native.pixel_mode(handle,if monochrome { 1 } else { 0 })
+        sprite = Sprite { handle,w: img.w.to_f32(),h: img.h.to_f32(),monochrome }
+    }
+    ui.uploads += 1
+    sprite.revision = ui.uploads
+    ui.sprites.insert(key.clone(),sprite)
+    if !replace && patch is .Some(r) {
+        if r.inside(img.w,img.h) {
+            let from = (r.y.to_u64()*img.w.to_u64()+r.x.to_u64())*4
+            let bounds = [r.x.to_i32(),r.y.to_i32(),r.w.to_i32(),r.h.to_i32()]
+            if Native.upload_rect(sprite.handle,bounds,img.pixels[from..],img.w.to_i32()*4) { return sprite }
+        }
+    }
+    let _ = Native.upload(sprite.handle,0,img.pixels,img.w.to_i32()*4)
+    sprite
+}
+
+pub fn Ui.picture(mut ui: Ui, key: str, img: image.Image, r: Rect, refresh: bool = false, alpha: u8 = 255,
+                  patch: Option<Face> = .None) needs { Native } {
+    let sprite = ui.sprites.get(key) ?? Sprite {}
+    if refresh || sprite.handle == 0 { sprite = ui.upload(key,img,false,patch) }
+    ui.blit(sprite,r,0xffffff,alpha)
+}
+
+pub fn Ui.glyph(mut ui: Ui, key: str) -> Sprite needs { Native, std.sys.Fs } {
+    let classic = ui.classic
+    let name = "icon/$classic/$key"
+    ui.sprites.get_cloned(name) ?? {
+        let (img,mono) = icon_image(ui.root,key,classic) ?? { return Sprite {} }
+        ui.upload(name,img,mono)
+    }
+}
+
+pub fn Ui.icon(mut ui: Ui, key: str, r: Rect, color: u32, size: f32 = 16.0) needs { Native, std.sys.Fs } {
+    let sprite = ui.glyph(key)
+    ui.blit(sprite,rect((r.cx()-size*0.5).round(),(r.cy()-size*0.5).round(),size,size),color)
+}
+
+pub fn Ui.widget(mut ui: Ui, move item: Widget, id: str, arg: u64 = 0, tip: str = "") {
+    let r = item.bounds
+    if r.w <= 0.0 || r.h <= 0.0 || r.right() <= 0.0 || r.bottom() <= 0.0 || r.x >= ui.w || r.y >= ui.h { return }
+    let index = ui.kit.pending.len()
+    if item.enabled {
+        let hit = r
+        for clip in ui.clip_stack {
+            let x = hit.x.max(clip.x)
+            let y = hit.y.max(clip.y)
+            hit = rect(x,y,hit.right().min(clip.right())-x,hit.bottom().min(clip.bottom())-y)
+        }
+        if hit.h <= 0.0 || hit.w <= 0.0 { return }
+        ui.controls.push(Control { box:hit, id:id.clone(), arg, tip:tip.clone(), widget:.Some(index) })
+    }
+    ui.kit.pending.push(move item)
+    ui.ops.push(.Component { index })
+}
+
+pub fn Ui.icon_button(mut ui: Ui, r: Rect, icon: str, id: str, tip: str, active: bool = false, arg: u64 = 0, enabled: bool = true, size: f32 = 16.0, segment: bool = false) needs { Native, std.sys.Fs } {
+    let symbol = ui.glyph(icon)
+    let item = Widget {
+        bounds:r, label:ui.tr(tip), icon:symbol, active,enabled, icon_size:size
+        kind:if segment { .Segment } else { .Action }
+    }
+    ui.widget(move item,id,arg,tip)
+}
+
+pub fn Ui.labeled(mut ui: Ui, r: Rect, icon: str, text: str, id: str, arg: u64 = 0, active: bool = false, kind: WidgetKind = .Default, enabled: bool = true) needs { Native, std.sys.Fs } {
+    let label = ui.tr(text)
+    let caption = ui.label(label,13,false)
+    let symbol = ui.glyph(icon)
+    let item = Widget { bounds:r, label:move label, caption, icon:symbol, active,enabled,kind,icon_size:15.0 }
+    ui.widget(move item,id,arg)
+}
+
+pub fn Ui.press(mut ui: Ui, r: Rect, text: str, id: str, kind: WidgetKind, arg: u64 = 0, active: bool = false, enabled: bool = true) needs { Native } {
+    let label = ui.tr(text)
+    let caption = ui.label(label,13,false)
+    let item = Widget { bounds:r, label:move label, caption, active, enabled, kind }
+    ui.widget(move item,id,arg)
+}
+
+pub fn Ui.button(mut ui: Ui, r: Rect, text: str, id: str, arg: u64 = 0, active: bool = false, enabled: bool = true) needs { Native } {
+    ui.press(r,text,id,.Action,arg,active,enabled)
+}
+
+pub fn Ui.box_button(mut ui: Ui, r: Rect, text: str, id: str, primary: bool = false, enabled: bool = true, arg: u64 = 0) needs { Native } {
+    ui.press(r,text,id,if primary { .Primary } else { .Default },arg,false,enabled)
+}
+
+pub fn Ui.toggle(mut ui: Ui, r: Rect, title: str, id: str, value: bool, arg: u64 = 0) needs { Native } {
+    ui.press(r,title,id,.Switch,arg,value)
+}
+
+pub fn Ui.slider(mut ui: Ui, r: Rect, value: f32, id: str, arg: u64 = 0) needs { Native } {
+    ui.widget(Widget { kind:.Range, bounds:r, label:id.clone(), position:value.clamp(0.0,1.0) },id,arg)
+}
+
+pub fn Ui.popup(mut ui: Ui, r: Rect) needs { Native } {
+    ui.rounded(rect(r.x-3.0,r.y,r.w+6.0,r.h+7.0),0x0d1420,10.0,20)
+    ui.rounded(r,ui.colors.line,8.0)
+    ui.rounded(r.inset(1.0),ui.colors.panel,7.0)
+    ui.action(r,"panel")
+}
+
+pub fn Ui.shortened(mut host: Ui, text: str, width: f32, size: u32 = 13) -> str needs { Native } {
+    if width < 5.0 { return "" }
+    if host.width(text,size) <= width { return text.clone() }
+    let key = if text.len() <= 1024 { "$size/$text" } else { "" }
+    if !key.is_empty() {
+        if host.clipped_labels.lookup_str(key) is .Some(item) { if item.width == width { return item.text.clone() } }
+    }
+    let limit = width-host.width("…",size)
+    let n = 0u64
+    while n < text.len() {
+        let end = text.next_grapheme(n)
+        if host.width(text[0..end].clone(),size) > limit { break }
+        n = end
+    }
+    let value = "${text[0..n]}…"
+    if !key.is_empty() {
+        if host.clipped_labels.len() >= 512 { host.clipped_labels.clear() }
+        host.clipped_labels.insert(move key,ClippedLabel { width,text:value.clone() })
+    }
+    value
+}
+
+pub fn Ui.divider(mut host: Ui, x: f32, cy: f32) needs { Native } {
+    host.fill(rect(x,cy-10.0,1.0,20.0),host.colors.line)
+}

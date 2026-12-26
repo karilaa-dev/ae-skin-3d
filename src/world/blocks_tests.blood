@@ -1,0 +1,273 @@
+namespace skin
+
+test "baked block assets resolve multipart rules, defaults, tints and light" {
+    provide { std.sys.Host } {
+        let lib = WorldPack.load(".")?.assets.blocks
+        assert lib.offsets.len() > 5000
+        let turf = lib.resolve(BlockState { name: "minecraft:grass_block" })?
+        assert turf.groups.len() == 1 && turf.groups[0].list.len() == 4
+        assert turf.full && turf.opaque
+        let up = turf.groups[0].list[0].faces.find_index { q => q.dir == 1 }
+        let i = up ?? { fail problem("Missing grass top") }
+        assert turf.groups[0].list[0].faces[i].tint.y > 0.7
+        let fence = BlockState { name: "oak_fence" }
+        let base = lib.resolve(fence)?
+        fence.properties.insert("north","true")
+        assert lib.resolve(fence)?.groups.len() > base.groups.len()
+        assert lib.resolve(BlockState { name:"minecraft:torch" })?.emission == 14
+        assert lib.resolve(BlockState { name:"strange:unavailable" })?.groups.len() > 0
+    }
+}
+
+test "plains puts the player in a clear patch, with changing sky and classic sun" {
+    provide { std.sys.Host } {
+        let map = plains()?
+        assert map.block(pos(0,-1,0)) == 1 && map.block(pos(0,0,0)) == 0
+        assert map.count > 40000
+        let atlas = skin_png(read_file("assets/world-sky.png")?)?
+        let view = View.new(Model {},Camera {},ViewOptions { world: true, hand: .Right },128,96)
+        let f = Frame.new(128,96,[0,0,0,255])
+        f.sky(view,atlas,Day.at(6000))
+        let day = texel(f.pixels,64,40)
+        f.sky(view,atlas,Day.at(18000))
+        assert texel(f.pixels,64,40)[2] < day[2]
+    }
+}
+
+test "scene meshes keep the nearest surface, chunk bounds and propagated block light" {
+    provide { std.sys.Host } {
+        let lib = WorldPack.load(".")?.assets
+        let flat = load_world("superflat",lib)?
+        assert flat.spawn.y == 0.0 && flat.faces > 0
+        let details = load_world("tests/fixtures/scene-details.litematic",lib)?
+        assert details.faces > 50 && details.spawn.y >= 1.0
+        let map = Schematic { min: pos(-5,0,-5),max:pos(6,5,6) }
+        map.states.push(BlockState { name: "minecraft:glowstone" })
+        map.set(pos(0,0,0),1)?
+        let lamp = World.build(move map,lib)?
+        assert lamp.light.at(pos(1,0,0)) == 254
+        assert lamp.light.at(pos(2,0,0)) == 253
+    }
+}
+
+test "terrain shares camera depth with the skin and provides placement hits" {
+    provide { std.sys.Host } {
+        let pack = WorldPack.load(".")?
+        let m = load_model("assets/Models/Players/Steve.xml",STEVE)?
+        let img = m.base()?
+        let cam = Camera {}
+        cam.snap_direction(math.Vec3.NEG_Y)
+        let world = load_world("superflat",pack.assets)?
+        let opt = ViewOptions { feet: math.Vec3.new(0.5,-3.0,0.5), world: true }
+        world.illuminate(mut opt,Day.at(6000),true)
+        let view = View.new(m,cam,opt,180,180)
+        let f = Frame.new(180,180,[0,0,0,255])
+        f.terrain(view,world,pack.textures,Day.at(6000),true)
+        let .Some(pass) = f.geometry.terrain else { fail problem("No terrain pass") }
+        let p = pass.surface(world,pack.textures,90.5,90.5) ?? { fail problem("No surface hit") }
+        assert (pass.probe(world,pack.textures,90,90).depth-f.depth[90*180+90]).abs() < 0.00001
+        assert p.y.abs() < 0.02
+        f.model(view,m,img)
+        assert f.hit(90,90).is_none()
+    }
+}
+
+test "signs use distinct front and back text, wall mounts and glowing glyphs" {
+    provide { std.sys.Host } {
+        let assets = WorldPack.load(".")?.assets
+        let scene = load_world("tests/fixtures/scene-details.litematic",assets)?
+        let front = false
+        let back = false
+        let hanging = false
+        let wall = false
+        for chunk in scene.chunks {
+            for face in chunk.faces {
+                if face.kind != .Sign { continue }
+                let p = face.quad.p[0]
+                if p.x > 4.0 && p.x < 5.0 && p.z > 2.5 { front = true }
+                if p.z < 2.5 && face.tint.y == 1.0 { back = true }
+                if p.x > 6.0 && p.y > 2.0 && face.light == 255 { hanging = true }
+                if p.x < 3.0 && face.tint.length_sq() == 0.0 { wall = true }
+            }
+        }
+        assert front && back && hanging && wall
+    }
+}
+
+test "imported mob and posed armor stand resolve separate geometry and visibility" {
+    provide { std.sys.Host } {
+        let assets = WorldPack.load(".")?.assets
+        let scene = load_world("tests/fixtures/scene-details.litematic",assets)?
+        let mob = 0u64
+        let prop = 0u64
+        for piece in scene.chunks {
+            for face in piece.faces {
+                if face.kind == .Mob { mob += 1 }
+                if face.kind == .Entity { prop += 1 }
+            }
+        }
+        assert mob >= 24 && prop >= 48
+    }
+}
+
+test "flowing fluids share sloped corners, hide interior faces and use waterlogged slab barriers" {
+    provide { std.sys.Host } {
+        let assets = WorldPack.load(".")?.assets
+        let map = Schematic { min: pos(-1,0,-1), max: pos(7,3,2) }
+        map.states.push(BlockState { name: "water" })
+        let flow = BlockState { name: "water" }
+        flow.properties.insert("level","6")
+        map.states.push(move flow)
+        map.states.push(BlockState { name: "lava" })
+        let slab = BlockState { name: "oak_slab" }
+        slab.properties.insert("waterlogged","true")
+        slab.properties.insert("type","bottom")
+        map.states.push(move slab)
+        map.set(pos(0,1,0),1)?
+        map.set(pos(1,1,0),2)?
+        map.set(pos(3,1,0),3)?
+        map.set(pos(5,1,0),4)?
+        let w = World.build(move map,assets)?
+        let source = w.fluid_corner(pos(0,1,0),1,1,1)
+        assert (source-w.fluid_corner(pos(1,1,0),1,-1,1)).abs() < 0.0001
+        assert source > w.fluid_corner(pos(1,1,0),1,1,1)
+        assert w.types[4].liquid == 1 && w.types[4].barriers&1 != 0
+        let water = 0u32
+        let lava = 0u32
+        for chunk in w.chunks {
+            for face in chunk.faces {
+                if face.kind != .Fluid { continue }
+                if face.translucent { water += 1; assert face.tint.z > face.tint.x }
+                else {
+                    lava += 1
+                    if face.quad.normal().y < -0.99 { assert face.light&15 == 14 }
+                    else { assert face.light&15 == 15 }
+                }
+            }
+        }
+        assert water == 15 && lava == 6
+        assert assets.blocks.resolve(BlockState { name:"kelp" })?.liquid == 1
+    }
+}
+
+test "pot art respects legacy lists, per-side item stacks and explicit component overrides" {
+    let s = Schematic {}
+    s.states.push(BlockState { name:"minecraft:decorated_pot" })
+    s.tags.items = [
+        Tag { name:"",kind:10,end:5 },
+        Tag { name:"shards",kind:9,end:5 },
+        Tag { name:"",kind:8,end:3,text:"minecraft:archer_pottery_sherd" },
+        Tag { name:"",kind:8,end:4,text:"minecraft:brick" },
+        Tag { name:"",kind:8,end:5,text:"heart_pottery_sherd" },
+        Tag { name:"",kind:10,end:14 },
+        Tag { name:"sherds",kind:10,end:14 },
+        Tag { name:"front",kind:10,end:10 },
+        Tag { name:"components",kind:10,end:10 },
+        Tag { name:"minecraft:provides_pottery_pattern",kind:8,end:10,text:"minecraft:explorer" },
+        Tag { name:"right",kind:10,end:14 },
+        Tag { name:"id",kind:8,end:12,text:"minecraft:burn_pottery_sherd" },
+        Tag { name:"components",kind:10,end:14 },
+        Tag { name:"!minecraft:provides_pottery_pattern",kind:10,end:14 },
+    ]
+    for i in 0..3i32 {
+        let p = pos(i,0,0)
+        s.set(p,1)?
+        s.tiles.insert(p,if i == 1 { 5 } else { 0 })
+    }
+    s.decorate_pots()?
+    let legacy = s.states[s.block(pos(0,0,0)).to_u64()]
+    let current = s.states[s.block(pos(1,0,0)).to_u64()]
+    assert s.states.len() == 4 && s.tiles.len() == 3
+    assert legacy.property("pot_back") == "archer" && legacy.property("pot_right") == "heart"
+    assert current.property("pot_front") == "explorer" && current.property("pot_right") == "brick"
+    assert s.states[1].properties.is_empty()
+}
+
+test "banner patterns follow cloth geometry while moving piston cargo interpolates" {
+    provide { std.sys.Host } {
+        let assets = WorldPack.load(".")?.assets
+        let s = Schematic { min:pos(0,0,0),max:pos(4,0,0) }
+        s.states.push(BlockState { name:"minecraft:white_banner" })
+        s.states.push(BlockState { name:"minecraft:moving_piston" })
+        s.tags.items = [
+            Tag { name:"",kind:10,end:9 },
+            Tag { name:"patterns",kind:9,end:9 },
+            Tag { name:"",kind:10,end:6 },
+            Tag { name:"pattern",kind:10,end:5 },
+            Tag { name:"asset_id",kind:8,end:5,text:"minecraft:cross" },
+            Tag { name:"color",kind:8,end:6,text:"red" },
+            Tag { name:"",kind:10,end:9 },
+            Tag { name:"Pattern",kind:8,end:8,text:"border" },
+            Tag { name:"Color",kind:3,end:9,number:11.0 },
+            Tag { name:"",kind:10,end:15 },
+            Tag { name:"blockState",kind:10,end:12 },
+            Tag { name:"Name",kind:8,end:12,text:"minecraft:stone" },
+            Tag { name:"progress",kind:5,end:13,number:0.25 },
+            Tag { name:"facing",kind:3,end:14,number:5.0 },
+            Tag { name:"extending",kind:1,end:15,number:1.0 },
+        ]
+        s.set(pos(0,0,0),1)?
+        s.set(pos(4,0,0),2)?
+        s.tiles.insert(pos(0,0,0),0)
+        s.tiles.insert(pos(4,0,0),9)
+        let w = World.build(move s,assets)?
+        let n = w.chunks.len()
+        add_objects(mut w,assets)?
+        assert w.chunks.len() == n+2
+        for j in n..w.chunks.len() {
+            let piece = w.chunks[j]
+            if piece.center.x > 2.0 {
+                assert piece.faces.len() == 6
+                for face in piece.faces {
+                    for corner in face.quad.p { assert corner.x >= 3.25 && corner.x <= 4.25 }
+                }
+            } else {
+                assert piece.faces.len() == 12
+                assert piece.faces[0].tint.x > piece.faces[0].tint.z
+                assert piece.faces[1].tint.x < piece.faces[1].tint.z
+            }
+        }
+    }
+}
+
+test "equipped invisible stand, glowing frame and minecart with cargo and rider" {
+    provide { std.sys.Host } {
+        let assets = WorldPack.load(".")?.assets
+        let s = Schematic { min:pos(0,0,0),max:pos(5,3,5) }
+        s.tags.items = [
+            Tag { name:"",kind:10,end:6 },
+            Tag { name:"id",kind:8,text:"minecraft:armor_stand",end:2 },
+            Tag { name:"Invisible",kind:1,number:1.0,end:3 },
+            Tag { name:"equipment",kind:10,end:6 },
+            Tag { name:"head",kind:10,end:6 },
+            Tag { name:"id",kind:8,text:"minecraft:diamond_helmet",end:6 },
+            Tag { name:"",kind:10,end:11 },
+            Tag { name:"id",kind:8,text:"minecraft:glow_item_frame",end:8 },
+            Tag { name:"Facing",kind:1,number:5.0,end:9 },
+            Tag { name:"Item",kind:10,end:11 },
+            Tag { name:"id",kind:8,text:"minecraft:filled_map",end:11 },
+            Tag { name:"",kind:10,end:16 },
+            Tag { name:"id",kind:8,text:"minecraft:tnt_minecart",end:13 },
+            Tag { name:"Passengers",kind:9,end:16 },
+            Tag { name:"",kind:10,end:16 },
+            Tag { name:"id",kind:8,text:"minecraft:pig",end:16 },
+        ]
+        s.entities = [
+            Entity { position:math.Vec3.ZERO,data:0 },
+            Entity { position:math.Vec3.X,data:6 },
+            Entity { position:math.Vec3.Z,data:11 },
+        ]
+        let w = World.build(move s,assets)?
+        add_entities(mut w,assets)?
+        assert w.chunks.len() == 4
+        let helmet = w.chunks[0].faces
+        assert helmet.len() == 6 && helmet[0].kind == .Entity
+        for face in helmet { for corner in face.quad.p { assert corner.y > 0.3 } }
+        for face in w.chunks[1].faces { assert face.kind == .Prop && (face.light&15) == 15 }
+        let cargo = 0u64
+        for face in w.chunks[2].faces { if face.kind == .Prop { cargo += 1 } }
+        assert cargo == 6
+        assert w.chunks[3].center == math.Vec3.new(0.0,0.3,1.0)
+        assert w.chunks[3].faces[0].kind == .Mob
+    }
+}

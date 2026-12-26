@@ -1,0 +1,51 @@
+namespace skin
+
+priv fn hill(x: i32, z: i32) -> i32 {
+    let a = x.to_f32()
+    let b = z.to_f32()
+    let edge = ((a.hypot(b)-5.0)/17.0).clamp(0.0,1.0)
+    let height = 1.9f32*(a*0.12+b*0.09).sin() + 1.4*(a*0.06-b*0.16).sin() + 0.8*(a*0.23).cos() + 1.35
+    (height*edge).round().to_i32()
+}
+
+pub fn plains() -> Schematic fails { Error } {
+    let scene = Schematic { min: pos(-48,-4,-48), max: pos(48,14,48) }
+    for block in ["grass_block","dirt","oak_log","oak_leaves","short_grass","dandelion","poppy","cornflower","oxeye_daisy"] {
+        scene.states.push(BlockState { name: "minecraft:$block" })
+    }
+    for z in -48i32..49i32 {
+        for x in -48i32..49i32 {
+            let h = hill(x,z)
+            for y in -4i32..h { scene.set(pos(x,y,z),if y == h-1 { 1 } else { 2 })? }
+            let seed = position_seed(pos(x,0,z))
+            if x*x+z*z > 49 && seed%8 == 0 {
+                scene.set(pos(x,h,z),if (seed/8)%7 == 0 { 6+seed/56%4 } else { 5 })?
+            }
+        }
+    }
+    let trees: [[i32;2];10] = [[-8,12],[13,18],[17,-10],[-17,-14],[5,-23],[-27,6],[31,4],[-22,26],[8,32],[28,-24]]
+    for tree in trees {
+        let x = tree[0]
+        let z = tree[1]
+        let y = hill(x,z)
+        let trunk = 4 + (position_seed(pos(x,y,z))%3).to_i32()
+        for h in 0i32..trunk { scene.set(pos(x,y+h,z),3)? }
+        for h in (trunk-2)..(trunk+2) {
+            let r = if h >= trunk { 1i32 } else { 2i32 }
+            for dx in (-r)..(r+1) {
+                for dz in (-r)..(r+1) {
+                    let p = pos(x+dx,y+h,z+dz)
+                    if dx.abs() == r && dz.abs() == r && (h == trunk+1 || position_seed(p)%3 == 0) { continue }
+                    if scene.block(p) == 0 { scene.set(p,4)? }
+                }
+            }
+        }
+    }
+    scene
+}
+
+pub fn flat_scene() -> Schematic {
+    let scene = Schematic { min: pos(-4096,-4,-4096), max: pos(4095,-1,4095) }
+    for name in ["bedrock","dirt","grass_block"] { scene.states.push(BlockState { name: "minecraft:$name" }) }
+    scene
+}

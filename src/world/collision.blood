@@ -1,0 +1,292 @@
+namespace skin
+
+/// Collision calculations stay in block coordinates at double precision,
+/// independently of the scale and precision of the view matrices.
+priv const CONTACT: f64 = 0.0000001
+pub const STEP_HEIGHT: f64 = 0.6
+
+@derive(Copy)
+pub struct Collider {
+    pub lo: [f64;3]
+    pub hi: [f64;3]
+}
+
+pub struct BlockPhysics {
+    pub friction: f64 = 0.6
+    pub boxes: Vec<Collider> = []
+}
+
+pub struct CollisionRegistry {
+    shapes: Vec<Vec<Collider>> = []
+    rules: Map<str,std.json.Value>
+}
+
+pub fn CollisionRegistry.load(root: str) -> CollisionRegistry needs { std.sys.Fs } fails { Error } {
+    let data = world_asset(root,"collision/collision.json.gz")?
+    let table = std.json.decode_bytes<Vec<std.json.Value>>(data) ?? { fail problem("Invalid collision registry") }
+    if table.len() != 2 { fail problem("Missing collision rules") }
+    let rules = std.json.decode<Map<str,std.json.Value>>(table[1].encode()) ?? { fail problem("Invalid collision rules") }
+    let registry = CollisionRegistry { rules: move rules }
+    let .List { items } = table[0] else { fail problem("No collision shapes") }
+    for shape in items.view_of() {
+        let .List { items: boxes } = shape else { fail problem("Invalid collision shape") }
+        let out: Vec<Collider> = []
+        for box in boxes.view_of() {
+            if box.len() != 6 { fail problem("Invalid collision bounds") }
+            let v = [0.0f64;6]
+            for i in 0..6u64 {
+                let number = box.at(i) ?? { fail problem("Missing collision dimension") }
+                v[i] = number.as_f64() ?? { fail problem("Invalid collision dimension") }
+            }
+            out.push(Collider { lo: [v[0],v[1],v[2]],hi: [v[3],v[4],v[5]] })
+        }
+        registry.shapes.push(move out)
+    }
+    registry
+}
+
+pub fn CollisionRegistry.physics(lib: CollisionRegistry, state: BlockState) -> BlockPhysics fails { Error } {
+    let name = state.strip_namespace()
+    let stone = lib.rules.lookup_str("stone") ?? { fail problem("Missing stone collision data") }
+    let rule = lib.rules.lookup_str(name) ?? stone
+    let friction = rule.at(0) ?? { fail problem("Missing block friction") }
+    let normal = rule.at(1) ?? { fail problem("Missing block shape") }
+    let defaults = rule.at(2) ?? { fail problem("Missing block properties") }
+    let shape = normal.as_u64() ?? 1
+    if defaults.len() != 0 {
+        let properties = std.json.decode<Map<str,str>>(defaults.encode()) ?? { fail problem("Invalid block properties") }
+        let keys = properties.keys()
+        keys.sort_by_key { k => k.clone() }
+        let values: Vec<str> = []
+        for k in keys { values.push(state.property(k,properties.get(k) ?? "")) }
+        let variants = rule.at_view(3) ?? { fail problem("Missing shape variants") }
+        let variant = variants.get_view(std.text.join(values,",")) ?? {
+            let solid = stone.at(1) ?? { fail problem("Missing solid block") }
+            return BlockPhysics { friction: friction.as_f64() ?? 0.6,boxes: lib.shapes[solid.as_u64() ?? 1].clone() }
+        }
+        shape = variant.as_u64() ?? 1
+    }
+    if shape >= lib.shapes.len() { fail problem("Invalid collision shape index") }
+    BlockPhysics { friction: friction.as_f64() ?? 0.6,boxes: lib.shapes[shape].clone() }
+}
+
+priv fn BlockState.strip_namespace(b: BlockState) -> str { std.text.strip_prefix(b.name,"minecraft:") ?? b.name.clone() }
+
+pub fn world_point(v: [f64;3]) -> math.Vec3 { math.Vec3.new(v[0].to_f32(),v[1].to_f32(),v[2].to_f32()) }
+pub fn precise(v: math.Vec3) -> [f64;3] { [v.x.to_f64(),v.y.to_f64(),v.z.to_f64()] }
+
+priv fn body_box(p: [f64;3], crouching: bool) -> Collider {
+    let h = if crouching { 1.5f64 } else { 1.8f64 }
+    Collider { lo: [p[0]-0.3,p[1],p[2]-0.3],hi: [p[0]+0.3,p[1]+h,p[2]+0.3] }
+}
+
+priv fn Collider.sweep(box: Collider, d: [f64;3]) -> Collider {
+    let out = box
+    for i in 0..3u64 { out.lo[i] += d[i].min(0.0); out.hi[i] += d[i].max(0.0) }
+    out
+}
+
+priv fn Collider.overlaps(a: Collider, b: Collider, i: u64) -> bool {
+    a.hi[i] > b.lo[i]+CONTACT && a.lo[i] < b.hi[i]-CONTACT
+}
+
+priv fn Collider.intersects(a: Collider, b: Collider) -> bool {
+    a.overlaps(b,0) && a.overlaps(b,1) && a.overlaps(b,2)
+}
+
+priv fn valid_feet(feet: [f64;3]) -> bool {
+    for v in feet { if !v.is_finite() || v.abs() > 2147483643.0 { return false } }
+    true
+}
+
+/// Walking sweeps are local. Include one neighboring cell along each side
+/// for fences and other registered shapes that extend beyond their own cell.
+priv fn World.obstacles(w: World, area: Collider) -> Vec<Collider> {
+    if w.flat { return [Collider { lo: [-4096.0,-4.0,-4096.0],hi: [4096.0,0.0,4096.0] }] }
+    let out: Vec<Collider> = []
+    let lo = [0i32;3]
+    let hi = [0i32;3]
+    let volume = 1.0f64
+    for i in 0..3u64 {
+        if !area.lo[i].is_finite() || !area.hi[i].is_finite() { return out }
+        lo[i] = area.lo[i].floor().clamp(-2147483646.0,2147483645.0).to_i32()-1
+        hi[i] = area.hi[i].floor().clamp(-2147483646.0,2147483645.0).to_i32()+2
+        volume *= hi[i].to_f64()-lo[i].to_f64()
+    }
+    if volume <= 65536.0 {
+        w.collect_boxes(mut out,lo,hi)
+    } else {
+        // A long sweep across a sparse scene must only visit occupied sections.
+        for section in w.map.sections {
+            let base = [section.base.x,section.base.y,section.base.z]
+            let start = lo
+            let end = hi
+            let inside = for i in 0..3u64 {
+                start[i] = std.num.max(lo[i],base[i])
+                end[i] = std.num.min(hi[i],base[i]+16)
+                if start[i] >= end[i] { break false }
+            } else { true }
+            if inside { w.collect_boxes(mut out,start,end) }
+        }
+    }
+    out
+}
+
+priv fn World.collect_boxes(w: World, mut out: Vec<Collider>, lo: [i32;3], hi: [i32;3]) {
+    for y in lo[1]..hi[1] {
+        for z in lo[2]..hi[2] {
+            for x in lo[0]..hi[0] {
+                let id = w.map.block(pos(x,y,z)).to_u64()
+                if id == 0 || id >= w.physics.len() { continue }
+                let offset = [x.to_f64(),y.to_f64(),z.to_f64()]
+                for shape in w.physics[id].boxes {
+                    let b = shape
+                    for i in 0..3u64 { b.lo[i] += offset[i]; b.hi[i] += offset[i] }
+                    out.push(b)
+                }
+            }
+        }
+    }
+}
+
+priv fn clip_axis(boxes: Vec<Collider>, body: Collider, axis: u64, delta: f64) -> f64 {
+    if delta == 0.0 { return 0.0 }
+    let limit = delta
+    let j = (axis+1)%3
+    let k = (axis+2)%3
+    for b in boxes {
+        if !body.overlaps(b,j) || !body.overlaps(b,k) { continue }
+        if delta > 0.0 {
+            let gap = b.lo[axis]-body.hi[axis]
+            if gap >= -CONTACT { limit = limit.min(gap.max(0.0)) }
+        } else {
+            let gap = b.hi[axis]-body.lo[axis]
+            if gap <= CONTACT { limit = limit.max(gap.min(0.0)) }
+        }
+    }
+    limit
+}
+
+priv fn resolve_move(boxes: Vec<Collider>, feet: [f64;3], delta: [f64;3], crouching: bool) -> [f64;3] {
+    let order = if delta[0].abs() < delta[2].abs() { [1u64,2,0] } else { [1u64,0,2] }
+    let p = feet
+    let change = [0.0f64;3]
+    for i in order {
+        change[i] = clip_axis(boxes,body_box(p,crouching),i,delta[i])
+        p[i] += change[i]
+    }
+    change
+}
+
+pub fn World.can_fit(w: World, feet: [f64;3], crouching: bool = false) -> bool {
+    if !valid_feet(feet) { return false }
+    let body = body_box(feet,crouching)
+    for b in w.obstacles(body) { if body.intersects(b) { return false } }
+    true
+}
+
+pub fn World.walk_spawn(w: World, feet: [f64;3]) -> Option<[f64;3]> {
+    if !valid_feet(feet) { return .None }
+    if w.can_fit(feet,true) { return .Some(feet) }
+    let offsets: [[f64;2];9] = [[0.0,0.0],[1.0,0.0],[-1.0,0.0],[0.0,1.0],[0.0,-1.0],[1.0,1.0],[-1.0,1.0],[1.0,-1.0],[-1.0,-1.0]]
+    for offset in offsets {
+        let p = [feet[0]+offset[0],feet[1],feet[2]+offset[1]]
+        for _ in 0..8u64 {
+            if !valid_feet(p) { break }
+            let body = body_box(p,false)
+            let h = p[1]
+            for b in w.obstacles(body) { if body.intersects(b) { h = h.max(b.hi[1]) } }
+            if h == p[1] { return .Some(p) }
+            p[1] = h
+        }
+    }
+    .None
+}
+
+pub fn World.friction(w: World, p: [f64;3]) -> f64 {
+    let cell = pos(p[0].floor().to_i32(),(p[1]-0.500001).floor().to_i32(),p[2].floor().to_i32())
+    let id = w.map.block(cell).to_u64()
+    if id >= w.physics.len() { return 0.6 }
+    w.physics[id].friction
+}
+
+priv fn supported(boxes: Vec<Collider>, feet: [f64;3], x: f64, z: f64, depth: f64) -> bool {
+    let p = [feet[0]+x,feet[1],feet[2]+z]
+    let half = 0.3f64-CONTACT
+    let slab = Collider { lo: [p[0]-half,p[1]-depth-CONTACT,p[2]-half],hi: [p[0]+half,p[1],p[2]+half] }
+    for b in boxes { if slab.intersects(b) { return true } }
+    false
+}
+
+priv fn reduce(v: f64) -> f64 { v.signum()*(v.abs()-0.05).max(0.0) }
+
+pub fn World.sneak(w: World, feet: [f64;3], d: [f64;3], grounded: bool, fall: f64) -> [f64;3] {
+    if d[1] > 0.0 || (!grounded && fall >= STEP_HEIGHT) { return d }
+    let boxes = w.obstacles(body_box(feet,true).sweep([d[0],-STEP_HEIGHT,d[2]]))
+    if !grounded && !supported(boxes,feet,0.0,0.0,STEP_HEIGHT-fall) { return d }
+    let delta = d
+    while delta[0] != 0.0 && !supported(boxes,feet,delta[0],0.0,STEP_HEIGHT) { delta[0] = reduce(delta[0]) }
+    while delta[2] != 0.0 && !supported(boxes,feet,0.0,delta[2],STEP_HEIGHT) { delta[2] = reduce(delta[2]) }
+    while delta[0] != 0.0 && delta[2] != 0.0 && !supported(boxes,feet,delta[0],delta[2],STEP_HEIGHT) {
+        delta[0] = reduce(delta[0])
+        delta[2] = reduce(delta[2])
+    }
+    delta
+}
+
+@derive(Copy)
+pub struct PlayerMove {
+    pub feet: [f64;3]
+    pub displacement: [f64;3] = [0.0;3]
+    pub blocked: [bool;3] = [false;3]
+    pub grounded: bool = false
+}
+
+priv fn progress_sq(delta: [f64;3]) -> f64 { delta[0]*delta[0]+delta[2]*delta[2] }
+
+pub fn World.move_player(w: World, feet: [f64;3], wish: [f64;3], grounded: bool,
+                         step_height: f64 = STEP_HEIGHT, crouching: bool = false) -> PlayerMove {
+    let end = feet
+    for i in 0..3u64 { end[i] += wish[i] }
+    if !valid_feet(feet) || !valid_feet(end) {
+        return PlayerMove { feet,blocked: [true;3] }
+    }
+    let step = step_height.clamp(0.0,1.0)
+    let area = body_box(feet,crouching).sweep(wish)
+    area.hi[1] += step
+    area.lo[1] -= 0.00001
+    let boxes = w.obstacles(area)
+    let moved = resolve_move(boxes,feet,wish,crouching)
+    let landed = wish[1] < 0.0 && (moved[1]-wish[1]).abs() > CONTACT
+    if step > 0.0 && (landed || grounded) && ((moved[0]-wish[0]).abs() > CONTACT || (moved[2]-wish[2]).abs() > CONTACT) {
+        // Try each distinct step in ascending order. Keep the first that
+        // increases horizontal travel without clipping through the ceiling.
+        let floor = feet
+        if landed { floor[1] += moved[1] }
+        let heights: Vec<f64> = []
+        for b in boxes {
+            for y in [b.lo[1],b.hi[1]] {
+                let h = y-floor[1]
+                if h > CONTACT && h <= step+CONTACT && (h-moved[1]).abs() > CONTACT && !heights.contains(h) {
+                    heights.push(h)
+                }
+            }
+        }
+        heights.sort_by_key { h => h }
+        for h in heights {
+            let attempt = resolve_move(boxes,floor,[wish[0],h,wish[2]],crouching)
+            if progress_sq(attempt) > progress_sq(moved)+CONTACT*CONTACT {
+                moved = attempt
+                moved[1] += floor[1]-feet[1]
+                break
+            }
+        }
+    }
+    let blocked = [false;3]
+    for i in 0..3u64 {
+        end[i] = feet[i]+moved[i]
+        blocked[i] = (moved[i]-wish[i]).abs() > CONTACT
+    }
+    let on_floor = wish[1] <= CONTACT && clip_axis(boxes,body_box(end,crouching),1,-0.00001) > -0.00001+CONTACT
+    PlayerMove { feet: end,displacement: moved,blocked,grounded: on_floor }
+}
