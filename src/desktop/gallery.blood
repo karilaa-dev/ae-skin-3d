@@ -572,7 +572,8 @@ test "HD card previews follow file contents, per-file model hints, maps and unsa
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
-        let a = App { paths:isolated_paths(temp.path()),s:Settings { gallery_skin_maps:false },catalog:[],grass:blank(0,0) }
+        let paths = Paths { config:"",data:"",database:"",cache:"",assets:"" }
+        let a = App { paths:move paths,s:Settings { gallery_skin_maps:false },catalog:[],grass:blank(0,0) }
         let img = blank(256,256)
         put(mut img,40+256*40,[255,10,20,255])
         let bytes = encoded(img)?
