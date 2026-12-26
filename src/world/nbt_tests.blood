@@ -1,5 +1,29 @@
 namespace skin
 
+test "dense section lookups preserve gaps, negative coordinates, sparse fallback and new sections" {
+    let s = Schematic {}
+    let points = [pos(-17,-16,0),pos(-1,-1,15),pos(0,0,16),pos(15,1,17),pos(16,15,31),pos(8,-2,25)]
+    for i in 0..points.len() { s.set(points[i],i.to_u32()+1)? }
+    s.prepare_grid()
+    assert !s.grid.slots.is_empty()
+    for y in -17i32..17 {
+        for z in -1i32..33 {
+            for x in -33i32..33 {
+                let p = pos(x,y,z)
+                let expected = if s.index.lookup(section_base(p)) is .Some(index) { s.sections[index].blocks[local_index(p)] } else { 0u32 }
+                assert s.block(p) == expected
+            }
+        }
+    }
+    s.set(points[0],7)?
+    assert s.block(points[0]) == 7 && !s.grid.slots.is_empty()
+    let far = pos(30000000,30000000,30000000)
+    s.set(far,12)?
+    assert s.grid.slots.is_empty() && s.block(far) == 12
+    s.prepare_grid()
+    assert s.grid.slots.is_empty() && s.block(points[0]) == 7
+}
+
 test "NBT indexes the original sign and entity data and bounds truncated input" {
     provide { std.sys.Host } {
         let bytes = read_file("crates/renderer/tests/fixtures/scene-details.litematic")?

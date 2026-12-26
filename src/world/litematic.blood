@@ -28,6 +28,23 @@ pub struct Section {
     pub blocks: Vec<u32> = Vec.filled(4096,0)
 }
 
+/// One-based section indices, with zero for gaps in the occupied bounds.
+/// Sparse worlds keep using the coordinate map.
+struct SectionGrid {
+    min: Pos = pos(0,0,0)
+    max: Pos = pos(0,0,0)
+    width: u64 = 0
+    depth: u64 = 0
+    slots: Vec<u32> = []
+}
+
+priv fn SectionGrid.offset(grid: SectionGrid, p: Pos) -> u64 {
+    let x = ((p.x-grid.min.x)>>4).to_u64()
+    let y = ((p.y-grid.min.y)>>4).to_u64()
+    let z = ((p.z-grid.min.z)>>4).to_u64()
+    (y*grid.depth+z)*grid.width+x
+}
+
 pub fn Section.position(s: Section, index: u64) -> Pos {
     pos(s.base.x + (index & 15).to_i32(), s.base.y + (index >> 8).to_i32(), s.base.z + ((index >> 4) & 15).to_i32())
 }
@@ -38,6 +55,8 @@ pub struct Schematic {
     pub states: Vec<BlockState> = [BlockState { name: "minecraft:air" }]
     pub sections: Vec<Section> = []
     pub index: Map<Pos,u64> = Map.new<Pos,u64>()
+    grid: SectionGrid = SectionGrid {}
+    last_section: u64 = 0
     pub tags: Tags = Tags {}
     pub tiles: Map<Pos,u64> = Map.new<Pos,u64>()
     pub entities: Vec<Entity> = []
@@ -48,19 +67,56 @@ pub fn section_base(p: Pos) -> Pos { pos(p.x & -16,p.y & -16,p.z & -16) }
 pub fn local_index(p: Pos) -> u64 { ((p.x & 15) | ((p.z & 15) << 4) | ((p.y & 15) << 8)).to_u64() }
 
 pub fn Schematic.block(s: Schematic, p: Pos) -> u32 {
+    let g = s.grid
+    if !g.slots.is_empty() {
+        if p.x < g.min.x || p.x > g.max.x || p.y < g.min.y || p.y > g.max.y || p.z < g.min.z || p.z > g.max.z { return 0 }
+        let slot = g.slots[g.offset(p)]
+        if slot == 0 { return 0 }
+        return s.sections[slot.to_u64()-1].blocks[local_index(p)]
+    }
     let i = s.index.get(section_base(p)) ?? { return 0 }
     s.sections[i].blocks[local_index(p)]
+}
+
+/// Face culling, corner lighting and collisions repeatedly query nearby
+/// blocks. Compact worlds can address a section directly with at most
+/// four 32-bit slots per occupied section (1 MiB at the loader limit).
+fn Schematic.prepare_grid(mut s: Schematic) {
+    if s.sections.is_empty() { return }
+    let lo = s.sections[0].base
+    let hi = lo
+    for section in s.sections {
+        let b = section.base
+        lo = pos(std.num.min(lo.x,b.x),std.num.min(lo.y,b.y),std.num.min(lo.z,b.z))
+        hi = pos(std.num.max(hi.x,b.x),std.num.max(hi.y,b.y),std.num.max(hi.z,b.z))
+    }
+    let dx = ((hi.x.to_i64()-lo.x.to_i64())/16+1).to_u64()
+    let dy = ((hi.y.to_i64()-lo.y.to_i64())/16+1).to_u64()
+    let dz = ((hi.z.to_i64()-lo.z.to_i64())/16+1).to_u64()
+    if dx*dz > s.sections.len()*4/dy { return }
+    let grid = SectionGrid { min:lo,max:hi.add(pos(15,15,15)),width:dx,depth:dz,slots:Vec.filled(dx*dy*dz,0u32) }
+    for i in 0..s.sections.len() {
+        let slot = grid.offset(s.sections[i].base)
+        grid.slots[slot] = i.to_u32()+1
+    }
+    s.grid = move grid
 }
 
 pub fn Schematic.set(mut s: Schematic, p: Pos, id: u32) fails { Error } {
     if id == 0 { return }
     let base = section_base(p)
-    let i = s.index.get(base) ?? {
-        if s.sections.len() >= 65536 { fail problem("Schematic has too many occupied chunks") }
-        let j = s.sections.len()
-        s.sections.push(Section { base })
-        s.index.insert(base,j)
-        j
+    // Packed region cells advance along X, usually within one section.
+    let i = s.last_section
+    if i >= s.sections.len() || s.sections[i].base != base {
+        i = s.index.get(base) ?? {
+            if s.sections.len() >= 65536 { fail problem("Schematic has too many occupied chunks") }
+            let j = s.sections.len()
+            if !s.grid.slots.is_empty() { s.grid = SectionGrid {} }
+            s.sections.push(Section { base })
+            s.index.insert(base,j)
+            j
+        }
+        s.last_section = i
     }
     let n = local_index(p)
     if s.sections[i].blocks[n] == 0 {

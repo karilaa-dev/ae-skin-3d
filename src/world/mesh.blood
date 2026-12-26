@@ -143,6 +143,7 @@ pub fn World.build(move map: Schematic, assets: WorldAssets, flat: bool = false)
     let w = World { map: move map, types: move types, light: move light, flat }
     for state in w.map.states { w.physics.push(assets.collision.physics(state)?) }
     if flat { flat_mesh(mut w); return w }
+    w.map.prepare_grid()
     let center = w.map.min.point().add(w.map.max.point()).add(math.Vec3.ONE).scale(0.5)
     let closest = 1e30f32
     w.spawn = math.Vec3.new(center.x,0.0,center.z)

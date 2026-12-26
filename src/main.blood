@@ -160,7 +160,8 @@ priv fn App.step(mut a: App, mut ui: Ui) needs { Native, ui.desktop.Host, std.sy
 
 pub fn App.advance(mut a: App, mut ui: Ui) needs { Native, ui.desktop.Host, std.sys.Host, http.Client, std.tasks.Tasks } {
     let checking = a.check_library && a.drag.is_empty() && a.walk.active.is_none()
-    a.pump(mut ui,if a.waiting.is_empty() && !checking { 65i32 } else { 1i32 })
+    let pending = checking || !a.waiting.is_empty() || !a.pending_scene.is_empty()
+    a.pump(mut ui,if pending { 1i32 } else { 65i32 })
     if a.stopped { return }
     if a.check_library && a.drag.is_empty() && a.walk.active.is_none() {
         a.scan_library(mut ui)
@@ -247,7 +248,9 @@ priv fn App.prepare_world(mut a: App, mut ui: Ui, key: str)
             let _ = done.send(1)
             result
         }
-        while a.wants_world(key) && done.try_recv().is_err() { a.pump(mut ui) }
+        // Worker completion does not generate an SDL event. Check again
+        // within a frame instead of waiting out the normal idle timeout.
+        while a.wants_world(key) && done.try_recv().is_err() { a.pump(mut ui,6) }
         if !a.wants_world(key) { job.cancel() }
         else {
             match job.join_ok() {
