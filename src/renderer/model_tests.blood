@@ -37,7 +37,7 @@ test "Techne archive chooses the first XML entry without extracting into the lib
         let file = temp.join("box.TCN")?
         let bundle = zip.Archive.new()
         bundle.put("readme.txt", "example", .Stored)?
-        bundle.put("assets/model.XML", read_file("crates/renderer/assets/Models/Players/Alex.xml")?, .Deflated)?
+        bundle.put("assets/model.XML", read_file("assets/Models/Players/Alex.xml")?, .Deflated)?
         create_file(file, bundle.to_bytes())?
         let m = load_model(file, "Custom/Alex")?
         assert m.id == "Custom/Alex" && m.w == 64 && m.parts.len() == 12

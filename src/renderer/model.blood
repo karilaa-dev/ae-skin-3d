@@ -218,7 +218,7 @@ pub struct ModelEntry { pub id: str, pub path: str }
 
 pub fn model_catalog(root: str) -> Vec<ModelEntry> needs { std.sys.Fs } {
     let out: Vec<ModelEntry> = []
-    let dir = std.path.join(root, "crates/renderer/assets/Models")
+    let dir = std.path.join(root, "assets/Models")
     let groups = std.sys.Fs.list(dir) ?? { return out }
     for group in groups {
         if group.kind != .Dir { continue }

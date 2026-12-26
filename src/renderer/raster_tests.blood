@@ -23,7 +23,7 @@ test "perspective raster interpolates texture coordinates, clips behind the eye 
 }
 
 priv fn fixture(name: str) -> image.Image needs { std.sys.Fs } fails { Error } {
-    skin_png(read_file("crates/renderer/tests/fixtures/steve-$name-v2.1.0.0.png")?)?
+    skin_png(read_file("tests/fixtures/steve-$name-v2.1.0.0.png")?)?
 }
 
 priv fn differences(frame: image.Image, reference: image.Image, left: u32, top: u32, raised: bool = false) -> u64 {
@@ -46,7 +46,7 @@ priv fn differences(frame: image.Image, reference: image.Image, left: u32, top: 
 
 test "renderer matches four reference crops" {
     provide { std.sys.Host } {
-        let m = load_model("crates/renderer/assets/Models/Players/Steve.xml", STEVE)?
+        let m = load_model("assets/Models/Players/Steve.xml", STEVE)?
         let skin = m.base()?
         let names = ["front","orbit","left","right"]
         let left = [392u32,391,38,678]
@@ -68,8 +68,8 @@ test "renderer matches four reference crops" {
 
 test "raised skin walls match the reference in both mesh modes" {
     provide { std.sys.Host } {
-        let model = load_model("crates/renderer/assets/Models/Players/Steve.xml",STEVE)?
-        let img = skin_png(read_file("crates/renderer/tests/fixtures/steve-striped-input.png")?)?
+        let model = load_model("assets/Models/Players/Steve.xml",STEVE)?
+        let img = skin_png(read_file("tests/fixtures/steve-striped-input.png")?)?
         let expected = fixture("raised")?
         let camera = Camera {}
         camera.orbit(930.0,130.0,48.0)
@@ -88,7 +88,7 @@ test "raised skin walls match the reference in both mesh modes" {
 
 test "editing a raised layer keeps the same pixels and hits as rebuilding its mesh" {
     provide { std.sys.Host } {
-        let model = load_model("crates/renderer/assets/Models/Players/Steve.xml",STEVE)?
+        let model = load_model("assets/Models/Players/Steve.xml",STEVE)?
         let cam = Camera { yaw:-0.4,pitch:0.1 }
         let cache: Vec<Shell> = []
         let img = blank(64,64)
@@ -126,7 +126,7 @@ test "editing a raised layer keeps the same pixels and hits as rebuilding its me
 
 test "paint sees empty outer layers, a sample sees the chest, and a cape blocks edits from behind" {
     provide { std.sys.Host } {
-        let m = load_model("crates/renderer/assets/Models/Players/Steve.xml",STEVE)?
+        let m = load_model("assets/Models/Players/Steve.xml",STEVE)?
         let atlas = blank(64,64)
         let c = Camera {}
         for raised in [false,true] {
@@ -141,7 +141,7 @@ test "paint sees empty outer layers, a sample sees the chest, and a cape blocks 
             assert m.parts[sample.part].faces[sample.face].bounds(64,64) == Face { x: 20, y: 20, w: 8, h: 12 }
         }
         for part in mut m.parts { part.visible = !part.overlay }
-        let cape = load_model("crates/renderer/assets/Models/Players/Cape.xml",CAPE)?
+        let cape = load_model("assets/Models/Players/Cape.xml",CAPE)?
         let cloth = blank(64,32)
         for i in 0..2048u64 { put(mut cloth,i,[255,255,255,255]) }
         c.snap_direction(math.Vec3.Z)

@@ -132,7 +132,7 @@ def verify(binary, profile):
 
     original = skins / "Hero.png"
     moved = skins / "Renamed.png"
-    fixture = Path(__file__).resolve().parents[1] / "crates/library/assets/Steve.png"
+    fixture = Path(__file__).resolve().parents[1] / "assets/Steve.png"
     with Image.open(fixture) as image:
         tags = PngImagePlugin.PngInfo()
         tags.add_text("Model", "Players/Alex")

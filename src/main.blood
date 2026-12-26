@@ -142,11 +142,11 @@ priv fn App.poll_inputs(mut a: App, mut ui: Ui, idle: i32, writing: bool) -> Opt
 
 priv fn asset_root() -> str needs { Native, std.sys.Fs, std.sys.Env } fails { Error } {
     let cwd = std.sys.Fs.resolve(".") ?? "."
-    for start in [std.sys.Env.var("AE_SKIN_ASSETS") ?? "",cwd,native_text(Native.base_path())] {
+    for start in [std.sys.Env.var("AE_SKIN_ASSETS") ?? "",native_text(Native.base_path()),cwd] {
         if start.is_empty() { continue }
         let path = start.clone()
         for _ in 0..8u32 {
-            if exists(std.path.join(path,"crates/renderer/assets/Models/Players/Steve.xml")) { return path }
+            if exists(std.path.join(path,"assets/Models/Players/Steve.xml")) { return path }
             let up = std.path.parent(path) ?? { break }
             if up == path { break }
             path = move up

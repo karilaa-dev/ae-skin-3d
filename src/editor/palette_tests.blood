@@ -15,7 +15,7 @@ test "named palette round trips MCSkin3D, GIMP, ACT and ACO" {
 
 test "bundled Quick Picks palette loads" {
     provide { std.sys.Host } {
-        let data = std.sys.Fs.read("crates/editor/assets/Quick Picks.swtch")?
+        let data = std.sys.Fs.read("assets/Quick Picks.swtch")?
         assert Palette.decode("swtch", data)?.colors.len() > 32
     }
 }

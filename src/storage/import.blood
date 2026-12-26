@@ -175,12 +175,12 @@ test "portable installation import attaches skins and preserves edited assets an
         create_file(std.path.join(old,"settings.ini"),source)?
         create_file(std.path.join(old,"Languages/xy.lang"),"MCSkin3D Language File\n#Name=Test language\n#Culture=xy\nM_TEXTURE=Planar\n")?
         create_file(std.path.join(old,"Swatches/custom.gpl"),"GIMP Palette\n1 2 3 Named color\n")?
-        let img = read_file("crates/library/assets/Steve.png")?
+        let img = read_file("assets/Steve.png")?
         let src = std.path.join(old,"Skins/Example.png")
         create_file(src,img)?
         create_file(std.path.join(old,"Overlays/Outline.png"),img)?
         create_file(std.path.join(old,"Brushes/Favorites/Star.png"),img)?
-        let model = std.sys.Fs.read_text("crates/renderer/assets/Models/Players/Steve.xml")?
+        let model = std.sys.Fs.read_text("assets/Models/Players/Steve.xml")?
         create_file(std.path.join(old,"Models/Animals/renamed.xml"),model.replace("<Name>Steve</Name>","<Name>Kitten</Name>"))?
         let s = Settings {}
         let first = import_installation(paths,mut s,old)?

@@ -1,4 +1,4 @@
-"""Exercise the shared Rust and Blood desktop layout under an isolated X11 display.
+"""Exercise the desktop editor layout and interactions under an isolated X11 display.
 
 Pass the executable path as the only argument. Use a display at least 1170 × 775,
 a scale of 1 and the same Pillow and xdotool setup as linux_desktop.py.
@@ -87,12 +87,12 @@ def editor(binary, *, two_libraries=False, prepare=None, **preferences):
         }))
         env = dict(os.environ, XDG_CONFIG_HOME=str(profile / "config"),
                    XDG_DATA_HOME=str(profile / "data"), XDG_CACHE_HOME=str(profile / "cache"),
-                   AE_SKIN_ASSETS=str(ROOT), SDL_VIDEODRIVER="x11")
+                   SDL_VIDEODRIVER="x11")
         env.pop("WAYLAND_DISPLAY", None)
         tags = PngImagePlugin.PngInfo()
         tags.add_text("Model", "Players/Steve")
         tags.add_text("ModelChecked", "1")
-        with Image.open(ROOT / "crates/library/assets/Steve.png") as source:
+        with Image.open(ROOT / "assets/Steve.png") as source:
             for name in ("Hero", "Knight", "Ranger"):
                 source.save(folder / f"{name}.png", pnginfo=tags)
             if two_libraries:
@@ -426,7 +426,7 @@ def verify_brush(binary):
 
 
 def verify_placement(binary):
-    scene = ROOT / "crates/renderer/tests/fixtures/scene-details.litematic"
+    scene = ROOT / "tests/fixtures/scene-details.litematic"
     with editor(binary, scene="litematica", litematic_path=str(scene)) as app:
         app.expect(300, 200, (179, 207, 255), "custom scene")
         app.scenes()
@@ -438,7 +438,7 @@ def verify_placement(binary):
 
 
 def verify_walkthrough(binary):
-    scene = ROOT / "crates/renderer/tests/fixtures/scene-details.litematic"
+    scene = ROOT / "tests/fixtures/scene-details.litematic"
     with editor(binary, scene="litematica", litematic_path=str(scene), infinite_mouse=False) as app:
         app.expect(300, 200, (179, 207, 255), "custom scene")
         app.click(869, 90)

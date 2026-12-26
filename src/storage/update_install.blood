@@ -54,7 +54,7 @@ pub fn UpdateJob.prepare(j: UpdateJob) needs { std.sys.Host } fails { Error } {
     }
 }
 
-// The Rust release uses tempfile's six alphanumeric characters. Blood
+// Earlier releases used six alphanumeric characters. Blood
 // creates a process id and a nonce, both formatted as decimal integers.
 priv fn job_name(name: str) -> bool {
     if !name.starts_with(UPDATE_DIR) || name.len() <= UPDATE_DIR.len() { return false }

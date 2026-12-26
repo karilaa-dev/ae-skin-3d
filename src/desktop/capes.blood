@@ -9,7 +9,7 @@ pub struct Cape {
 }
 
 pub fn official_capes(root: str) -> Vec<Cape> needs { std.sys.Fs } fails { Error } {
-    let dir = std.path.join(root,"crates/library/assets/OfficialCapes")
+    let dir = std.path.join(root,"assets/OfficialCapes")
     let data = read_file(std.path.join(dir,"catalog.xml"),1048576)?
     let items: Vec<Cape> = []
     for row in xml_elements(data)? {

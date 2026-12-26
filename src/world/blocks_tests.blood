@@ -24,7 +24,7 @@ test "plains puts the player in a clear patch, with changing sky and classic sun
         let map = plains()?
         assert map.block(pos(0,-1,0)) == 1 && map.block(pos(0,0,0)) == 0
         assert map.count > 40000
-        let atlas = skin_png(read_file("crates/renderer/assets/world-sky.png")?)?
+        let atlas = skin_png(read_file("assets/world-sky.png")?)?
         let view = View.new(Model {},Camera {},ViewOptions { world: true, hand: .Right },128,96)
         let f = Frame.new(128,96,[0,0,0,255])
         f.sky(view,atlas,Day.at(6000))
@@ -39,7 +39,7 @@ test "scene meshes keep the nearest surface, chunk bounds and propagated block l
         let lib = WorldPack.load(".")?.assets
         let flat = load_world("superflat",lib)?
         assert flat.spawn.y == 0.0 && flat.faces > 0
-        let details = load_world("crates/renderer/tests/fixtures/scene-details.litematic",lib)?
+        let details = load_world("tests/fixtures/scene-details.litematic",lib)?
         assert details.faces > 50 && details.spawn.y >= 1.0
         let map = Schematic { min: pos(-5,0,-5),max:pos(6,5,6) }
         map.states.push(BlockState { name: "minecraft:glowstone" })
@@ -53,7 +53,7 @@ test "scene meshes keep the nearest surface, chunk bounds and propagated block l
 test "terrain shares camera depth with the skin and provides placement hits" {
     provide { std.sys.Host } {
         let pack = WorldPack.load(".")?
-        let m = load_model("crates/renderer/assets/Models/Players/Steve.xml",STEVE)?
+        let m = load_model("assets/Models/Players/Steve.xml",STEVE)?
         let img = m.base()?
         let cam = Camera {}
         cam.snap_direction(math.Vec3.NEG_Y)
@@ -75,7 +75,7 @@ test "terrain shares camera depth with the skin and provides placement hits" {
 test "signs use distinct front and back text, wall mounts and glowing glyphs" {
     provide { std.sys.Host } {
         let assets = WorldPack.load(".")?.assets
-        let scene = load_world("crates/renderer/tests/fixtures/scene-details.litematic",assets)?
+        let scene = load_world("tests/fixtures/scene-details.litematic",assets)?
         let front = false
         let back = false
         let hanging = false
@@ -97,7 +97,7 @@ test "signs use distinct front and back text, wall mounts and glowing glyphs" {
 test "imported mob and posed armor stand resolve separate geometry and visibility" {
     provide { std.sys.Host } {
         let assets = WorldPack.load(".")?.assets
-        let scene = load_world("crates/renderer/tests/fixtures/scene-details.litematic",assets)?
+        let scene = load_world("tests/fixtures/scene-details.litematic",assets)?
         let mob = 0u64
         let prop = 0u64
         for piece in scene.chunks {

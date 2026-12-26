@@ -218,7 +218,7 @@ priv fn draw_armor(mut piece: Chunk, assets: WorldAssets, table: EntityCatalog, 
         let .Some(entry) = table.techne.lookup_str(key) else { continue }
         let rect = skin_rect(entry,assets.entities)?
         if model.parts.is_empty() {
-            let path = std.path.join(assets.root,"crates/renderer/assets/Models/Players/Steve (Minimal).xml")
+            let path = std.path.join(assets.root,"assets/Models/Players/Steve (Minimal).xml")
             model = load_model(path,"Players/Steve (Minimal)")?
         }
         let tint = math.Vec3.ONE
@@ -328,7 +328,7 @@ pub fn add_entities(mut w: World, assets: WorldAssets) needs { std.sys.Fs } fail
             } else if id == "armor_stand" {
                 let entry = table.techne.get("armor_stand") ?? { continue }
                 if stand.parts.is_empty() {
-                    let path = std.path.join(assets.root,"crates/renderer/assets/Models/Entities/Armor Stand.xml")
+                    let path = std.path.join(assets.root,"assets/Models/Entities/Armor Stand.xml")
                     stand = load_model(path,"Entities/Armor Stand")?
                 }
                 let bounds = stand.bounds()

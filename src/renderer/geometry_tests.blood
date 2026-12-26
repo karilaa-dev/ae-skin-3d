@@ -2,10 +2,10 @@ namespace skin
 
 test "the interactive queue matches software paint and sample depth, including cutouts and raised walls" {
     provide { std.sys.Host } {
-        let model = load_model("crates/renderer/assets/Models/Players/Steve.xml",STEVE)?
-        let cape = load_model("crates/renderer/assets/Models/Players/Cape.xml",CAPE)?
-        let img = skin_png(read_file("crates/renderer/tests/fixtures/steve-striped-input.png")?)?
-        let grass = skin_png(read_file("crates/renderer/assets/grass.png")?)?
+        let model = load_model("assets/Models/Players/Steve.xml",STEVE)?
+        let cape = load_model("assets/Models/Players/Cape.xml",CAPE)?
+        let img = skin_png(read_file("tests/fixtures/steve-striped-input.png")?)?
+        let grass = skin_png(read_file("assets/grass.png")?)?
         let cloth = blank(64,32)
         for i in 0..2048u64 { put(mut cloth,i,[197,56,85,255]) }
         let gpu = Frame.new(0,0,[0;4])
@@ -43,7 +43,7 @@ test "the interactive queue matches software paint and sample depth, including c
 
 test "software first-person grass agrees with the reference near the horizon" {
     provide { std.sys.Host } {
-        let grass = skin_png(read_file("crates/renderer/assets/grass.png")?)?
+        let grass = skin_png(read_file("assets/grass.png")?)?
         let view = View.new(Model {},Camera {},ViewOptions { hand:.Right },911,597)
         let f = Frame.new(911,597,[135,206,235,255])
         f.grass(view,grass)
