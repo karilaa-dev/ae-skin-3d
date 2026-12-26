@@ -81,6 +81,7 @@ pub extern service Native {
     fn gpu_copy(cmd: u64) -> u64 = "SDL_BeginGPUCopyPass"
     fn gpu_upload(pass: u64, @ptr source: [u64], @ptr dest: [u64], cycle: bool) = "SDL_UploadToGPUBuffer"
     fn gpu_write(pass: u64, @ptr source: [u64], dest: GpuRegion, cycle: bool) = "SDL_UploadToGPUTexture"
+    fn gpu_copy_texture(pass: u64, @ptr src: [u64], @ptr dst: [u64], w: u32, h: u32, depth: u32, cycle: bool) = "SDL_CopyGPUTextureToTexture"
     fn gpu_end_copy(pass: u64) = "SDL_EndGPUCopyPass"
     fn gpu_begin(cmd: u64, target: GpuTarget, count: u32, depth: GpuDepth) -> u64 = "SDL_BeginGPURenderPass"
     fn gpu_bind(pass: u64, pipeline: u64) = "SDL_BindGPUGraphicsPipeline"

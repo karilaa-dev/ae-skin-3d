@@ -5,8 +5,8 @@ namespace skin
 @derive(Copy, Eq)
 enum Pixels { Editor(u64), Gallery(u64), Fixed }
 
-/// A viewport needs only a color and depth attachment. SDL presents the
-/// color attachment as an ordinary UI texture in its next command buffer.
+/// SDL presents the color attachment as an ordinary UI texture in its
+/// next command buffer. Each renderer owns its textures and upload state.
 @derive(Copy)
 struct Atlas {
     texture: u64 = 0, staging: u64 = 0
@@ -21,6 +21,7 @@ pub struct Gpu {
     target: u64 = 0, depth: u64 = 0
     landscape: u64 = 0
     terrain: TerrainCache = TerrainCache {}
+    backdrop: Backdrop = Backdrop {}
     pub surface: Sprite = Sprite {}
     sources: [Atlas;7] = [Atlas {};7]
 }
@@ -108,6 +109,7 @@ pub fn Gpu.close(mut gpu: Gpu) needs { Native } {
     if device == 0 { return }
     for i in 0..7u64 { gpu.sources[i].close(device) }
     gpu.release_buffers()
+    gpu.backdrop.close(device)
     if gpu.depth != 0 { Native.release_gpu_texture(device,gpu.depth) }
     if gpu.surface.handle != 0 { Native.release(gpu.surface.handle) }
     if gpu.sampler != 0 { Native.release_sampler(device,gpu.sampler) }
@@ -120,6 +122,7 @@ pub fn Gpu.close(mut gpu: Gpu) needs { Native } {
 
 priv fn Gpu.resize(mut gpu: Gpu, renderer: u64, w: u32, h: u32) -> bool needs { Native } {
     if gpu.surface.w == w.to_f32() && gpu.surface.h == h.to_f32() { return true }
+    gpu.backdrop.close(gpu.device)
     if gpu.depth != 0 { Native.release_gpu_texture(gpu.device,gpu.depth) }
     if gpu.surface.handle != 0 { Native.release(gpu.surface.handle) }
     let handle = Native.texture(renderer,RGBA32,2,w.to_i32(),h.to_i32())
@@ -243,37 +246,40 @@ priv fn Gpu.upload_scene(mut gpu: Gpu, cmd: u64, geometry: Geometry, a: App, gal
     true
 }
 
+fn Gpu.draw_batches(gpu: Gpu, cmd: u64, pass: u64, g: Geometry, start: u64, end: u64) needs { Native } {
+    for i in start..end {
+        let batch = g.batches[i]
+        Native.gpu_bind(pass,if batch.ghost { gpu.ghost } else { gpu.pipeline })
+        if i == start {
+            Native.gpu_vertices(pass,0,[gpu.buffer,0],1)
+            Native.gpu_window(cmd,0,[2.0/g.width.to_f32(),-2.0/g.height.to_f32(),0.0,0.0],16)
+        }
+        Native.gpu_atlas(pass,0,[gpu.sources[batch.slot.to_u64()].texture,gpu.sampler],1)
+        Native.gpu_draw(pass,batch.count,1,batch.first,0)
+    }
+}
+
 pub fn Gpu.draw(mut gpu: Gpu, renderer: u64, g: Geometry, a: App, gallery: bool = false) -> bool needs { Native } {
     if !gpu.resize(renderer,g.width,g.height) { return false }
     let cmd = Native.gpu_acquire(gpu.device)
     if cmd == 0 { return false }
     if !gpu.upload_scene(cmd,g,a,gallery) { let _ = Native.gpu_cancel(cmd); return false }
     let c = rgb_float(g.background)
-    let target = GpuTarget { texture: gpu.target, r:c.x, g:c.y, b:c.z }
-    let pass = Native.gpu_begin(cmd,target,1,GpuDepth { texture: gpu.depth })
+    let target = GpuTarget { texture:gpu.target,r:c.x,g:c.y,b:c.z }
+    let depth = GpuDepth { texture:gpu.depth }
+    let split = g.world_batches()
+    let restored = false
+    if g.terrain.is_some() && !gallery && a.image_area.is_some() && !a.camera_drag() &&
+       a.walk.active.is_none() && !a.placement.active && (a.drag == "paint" || a.hover.is_some()) {
+        restored = gpu.restore_world(cmd,g,a,split)
+        // LOAD both copies in place. Cycling again would discard the depth copy.
+        if restored { target.load = 0; depth.load = 0; depth.cycle = 0 }
+    } else if g.terrain.is_none() && !gallery { gpu.backdrop.close(gpu.device) }
+    let pass = Native.gpu_begin(cmd,target,1,depth)
     if pass == 0 { let _ = Native.gpu_cancel(cmd); return false }
     Native.gpu_environment(cmd,0,g.environment,128)
-    let drawn = false
-    let bind = true
-    for batch in g.batches {
-        if !drawn && batch.slot != SKY_ATLAS {
-            if g.terrain is .Some(t) {
-                if t.cached && a.world is .Some(w) { gpu.draw_terrain(cmd,pass,t,w); bind = true }
-            }
-            drawn = true
-        }
-        Native.gpu_bind(pass,if batch.ghost { gpu.ghost } else { gpu.pipeline })
-        if bind {
-            Native.gpu_vertices(pass,0,[gpu.buffer,0],1)
-            Native.gpu_window(cmd,0,[2.0/g.width.to_f32(),-2.0/g.height.to_f32(),0.0,0.0],16)
-            bind = false
-        }
-        Native.gpu_atlas(pass,0,[gpu.sources[batch.slot.to_u64()].texture,gpu.sampler],1)
-        Native.gpu_draw(pass,batch.count,1,batch.first,0)
-    }
-    if !drawn && g.terrain is .Some(t) {
-        if t.cached && a.world is .Some(w) { gpu.draw_terrain(cmd,pass,t,w) }
-    }
+    if !restored { gpu.draw_world(cmd,pass,g,a,split) }
+    gpu.draw_batches(cmd,pass,g,split,g.batches.len())
     Native.gpu_end(pass)
     Native.gpu_submit(cmd)
 }

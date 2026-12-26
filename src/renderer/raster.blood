@@ -76,7 +76,7 @@ pub fn decode_hit(id: u64) -> Option<Hit> {
     })
 }
 
-@derive(Copy)
+@derive(Copy,Eq)
 pub struct Projection {
     pub width: f32
     pub height: f32

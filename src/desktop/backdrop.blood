@@ -1,0 +1,124 @@
+namespace skin
+
+/// World geometry is independent of the editor texture. Keep one view
+/// per viewport, and discard its attachments whenever the target resizes.
+@derive(Copy,Eq)
+struct WorldViewKey {
+    world: u64
+    view: math.Mat4
+    projection: Projection
+    environment: [f32;32]
+    radiance: math.Vec3
+    clear: [u8;4]
+    smooth: bool
+    mobs: bool
+    resident: bool
+}
+
+priv fn Geometry.world_view(g: Geometry, t: TerrainPass, revision: u64) -> WorldViewKey {
+    WorldViewKey { world:revision,view:t.view,projection:t.projection,environment:g.environment,
+                   radiance:t.day.radiance,clear:g.background,smooth:t.smooth,mobs:t.mobs,resident:t.cached }
+}
+
+struct Backdrop {
+    color: u64 = 0
+    depth: u64 = 0
+    key: Option<WorldViewKey> = .None
+}
+
+fn Backdrop.close(mut b: Backdrop, device: u64) needs { Native } {
+    if b.color != 0 { Native.release_gpu_texture(device,b.color) }
+    if b.depth != 0 { Native.release_gpu_texture(device,b.depth) }
+    b = Backdrop {}
+}
+
+priv fn Backdrop.allocate(mut b: Backdrop, device: u64, w: u32, h: u32) -> bool needs { Native } {
+    if b.color != 0 { return true }
+    // Keep the optional pair of 32-bit attachments under 64 MiB.
+    if w.to_u64()*h.to_u64() > 8388608 { return false }
+    b.color = Native.gpu_texture(device,GpuTextureInfo { format:4,usage:2,w,h })
+    if b.color == 0 { return false }
+    b.depth = Native.gpu_texture(device,GpuTextureInfo { w,h })
+    if b.depth == 0 { b.close(device); return false }
+    true
+}
+
+/// Sky and any CPU-projected world faces precede the skin and cape.
+fn Geometry.world_batches(g: Geometry) -> u64 {
+    if g.terrain.is_none() { return 0 }
+    let count = 0u64
+    for batch in g.batches {
+        if batch.slot == SKIN_ATLAS || batch.slot == CAPE_ATLAS || batch.slot == GRASS_ATLAS { break }
+        count += 1
+    }
+    count
+}
+
+fn Gpu.draw_world(mut gpu: Gpu, cmd: u64, pass: u64, g: Geometry, a: App, split: u64) needs { Native } {
+    gpu.draw_batches(cmd,pass,g,0,split)
+    if g.terrain is .Some(t) {
+        if t.cached && a.world is .Some(w) { gpu.draw_terrain(cmd,pass,t,w) }
+    }
+}
+
+/// Restore depth as well as color. Terrain in front of the player must
+/// still occlude a new stroke, even through holes in the outer layer.
+fn Gpu.restore_world(mut gpu: Gpu, cmd: u64, g: Geometry, a: App, split: u64) -> bool needs { Native } {
+    let .Some(t) = g.terrain else { return false }
+    if split == 0 || g.batches[0].slot != SKY_ATLAS || !gpu.backdrop.allocate(gpu.device,g.width,g.height) { return false }
+    let key = g.world_view(t,a.world_revision)
+    if gpu.backdrop.key != .Some(key) {
+        let c = rgb_float(g.background)
+        let color = GpuTarget { texture:gpu.backdrop.color,r:c.x,g:c.y,b:c.z }
+        let depth = GpuDepth { texture:gpu.backdrop.depth,store:0,cycle:0 }
+        let pass = Native.gpu_begin(cmd,color,1,depth)
+        if pass == 0 { return false }
+        Native.gpu_environment(cmd,0,g.environment,128)
+        gpu.draw_world(cmd,pass,g,a,split)
+        Native.gpu_end(pass)
+        gpu.backdrop.key = .Some(key)
+    }
+    let copy = Native.gpu_copy(cmd)
+    if copy == 0 { return false }
+    // SDL_GPUTextureLocation with zero mip, layer and xyz offsets.
+    Native.gpu_copy_texture(copy,[gpu.backdrop.color,0,0,0],[gpu.target,0,0,0],g.width,g.height,1,false)
+    Native.gpu_copy_texture(copy,[gpu.backdrop.depth,0,0,0],[gpu.depth,0,0,0],g.width,g.height,1,true)
+    Native.gpu_end_copy(copy)
+    true
+}
+
+test "the background key ignores skin changes and includes every world view setting" {
+    let t = TerrainPass {
+        cached:true,projection:Projection.new(640,480,60.0,0.1),view:math.Mat4.IDENTITY,
+        inverse:math.Mat4.IDENTITY,eye:math.Vec3.ZERO,day:Day.at(6000),smooth:false,mobs:true
+    }
+    let g = Geometry {}
+    for slot in [SKY_ATLAS,BLOCKS_ATLAS,ENTITY_ATLAS,SIGN_ATLAS,SKIN_ATLAS,CAPE_ATLAS] {
+        g.batches.push(DrawBatch { slot, first:0,count:6,ghost:false })
+    }
+    assert g.world_batches() == 0
+    let key = g.world_view(t,7)
+    g.batches[4].ghost = true
+    assert g.world_view(t,7) == key
+    assert g.world_view(t,8) != key
+    t.mobs = false
+    assert g.world_view(t,7) != key
+    t.mobs = true
+    t.smooth = true
+    assert g.world_view(t,7) != key
+    t.smooth = false
+    t.view.w_axis.x = 1.0
+    assert g.world_view(t,7) != key
+    t.view = math.Mat4.IDENTITY
+    t.projection.near = 0.3
+    assert g.world_view(t,7) != key
+    t.projection = key.projection
+    t.day = Day.at(18000)
+    assert g.world_view(t,7) != key
+    t.day = Day.at(6000)
+    assert g.world_view(t,7) == key
+    g.environment[8] = 0.3
+    assert g.world_view(t,7) != key
+    g.terrain = .Some(t)
+    assert g.world_batches() == 4
+}
