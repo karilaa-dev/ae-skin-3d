@@ -32,35 +32,50 @@ pub struct CubeHit {
 
 priv fn snap_axis(v: f32) -> f32 { if v < -0.58 { -1.0 } else if v > 0.58 { 1.0 } else { 0.0 } }
 
+@derive(Copy)
+priv struct CubePanel {
+    normal: math.Vec3
+    across: math.Vec3
+    up: math.Vec3
+    tile: u32
+    facing: f32
+    flip: f32
+}
+
+priv fn CubeAxes.panel(b: CubeAxes, i: u64) -> Option<CubePanel> {
+    let faces = [
+        (math.Vec3.NEG_Z,math.Vec3.X,math.Vec3.NEG_Y),(math.Vec3.Z,math.Vec3.NEG_X,math.Vec3.NEG_Y),
+        (math.Vec3.NEG_Y,math.Vec3.X,math.Vec3.Z),(math.Vec3.Y,math.Vec3.X,math.Vec3.NEG_Z),
+        (math.Vec3.NEG_X,math.Vec3.NEG_Z,math.Vec3.NEG_Y),(math.Vec3.X,math.Vec3.Z,math.Vec3.NEG_Y)
+    ]
+    let (normal,across,up) = faces[i]
+    let facing = normal.dot(b.front)
+    if facing <= 0.00001 { return .None }
+    let flip = if normal.y != 0.0 && b.right.x < 0.0 { -1.0f32 } else { 1.0f32 }
+    .Some(CubePanel { normal,across,up,tile:i.to_u32(),facing,flip })
+}
+
+priv fn CubePanel.intersect(p: CubePanel, front: math.Vec3, origin: math.Vec3) -> Option<CubeHit> {
+    let point = origin.add(front.scale((1.0-p.normal.dot(origin))/p.facing))
+    let u = point.dot(p.across)
+    let v = point.dot(p.up)
+    if u.abs() > 1.00001 || v.abs() > 1.00001 { return .None }
+    let dx = u.abs()*32.0-26.0
+    let dy = v.abs()*32.0-26.0
+    let outside = (dx.max(0.0)*dx.max(0.0)+dy.max(0.0)*dy.max(0.0)).sqrt()
+    let inset = 6.0f32-outside-dx.max(dy).min(0.0)
+    if (u.abs() > 0.8 && p.across.dot(front)*u > 0.00001) ||
+       (v.abs() > 0.8 && p.up.dot(front)*v > 0.00001) { inset = inset.max(1.0) }
+    if inset <= 0.0 { return .None }
+    let direction = p.normal.add(p.across.scale(snap_axis(u))).add(p.up.scale(snap_axis(v)))
+    .Some(CubeHit { direction,tile:p.tile,u:(1.0+u*p.flip)*32.0,v:(1.0-v*p.flip)*32.0,inset })
+}
+
 pub fn CubeAxes.hit(b: CubeAxes, x: f32, y: f32) -> Option<CubeHit> {
     let origin = b.right.scale(x).add(b.down.scale(y))
-    let one = math.Vec3.X
-    let two = math.Vec3.Y
-    let three = math.Vec3.Z
-    let faces = [
-        (three.neg(),one,two.neg()),(three,one.neg(),two.neg()),
-        (two.neg(),one,three),(two,one,three.neg()),
-        (one.neg(),three.neg(),two.neg()),(one,three,two.neg())
-    ]
     for i in 0..6u64 {
-        let (normal,across,up) = faces[i]
-        let k = normal.dot(b.front)
-        if k <= 0.00001 { continue }
-        let point = origin.add(b.front.scale((1.0-normal.dot(origin))/k))
-        let u = point.dot(across)
-        let v = point.dot(up)
-        if u.abs() > 1.00001 || v.abs() > 1.00001 { continue }
-        let direction = normal.add(across.scale(snap_axis(u))).add(up.scale(snap_axis(v)))
-        let flip = if normal.y != 0.0 && b.right.x < 0.0 { -1.0f32 } else { 1.0f32 }
-        let dx = u.abs()*32.0-26.0
-        let dy = v.abs()*32.0-26.0
-        let outside = (dx.max(0.0)*dx.max(0.0)+dy.max(0.0)*dy.max(0.0)).sqrt()
-        let inset = 6.0f32-outside-dx.max(dy).min(0.0)
-        if (u.abs() > 0.8 && across.dot(b.front)*u > 0.00001) ||
-           (v.abs() > 0.8 && up.dot(b.front)*v > 0.00001) { inset = inset.max(1.0) }
-        if inset > 0.0 {
-            return .Some(CubeHit { direction,tile:i.to_u32(),u:(1.0+u*flip)*32.0,v:(1.0-v*flip)*32.0,inset })
-        }
+        let panel = b.panel(i) ?? { continue }
+        if panel.intersect(b.front,origin) is .Some(hit) { return .Some(hit) }
     }
     .None
 }
@@ -84,26 +99,66 @@ priv fn CubeHit.letter(hit: CubeHit, atlas: image.Image) -> f32 {
     ((232.0-top*(1.0-ay)-low*ay)/144.0).clamp(0.0,1.0)
 }
 
+/// Project the four corners onto one screen axis. A one-pixel margin
+/// includes rounded edges and the tolerance used by the hit test.
+priv fn CubePanel.extent(p: CubePanel, axis: math.Vec3, unit: f32, size: u32) -> [u32;2] {
+    let center = axis.dot(p.normal)+2.0
+    let radius = axis.dot(p.across).abs()+axis.dot(p.up).abs()
+    [((center-radius)/unit-1.0).max(0.0).to_u32(),
+     ((center+radius)/unit+1.0).ceil().min(size.to_f32()).to_u32()]
+}
+
+priv fn CubeHit.shade(hit: CubeHit, atlas: image.Image, t: Theme, hover: math.Vec3) -> [u8;4] {
+    let active = hit.direction.sub(hover).length_sq() == 0.0
+    let fill = if active { t.primary } else if hit.tile > 3 { t.selected } else if hit.tile > 1 { t.panel } else { t.surface }
+    let dx = (hit.u-32.0).abs()
+    let dy = (hit.v-32.0).abs()
+    let tick = (5.0-dx.min(dy)).clamp(0.0,1.0)*(1.2-(dx.max(dy)-26.0).abs()).clamp(0.0,1.0)
+    let ink = rgb_vec(if active { t.primary_text } else { t.text })
+    let base = rgb_vec(fill).lerp(ink,0.28*tick)
+    let shade = rgb_vec(t.input).lerp(base,(hit.inset-1.0).clamp(0.0,1.0))
+    let c = float_pixel(shade.lerp(ink,hit.letter(atlas)))
+    c[3] = channel(hit.inset.to_f64())
+    c
+}
+
 pub fn CubeAxes.paint(b: CubeAxes, atlas: image.Image, size: u32, t: Theme, hover: math.Vec3) -> image.Image {
     let img = blank(size,size)
+    if size == 0 { return img }
     let unit = 4.0f32/size.to_f32()
-    for y in 0..size {
-        for x in 0..size {
-            let .Some(hit) = b.hit((x.to_f32()+0.5)*unit-2.0,(y.to_f32()+0.5)*unit-2.0) else { continue }
-            let active = hit.direction.sub(hover).length_sq() == 0.0
-            let fill = if active { t.primary } else if hit.tile > 3 { t.selected } else if hit.tile > 1 { t.panel } else { t.surface }
-            let dx = (hit.u-32.0).abs()
-            let dy = (hit.v-32.0).abs()
-            let tick = (5.0-dx.min(dy)).clamp(0.0,1.0)*(1.2-(dx.max(dy)-26.0).abs()).clamp(0.0,1.0)
-            let ink = rgb_vec(if active { t.primary_text } else { t.text })
-            let base = rgb_vec(fill).lerp(ink,0.28*tick)
-            let shade = rgb_vec(t.input).lerp(base,(hit.inset-1.0).clamp(0.0,1.0))
-            let c = float_pixel(shade.lerp(ink,hit.letter(atlas)))
-            c[3] = channel(hit.inset.to_f64())
-            put(mut img,y.to_u64()*size.to_u64()+x.to_u64(),c)
+    // Earlier faces win shared edges in hit(), so paint them last.
+    for i in 0..6u64 {
+        let panel = b.panel(5-i) ?? { continue }
+        let cols = panel.extent(b.right,unit,size)
+        let rows = panel.extent(b.down,unit,size)
+        for y in rows[0]..rows[1] {
+            let down = b.down.scale((y.to_f32()+0.5)*unit-2.0)
+            for x in cols[0]..cols[1] {
+                let origin = b.right.scale((x.to_f32()+0.5)*unit-2.0).add(down)
+                let hit = panel.intersect(b.front,origin) ?? { continue }
+                put(mut img,y.to_u64()*size.to_u64()+x.to_u64(),hit.shade(atlas,t,hover))
+            }
         }
     }
     img
+}
+
+test "the projected orientation cube agrees with ray hits at every pixel" {
+    let atlas = blank(1,1)
+    let t = theme(Settings {})
+    let hover = math.Vec3.NEG_Z
+    for angles in [[0.0f32,0.0],[0.57,-0.19],[2.9,0.2],[0.785398,0.785398],[-0.00002,1.570796]] {
+        let cube = Camera { yaw:angles[0],pitch:angles[1] }.cube()
+        let img = cube.paint(atlas,61,t,hover)
+        let unit = 4.0f32/61.0
+        for y in 0..61u32 {
+            for x in 0..61u32 {
+                let h = cube.hit((x.to_f32()+0.5)*unit-2.0,(y.to_f32()+0.5)*unit-2.0)
+                let color = if h is .Some(hit) { hit.shade(atlas,t,hover) } else { [0u8;4] }
+                assert texel(img,x,y) == color
+            }
+        }
+    }
 }
 
 test "navigation cube snaps the center, edges and corners to their own camera directions" {

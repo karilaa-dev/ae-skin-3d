@@ -205,10 +205,10 @@ priv fn Frame.shell(mut f: Frame, shell: Shell, view: View, texture: image.Image
     }
 }
 
-pub fn prepare_shells(mut shells: Vec<Shell>, model: Model, texture: image.Image, opt: ViewOptions) {
+pub fn prepare_shells(mut shells: Vec<Shell>, model: Model, texture: image.Image, opt: ViewOptions, patch: Option<Face> = .None) {
     if !opt.layers || !model.player() { return }
     while shells.len() < model.parts.len() { shells.push(Shell {}) }
     for i in 0..model.parts.len() {
-        if raised_part(model.parts[i],opt) { shells[i].update(model.parts[i],texture,opt) }
+        if raised_part(model.parts[i],opt) { shells[i].update(model.parts[i],texture,opt,patch) }
     }
 }

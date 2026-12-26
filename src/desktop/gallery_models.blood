@@ -52,6 +52,7 @@ pub fn App.change_gallery_model(mut a: App, arg: u64) needs { std.sys.Fs } fails
     }
     a.browser.selected_model = name.clone()
     a.browser.model = move model
+    a.browser.shells.clear()
     a.browser.list.source = .None
     a.browser.reset_view()
     a.browser.index = indexed_models(a.paths.database) ?? []

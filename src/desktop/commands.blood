@@ -360,6 +360,7 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
                     a.set_model(ui,name)?
                     if a.gallery {
                         a.browser.model = a.model.clone()
+                        a.browser.shells.clear()
                         a.browser.keys.clear()
                         a.browser.refresh = true
                     }

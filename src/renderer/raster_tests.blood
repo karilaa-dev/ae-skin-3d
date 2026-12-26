@@ -86,6 +86,44 @@ test "raised skin walls match the reference in both mesh modes" {
     }
 }
 
+test "editing a raised layer keeps the same pixels and hits as rebuilding its mesh" {
+    provide { std.sys.Host } {
+        let model = load_model("crates/renderer/assets/Models/Players/Steve.xml",STEVE)?
+        let cam = Camera { yaw:-0.4,pitch:0.1 }
+        let cache: Vec<Shell> = []
+        let img = blank(64,64)
+        for fast in [false,true] {
+            let opt = ViewOptions { layers:true,fast_layers:fast }
+            let view = View.new(model,cam,opt,160,140)
+            prepare_shells(mut cache,model,img,opt)
+            for xy in [[40u32,8],[41,8],[23,37],[42,8]] {
+                let patch = Face { x:xy[0],y:xy[1],w:1,h:1 }
+                for alpha in [255u8,187,132,0] {
+                    put(mut img,(xy[1]*64+xy[0]).to_u64(),[215,100,40,alpha])
+                    prepare_shells(mut cache,model,img,opt,.Some(patch))
+                    let warm = Frame.new(160,140,[0;4])
+                    let fresh = Frame.new(160,140,[0;4])
+                    warm.model(view,model,img,false,cache)
+                    fresh.model(view,model,img)
+                    assert warm.pixels.pixels == fresh.pixels.pixels
+                    for j in 0..model.parts.len() {
+                        if !raised_part(model.parts[j],opt) { continue }
+                        let check = Shell {}
+                        check.update(model.parts[j],img,opt)
+                        assert cache[j].faces.len() == check.faces.len()
+                    }
+                    for y in 0..35i32 {
+                        for x in 0..40i32 {
+                            assert warm.hit(4*x,4*y) == fresh.hit(4*x,4*y)
+                            assert warm.hit(4*x,4*y,true) == fresh.hit(4*x,4*y,true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 test "paint sees empty outer layers, a sample sees the chest, and a cape blocks edits from behind" {
     provide { std.sys.Host } {
         let m = load_model("crates/renderer/assets/Models/Players/Steve.xml",STEVE)?

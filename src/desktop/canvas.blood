@@ -286,8 +286,10 @@ priv fn App.scene_geometry(mut a: App, mut f: Frame, resident: bool = false) {
         }
     } else if a.s.grass { f.grass(view,a.grass) }
     if a.shell_revision != a.image_revision {
-        if opt.edit_accessory { prepare_shells(mut a.shells,a.pair.other,a.pair.texture,opt) }
-        else { prepare_shells(mut a.shells,a.model,a.image,opt) }
+        let patch: Option<Face> = if a.shell_revision+1 == a.image_revision { a.image_area } else { .None }
+        if opt.edit_accessory {
+            if patch.is_none() { prepare_shells(mut a.shells,a.pair.other,a.pair.texture,opt) }
+        } else { prepare_shells(mut a.shells,a.model,a.image,opt,patch) }
         a.shell_revision = a.image_revision
     }
     if opt.edit_accessory {

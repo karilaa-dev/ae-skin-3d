@@ -30,6 +30,7 @@ pub struct Shell {
     priv fast: bool = false
     priv width: u32 = 0
     priv height: u32 = 0
+    priv spans: [Face;6] = [EMPTY_FACE;6]
 }
 
 @derive(Copy)
@@ -150,20 +151,63 @@ priv fn wall(s: Cell, side: u64, part: Part, atlas: math.Vec2, cells: Map<u64,u8
     .Some(Wall { quad: Quad { p, uv: [uv; 4] }, normal: light, face: s.face })
 }
 
-pub fn Shell.update(mut shell: Shell, part: Part, src: image.Image, opt: ViewOptions) {
-    let g = layer_grid(part,src.w,opt)
-    let alpha: Vec<u8> = []
-    for face in part.faces {
-        let b = face.bounds(src.w,src.h)
-        for y in b.y..(b.y+b.h) {
-            for x in b.x..(b.x+b.w) { alpha.push(texel(src,x,y)[3]) }
+/// Wall visibility only distinguishes a hole, a translucent texel, and
+/// an opaque one. RGB and the exact alpha are sampled from the texture.
+priv fn coverage_class(a: u8) -> u8 {
+    if a == 0 || a == 255 { a } else { 1 }
+}
+
+priv fn Shell.matches(shell: Shell, src: image.Image, patch: Option<Face>) -> bool {
+    let area = patch ?? Face { x:0,y:0,w:src.w,h:src.h }
+    let offset = 0u64
+    for b in shell.spans {
+        let left = std.num.max(b.x,area.x)
+        let right = std.num.min(b.x+b.w,area.x+area.w)
+        if left < right {
+            let top = std.num.max(b.y,area.y)
+            let bottom = std.num.min(b.y+b.h,area.y+area.h)
+            for y in top..bottom {
+                let row = offset+(y-b.y).to_u64()*b.w.to_u64()
+                let start = y.to_u64()*src.w.to_u64()
+                for x in left..right {
+                    if shell.alpha[row+(x-b.x).to_u64()] != coverage_class(src.pixels[(start+x.to_u64())*4+3]) {
+                        return false
+                    }
+                }
+            }
         }
+        offset += b.w.to_u64()*b.h.to_u64()
     }
+    true
+}
+
+pub fn Shell.update(mut shell: Shell, part: Part, src: image.Image, opt: ViewOptions, patch: Option<Face> = .None) {
+    let g = layer_grid(part,src.w,opt)
+    let count = 0u64
+    let spans = [EMPTY_FACE;6]
+    for i in 0..6u64 {
+        let b = part.faces[i].bounds(src.w,src.h)
+        spans[i] = b
+        count += b.w.to_u64()*b.h.to_u64()
+    }
+    // The dense fallback uses the exterior quads alone. Its geometry is
+    // independent of the pixels, so it needs no copy of the alpha plane.
+    let dense = count > 300000
     if shell.width == src.w && shell.height == src.h && shell.fast == opt.fast_layers &&
-        shell.scale.x == g.scale.x && shell.scale.y == g.scale.y && shell.scale.z == g.scale.z && shell.alpha == alpha { return }
+        shell.scale.x == g.scale.x && shell.scale.y == g.scale.y && shell.scale.z == g.scale.z &&
+        shell.spans == spans && (dense || shell.matches(src,patch)) { return }
     shell.width = src.w
     shell.height = src.h
-    shell.alpha = move alpha
+    shell.spans = spans
+    shell.alpha.clear()
+    if !dense {
+        for b in spans {
+            for y in b.y..(b.y+b.h) {
+                let start = y.to_u64()*src.w.to_u64()
+                for x in b.x..(b.x+b.w) { shell.alpha.push(coverage_class(src.pixels[(start+x.to_u64())*4+3])) }
+            }
+        }
+    }
     shell.scale = g.scale
     shell.fast = opt.fast_layers
     shell.faces.clear()
@@ -171,9 +215,6 @@ pub fn Shell.update(mut shell: Shell, part: Part, src: image.Image, opt: ViewOpt
     let samples: Vec<Cell> = []
     let exterior: Vec<Wall> = []
     let atlas = math.Vec2.new(src.w.to_f32(),src.h.to_f32())
-    // Keep even very large HD models bounded. At this density the outer
-    // alpha-cut surface remains accurate without a wall per pixel.
-    let dense = shell.alpha.len() > 300000
     for dir in 0..6u64 {
         let normal = DIRS[dir]
         for i in 0..6u64 {
@@ -190,7 +231,7 @@ pub fn Shell.update(mut shell: Shell, part: Part, src: image.Image, opt: ViewOpt
             }
             if opt.fast_layers || dense { exterior.push(Wall { quad: outer, normal, face: i }) }
             if dense { continue }
-            let b = q.bounds(src.w,src.h)
+            let b = spans[i]
             for x in b.x..(b.x+b.w) {
                 for y in b.y..(b.y+b.h) {
                     let a = texel(src,x,y)[3]
