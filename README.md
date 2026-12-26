@@ -280,7 +280,7 @@ On all platforms, fetch the locked dependencies and initialize the workspace onc
 
 ```sh
 blood pkg fetch
-blood load --stage-only .
+blood load .
 blood --frozen check
 blood --frozen test
 blood --frozen run --release

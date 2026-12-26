@@ -64,7 +64,8 @@ runs:
         blood --version
         python packaging/build_info.py
         blood pkg fetch
-        blood load --stage-only .
+        # Reused runners may have accepted a different build identity.
+        blood load .
         git diff --exit-code -- package.blood package.lock
         blood --frozen check
         blood --frozen test
