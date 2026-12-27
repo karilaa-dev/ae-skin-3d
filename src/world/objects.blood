@@ -46,9 +46,10 @@ pub fn Tags.pot_sides(t: Tags, tag: u64) -> [str;4] {
 /// different patterns. Resolve each distinct combination once per schematic.
 pub fn Schematic.decorate_pots(mut s: Schematic) fails { Error } {
     let variants: Map<str,u32> = []
-    for p in s.tiles.keys() {
+    for p in s.tiles.keys_view() {
+        check_scene_load()?
         let id = s.block(p).to_u64()
-        if vanilla_name(s.states[id].name) != "decorated_pot" { continue }
+        if s.states[id].name != "minecraft:decorated_pot" && s.states[id].name != "decorated_pot" { continue }
         let tag = s.tiles.get(p) ?? { continue }
         let sides = s.tags.pot_sides(tag)
         let key = "$id#"
@@ -169,20 +170,21 @@ priv fn World.banner(w: World, mut piece: Chunk, lib: Blocks, atlas: Map<str,Vec
 
 pub fn add_objects(mut w: World, assets: WorldAssets) needs { std.sys.Fs } fails { Error } {
     if w.map.tiles.is_empty() { return }
-    let sprites = std.json.decode_bytes<Map<str,Vec<u32>>>(world_asset(assets.root,"banner-patterns.json")?) ?? { fail problem("Invalid banner sprite table") }
-    for p in w.map.tiles.keys() {
+    let sprites: Map<str,Vec<u32>> = []
+    for p in w.map.tiles.keys_view() {
+        check_scene_load()?
         let id = w.map.block(p).to_u64()
+        if w.types[id].name != "moving_piston" && !w.types[id].name.ends_with("_banner") { continue }
         let tag = w.map.tiles.get(p) ?? { continue }
         let piece = Chunk { center:p.point().add(math.Vec3.splat(0.5)),radius:3.0 }
         if w.types[id].name == "moving_piston" {
             w.piston(mut piece,assets.blocks,p,tag)?
-        } else if w.types[id].name.ends_with("_banner") {
+        } else {
+            if sprites.is_empty() {
+                sprites = std.json.decode_bytes<Map<str,Vec<u32>>>(world_asset(assets.root,"banner-patterns.json")?) ?? { fail problem("Invalid banner sprite table") }
+            }
             w.banner(mut piece,assets.blocks,sprites,p,id,tag)
         }
-        if !piece.faces.is_empty() {
-            w.faces += piece.faces.len()
-            if w.faces > 4000000 { fail problem("Scene exceeds the visible face limit") }
-            w.chunks.push(move piece)
-        }
+        append_chunk(mut w.chunks,mut w.faces,move piece)?
     }
 }

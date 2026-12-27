@@ -123,7 +123,7 @@ priv fn classic_path(key: str) -> str {
     }
 }
 
-pub fn icon_image(root: str, key: str, classic: bool) -> (image.Image,bool) needs { std.sys.Fs } fails { Error } {
+pub fn icon_image(root: str, key: str, classic: bool, pixels: u32) -> (image.Image,bool) needs { std.sys.Fs } fails { Error } {
     if classic {
         let file = classic_path(key)
         if !file.is_empty() {
@@ -140,17 +140,22 @@ pub fn icon_image(root: str, key: str, classic: bool) -> (image.Image,bool) need
         if body.is_empty() { fail problem("Unknown icon $key") }
         source = "<svg width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='#ffffff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'>$body</svg>"
     }
-    let surface = svg.render(source,40,40) ?? { fail problem("Invalid icon $key") }
-    (image.Image { w: 40,h: 40,pixels: move surface.pixels },true)
+    // The SVG rasterizer already antialiases paths. Keep its coverage
+    // at exactly the number of pixels that will reach the display.
+    let surface = svg.render(source,pixels.to_u64(),pixels.to_u64()) ?? { fail problem("Invalid icon $key") }
+    (image.Image { w:pixels,h:pixels,pixels: move surface.pixels },true)
 }
 
 test "icon themes use the Blood SVG rasterizer and original PNG artwork" {
     provide { std.sys.Host } {
         for key in ["pencil","save","lighting","skin-layers","first-person","folder","undo","view-2d"] {
-            let (img,vector) = icon_image(".",key,false)?
-            assert vector && img.w == 40
-            assert img.pixels.contains(255)
-            let (classic,_) = icon_image(".",key,true)?
+            for side in [14u32,20,28,32,48,64] {
+                let (img,vector) = icon_image(".",key,false,side)?
+                assert vector && img.w == side && img.h == side
+                assert img.pixels.len() == 4*side.to_u64()*side.to_u64()
+                assert img.pixels.contains(255)
+            }
+            let (classic,_) = icon_image(".",key,true,32)?
             assert classic.w > 0 && classic.h > 0
         }
     }

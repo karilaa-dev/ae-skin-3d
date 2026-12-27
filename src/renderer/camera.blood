@@ -52,8 +52,11 @@ pub fn rotate_axis(angles: math.Vec3, axis: u32, change: f32) -> math.Vec3 {
     let x = m.transform_vector3(math.Vec3.X)
     let y = m.transform_vector3(math.Vec3.Y)
     let z = m.transform_vector3(math.Vec3.Z)
-    let pitch = (-x.z).clamp(-1.0, 1.0).asin()
-    if pitch.cos().abs() < 0.00001 {
+    // asin loses the small horizontal component when x.z rounds to ±1.
+    // Keep that component when composing a turn near a vertical pole.
+    let horizontal = (x.x*x.x + x.y*x.y).sqrt()
+    let pitch = (-x.z).atan2(horizontal)
+    if horizontal < 0.00001 {
         return math.Vec3.new(0.0, pitch, (-y.x).atan2(y.y)).scale(1.0 / DEGREE)
     }
     math.Vec3.new(y.z.atan2(z.z), pitch, x.y.atan2(x.x)).scale(1.0 / DEGREE)
@@ -61,6 +64,13 @@ pub fn rotate_axis(angles: math.Vec3, axis: u32, change: f32) -> math.Vec3 {
 
 @derive(Copy)
 pub struct Bounds { pub center: math.Vec3, pub ground: f32 }
+
+/// The orbit camera already targets the upright center. Move its world
+/// anchor by the change in that center as the player rotates about the feet.
+pub fn Bounds.orbit_anchor(b: Bounds, feet: math.Vec3, rotation: math.Mat4) -> math.Vec3 {
+    let upright = b.center.sub(math.Vec3.Y.scale(b.ground)).mul(math.Vec3.new(1.0,-1.0,-1.0)).scale(0.0625)
+    feet.add(rotation.transform_vector3(upright).sub(upright))
+}
 
 pub fn Model.bounds(model: Model) -> Bounds {
     let lo = math.Vec3.splat(1e20)
@@ -120,12 +130,20 @@ pub fn Sheet.view(s: Sheet, width: f32, height: f32, w: u32, h: u32) -> SheetVie
     SheetView { x: (width - size * w.to_f32()) * 0.5 + s.offset.x, y: (height - size * h.to_f32()) * 0.5 + s.offset.y, pixel: size, row: size, w, h }
 }
 
+/// Dividing a projected grid line by fractional zoom can land just below
+/// its integer index. Check the estimate against the original screen edges.
+priv fn sheet_texel(at: f32, start: f32, step: f32, count: u32) -> Option<u32> {
+    if count == 0 || !(at >= start && at < start + step * count.to_f32()) { return .None }
+    let i = std.num.min(((at-start)/step).floor().to_u32(),count-1)
+    if i > 0 && at < start + step * i.to_f32() { return .Some(i-1) }
+    if i+1 < count && at >= start + step * (i+1).to_f32() { return .Some(i+1) }
+    .Some(i)
+}
+
 pub fn SheetView.at(view: SheetView, x: f32, y: f32) -> Option<[u32; 2]> {
-    if x < view.x || y < view.y || view.pixel <= 0.0 || view.row <= 0.0 { return .None }
-    let u = ((x - view.x) / view.pixel).floor()
-    let v = ((y - view.y) / view.row).floor()
-    if u >= view.w.to_f32() || v >= view.h.to_f32() { return .None }
-    .Some([u.to_u32(), v.to_u32()])
+    let u = sheet_texel(x,view.x,view.pixel,view.w) ?? { return .None }
+    let v = sheet_texel(y,view.y,view.row,view.h) ?? { return .None }
+    .Some([u,v])
 }
 
 pub fn Sheet.zoom_about(mut s: Sheet, point: math.Vec2, steps: f32) {

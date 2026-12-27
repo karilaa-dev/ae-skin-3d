@@ -20,6 +20,7 @@ pub struct Gpu {
     buffer: u64 = 0, transfer: u64 = 0, capacity: u32 = 0
     target: u64 = 0, depth: u64 = 0
     landscape: u64 = 0
+    uncached: Option<u64> = .None
     terrain: TerrainCache = TerrainCache {}
     backdrop: Backdrop = Backdrop {}
     pub surface: Sprite = Sprite {}
@@ -55,15 +56,15 @@ priv fn Gpu.initialize(mut gpu: Gpu, root: str) -> bool needs { Native, std.sys.
     if fragment == 0 { return false }
     defer Native.release_shader(device,fragment)
     // The pipeline descriptor borrows three tables for the duration of
-    // creation only. One slot, four FLOAT4 attributes and straight alpha.
-    let layout = Native.allocate(16+64+36)
+    // creation only. Reserve room for the wider terrain instance layout.
+    let layout = Native.allocate(16+128+36)
     if layout == 0 { return false }
     defer Native.free(layout)
     let _ = Native.copy_layout(layout,[0,std.mem.size_of<GpuVertex>().to_u32(),0,0],16)
     let _ = Native.copy_layout(layout+16,[0,0,12,0, 1,0,12,16, 2,0,12,32, 3,0,12,48],64)
     // RGBA8_UNORM, SRC_ALPHA / ONE_MINUS_SRC_ALPHA, ADD, ONE / ONE_MINUS_SRC_ALPHA.
-    let _ = Native.copy_layout(layout+80,[4,7,8,1,2,8,1,0x00000100,0],36)
-    let info = GpuPipelineInfo { vertex, fragment, buffers: layout, attributes: layout+16, colors: layout+80 }
+    let _ = Native.copy_layout(layout+144,[4,7,8,1,2,8,1,0x00000100,0],36)
+    let info = GpuPipelineInfo { vertex, fragment, buffers: layout, attributes: layout+16, colors: layout+144 }
     gpu.pipeline = Native.gpu_pipeline(device,info)
     if gpu.pipeline == 0 { return false }
     info.depth_write = 0
@@ -78,6 +79,13 @@ priv fn Gpu.initialize(mut gpu: Gpu, root: str) -> bool needs { Native, std.sys.
             info.vertex = land
             info.fragment = color
             info.depth_write = 1
+            // One instanced triangle strip per face. Seven FLOAT4
+            // attributes and a UINT4 containing the four corner lights.
+            info.primitive = 1
+            info.attribute_count = 8
+            let _ = Native.copy_layout(layout,[0,std.mem.size_of<TerrainQuad>().to_u32(),1,0],16)
+            let _ = Native.copy_layout(layout+16,[0,0,12,0, 1,0,12,16, 2,0,12,32, 3,0,12,48,
+                                                  4,0,12,64, 5,0,12,80, 6,0,12,96, 7,0,8,112],128)
             gpu.landscape = Native.gpu_pipeline(device,info)
         }
     }
@@ -211,13 +219,12 @@ priv fn Gpu.upload_scene(mut gpu: Gpu, cmd: u64, geometry: Geometry, a: App, gal
     if !gpu.upload_vertices(pass,geometry.vertices) { return false }
     let device = gpu.device
     if geometry.cached_world() {
-        let .Some(w) = a.world else { return false }
         let .Some(t) = a.textures else { return false }
-        if !gpu.terrain.upload(device,pass,w,a.world_revision) { return false }
-        if !gpu.sources[BLOCKS_ATLAS].write(device,pass,t.blocks,.Fixed) ||
-           !gpu.sources[ENTITY_ATLAS].write(device,pass,t.entities,.Fixed) ||
-           !gpu.sources[SIGN_ATLAS].write(device,pass,t.signs,.Fixed) { return false }
-    } else if !gallery && gpu.terrain.buffer != 0 { gpu.terrain.close(device) }
+        let needed = gpu.terrain.atlases
+        if needed[BLOCKS_ATLAS] && !gpu.sources[BLOCKS_ATLAS].write(device,pass,t.blocks,.Fixed) { return false }
+        if needed[ENTITY_ATLAS] && !gpu.sources[ENTITY_ATLAS].write(device,pass,t.entities,.Fixed) { return false }
+        if needed[SIGN_ATLAS] && !gpu.sources[SIGN_ATLAS].write(device,pass,t.signs,.Fixed) { return false }
+    } else if !gallery && gpu.terrain.revision.is_some() { gpu.terrain.close(device) }
     let loaded = [false;7]
     for batch in geometry.batches {
         let slot = batch.slot.to_u64()
@@ -259,6 +266,18 @@ fn Gpu.draw_batches(gpu: Gpu, cmd: u64, pass: u64, g: Geometry, start: u64, end:
     }
 }
 
+// A large import can exceed available graphics memory. Project just that
+// world on the CPU, preserving the avatar pipeline and future scene loads.
+fn Gpu.prepare_terrain(mut gpu: Gpu, g: Geometry, a: App) -> bool needs { Native } {
+    let .Some(t) = g.terrain else { return true }
+    if !t.cached { return true }
+    let .Some(w) = a.world else { return false }
+    if gpu.terrain.upload(gpu.device,w,a.world_revision,t) { return true }
+    gpu.uncached = .Some(a.world_revision)
+    gpu.terrain.close(gpu.device)
+    false
+}
+
 pub fn Gpu.draw(mut gpu: Gpu, renderer: u64, g: Geometry, a: App, gallery: bool = false) -> bool needs { Native } {
     if !gpu.resize(renderer,g.width,g.height) { return false }
     let cmd = Native.gpu_acquire(gpu.device)
@@ -278,7 +297,7 @@ pub fn Gpu.draw(mut gpu: Gpu, renderer: u64, g: Geometry, a: App, gallery: bool 
     let pass = Native.gpu_begin(cmd,target,1,depth)
     if pass == 0 { let _ = Native.gpu_cancel(cmd); return false }
     Native.gpu_environment(cmd,0,g.environment,128)
-    if !restored { gpu.draw_world(cmd,pass,g,a,split) }
+    if !restored { gpu.draw_world(cmd,pass,g,split) }
     gpu.draw_batches(cmd,pass,g,split,g.batches.len())
     Native.gpu_end(pass)
     Native.gpu_submit(cmd)

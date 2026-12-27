@@ -143,7 +143,8 @@ pub struct RampKey {
 
 priv fn App.channels(mut a: App, mut ui: Ui, box: Rect) needs { Native, std.sys.Fs } {
     let t = ui.colors
-    let width = (box.w-77.0).max(3.0).round().to_u32()
+    let field = (box.w-55.0).clamp(34.0,48.0)
+    let width = (box.w-field-29.0).max(3.0).round().to_u32()
     let c = a.current()
     let stamp = RampKey { rgb:packed(c),hsv:a.hsv,use_hsv:a.hsv_channels,width }
     for i in 0..4u64 {
@@ -160,7 +161,7 @@ priv fn App.channels(mut a: App, mut ui: Ui, box: Rect) needs { Native, std.sys.
         let pointer = rect(track.x+1.0+(track.w-6.0)*ratio,track.y+1.0,4.0,10.0)
         ui.rounded(pointer,0x000000,2.0,113)
         ui.rounded(pointer.inset(1.0),0xffffff,1.0)
-        a.spinner(mut ui,rect(box.right()-48.0,y,48.0,24.0),i)
+        a.spinner(mut ui,rect(box.right()-field,y,field,24.0),i)
     }
     a.ramps = .Some(stamp)
 }
@@ -208,15 +209,23 @@ pub fn App.colors(mut a: App, mut ui: Ui, area: Rect) needs { Native, std.sys.Fs
         a.picker(mut ui,rect((area.cx()-side*0.5-11.0).floor(),y+95.0,side,side))
     }
     let row = y+105.0+side
-    let hex = rect(x,row+2.0,if stack { w } else { 118.0 },24.0)
+    let hex = rect(x,row+2.0,if stack { w } else { 118.0f32.min(w-92.0) },24.0)
     ui.widget(Widget { kind:.Field,bounds:hex,label:"Hex color",active:a.field == "hex" },"hex")
-    ui.text("#",x+9.0,hex.cy(),t.muted)
-    if a.field == "hex" { ui.input_contents(rect(hex.x+14.0,hex.y,hex.w-14.0,hex.h),field_text(a.input),"",field_cursor(a.input),true) }
-    else { ui.text(hex_digits(a.current()),x+22.0,hex.cy(),t.text) }
-    let modes = if stack { rect(x,row+32.0,88.0,28.0) } else { rect(hex.right()+4.0,row,88.0,28.0) }
+    if a.field == "hex" {
+        let value = field_text(a.input)
+        if !value.starts_with("#") { ui.text("#",x+9.0,hex.cy(),t.muted) }
+        ui.input_contents(rect(hex.x+14.0,hex.y,hex.w-14.0,hex.h),value,"",field_cursor(a.input),true)
+    } else if hex.w < 103.0 {
+        ui.center("#${hex_digits(a.current())}",hex,t.text,11)
+    } else {
+        ui.text("#",x+9.0,hex.cy(),t.muted)
+        ui.text(hex_digits(a.current()),x+22.0,hex.cy(),t.text)
+    }
+    let modes = if stack { rect(x,row+32.0,88.0f32.min(w),28.0) } else { rect(hex.right()+4.0,row,88.0,28.0) }
+    let step = (modes.w-2.0)*0.5
     ui.rounded(modes,t.hover,6.0)
     for i in 0..2u64 {
-        ui.press(rect(modes.x+2.0+i.to_f32()*43.0,modes.y+2.0,41.0,24.0),if i == 0 { "RGB" } else { "HSV" },"set-channels",.Segment,i,a.hsv_channels == (i == 1))
+        ui.press(rect(modes.x+2.0+i.to_f32()*step,modes.y+2.0,step-2.0,24.0),if i == 0 { "RGB" } else { "HSV" },"set-channels",.Segment,i,a.hsv_channels == (i == 1))
     }
     a.channels(mut ui,rect(x,modes.bottom()+10.0,w,114.0))
     if max_scroll > 0.0 && ui.over(area) {

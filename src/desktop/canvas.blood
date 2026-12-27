@@ -268,7 +268,7 @@ pub fn App.options(a: App) -> ViewOptions {
     opt
 }
 
-priv fn App.scene_geometry(mut a: App, mut f: Frame, resident: bool = false) {
+priv fn App.scene_geometry(mut a: App, mut f: Frame, resident: bool = false, move previous: Option<TerrainPass> = .None) {
     let width = f.width()
     let height = f.height()
     let opt = a.options()
@@ -280,11 +280,13 @@ priv fn App.scene_geometry(mut a: App, mut f: Frame, resident: bool = false) {
                else { View.new(a.model,camera,opt,width,height) }
     if a.world is .Some(world) {
         if a.textures is .Some(assets) {
-            f.sky(view,assets.sky,day)
-            f.terrain(view,world,assets,day,a.s.scene_show_mobs,resident)
+            f.landscape(view,world,assets,day,a.s.scene_show_mobs,resident,a.world_revision,move previous)
             if a.placement.active { a.placement.view = .Some(view) }
         }
-    } else if a.s.grass { f.grass(view,a.grass) }
+    } else {
+        if previous.is_some() { f.discard_world() }
+        if a.s.grass { f.grass(view,a.grass) }
+    }
     if a.shell_revision != a.image_revision {
         let patch: Option<Face> = if a.shell_revision+1 == a.image_revision { a.image_area } else { .None }
         if opt.edit_accessory {
@@ -301,13 +303,37 @@ priv fn App.scene_geometry(mut a: App, mut f: Frame, resident: bool = false) {
     }
 }
 
+priv fn preview_background(s: Settings, in_world: bool) -> [u8;4] {
+    let color = setting_color(s.background_color,0x87ceeb)
+    if !in_world && s.minecraft_lighting && s.light_surroundings {
+        let level = daylight(s.light_level)
+        for i in 0..3u64 { color[i] = (color[i].to_f32()*level).round().to_u8() }
+    }
+    color
+}
+
+test "studio light changes the preview sky without changing its alpha or the sheet" {
+    let s = Settings { minecraft_lighting:true,light_surroundings:true,light_level:0,background_color:[255,128,0,107] }
+    let night = preview_background(s,false)
+    assert night[0] < 128 && night[0] > night[1] && night[2] == 0 && night[3] == 107
+    assert preview_background(s,true) == [255u8,128,0,107]
+    s.light_surroundings = false
+    assert preview_background(s,false) == [255u8,128,0,107]
+}
+
 /// The main and detached preview are mutually exclusive. Move the scratch
 /// storage out while building the scene so both can reuse the last frame.
 pub fn App.render_frame(mut a: App, mut ui: Ui, width: u32, height: u32) needs { Native } {
     let frame = std.mem.replace(mut a.frame,Frame.new(0,0,[0;4]))
-    let background = setting_color(a.s.background_color,0x87ceeb)
+    let background = preview_background(a.s,a.world.is_some())
+    let previous = std.mem.replace(mut frame.geometry.terrain,.None)
     frame.begin(ui.gpu.device != 0,width,height,background)
-    a.scene_geometry(mut frame,ui.gpu.landscape != 0)
+    let resident = ui.gpu.landscape != 0 && ui.gpu.uncached != .Some(a.world_revision)
+    a.scene_geometry(mut frame,resident,move previous)
+    if frame.live && !ui.gpu.prepare_terrain(frame.geometry,a) {
+        frame.begin(true,width,height,background)
+        a.scene_geometry(mut frame)
+    }
     if frame.live && !ui.gpu.draw(ui.renderer,frame.geometry,a) {
         ui.gpu.close()
         let limit = (3072.0f32/width.to_f32()).min(2048.0/height.to_f32()).min(1.0)

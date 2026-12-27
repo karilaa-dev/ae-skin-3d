@@ -6,19 +6,28 @@ pub fn scale_value(x: i32) -> str {
     "${x/1000}.$fraction"
 }
 
+// Tall settings rows put their label above the controls. The normal layout
+// and the template selector keep the label and controls on the same line.
+priv fn Ui.setting_label(mut host: Ui, r: Rect, title: str, space: f32, enabled: bool = true) -> Rect needs { Native } {
+    let stacked = r.h > 37.0
+    let width = if stacked { r.w } else { r.w-space }
+    host.text(host.shortened(host.tr(title),width),r.x,if stacked { r.y+10.0 } else { r.cy() },if enabled { host.colors.text } else { host.colors.muted })
+    if stacked { rect(r.x,r.bottom()-37.0,r.w,37.0) } else { r }
+}
+
 pub fn Ui.choice(mut host: Ui, r: Rect, title: str, names: [str], id: str, current: u64) needs { Native } {
     let t = host.colors
-    let left = r.x+host.width(host.tr(title))+10.0
+    let label = if r.h > 37.0 { 0.0f32 } else { host.width(host.tr(title)).min(r.w*0.48)+10.0 }
+    let row = host.setting_label(r,title,r.w*0.52)
     let width = 2.0f32
     for i in 0..names.len { width += host.width(host.tr(names[i]))+20.0 }
-    let scale = ((r.right()-left)/width).min(1.0)
+    let scale = ((r.w-label)/width).min(1.0)
     let x = r.right()-width*scale
-    host.text(host.tr(title),r.x,r.cy(),t.text)
-    host.rounded(rect(x,r.cy()-14.0,width*scale,28.0),t.canvas,6.0)
+    host.rounded(rect(x,row.cy()-14.0,width*scale,28.0),t.canvas,6.0)
     x += 2.0
     for j in 0..names.len {
         let size = (host.width(host.tr(names[j]))+20.0)*scale
-        host.press(rect(x,r.cy()-12.0,size-2.0,24.0),names[j],id,.Segment,j,current == j)
+        host.press(rect(x,row.cy()-12.0,size-2.0,24.0),names[j],id,.Segment,j,current == j)
         x += size
     }
 }
@@ -34,12 +43,12 @@ priv fn App.setting(a: App, mut ui: Ui, r: Rect, label: str, key: u64, enabled: 
     let t = ui.colors
     let value = a.s.range(key)
     let scale = key >= 9 && key <= 11
-    let box = rect(r.right()-104.0,r.cy()-14.0,104.0,28.0)
-    ui.text(ui.tr(label),r.x,r.cy(),if enabled { t.text } else { t.muted },13,false,r.w-116.0)
+    let row = ui.setting_label(r,label,if !scale && enabled { 228.0 } else { 116.0 },enabled)
+    let box = rect(r.right()-104.0,row.cy()-14.0,104.0,28.0)
     if !scale && enabled {
         let x = box.x-116.0
         let ratio = (value.value-value.low).to_f32()/(value.high-value.low).to_f32()
-        ui.slider(rect(x,r.cy()-13.0,110.0,26.0),ratio,"pref-range",key)
+        ui.slider(rect(x,row.cy()-13.0,110.0,26.0),ratio,"pref-range",key)
     }
     ui.outline_input(box)
     if !enabled { ui.rounded(box.inset(1.0),t.canvas,5.0) }
@@ -68,14 +77,14 @@ priv fn App.appearance(a: App, mut ui: Ui, r: Rect, row: u64) needs { Native, st
     match row {
         0 => ui.choice(r,"Theme",["Light","Dark","Gray"],"pref-theme",match s.theme { "dark" => 1, "gray" => 2, _ => 0 }),
         1 => {
-            ui.text(ui.tr("Accent color"),r.x,r.cy(),t.text)
-            let box = rect(r.right()-166.0,r.cy()-12.0,166.0,24.0)
-            ui.button(rect(box.x-72.0,r.cy()-14.0,68.0,28.0),if t.dark { "Default" } else { "Neutral" },"pref-neutral",0,s.accent_color.is_none())
+            let row = ui.setting_label(r,"Accent color",246.0)
+            let box = rect(r.right()-166.0,row.cy()-12.0,166.0,24.0)
+            ui.button(rect(box.x-72.0,row.cy()-14.0,68.0,28.0),if s.theme == "gray" || s.theme == "grey" { "Default" } else { "Neutral" },"pref-neutral",0,s.accent_color.is_none())
             ui.widget(Widget { bounds:box,kind:.Default,label:"Choose color…" },"pref-color")
-            let chip = rect(box.x+9.0,r.cy()-7.0,14.0,14.0)
+            let chip = rect(box.x+9.0,row.cy()-7.0,14.0,14.0)
             ui.rounded(chip,t.input,3.0)
             ui.rounded(chip.inset(1.0),if s.accent_color.is_some() { t.accent } else { t.panel },2.0)
-            ui.text(ui.tr("Choose color…"),box.x+31.0,r.cy(),t.muted)
+            ui.text(ui.tr("Choose color…"),box.x+31.0,row.cy(),t.muted,13,false,box.w-55.0)
             ui.icon("chevron-down",rect(box.right()-22.0,box.y,12.0,24.0),t.muted,12.0)
         },
         2 => ui.choice(r,"Editor layout",["Toolbars","Floating canvas"],"pref-layout",if s.layout == "floating" { 1 } else { 0 }),
@@ -172,15 +181,16 @@ priv fn App.option_row(a: App, mut ui: Ui, r: Rect, i: u64) needs { Native, std.
                 }
                 ui.box_button(rect(r.right()-72.0,y,72.0,28.0),"Remove","pref-remove",false,s.skin_directories.len()>1,i-2)
             } else {
-                ui.box_button(rect(r.x,y,126.0,28.0),"Add skin folder…","pref-add")
-                ui.box_button(rect(r.x+130.0,y,215.0,28.0),"Import MCSkin3D installation…","pref-legacy")
+                let stacked = r.w < 345.0
+                ui.box_button(rect(r.x,if stacked { r.y+4.0 } else { y },126.0,28.0),"Add skin folder…","pref-add")
+                ui.box_button(rect(if stacked { r.x } else { r.x+130.0 },if stacked { r.y+38.0 } else { y },215.0,28.0),"Import MCSkin3D installation…","pref-legacy")
             }
         },
     }
 }
 
 priv fn App.shortcut_dialog(mut a: App, mut ui: Ui) needs { Native, std.sys.Fs } {
-    let box = ui.modal(524.0,(ui.h*0.8).min(620.0),"Keyboard shortcuts","pref-close-keys")
+    let box = ui.fitted_modal(524.0,(ui.h*0.8).clamp(217.0,620.0),"Keyboard shortcuts","pref-close-keys")
     let area = rect(box.x+17.0,box.y+56.0,box.w-42.0,box.h-143.0)
     let list = shortcuts()
     let total = list.len().to_f32()*37.0
@@ -193,8 +203,8 @@ priv fn App.shortcut_dialog(mut a: App, mut ui: Ui) needs { Native, std.sys.Fs }
         let recording = a.prefs.record == .Some(i)
         let key = display_chord(list[i].binding(a.s))
         let text = if recording { ui.tr("Press a key…") } else if key.is_empty() { ui.tr("Unassigned") } else { key.clone() }
-        ui.text(ui.tr(list[i].name),r.x,r.cy(),t.text,13,false,r.w-145.0)
-        let w = (ui.width(text)+23.0).max(98.0)
+        let w = (ui.width(text)+23.0).clamp(98.0,r.w*0.55)
+        ui.text(ui.shortened(ui.tr(list[i].name),r.w-w-10.0),r.x,r.cy(),t.text)
         ui.box_button(rect(r.right()-w,r.cy()-14.0,w,28.0),text,"pref-record",recording,true,i)
         ui.fill(rect(r.x,r.bottom()-1.0,r.w,1.0),t.line)
     }
@@ -204,31 +214,58 @@ priv fn App.shortcut_dialog(mut a: App, mut ui: Ui) needs { Native, std.sys.Fs }
     ui.box_button(rect(box.right()-71.0,box.bottom()-45.0,54.0,28.0),"Done","pref-close-keys",true)
 }
 
+priv fn preference_row_height(page: u64, i: u64, count: u64, width: f32) -> f32 {
+    if page == 1 && (i == 0 || i == 14) || page == 3 && i == 4 || page == 5 && i == 1 { return 28.0 }
+    if page == 5 && i+1 == count && width < 345.0 { return 79.0 }
+    if width < 390.0 && (page == 0 && (i == 1 || i == 2 || i == 5) ||
+        page == 1 && (i >= 11 && i <= 13 || i == 18 || i == 20 || i == 22) ||
+        page == 4 && i >= 2) { return 67.0 }
+    45.0
+}
+
+priv fn preference_area(box: Rect, compact: bool) -> Rect {
+    if compact { rect(box.x+17.0,box.y+86.0,box.w-42.0,box.h-103.0) }
+    else { rect(box.x+179.0,box.y+57.0,box.w-204.0,box.h-74.0) }
+}
+
 pub fn App.draw_preferences(mut a: App, mut ui: Ui) needs { Native, std.sys.Fs } {
     let t = ui.colors
     if !a.prefs.shortcuts || a.prefs.nested {
-        let box = ui.modal(664.0f32.min(ui.w-24.0),478.0f32.min(ui.h-36.0),"Settings")
-        let area = rect(box.x+179.0,box.y+57.0,box.w-204.0,box.h-74.0)
         let page = a.prefs.page
+        let w = 664.0f32.min(ui.w-24.0)
+        let h = 478.0f32.min(ui.h-36.0)
+        let compact = w < 552.0 || h < 260.0
+        let settings = ui.tr("Settings")
+        let title = if compact { "$settings · ${ui.tr(PREF_PAGES[page])}" } else { settings }
+        let box = ui.modal(w,h,title)
+        let area = preference_area(box,compact)
         let y = area.y
+        let x = area.x
         for j in 0..6u64 {
             if j == 3 && !a.s.skin_layers_mod { continue }
+            let icon = ["settings","grid","controls","skin-layers","lighting","library"][j]
+            if compact {
+                ui.icon_button(rect(x,box.y+49.0,36.0,28.0),icon,"pref-page",PREF_PAGES[j],j==page,j)
+                x += 40.0
+                continue
+            }
             let nav = rect(box.x+17.0,y,150.0,28.0)
             let label = ui.tr(PREF_PAGES[j])
             ui.widget(Widget { bounds:nav,label:label.clone(),active:j==page },"pref-page",j)
-            ui.icon(["settings","grid","controls","skin-layers","lighting","library"][j],rect(nav.x+10.0,y,15.0,28.0),t.text,15.0)
+            ui.icon(icon,rect(nav.x+10.0,y,15.0,28.0),t.text,15.0)
             ui.text(label,nav.x+31.0,nav.cy(),t.text,13,false,nav.w-36.0)
             y += 32.0
         }
         let count = [8u64,24,2,12,4,3+a.s.skin_directories.len()][page]
-        let height = count.to_f32()*45.0-if page == 1 { 34.0f32 } else if page == 3 || page == 5 { 17.0f32 } else { 0.0f32 }
+        let height = 0.0f32
+        for i in 0..count { height += preference_row_height(page,i,count,area.w) }
         let max_scroll = (height-area.h).max(0.0)
         a.prefs.scroll = a.prefs.scroll.clamp(0.0,max_scroll)
         let top = area.y-a.prefs.scroll
         ui.clip(area.inset(-1.0))
         for i in 0..count {
-            let heading = page == 1 && (i == 0 || i == 14) || page == 3 && i == 4 || page == 5 && i == 1
-            let h = if heading { 28.0f32 } else { 45.0f32 }
+            let h = preference_row_height(page,i,count,area.w)
+            let heading = h == 28.0
             let r = rect(area.x,top,area.w,h-if heading { 0.0f32 } else { 8.0f32 })
             top += h
             if r.bottom() <= area.y || r.y >= area.bottom() { continue }
@@ -241,20 +278,41 @@ pub fn App.draw_preferences(mut a: App, mut ui: Ui) needs { Native, std.sys.Fs }
         if max_scroll > 0.0 && ui.over(area) {
             ui.rounded(rect(area.right()+6.0,area.y+a.prefs.scroll*area.h/height,5.0,area.h*area.h/height),t.muted,2.0,110)
         }
-        if !a.modal_error.is_empty() { ui.text(a.modal_error,box.x+18.0,box.bottom()-12.0,t.danger,12,false,box.w-36.0) }
+        if !a.modal_error.is_empty() && a.prefs.color.is_none() && a.prefs.number.is_none() {
+            ui.text(a.modal_error,box.x+18.0,box.bottom()-12.0,t.danger,12,false,box.w-36.0)
+        }
     }
     if a.prefs.shortcuts { a.shortcut_dialog(mut ui); return }
     if a.prefs.color.is_none() && a.prefs.number.is_none() { return }
     let color = a.prefs.color.is_some()
-    let box = ui.modal(399.0,if color { 368.0 } else { 178.0 },if color { "Choose color" } else { "Enter a value" },"pref-close-edit")
+    let compact = color && ui.h < 380.0
+    let title = if compact { COLOR_SETTINGS[a.prefs.color ?? 0].clone() } else if color { "Choose color" } else { "Enter a value" }
+    let box = ui.fitted_modal(399.0,if color { 368.0 } else { 178.0 },title,"pref-close-edit")
+    let buttons = box.bottom()-if compact { 38.0f32 } else { 45.0f32 }
     if a.prefs.color is .Some(key) {
-        a.color_panel(mut ui,rect(box.x+17.0,box.y+48.0,box.w-34.0,264.0),key)
+        let bottom = buttons-if a.modal_error.is_empty() { 5.0f32 } else { 24.0f32 }
+        a.color_panel(mut ui,rect(box.x+17.0,box.y+48.0,box.w-34.0,bottom-box.y-48.0),key,compact)
     }
     if a.prefs.number is .Some(key) {
-        ui.text(a.s.range(key).label,box.x+17.0,box.y+76.0,t.text)
+        ui.text(ui.tr(a.s.range(key).label),box.x+17.0,box.y+76.0,t.text,13,false,box.w-173.0)
         a.text_field(mut ui,rect(box.right()-146.0,box.y+61.0,129.0,30.0),"pref-value",a.input.value)
     }
-    ui.box_button(rect(box.x+17.0,box.bottom()-45.0,102.0,28.0),"Default","pref-default")
-    ui.box_button(rect(box.right()-88.0,box.bottom()-45.0,71.0,28.0),"Apply","pref-apply",true)
-    if !a.modal_error.is_empty() { ui.text(a.modal_error,box.x+18.0,box.bottom()-64.0,t.danger,12,false,box.w-36.0) }
+    ui.box_button(rect(box.x+17.0,buttons,102.0,28.0),"Default","pref-default")
+    ui.box_button(rect(box.right()-88.0,buttons,71.0,28.0),"Apply","pref-apply",true)
+    if !a.modal_error.is_empty() { ui.text(a.modal_error,box.x+18.0,buttons-14.0,t.danger,12,false,box.w-36.0) }
+}
+
+test "settings scroll extents include wrapped sliders and both library actions" {
+    let regular = preference_area(rect(0.0,0.0,664.0,478.0),false)
+    let compact = preference_area(rect(12.0,18.0,326.0,199.0),true)
+    assert regular == rect(179.0,57.0,460.0,404.0)
+    assert compact.w >= 246.0 && compact.h >= preference_row_height(5,3,4,compact.w)
+    assert preference_row_height(5,3,4,compact.w) >= 74.0
+    let base = 0.0f32
+    let wrapped = 0.0f32
+    for i in 0..24u64 {
+        base += preference_row_height(1,i,24,regular.w)
+        wrapped += preference_row_height(1,i,24,compact.w)
+    }
+    assert base == 1046.0 && wrapped == base+6.0*22.0
 }

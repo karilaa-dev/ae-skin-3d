@@ -10,6 +10,7 @@ pub struct Placement {
     pub start: math.Vec3 = math.Vec3.ZERO
     pub origin: math.Vec2 = math.Vec2.ZERO
     pub direction: math.Vec2 = math.Vec2.ZERO
+    pub amount: f32 = 0.0
     pub axes: u64 = 0
     pub edit: u64 = 0
     pub view: Option<View> = .None
@@ -17,11 +18,11 @@ pub struct Placement {
 
 pub fn App.begin_placement(mut a: App) needs { Native } {
     if a.world.is_none() || !custom_scene(a.s.scene_key()) || !a.has_doc() { return }
+    if !a.pending_scene.is_empty() { a.cancel_scene() }
     a.close_preview()
-    let _ = a.walk.paused.remove(a.s.scene_key())
     a.gallery = false
     a.editor.end()
-    a.placement = Placement { active: true,anchor: vector3(a.s.scene_position) }
+    a.placement = Placement { active: true }
     a.frame_skin()
     a.hover = .None
     a.invalidate()
@@ -152,14 +153,33 @@ pub fn App.placement_down(mut a: App, x: f32, y: f32) {
     a.placement.axes = g.axis
     a.placement.origin = mouse
     a.placement.direction = g.basis
+    a.placement.amount = 0.0
     a.placement.start = if a.placement.tool == .Move { feet } else { vector3(a.s.scene_rotation) }
     a.drag = "axis"
+}
+
+/// An edit moves the model within the scene. Its texture and raised layers
+/// are unchanged, even when every pointer event moves the model.
+priv fn App.update_placement(mut a: App, feet: math.Vec3, angles: math.Vec3) -> bool {
+    let moved = feet != vector3(a.s.scene_position)
+    if !moved && angles == vector3(a.s.scene_rotation) { return false }
+    if moved {
+        a.s.scene_position = components(feet)
+        a.s.scene_position_set = true
+    }
+    a.s.scene_rotation = components(angles)
+    let _ = a.walk.paused.remove(a.s.scene_key())
+    a.config_dirty = true
+    a.redraw_view()
+    true
 }
 
 pub fn App.place_drag(mut a: App, x: f32, y: f32, fine: bool) {
     if !a.placement.active { return }
     let p = a.placement
     let i = p.axes
+    let feet = vector3(a.s.scene_position)
+    let angles = vector3(a.s.scene_rotation)
     if p.tool == .Surface {
         let .Some(view) = p.view else { return }
         let px = (x-a.volume.x)*view.world_projection.width/a.volume.w
@@ -168,47 +188,57 @@ pub fn App.place_drag(mut a: App, x: f32, y: f32, fine: bool) {
         let .Some(world) = a.world else { return }
         let .Some(textures) = a.textures else { return }
         let .Some(hit) = t.surface(world,textures,px,py) else { return }
-        a.s.scene_position = components(hit)
-        a.s.scene_position_set = true
+        feet = hit
     } else {
-        let delta = math.Vec2.new(x,y).sub(p.origin)
-        let amount = delta.dot(p.direction)/p.direction.length_sq().max(0.16) * if fine { 0.1 } else { 1.0 }
-        if p.tool == .Move {
-            a.s.scene_position = components(p.start.add(XYZ[i].scale(amount)))
-            a.s.scene_position_set = true
-        } else { a.s.scene_rotation = components(rotate_axis(p.start,i.to_u32(),amount)) }
+        // Shift changes the sensitivity of subsequent motion only. Applying
+        // it to the entire drag would snap the player back toward the start.
+        let mouse = math.Vec2.new(x,y)
+        let delta = mouse.sub(p.origin)
+        let step = delta.dot(p.direction)/p.direction.length_sq().max(0.16)
+        let amount = p.amount+step*if fine { 0.1 } else { 1.0 }
+        if p.tool == .Move { feet = p.start.add(XYZ[i].scale(amount)) }
+        else { angles = rotate_axis(p.start,i.to_u32(),amount) }
+        a.placement.origin = mouse
+        a.placement.amount = amount
     }
-    a.changed()
+    let _ = a.update_placement(feet,angles)
+}
+
+priv fn App.placement_bounds(a: App) -> Bounds {
+    if a.paired() && a.pair.editing_cape { a.pair.other.bounds() } else { a.model.bounds() }
 }
 
 pub fn App.frame_skin(mut a: App) {
     let rotation = orientation(vector3(a.s.scene_rotation))
     let feet = vector3(a.s.scene_position)
     let distance = if a.paired() { 100.0f32 } else { 80.0f32 }
-    a.placement.anchor = feet
+    let bounds = a.placement_bounds()
+    a.placement.anchor = bounds.orbit_anchor(feet,rotation)
     a.camera = Camera { distance }
     a.camera.face_from(rotation.transform_vector3(math.Vec3.Z),rotation.transform_vector3(math.Vec3.X))
     if a.world is .Some(world) {
         if a.textures is .Some(images) {
-            let bounds = if a.paired() && a.pair.editing_cape { a.pair.other.bounds() } else { a.model.bounds() }
             a.camera = world.frame_player(images,bounds,feet,rotation,distance,a.s.scene_show_mobs)
+        }
+        if a.walk.paused.get_cloned(a.s.scene_key()) is .Some(player) {
+            a.camera.look.y = player.look.y
         }
     }
     if a.dialog == "scenes" { a.scenes.camera = a.camera }
-    a.invalidate()
+    a.redraw_view()
 }
 
 pub fn App.finish_coordinate(mut a: App, ui: Ui) needs { Native } fails { Error } {
     if a.field != "coordinate" { return }
-    let value = parse_coordinate(a.input.value)?
     let axis = a.placement.edit
-    if axis < 3 {
-        a.s.scene_position[axis] = value
-        a.s.scene_position_set = true
-    } else { a.s.scene_rotation[axis-3] = value }
+    let feet = a.s.scene_position.clone()
+    let angles = a.s.scene_rotation.clone()
+    let current = if axis < 3 { feet[axis] } else { angles[axis-3] }
+    if a.input.value.trim() == compact_number(current) { a.blur(ui); return }
+    let value = parse_coordinate(a.input.value)?
+    if axis < 3 { feet[axis] = value } else { angles[axis-3] = value }
     a.blur(ui)
-    a.frame_skin()
-    a.changed()
+    if a.update_placement(vector3(feet),vector3(angles)) { a.frame_skin() }
 }
 
 pub fn App.placement_action(mut a: App, ui: Ui, id: str, arg: u64) needs { Native } {
@@ -216,7 +246,8 @@ pub fn App.placement_action(mut a: App, ui: Ui, id: str, arg: u64) needs { Nativ
     match id {
         "place-tool" => {
             a.placement.tool = match arg { 0 => .Surface,1 => .Move,_ => .Rotate }
-            a.placement.anchor = vector3(a.s.scene_position)
+            let rotation = orientation(vector3(a.s.scene_rotation))
+            a.placement.anchor = a.placement_bounds().orbit_anchor(vector3(a.s.scene_position),rotation)
         },
         "place-value" => {
             a.placement.edit = arg
@@ -226,22 +257,25 @@ pub fn App.placement_action(mut a: App, ui: Ui, id: str, arg: u64) needs { Nativ
         "place-reset" | "place-axis" => {
             let .Some(w) = a.world else { return }
             let origin = components(w.spawn)
+            let feet = a.s.scene_position.clone()
+            let angles = a.s.scene_rotation.clone()
             for i in 0..6u64 {
                 if (id == "place-axis" && i != arg) || (id != "place-axis" && i/3 != arg) { continue }
-                if i < 3 { a.s.scene_position[i] = origin[i]; a.s.scene_position_set = true }
-                else { a.s.scene_rotation[i-3] = 0.0 }
+                if i < 3 { feet[i] = origin[i] }
+                else { angles[i-3] = 0.0 }
             }
+            let _ = a.update_placement(vector3(feet),vector3(angles))
             a.frame_skin()
-            a.changed()
         },
         "place-done" => {
             a.placement = Placement {}
             a.drag = ""
             a.frame_skin()
+            if a.hand { a.invalidate() }
         },
         _ => {},
     }
-    a.invalidate()
+    a.redraw_view()
 }
 
 pub fn App.placement_ui(a: App, mut ui: Ui) needs { Native } {
@@ -324,4 +358,46 @@ test "moving a skin around a fixed anchor leaves terrain under the same cursor" 
     }
     p.tool = .Rotate
     assert p.grips(area,start).len() == 216
+}
+
+test "fine placement applies only to new motion and reuses the skin texture" {
+    let paths = Paths { config:"",data:"",database:"",cache:"",assets:"" }
+    let a = App { paths:move paths,s:Settings {},catalog:[],grass:blank(0,0),image_dirty:false,render:false }
+    a.placement = Placement { active:true,tool:.Move,direction:math.Vec2.new(10.0,0.0) }
+    a.place_drag(20.0,0.0,false)
+    assert a.s.scene_position == [2.0,0.0,0.0] && a.s.scene_position_set
+    a.place_drag(30.0,0.0,true)
+    assert (a.s.scene_position[0]-2.1).abs() < 0.0001
+    a.place_drag(40.0,0.0,false)
+    assert (a.s.scene_position[0]-3.1).abs() < 0.0001
+    assert a.render && a.config_dirty && !a.image_dirty
+    a.config_dirty = false
+    a.render = false
+    a.place_drag(40.0,0.0,true)
+    assert !a.render && !a.config_dirty
+}
+
+test "placement follows the rotated player's center while editing a paired cape" {
+    provide { std.sys.Host,Native } {
+        let paths = Paths { config:"",data:"",database:"",cache:"",assets:"." }
+        let a = App { paths:move paths,s:Settings {},catalog:[],grass:blank(0,0) }
+        let ui = Ui { window:0,id:0,renderer:0,root:"",regular:"",bold:"" }
+        let _ = a.editor.open("Cape.png",Project.new("Base",blank(64,32)),false,false)
+        a.s.normalize()
+        a.s.activate("Hill.litematic")
+        a.s.scene_position = [4.0,9.0,2.0]
+        a.s.scene_rotation = [90.0,0.0,0.0]
+        a.pair = Pair { enabled:true,editing_cape:true,other:load_model(MODEL_ASSET,STEVE)?,texture:blank(64,64) }
+        a.world = .Some(World { map:Schematic {},types:[],light:LightField {} })
+        a.request_scene("plains")
+        a.begin_placement()
+        let feet = vector3(a.s.scene_position)
+        let expected = a.pair.other.bounds().orbit_anchor(feet,orientation(vector3(a.s.scene_rotation)))
+        assert a.pending_scene.is_empty() && a.s.scene_key() == "Hill.litematic"
+        assert a.placement.active && a.placement.anchor == expected && expected != feet
+        a.placement_action(ui,"place-tool",2)
+        assert a.placement.anchor == expected && a.placement.tool == .Rotate
+        a.placement_action(ui,"place-done",0)
+        assert !a.placement.active && a.placement.anchor == expected
+    }
 }

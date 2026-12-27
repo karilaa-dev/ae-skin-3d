@@ -60,6 +60,10 @@ pub struct App {
     pub assets: Option<WorldAssets> = .None
     pub textures: Option<WorldTextures> = .None
     pub pending_scene: str = ""
+    pub scene_request: u64 = 0
+    pub pending_reload: bool = false
+    pub scene_error: str = ""
+    pub scene_spawns: Map<str,math.Vec3> = []
     pub paint: Paint = Paint { tool:.Camera }
     pub brush: Brush = Brush {}
     pub brush_path: str = ""
@@ -76,6 +80,7 @@ pub struct App {
     pub drag_source: u64 = 0
     pub wayland: WaylandDrag = WaylandDrag {}
     pub drops: Vec<str> = []
+    pub pending_documents: Vec<str> = []
     pub dropping: bool = false
     pub drop_x: f32 = 0.0
     pub drop_y: f32 = 0.0
@@ -133,6 +138,7 @@ pub struct App {
     pub number_id: u64 = 0
     pub render_micros: u64 = 0
     pub drag: str = ""
+    pub drag_button: u8 = 0
     pub drag_arg: u64 = 0
     pub drag_box: Rect = rect(0.0,0.0,0.0,0.0)
     pub last_x: f32 = 0.0
@@ -184,11 +190,17 @@ pub fn App.new(move paths: Paths, move settings: Settings) -> App needs { std.sy
     a.refresh()
     if !a.s.skin_directories.is_empty() { a.folder = a.s.skin_directories[0].clone() }
     let last = a.s.last_skin.clone() ?? ""
-    let index = a.library.find_index { item => item.path == last && item.kind != .Folder }
-    if index.is_none() { index = a.library.find_index { item => item.kind != .Folder } }
-    if index is .Some(i) {
+    // Files opened from Finder or Save As can live outside the library.
+    if !last.is_empty() && exists(last) {
+        if (try a.open_file(last,false)) is .Err(err) { a.notice = err.message.clone() }
+    }
+    for i in 0..a.library.len() {
+        if a.has_doc() { break }
+        if a.library[i].kind == .Folder || a.library[i].path == last { continue }
         let path = a.library[i].path.clone()
-        if (try a.open_file(path,false)) is .Err(err) { a.notice = err.message.clone() }
+        if (try a.open_file(path,false)) is .Err(err) {
+            if a.notice.is_empty() { a.notice = err.message.clone() }
+        }
     }
     let key = a.s.scene_key()
     if key != "studio" { a.pending_scene = key.clone() }
@@ -378,7 +390,8 @@ pub fn App.sync_document(mut a: App) needs { std.sys.Fs } fails { Error } {
     let i = a.editor.active
     a.selected = a.editor.docs[i].path.clone()
     if !a.editor.docs[i].read_only {
-        a.folder = parent(a.selected)
+        let directory = parent(a.selected)
+        if (a.s.skin_directories.any { root => within(directory,root) }) { a.folder = move directory }
         a.s.last_skin = .Some(a.selected.clone())
     }
     a.config_dirty = true
@@ -416,34 +429,46 @@ pub fn App.save(mut a: App, all: bool) needs { std.sys.Fs } fails { Error } {
     a.redraw = true
 }
 
-pub fn App.request_scene(mut a: App, key: str) {
+pub fn App.request_scene(mut a: App, key: str, reload: bool = false) {
+    a.scene_error = ""
     a.pending_scene = ""
+    a.scene_request += 1
+    a.pending_reload = false
+    a.redraw = true
     if key == "studio" {
+        a.placement = Placement {}
         a.world = .None
         a.s.activate(key)
         a.frame_skin()
         a.changed()
-    } else if key != a.s.scene_key() || a.world.is_none() {
+    } else if reload || key != a.s.scene_key() || a.world.is_none() {
+        a.pending_reload = reload
         a.pending_scene = key.clone()
-        a.redraw = true
     }
 }
 
 pub fn App.cancel_scene(mut a: App) {
+    a.scene_error = ""
     a.pending_scene = ""
+    a.pending_reload = false
     if a.world.is_none() && a.s.scene_key() != "studio" { a.s.activate("studio"); a.changed() }
     a.redraw = true
 }
 
 pub fn App.install_scene(mut a: App, key: str, move world: World) {
+    a.scene_error = ""
     let spawn = world.spawn
+    a.placement = Placement {}
     a.world_revision += 1
     a.world = .Some(move world)
     a.pending_scene = ""
+    if a.pending_reload { let _ = a.walk.paused.remove(key) }
+    a.pending_reload = false
     a.s.activate(key)
-    if !a.s.scene_position_set && vector3(a.s.scene_position) == math.Vec3.ZERO {
+    if !a.s.scene_position_set {
         a.s.scene_position = [spawn.x,spawn.y,spawn.z]
     }
+    a.scene_loaded(key,spawn)
     a.frame_skin()
     a.changed()
 }
@@ -468,4 +493,28 @@ pub fn App.ink(a: App) -> Paint {
         _ => { ink.incremental = a.s.pencil_incremental },
     }
     ink
+}
+
+test "startup restores an external skin and skips unreadable library entries on fallback" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let paths = Paths { config:temp.join("settings.json")?,data:temp.join("data")?,
+                            database:temp.join("library.db")?,cache:temp.join("cache")?,assets:"." }
+        let root = temp.join("Skins")?
+        ensure_dir(root)?
+        let broken = join_path(root,"Broken.png")
+        let good = join_path(root,"Hero.png")
+        let outside = temp.join("Saved copy.png")?
+        create_file(broken,"invalid")?
+        let bytes = encoded(blank(64,64))?
+        create_file(good,bytes)?
+        create_file(outside,bytes)?
+        let s = Settings { skin_directories:[root.clone()],last_skin:.Some(outside.clone()) }
+        let app = App.new(paths.clone(),s.clone())?
+        assert app.path() == outside && app.folder == root && app.has_doc()
+        s.last_skin = .None
+        let next = App.new(move paths,move s)?
+        assert next.path() == good && next.has_doc()
+    }
 }

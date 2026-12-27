@@ -1,0 +1,180 @@
+namespace skin
+
+// AppKit selects the system typeface and its optical size in points.
+// Core Text shapes the whole run (including fallback glyphs) once. Only
+// the drawing transform uses backing pixels, so moving across screens
+// doesn't turn a small UI face into a display face or change line breaks.
+struct MacLabel {
+    advance: f32
+    padding: f32 = 0.0
+    bitmap: image.Image = blank(0,0)
+}
+
+// A long path or a large note may be wider than a single GPU texture.
+// Shape the full line and draw visible tiles with the same glyph positions.
+const LABEL_TILE: u32 = 4096
+
+@repr(C)
+@derive(Copy)
+pub struct TextPoint { x: f64, y: f64 }
+
+// Core Text uses UTF-16 offsets. Blood text fields edit UTF-8 graphemes.
+priv fn line_units(text: str, end: u64) -> i64 {
+    let i = 0u64
+    let units = 0i64
+    while i < end && i < text.len() {
+        let bytes = std.text.decode_char(text,i).len
+        units += if bytes == 4 { 2 } else { 1 }
+        i += bytes
+    }
+    units
+}
+
+priv fn line_byte(text: str, index: i64) -> u64 {
+    if index <= 0 || text.is_empty() { return 0 }
+    let i = 0u64
+    let units = 0i64
+    while i < text.len() && units < index {
+        let bytes = std.text.decode_char(text,i).len
+        units += if bytes == 4 { 2 } else { 1 }
+        i += bytes
+    }
+    text.next_grapheme(text.prev_grapheme(i))
+}
+
+test "Core Text UTF-16 positions resolve to complete UTF-8 graphemes" {
+    let line = "A😀é雪"
+    assert line_units(line,5) == 3 && line_units(line,line.len()) == 6
+    assert line_byte(line,0) == 0 && line_byte(line,1) == 1
+    assert line_byte(line,2) == 5 && line_byte(line,3) == 5
+    assert line_byte(line,4) == 8 && line_byte(line,5) == 8
+    assert line_byte(line,6) == line.len() && line_byte("",3) == 0
+}
+
+fn mac_field(text: str, s: ui.FieldSelection, r: Rect, pointer: Option<f32> = .None) -> Option<FieldLayout> needs { Native } {
+    if std.os.target_os() == 1u8 {
+        if text.is_empty() { return .None }
+        let line = mac_line(text,13,false,false)
+        if line == 0 { return .None }
+        defer Native.release_line(line)
+        let first = Native.line_offset(line,line_units(text,s.start()),0).to_f32()
+        let last = if s.start() == s.end() { first } else { Native.line_offset(line,line_units(text,s.end()),0).to_f32() }
+        let caret = if s.caret == s.start() { first } else { last }
+        let x = (r.x+8.0).min(r.right()-caret-8.0)
+        let layout = FieldLayout { x,caret,left:first.min(last),right:first.max(last) }
+        if pointer is .Some(px) {
+            let i = Native.line_index(line,TextPoint { x:(px-x).to_f64(),y:0.0 })
+            if i < 0 { return .None }
+            layout.byte = line_byte(text,i)
+        }
+        return .Some(layout)
+    }
+    .None
+}
+
+priv fn mac_line(text: str, size: u32, bold: bool, italic: bool) -> u64 needs { Native } {
+    if std.os.target_os() == 1u8 {
+        let pool = Native.send0(Native.objc_class(c"NSAutoreleasePool"),Native.selector(c"new"))
+        defer Native.release_object(pool)
+        // NSFontWeightMedium and NSFontWeightSemibold.
+        let font = Native.font_for_size(Native.objc_class(c"NSFont"),Native.selector(c"systemFontOfSize:weight:"),
+                                        size.to_f64(),if bold { 0.30 } else { 0.23 })
+        if font == 0 { return 0 }
+        if italic {
+            let manager = Native.send0(Native.objc_class(c"NSFontManager"),Native.selector(c"sharedFontManager"))
+            let face = Native.send2(manager,Native.selector(c"convertFont:toHaveTrait:"),font,1)
+            if face != 0 { font = face }
+        }
+        let symbol = Native.find_symbol(-2,c"NSFontAttributeName")
+        if symbol == 0 { return 0 }
+        let address = [0u8;8]
+        let _ = Native.copy_bytes(mut address,symbol,8)
+        let key = std.bytes.load_u64_le(address,0)
+        if key == 0 { return 0 }
+        let attrs = Native.send2(Native.objc_class(c"NSDictionary"),Native.selector(c"dictionaryWithObject:forKey:"),font,key)
+        let alloc = Native.selector(c"alloc")
+        let string = Native.string_bytes(Native.send0(Native.objc_class(c"NSString"),alloc),
+                                         Native.selector(c"initWithBytes:length:encoding:"),text,4)
+        if string == 0 { return 0 }
+        defer Native.release_object(string)
+        let attributed = Native.send2(Native.send0(Native.objc_class(c"NSAttributedString"),alloc),
+                                      Native.selector(c"initWithString:attributes:"),string,attrs)
+        if attributed == 0 { return 0 }
+        defer Native.release_object(attributed)
+        return Native.text_line(attributed)
+    }
+    0
+}
+
+fn mac_label(text: str, size: u32, bold: bool, italic: bool, density: f32, raster: bool, offset: u32 = 0) -> Option<MacLabel> needs { Native } {
+    if std.os.target_os() == 1u8 {
+        let line = mac_line(text,size,bold,italic)
+        if line == 0 { return .None }
+        defer Native.release_line(line)
+        let ascent = 0.0f64
+        let descent = 0.0f64
+        let leading = 0.0f64
+        let advance = Native.line_metrics(line,mut ascent,mut descent,mut leading)
+        if !raster { return .Some(MacLabel { advance:advance.to_f32() }) }
+        let scale = density.to_f64()
+        // Leave room on both sides for italic overhangs and combining
+        // marks. Exclude this transparent margin from layout and hit tests.
+        let margin = (0.2*size.to_f64()*scale).ceil()
+        let baseline = (descent*scale).ceil()+1.0
+        let width = ((advance*scale).ceil()+margin*2.0-offset.to_f64()).min(LABEL_TILE.to_f64())
+        let height = (ascent*scale).ceil()+baseline+1.0
+        if width <= 0.0 || height <= 0.0 || height > 2048.0 { return .None }
+        let bitmap = blank(width.to_u32(),height.to_u32())
+        let space = Native.rgb_space()
+        if space == 0 { return .None }
+        defer Native.release_space(space)
+        // RGBA, premultiplied last. The image owns the backing bytes and
+        // must stay in place until Quartz releases the drawing context.
+        let ctx = Native.bitmap_context(mut bitmap.pixels,bitmap.w.to_u64(),bitmap.h.to_u64(),8,bitmap.w.to_u64()*4,space,0x4001)
+        if ctx == 0 { return .None }
+        Native.scale_context(ctx,scale,scale)
+        Native.smooth_fonts(ctx,false)
+        Native.text_position(ctx,(margin-offset.to_f64())/scale,baseline/scale)
+        Native.draw_line(line,ctx)
+        Native.release_context(ctx)
+        // SDL applies the current theme's tint using straight alpha.
+        for i in 0..bitmap.pixels.len()/4 {
+            bitmap.pixels[i*4] = 255
+            bitmap.pixels[i*4+1] = 255
+            bitmap.pixels[i*4+2] = 255
+        }
+        return .Some(MacLabel { advance:advance.to_f32(), padding:margin.to_f32()/density, bitmap:move bitmap })
+    }
+    .None
+}
+
+test "AppKit labels use the same metrics on both displays and cover native pixels" {
+    if std.os.macos() {
+        provide { Native } {
+            for style in 0..3u32 {
+                let line = "Skin Á 雪"
+                let small = mac_label(line,13,style == 1,style == 2,1.0,true) ?? { assert false; return }
+                let large = mac_label(line,13,style == 1,style == 2,2.0,true) ?? { assert false; return }
+                assert small.advance > 30.0 && small.advance == large.advance
+                assert large.bitmap.w >= small.bitmap.w*2-3
+                let ink = 0u64
+                let antialias = 0u64
+                for i in 0..large.bitmap.pixels.len()/4 {
+                    let alpha = large.bitmap.pixels[i*4+3]
+                    if alpha > 0 { ink += 1 }
+                    if alpha > 0 && alpha < 255 { antialias += 1 }
+                }
+                assert ink > 100 && antialias > 20
+            }
+            let long = ""
+            for _ in 0..300u64 { long.push("Folder/") }
+            let tile = mac_label(long,13,false,false,2.0,true,LABEL_TILE*4) ?? { assert false; return }
+            assert tile.advance > 8192.0 && tile.bitmap.w == LABEL_TILE
+            let visible = false
+            for i in 0..tile.bitmap.pixels.len()/4 {
+                if tile.bitmap.pixels[i*4+3] > 0 { visible = true; break }
+            }
+            assert visible
+        }
+    }
+}

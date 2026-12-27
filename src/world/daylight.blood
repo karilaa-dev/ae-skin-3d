@@ -29,7 +29,7 @@ priv const SUNSET_VALUE: [u32; 32] = [
     0xcce47e33, 0xb1e78733,
 ]
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Day {
     pub sky: math.Vec3
     pub horizon: math.Vec3

@@ -150,8 +150,11 @@ def verify(dmg, signed):
         resources = app / "Contents/Resources"
         assert not any(path.is_symlink() for path in app.rglob("*")), "Legacy installers reject links"
         for path in ("assets/Models/Players/Steve.xml", "assets/Steve.png", "assets/shaders/preview.vert.metal",
-                     "assets/shaders/terrain.frag.metal", "packaging/ae-skin-3d.png", "LICENSE"):
+                     "assets/shaders/terrain.vert.metal", "assets/shaders/terrain.frag.metal",
+                     "packaging/ae-skin-3d.png", "LICENSE"):
             assert (resources / path).stat().st_size > 0, path
+        subprocess.run(["/usr/bin/swift", Path(__file__).with_name("metal_terrain.swift"),
+                        resources / "assets/shaders"], check=True, timeout=180)
         for target in [binary, *(app / "Contents/Frameworks").glob("*.dylib")]:
             deps = subprocess.check_output(["otool", "-L", target], text=True)
             assert "/opt/homebrew/" not in deps and ".xcframework" not in deps
@@ -163,6 +166,7 @@ def verify(dmg, signed):
                 assert "@loader_path/libSDL3.dylib" in deps
             subprocess.run(["/usr/bin/lipo", target, "-verify_arch", "arm64"], check=True)
         metadata = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+        assert metadata["NSHighResolutionCapable"] is True
         assert metadata["CFBundleIdentifier"] == "org.furryllc.aeskin3d"
         assert metadata["CFBundleName"] == "AE Skin 3D"
         assert metadata["CFBundleDisplayName"] == app.stem

@@ -34,12 +34,59 @@ test "fill respects faces, tolerance, alpha, and diagonal gaps" {
 }
 
 test "solid fills compress history by row" {
-    let img = blank(512, 128)
+    for threshold in [0.0f32,0.25] {
+        let img = blank(512, 128)
+        let s = Stroke {}
+        let stamp = Stamp {}
+        s.dab(mut img, 4, 1, Paint { tool: .Fill, threshold }, Brush {}, mut stamp, false)
+        let records = Stroke.patches(move s, img)
+        assert records.len() == 128
+        assert records[0].count == 512
+        assert texel(img, 511, 127) == [255, 255, 255, 255]
+    }
+}
+
+test "tolerant fill undo preserves color boundaries and gaps already matching the ink" {
+    let img = blank(8,1)
+    let ink: [u8;4] = [100,100,100,255]
+    for i in 0..8u64 { put(mut img,i,[99,100,100,255]) }
+    put(mut img,2,ink)
+    put(mut img,5,[104,100,100,255])
+    put(mut img,6,[104,100,100,255])
+    put(mut img,7,[160,100,100,255])
+    let before = img.clone()
     let s = Stroke {}
     let stamp = Stamp {}
-    s.dab(mut img, 4, 1, Paint { tool: .Fill }, Brush {}, mut stamp, false)
-    let records = Stroke.patches(move s, img)
-    assert records.len() == 128
-    assert records[0].count == 512
-    assert texel(img, 511, 127) == [255, 255, 255, 255]
+    s.dab(mut img,0,0,Paint { tool:.Fill,primary:ink,threshold:0.2 },Brush {},mut stamp,false)
+    let patches = Stroke.patches(move s,img)
+    assert patches.len() == 3
+    for i in 0..7u64 { assert pixel_at(img,i) == ink }
+    assert pixel_at(img,7) == pixel_at(before,7)
+    let after = img.clone()
+    for patch in mut patches { assert patch.count == 2; patch.swap(mut img) }
+    assert img.pixels == before.pixels
+    for patch in mut patches { patch.swap(mut img) }
+    assert img.pixels == after.pixels
+}
+
+test "oversized brush samples and paints at the original clipped mask offsets" {
+    let brush = Brush { w:6,h:4,alpha:Vec.filled(24,0) }
+    brush.alpha[15] = 255
+    brush.alpha[16] = 128
+    brush.alpha[22] = 255
+    let img = blank(2,2)
+    let s = Stroke {}
+    let stamp = Stamp {}
+    s.dab(mut img,0,0,Paint {},brush,mut stamp,false)
+    assert pixel_at(img,0) == [255;4] && pixel_at(img,1) == [255,255,255,128]
+    assert pixel_at(img,2) == [0;4] && pixel_at(img,3) == [255;4]
+    let sampling = Paint { tool:.Stamp,shift:true }
+    let sampler = Stroke {}
+    sampler.dab(mut img,0,0,sampling,brush,mut stamp,false)
+    assert stamp.pixels[15] == pixel_at(img,0) && stamp.pixels[16] == pixel_at(img,1)
+    assert stamp.pixels[21] == [0;4] && stamp.pixels[22] == pixel_at(img,3)
+    let preview = Stroke {}
+    let copy = stamp.clone()
+    preview.dab(mut img,1,1,sampling,brush,mut stamp,true)
+    assert stamp.pixels == copy.pixels
 }

@@ -69,7 +69,7 @@ class Editor:
 
 
 @contextmanager
-def editor(binary, *, two_libraries=False, prepare=None, **preferences):
+def editor(binary, *, two_libraries=False, prepare=None, launch_files=(), **preferences):
     with tempfile.TemporaryDirectory() as scratch:
         profile = Path(scratch)
         folder = profile / "My Skins"
@@ -102,7 +102,7 @@ def editor(binary, *, two_libraries=False, prepare=None, **preferences):
                 Image.merge("RGBA", (blue, green, red, alpha)).save(
                     other / "Nested/Fox.png", pnginfo=tags)
         initial = prepare(folder) if prepare else "Hero.png"
-        with subprocess.Popen([binary], env=env) as app:
+        with subprocess.Popen([binary, *launch_files], env=env) as app:
             try:
                 win = first_window(app.pid)
                 wait_for(lambda: xdotool("getwindowname", win) == f"{initial} — AE Skin 3D",
@@ -432,9 +432,18 @@ def verify_brush(binary):
         app.expect(588, 163, SKY, "presets closed after reset")
 
 
+def verify_scene_launch(binary):
+    scene = ROOT / "tests/fixtures/scene-details.litematic"
+    with editor(binary, launch_files=[scene]) as app:
+        app.expect(300, 200, (153, 189, 255), "sky at the automatic spawn")
+        app.expect(557, 650, (83, 67, 43), "wooden post in the imported scene")
+        app.expect(141, 223, (255, 255, 255), "editor beside the scene")
+
+
 def verify_placement(binary):
     scene = ROOT / "tests/fixtures/scene-details.litematic"
-    with editor(binary, scene="litematica", litematic_path=str(scene)) as app:
+    with editor(binary, scene="litematica", litematic_path=str(scene),
+                scene_position=[0, 0, 0], scene_position_set=True) as app:
         app.expect(300, 200, (179, 207, 255), "custom scene")
         app.scenes()
         app.click(1099, 120)
@@ -446,7 +455,8 @@ def verify_placement(binary):
 
 def verify_walkthrough(binary):
     scene = ROOT / "tests/fixtures/scene-details.litematic"
-    with editor(binary, scene="litematica", litematic_path=str(scene), infinite_mouse=False) as app:
+    with editor(binary, scene="litematica", litematic_path=str(scene),
+                scene_position=[0, 0, 0], scene_position_set=True, infinite_mouse=False) as app:
         app.expect(300, 200, (179, 207, 255), "custom scene")
         app.click(869, 90)
         inverted_sky = (76, 48, 0)
@@ -566,7 +576,7 @@ if __name__ == "__main__":
     executable = Path(sys.argv[1]).resolve()
     for verify in (verify_viewport, verify_camera, verify_split, verify_detached, verify_resize,
                    verify_gallery, verify_folders, verify_responsive, verify_floating,
-                   verify_brush, verify_placement, verify_walkthrough, verify_library,
+                   verify_brush, verify_scene_launch, verify_placement, verify_walkthrough, verify_library,
                    verify_project):
         verify(executable)
         print(f"{verify.__name__} passed", flush=True)

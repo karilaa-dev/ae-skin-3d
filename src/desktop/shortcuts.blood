@@ -26,6 +26,7 @@ pub fn chord(e: Event) -> str {
     if key.is_empty() { return "" }
     let text = ""
     if e.ctrl { text.push("mod-") }
+    if e.secondary_mod { text.push(if std.os.macos() { "ctrl-" } else { "super-" }) }
     if e.alt { text.push("alt-") }
     if e.shift { text.push("shift-") }
     text.push(key)
@@ -34,29 +35,65 @@ pub fn chord(e: Event) -> str {
 
 pub fn display_chord(key: str) -> str {
     let modifier = if std.os.macos() { "⌘" } else { "Ctrl+" }
-    key.upper().replace("MOD-",modifier).replace("ALT-","Alt+").replace("SHIFT-","Shift+")
+    key.upper().replace("MOD-",modifier).replace("CTRL-","Ctrl+").replace("SUPER-","Super+").replace("ALT-","Alt+").replace("SHIFT-","Shift+")
+}
+
+// Alternate spellings follow the original command, never an unrelated
+// command that has since taken its default shortcut.
+pub fn shortcut_alias(id: str, bound: str, key: str) -> bool {
+    match id {
+        "zoom-in" => bound == "mod-=" && (key == "mod-shift-=" || key == "mod-+" || key == "mod-shift-+" || key == "mod-add"),
+        "zoom-out" => bound == "mod--" && key == "mod-subtract",
+        "redo" => bound == "mod-y" && key == "mod-shift-z",
+        "swatch-larger" => bound == "=" && (key == "+" || key == "shift-+" || key == "shift-="),
+        _ => false,
+    }
+}
+
+priv fn Settings.key_action(s: Settings, key: str, swatches: bool) -> Option<Shortcut> {
+    if key.is_empty() { return .None }
+    let alternate: Option<Shortcut> = .None
+    for cmd in shortcuts() {
+        if (cmd.id == "swatch-larger" || cmd.id == "swatch-smaller") && !swatches { continue }
+        let bound = cmd.binding(s)
+        if bound == key { return .Some(cmd.clone()) }
+        if shortcut_alias(cmd.id,bound,key) { alternate = .Some(cmd.clone()) }
+    }
+    alternate
+}
+
+/// Window commands continue working while a search field or gallery owns
+/// keyboard focus. Keep ordinary editing chords scoped to that control.
+pub fn App.window_shortcut(mut a: App, mut host: Ui, e: Event) -> bool needs { Native,FileMove,ui.desktop.Host,std.sys.Host } fails { Error } {
+    if e.kind != KEY_DOWN || e.repeat || !(e.ctrl || e.secondary_mod || e.alt) || !a.dialog.is_empty() { return false }
+    if a.field.is_empty() && !a.gallery && !a.placement.active && !picking_model(a.popup) { return false }
+    let .Some(action) = a.s.key_action(chord(e),false) else { return false }
+    if action.id != "close-window" && action.id != "quit" && action.id != "settings" { return false }
+    if picking_model(a.popup) { a.picker_done(host) }
+    a.command(mut host,action.id)?
+    true
 }
 
 pub fn App.shortcut(mut a: App, mut ui: Ui, e: Event) needs { Native,FileMove, ui.desktop.Host, std.sys.Host } fails { Error } {
     let key = chord(e)
-    if key.is_empty() { return }
-    let custom = false
-    for value in a.s.shortcuts.values_view() { if value == key { custom = true } }
-    if !custom {
-        key = match key {
-            "mod-shift-=" | "mod-+" | "mod-shift-+" | "mod-add" => "mod-=",
-            "mod-subtract" => "mod--", "mod-shift-z" => "mod-y", _ => key.clone(),
-        }
-    }
-    for cmd in shortcuts() {
-        if (cmd.id == "swatch-larger" || cmd.id == "swatch-smaller") && !a.swatches.open { continue }
-        let bound = cmd.binding(a.s)
-        let grow = cmd.id == "swatch-larger" && bound == "=" && (key == "+" || key == "shift-+" || key == "shift-=")
-        if bound != key && !grow { continue }
+    if a.s.key_action(key,a.swatches.open) is .Some(cmd) {
         if !e.repeat || cmd.id == "larger" || cmd.id == "smaller" { a.command(mut ui,cmd.id,cmd.arg)? }
         return
     }
-    if key == "f11" { a.command(mut ui,"fullscreen")? }
+    if key == "f11" && !e.repeat { a.command(mut ui,"fullscreen")? }
+}
+
+test "alternate keyboard shortcuts never trigger a replacement command and exact bindings win" {
+    let s = Settings {}
+    let .Some(redo) = s.key_action("mod-shift-z",false) else { fail problem("Missing Redo alias") }
+    assert redo.id == "redo"
+    s.shortcuts.insert("Delete selection","mod-y")
+    assert s.key_action("mod-shift-z",false).is_none()
+    s.shortcuts.insert("Delete selection","mod-=")
+    assert s.key_action("mod-shift-=",false).is_none()
+    s.shortcuts.insert("Camera","shift-=")
+    let .Some(camera) = s.key_action("shift-=",true) else { fail problem("Missing custom camera binding") }
+    assert camera.id == "tool" && camera.arg == 0
 }
 
 pub const PART_KINDS: [str;12] = [

@@ -56,3 +56,25 @@ test "large sweeps cross sparse sections and preserve the first collision" {
         assert inverse.blocked[0] && (inverse.feet[0]-1500001.3).abs() < 0.00001
     }
 }
+
+test "deeply embedded walkers prefer a nearby exit then recover on the actual roof" {
+    provide { std.sys.Host } {
+        let w = walk_floor()?
+        let feet = [0.5f64,1.0,0.5]
+        for y in 1i32..48i32 { w.map.set(pos(0,y,0),1)? }
+        let nearby = w.walk_spawn(feet) ?? { fail problem("Missing adjacent exit") }
+        assert nearby[1] == 1.0 && w.can_fit(nearby)
+        for y in 1i32..48i32 {
+            for x in -1i32..2i32 { for z in -1i32..2i32 { w.map.set(pos(x,y,z),1)? } }
+        }
+        w.map.set(pos(0,48,0),2)?
+        w.map.set(pos(1,1000000,0),1)?
+        let roof = w.walk_spawn(feet) ?? { fail problem("Missing roof exit") }
+        assert roof == [0.5,48.5,0.5] && w.can_fit(roof)
+        let player = Walker.new(w,roof,math.Vec2.ZERO)
+        player.toggle_noclip(w)
+        player.feet = feet
+        player.toggle_noclip(w)
+        assert !player.noclip && player.feet == roof
+    }
+}

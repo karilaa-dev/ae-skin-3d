@@ -57,9 +57,20 @@ pub fn App.select_layer(mut a: App, index: u64, ctrl: bool, shift: bool, context
     let i = a.editor.active
     if index >= a.editor.docs[i].project.layers.len() { return }
     a.editor.end()
+    a.drag_arg = a.editor.docs[i].project.layers[index].id
     let next = a.layers.click(a.editor.docs[i].project,index,ctrl,shift,context)
     a.editor.docs[i].project.active = next
     a.redraw = true
+}
+
+priv fn App.drop_layer(mut a: App, target: u64) fails { Error } {
+    let i = a.editor.active
+    let active = a.editor.docs[i].project.active
+    // Ctrl/Cmd-click can deselect the pressed row and activate another.
+    // Releasing the pointer must never move that newly active layer.
+    if active == target || a.editor.docs[i].project.layers[active].id != a.drag_arg { return }
+    let project = a.editor.docs[i].project.clone()
+    if project.move_layer(active,target) { a.commit_project("Move layer",move project)? }
 }
 
 pub fn App.commit_project(mut a: App, label: str, move project: Project) fails { Error } {
@@ -137,6 +148,7 @@ pub fn App.add_images(mut a: App, files: Vec<str>) needs { std.sys.Fs } fails { 
 
 pub fn App.layer_command(mut a: App, ui: Ui, id: str, arg: u64) needs { Native, std.sys.Fs, ui.desktop.Host } fails { Error } {
     if !a.layered() { return }
+    if id == "layer-move" { a.drop_layer(arg)?; return }
     let i = a.editor.active
     let p = a.editor.docs[i].project.clone()
     let k = p.active
@@ -168,7 +180,6 @@ pub fn App.layer_command(mut a: App, ui: Ui, id: str, arg: u64) needs { Native, 
         },
         "layer-arrow-up" => { if p.move_layer(k,k+1) { label = "Move layer" } },
         "layer-arrow-down" => { if k > 0 && p.move_layer(k,k-1) { label = "Move layer" } },
-        "layer-move" => { if p.move_layer(k,arg) { label = "Move layer" } },
         "layer-merge" => {
             let order: Vec<u64> = []
             let names: Vec<str> = []
@@ -216,6 +227,23 @@ pub fn App.layer_command(mut a: App, ui: Ui, id: str, arg: u64) needs { Native, 
         _ => {},
     }
     if !label.is_empty() { a.commit_project(label,move p)? }
+}
+
+test "releasing a deselected layer preserves the stack and undo history" {
+    let paths = Paths { config:"",data:"",database:"",cache:"",assets:"" }
+    let a = App { paths:move paths,s:Settings {},catalog:[],grass:blank(0,0) }
+    let p = Project.new("Base",blank(1,1))
+    assert p.add("Jacket",blank(1,1))
+    let _ = a.editor.open("project",move p,true,false)
+    a.select_layer(0,true,false)
+    a.drop_layer(0)?
+    a.select_layer(0,true,false)
+    a.drop_layer(0)?
+    assert a.editor.docs[0].project.active == 1
+    assert a.editor.docs[0].project.layers[0].name == "Base" && a.editor.undo.is_empty()
+    a.select_layer(1,false,false)
+    a.drop_layer(0)?
+    assert a.editor.docs[0].project.layers[0].name == "Jacket" && a.editor.undo.len() == 1
 }
 
 test "layer range anchor survives shift repeats, context clicks and reordering" {

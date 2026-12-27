@@ -52,6 +52,31 @@ priv fn propagate(mut field: LightField, opacity: Vec<u8>, move queue: Vec<u32>,
     }
 }
 
+/// Direct sky travels downward with a loss of at most one per passable cell.
+/// Only a horizontal step can improve that initial solution. Start the flood
+/// on the dim side of these edges, then propagate in all six directions.
+priv fn spread_sky(mut field: LightField, opacity: Vec<u8>) fails { Error } {
+    let queue: Vec<u32> = []
+    let width = field.dx
+    for i in 0..field.values.len() {
+        if i%65536 == 0 { check_scene_load()? }
+        let light = field.values[i]
+        if light >= 224 || opacity[i] == 15 { continue }
+        let x = i%width
+        let z = (i/width)%field.dz
+        let best = 0u8
+        if x > 0 { best = field.values[i-1] }
+        if x+1 < width { best = std.num.max(best,field.values[i+1]) }
+        if z > 0 { best = std.num.max(best,field.values[i-width]) }
+        if z+1 < field.dz { best = std.num.max(best,field.values[i+width]) }
+        let source = best>>4
+        if source <= (light>>4)+1 { continue }
+        field.values[i] = (light&15) | ((source-1)<<4)
+        if source > 2 { queue.push(i.to_u32()) }
+    }
+    propagate(mut field,opacity,move queue,true)?
+}
+
 pub fn make_light(s: Schematic, types: Vec<BlockType>, flat: bool) -> LightField fails { Error } {
     if flat { return LightField { flat: true } }
     let dx = (s.max.x-s.min.x+5).to_u64()
@@ -61,6 +86,11 @@ pub fn make_light(s: Schematic, types: Vec<BlockType>, flat: bool) -> LightField
     let n = dx*dy*dz
     let field = LightField { origin: s.min.add(pos(-2,-2,-2)),dx,dy,dz,values: Vec.filled(n,0) }
     let opacity = Vec.filled(n,0u8)
+    let filters = Vec.with_capacity<u8>(types.len())
+    for material in types {
+        filters.push(if material.opaque || material.name == "tinted_glass" { 15 }
+                     else if material.liquid != 0 || material.name.ends_with("leaves") { 1 } else { 0 })
+    }
     let lamps: Vec<u32> = []
     for section in s.sections {
         check_scene_load()?
@@ -68,12 +98,11 @@ pub fn make_light(s: Schematic, types: Vec<BlockType>, flat: bool) -> LightField
             let id = section.blocks[i].to_u64()
             if id == 0 { continue }
             let at = field.offset(section.position(i)) ?? { continue }
-            opacity[at] = if types[id].opaque || types[id].name == "tinted_glass" { 15 } else if types[id].liquid != 0 || types[id].name.ends_with("leaves") { 1 } else { 0 }
+            opacity[at] = filters[id]
             let emit = types[id].emission.to_u8()
             if emit > 0 { field.values[at] = emit; lamps.push(at.to_u32()) }
         }
     }
-    let sun: Vec<u32> = []
     let plane = dx*dz
     for col in 0..plane {
         if col%4096 == 0 { check_scene_load()? }
@@ -83,10 +112,9 @@ pub fn make_light(s: Schematic, types: Vec<BlockType>, flat: bool) -> LightField
             if opacity[i] >= light { break }
             light -= opacity[i]
             field.values[i] |= light << 4
-            if row > 0 && light > 1 { sun.push(i.to_u32()) }
         }
     }
-    propagate(mut field,opacity,move sun,true)?
+    spread_sky(mut field,opacity)?
     propagate(mut field,opacity,move lamps,false)?
     field
 }

@@ -6,7 +6,7 @@ priv fn App.adjust(mut a: App, ui: Ui, x: f32, y: f32) {
     let u = ((x-r.x)/r.w.max(1.0)).clamp(0.0,1.0)
     let t = ((y-r.y)/r.h.max(1.0)).clamp(0.0,1.0)
     match a.drag {
-        "scene-time" => { a.scenes.options.time = (v*23999.0).round().to_u32(); a.scenes.dirty = true; return },
+        "scene-time" => { a.scenes.options.time = (v*23999.0).round().to_u32(); return },
         "pref-range" | "pref-channel" => { a.adjust_pref(v); return },
         "channel" | "slider" => {
             if a.drag == "channel" { v = u }
@@ -55,7 +55,27 @@ priv fn App.adjust(mut a: App, ui: Ui, x: f32, y: f32) {
     a.changed()
 }
 
+// Non-primary clicks bypass Blood UI's button activation path. Forward
+// only controls with an explicit context, secondary-color or pan action.
+priv fn secondary_click(id: str, button: u8) -> bool {
+    match id {
+        "tab" | "pin" | "close-tab" | "sc-orbit" | "gallery-orbit" => true,
+        "entry" | "library-area" | "swatches" | "swatch" | "layer-select" | "lighting" |
+        "card" | "gallery-node" | "gallery-space" | "gallery-check" => button == 3,
+        _ => false,
+    }
+}
+
 priv fn App.mouse_down(mut a: App, mut ui: Ui, e: Event) needs { Native,FileMove, ui.desktop.Host, std.sys.Host } fails { Error } {
+    if e.button != 1 {
+        if ui.target(ui.mx,ui.my) is .Some(c) {
+            if !secondary_click(c.id,e.button) {
+                if picking_model(a.popup) { a.picker_done(ui) }
+                a.popup = ""
+                return
+            }
+        }
+    }
     // The first click has opened the presets, so the second one hits the
     // popup's dismiss layer in place of the original size button.
     if e.button == 1 && e.clicks == 2 && a.popup == "brush-size" && ui.over(a.popup_at) {
@@ -79,6 +99,14 @@ priv fn App.mouse_down(mut a: App, mut ui: Ui, e: Event) needs { Native,FileMove
     }
     if e.button == 1 && !a.field.is_empty() {
         if ui.target(ui.mx,ui.my) is .Some(control) {
+            // After the first click a numeric scene control becomes a
+            // text field. The second click still resets that same axis.
+            if e.clicks == 2 && control.id == "scene-input" && a.field == control.id && a.scenes.field != 0 {
+                let index = a.scenes.field
+                a.blur(ui)
+                a.command(mut ui,"sc-reset",index)?
+                return
+            }
             if control.id == a.field && (e.clicks == 1 || a.field != "coordinate") {
                 a.drag = "select-text"
                 a.drag_box = control.box
@@ -184,7 +212,7 @@ priv fn App.mouse_down(mut a: App, mut ui: Ui, e: Event) needs { Native,FileMove
                 if e.clicks > 1 { a.command(mut ui,"note-rename")? }
             },
             "layer-select" => {
-                a.select_layer(arg,e.ctrl,e.shift,e.button == 3)
+                a.select_layer(arg,e.ctrl || e.secondary_mod,e.shift,e.button == 3)
                 if e.button == 3 { a.show_menu("layer-more") }
                 else if e.clicks > 1 { a.command(mut ui,"layer-rename")? }
                 else { a.drag = "layer" }
@@ -325,10 +353,12 @@ priv fn App.motion(mut a: App, mut ui: Ui, e: Event) needs { Native } {
 }
 
 priv fn App.scroll_view(mut a: App, ui: Ui, e: Event) {
+    if a.drag == "axis" || a.drag == "surface" { return }
     if !a.popup.is_empty() || (a.creating() || a.dialog == "capes") && ui.over(a.popup_bounds) { a.popup_scroll = (a.popup_scroll-e.dy*54.0).max(0.0); return }
     if a.dialog == "credits" || a.dialog == "release" || a.dialog.starts_with("layer-") || a.dialog.starts_with("preset-") || a.dialog.starts_with("note-") { a.prompt.scroll = (a.prompt.scroll-e.dy*60.0).max(0.0); return }
     if a.dialog == "move" { a.prompt.transfer.scroll = (a.prompt.transfer.scroll-e.dy*50.0).max(0.0); return }
     if a.dialog == "scenes" {
+        if e.dy == 0.0 { return }
         if !a.scenes.settings && ui.over(a.scenes.area) { a.scenes.camera.zoom(e.dy); a.scenes.dirty = true }
         else if !a.scenes.settings { a.scenes.scroll = (a.scenes.scroll-e.dy*47.0).max(0.0) }
         return
@@ -343,8 +373,12 @@ priv fn App.scroll_view(mut a: App, ui: Ui, e: Event) {
         return
     }
     if !a.dialog.is_empty() { return }
-    if e.ctrl { a.change_zoom(if e.dy > 0.0 { 10 } else { -10 }); return }
+    if e.ctrl {
+        if e.wheel_step && e.dy != 0.0 { a.change_zoom(if e.dy > 0.0 { 10 } else { -10 }) }
+        return
+    }
     if a.gallery {
+        if e.dy == 0.0 { return }
         if ui.over(a.browser.tree) { a.browser.tree_scroll -= e.dy*64.0 }
         else if ui.over(a.browser.roots) { a.browser.root_scroll -= e.dy*48.0 }
         else if ui.over(a.browser.detail) && ui.over(a.browser.preview) {
@@ -398,10 +432,11 @@ priv fn App.scroll_view(mut a: App, ui: Ui, e: Event) {
         } else if ui.workspace.parameters.contains(ui.mx,py) { a.options_scroll = (a.options_scroll-step*40.0).max(0.0) }
         return
     }
+    if e.dy == 0.0 { return }
     if a.flat.contains(ui.mx,ui.my) {
         a.sheet.zoom_about(math.Vec2.new(ui.mx-a.flat.cx(),ui.my-a.flat.cy()),e.dy)
         a.point(ui.mx,ui.my)
-    } else if a.volume.contains(ui.mx,ui.my) && !a.hand {
+    } else if a.volume.contains(ui.mx,ui.my) && (!a.hand || a.placement.active) {
         a.camera.zoom(e.dy)
         a.redraw_view()
     }
@@ -419,13 +454,22 @@ priv fn App.canvas_motion(a: App, ui: Ui, x: f32, y: f32) -> bool {
 }
 
 pub fn App.handle(mut a: App, mut ui: Ui, e: Event) needs { Native,FileMove, ui.desktop.Host, std.sys.Host } fails { Error } {
-    if a.detached && e.window == a.preview.id {
-        if e.kind == KEY_DOWN && e.ctrl && e.key == 'q' { a.command(mut ui,"quit")? }
+    if e.kind == QUIT { a.pause_walk(ui); a.command(mut ui,"quit")?; return }
+    let preview = a.detached && e.window == a.preview.id
+    // A closed preview can leave more events for its old ID queued behind
+    // the close shortcut. Only the main window can quit via a CLOSE event.
+    if e.window != 0 && e.window != ui.id && !preview { return }
+    if e.kind == KEY_DOWN && a.mac.pending_key(e) { a.poll_menu(mut ui); return }
+    if preview {
+        if e.kind == KEY_DOWN && (e.ctrl || e.secondary_mod) && e.key == 'q' { a.command(mut ui,"quit")? }
         else { a.preview_event(mut ui,e) }
         return
     }
-    if e.kind == QUIT || e.kind == CLOSE { a.pause_walk(ui); a.command(mut ui,"quit")?; return }
-    if e.window != 0 && e.window != ui.id { return }
+    if e.kind == CLOSE && e.window == ui.id { a.pause_walk(ui); a.command(mut ui,"quit")?; return }
+    if e.window == 0 {
+        if e.kind == DROP_FILE { a.pending_documents.push(e.text.clone()); return }
+        if e.kind == DROP_BEGIN || e.kind == DROP_COMPLETE { return }
+    }
     if e.kind == DOWN || e.kind == WHEEL || e.kind == BLUR || e.kind == LEAVE || e.kind == KEY_DOWN {
         ui.hover_tip(false)
     }
@@ -433,19 +477,31 @@ pub fn App.handle(mut a: App, mut ui: Ui, e: Event) needs { Native,FileMove, ui.
     if a.walk.active.is_some() { a.walk_event(ui,e); return }
     if e.kind == KEY_DOWN && e.key == 27 && a.drag == "view-divider" {
         a.s.preview_fraction = a.split_drag.fraction
-        a.drag = ""
+        a.cancel_drag()
         a.redraw_view()
         return
     }
-    if e.kind == KEY_DOWN && e.key == 27 && a.camera_drag() {
-        a.drag = ""
-        a.redraw = true
-        return
+    if e.kind == KEY_DOWN && e.key == 27 {
+        let pending_drop = match a.drag {
+            "entry" | "start-entry" | "start-folder" | "layer" | "swatch" => true,
+            _ => false,
+        }
+        if pending_drop || a.camera_drag() {
+            a.cancel_drag()
+            a.redraw = true
+            return
+        }
     }
     if e.kind == EXPOSED || e.kind == RESIZED { a.redraw_view(); return }
     if e.kind == BLUR || e.kind == LEAVE {
         ui.cancel_pointer()
-        if e.kind == BLUR { a.editor.end(); a.drag = ""; a.paint.shift = false; a.limit_face = false }
+        if e.kind == BLUR {
+            a.cancel_drag()
+            a.input.unmark()
+            a.picker.search.unmark()
+            a.paint.shift = false
+            a.limit_face = false
+        }
         ui.mx = -1.0
         ui.my = -1.0
         a.point(-1.0,-1.0)
@@ -480,6 +536,12 @@ pub fn App.handle(mut a: App, mut ui: Ui, e: Event) needs { Native,FileMove, ui.
     if e.kind == KEY_DOWN || e.kind == KEY_UP || e.kind == TEXT_INPUT {
         a.redraw = true
         if e.kind == KEY_UP { return }
+        if e.kind == KEY_DOWN {
+            let composing = if a.picker.listening { !a.picker.search.marked_line.is_empty() }
+                            else { !a.field.is_empty() && !a.input.marked_line.is_empty() }
+            if composing { return }
+        }
+        if a.window_shortcut(mut ui,e)? { return }
         if picking_model(a.popup) { a.picker_key(mut ui,e)?; return }
         if e.key == 27 && !a.popup.is_empty() { a.popup = ""; if a.field == "edit-number" { a.blur(ui) }; return }
         if a.menu_key(mut ui,e)? { return }
@@ -489,6 +551,7 @@ pub fn App.handle(mut a: App, mut ui: Ui, e: Event) needs { Native,FileMove, ui.
                     if !a.field.is_empty() { a.blur(ui); a.modal_error = "" }
                     else if a.scenes.removing { a.scenes.removing = false }
                     else if a.scenes.settings { a.command(mut ui,"sc-close")? }
+                    else if !a.pending_scene.is_empty() { a.cancel_scene() }
                     else { a.dismiss(ui) }
                 } else if e.key == 13 || e.scancode == 88 {
                     if a.scenes.removing { a.command(mut ui,"sc-confirm")? }
@@ -537,6 +600,8 @@ pub fn App.handle(mut a: App, mut ui: Ui, e: Event) needs { Native,FileMove, ui.
         a.shortcut(mut ui,e)?
     }
     if e.kind == MOTION || e.kind == DOWN || e.kind == UP || e.kind == WHEEL {
+        if e.kind == DOWN && (e.button < 1 || e.button > 3 || !a.drag.is_empty() || ui.kit.pressed.is_some()) { return }
+        if e.kind == UP && !a.drag.is_empty() && e.button != a.drag_button { return }
         if e.kind != MOTION || !a.canvas_motion(ui,e.x/ui.scale,e.y/ui.scale) { a.redraw = true }
         ui.mx = e.x/ui.scale
         ui.my = e.y/ui.scale
@@ -555,8 +620,106 @@ pub fn App.handle(mut a: App, mut ui: Ui, e: Event) needs { Native,FileMove, ui.
                 a.export_drag(ui)?
             }
         }
-        else if e.kind == DOWN { a.mouse_down(mut ui,e)? }
+        else if e.kind == DOWN {
+            a.mouse_down(mut ui,e)?
+            if !a.drag.is_empty() { a.drag_button = e.button }
+        }
         else if e.kind == WHEEL { a.scroll_view(ui,e) }
         else { a.end_drag(ui,e)? }
+    }
+}
+
+test "scene shortcuts keep the browser open while cancelling a load and reset focused numeric fields" {
+    provide { std.sys.Host,Native,FileMove,std.os.Libc,ui.desktop.DesktopSys,ui.desktop.Host.Live } {
+        let paths = Paths { config:"",data:"",database:"",cache:"",assets:"" }
+        let host = Ui { window:0,id:1,renderer:0,root:"",regular:"",bold:"",scale:1.5 }
+        let a = App { paths:move paths,s:Settings {},catalog:[],grass:blank(0,0),dialog:"scenes",pending_scene:"plains" }
+        a.handle(mut host,Event { kind:KEY_DOWN,window:1,key:27 })?
+        assert a.pending_scene.is_empty() && a.dialog == "scenes"
+        a.scenes.settings = true
+        a.scenes.dirty = false
+        a.drag = "scene-time"
+        a.drag_box = rect(0.0,0.0,100.0,20.0)
+        a.adjust(host,50.0,10.0)
+        assert a.scenes.options.time == 12000 && !a.scenes.dirty
+        a.drag = ""
+        a.scenes.field = 6
+        a.scenes.options.rotation[1] = 45.0
+        a.field = "scene-input"
+        a.input.set("45")
+        host.action(rect(65.0,50.0,80.0,30.0),"scene-input")
+        a.handle(mut host,Event { kind:DOWN,window:1,x:150.0,y:90.0,button:1,clicks:2 })?
+        assert a.scenes.options.rotation[1] == 0.0 && a.field.is_empty() && a.scenes.settings
+        a.field = "scene-input"
+        a.scenes.field = 0
+        a.input.set("")
+        a.handle(mut host,Event { kind:TEXT_EDITING,window:1,text:"英雄" })?
+        a.handle(mut host,Event { kind:KEY_DOWN,window:1,key:13 })?
+        assert a.field == "scene-input" && a.input.marked_line == "英雄"
+    }
+}
+
+test "placement zoom ignores horizontal trackpad movement and keeps the camera still during transforms" {
+    let paths = Paths { config:"",data:"",database:"",cache:"",assets:"" }
+    let host = Ui { window:0,id:1,renderer:0,root:"",regular:"",bold:"",mx:100.0,my:100.0 }
+    let a = App { paths:move paths,s:Settings {},catalog:[],grass:blank(0,0),hand:true,sidebar:false }
+    a.volume = rect(0.0,0.0,300.0,300.0)
+    let wheel = Event { kind:WHEEL,window:1,dy:1.0 }
+    let distance = a.camera.distance
+    a.scroll_view(host,wheel)
+    assert a.camera.distance == distance
+    a.placement.active = true
+    a.drag = "axis"
+    a.scroll_view(host,wheel)
+    assert a.camera.distance == distance
+    a.drag = ""
+    a.scroll_view(host,wheel)
+    assert a.camera.distance < distance
+    a.scroll_view(host,Event { kind:WHEEL,window:1,dx:1.0,ctrl:true })
+    a.scroll_view(host,Event { kind:WHEEL,window:1,dy:0.25,ctrl:true,wheel_step:false })
+    assert a.s.interface_zoom == 100 && !a.config_dirty
+    a.scroll_view(host,Event { kind:WHEEL,window:1,dy:0.25,ctrl:true,wheel_step:true })
+    assert a.s.interface_zoom == 110 && a.config_dirty
+}
+
+test "extra mouse buttons cannot invoke dialog actions or end another button's drag" {
+    provide { std.sys.Host,Native,FileMove,std.os.Libc,ui.desktop.DesktopSys,ui.desktop.Host.Live } {
+        let paths = Paths { config:"",data:"",database:"",cache:"",assets:"" }
+        let host = Ui { window:0,id:1,renderer:0,root:"",regular:"",bold:"" }
+        let a = App { paths:move paths,s:Settings {},catalog:[],grass:blank(0,0) }
+        host.action(rect(0.0,0.0,100.0,100.0),"quit")
+        let click = Event { kind:DOWN,window:1,x:22.0,y:22.0,button:3 }
+        a.handle(mut host,click)?
+        assert !a.stopped
+        a.drag = "entry"
+        a.drag_button = 1
+        a.drag_path = "src.png"
+        a.drag_over = "folder"
+        a.handle(mut host,click)?
+        a.handle(mut host,Event { kind:UP,window:1,x:22.0,y:22.0,button:3 })?
+        assert a.drag == "entry" && !a.stopped
+        a.gallery = true
+        a.handle(mut host,Event { kind:KEY_DOWN,window:1,key:27 })?
+        assert a.drag.is_empty() && a.drag_path.is_empty() && a.drag_over.is_empty() && a.gallery
+        a.drag = "entry"
+        a.drag_button = 1
+        a.drag_path = "src.png"
+        a.drag_over = "folder"
+        a.handle(mut host,Event { kind:BLUR,window:1 })?
+        assert a.drag.is_empty() && a.drag_button == 0 && a.drag_path.is_empty() && a.drag_over.is_empty()
+    }
+}
+
+test "a scrolled color picker clips hits but keeps the full color scale" {
+    provide { std.sys.Host,Native,FileMove,std.os.Libc,ui.desktop.DesktopSys,ui.desktop.Host.Live } {
+        let paths = Paths { config:"",data:"",database:"",cache:"",assets:"" }
+        let a = App { paths:move paths,s:Settings { square_color_picker:true },catalog:[],grass:blank(0,0) }
+        let host = Ui { window:0,id:1,renderer:0,root:"",regular:"",bold:"" }
+        host.clip(rect(10.0,50.0,90.0,50.0))
+        host.action(rect(10.0,0.0,100.0,100.0),"color-plane")
+        host.unclip()
+        assert host.target(60.0,40.0).is_none() && host.target(101.0,60.0).is_none()
+        a.handle(mut host,Event { kind:DOWN,window:1,x:60.0,y:75.0,button:1 })?
+        assert a.hsv[1] == 0.5 && a.hsv[2] == 0.25
     }
 }

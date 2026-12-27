@@ -6,6 +6,11 @@ pub fn main() -> u8 needs { std.sys.Host } {
         if result is .Err(err) {
             report_startup_failure(err.message)
             std.sys.Stdio.eprintln(err.message)
+            // An update child has to exit before the helper can roll back.
+            let helper = std.sys.Env.arg(0) == .Some(APPLY_UPDATE.clone())
+            if std.sys.Env.var(STARTUP_JOB).is_none() && (!helper || interactive_update_helper()) {
+                let _ = Native.show_error(0x10,c"AE Skin 3D",nul(err.message),0)
+            }
             return 1
         }
         0
@@ -31,13 +36,15 @@ priv fn run() needs { Native, FileMove, WindowsTrust, std.os.Libc, ui.desktop.Ho
     let root = if embedded.is_empty() { asset_root()? } else { embedded.clone() }
     let paths = paths(root)?
     let settings = load_settings(paths.config)?
-    if settings.skin_directories.is_empty() && !setup(paths,mut settings)? { return }
+    let pending_files: Vec<str> = []
+    if settings.skin_directories.is_empty() && !setup(paths,mut settings,mut pending_files)? { return }
     let app = App.new(move paths,move settings)?
+    app.pending_documents = move pending_files
     defer App.release(move app)
     let index = 0u64
     while std.sys.Env.arg(index) is .Some(file) {
         if exists(file) {
-            if (try app.open_file(file,true)) is .Err(err) { app.message(err.message) }
+            if (try app.open_path(file)) is .Err(err) { app.message(err.message) }
         }
         index += 1
     }
@@ -88,6 +95,7 @@ pub fn App.pump(mut a: App, mut ui: Ui, idle: i32 = 65) needs { Native,FileMove,
     a.wayland.dispatch()
     a.poll_sampler()
     a.poll_menu(mut ui)
+    a.open_pending_documents(ui)
     a.advance_walk()
     let moving = a.continue_drag(ui)
     let animating = a.animate_gallery()
@@ -241,15 +249,16 @@ priv fn read_world(key: str, root: str, cache: Option<WorldAssets>) -> PreparedW
     PreparedWorld { world:move world, resources:.Some(move resources) }
 }
 
-priv fn App.wants_world(a: App, key: str) -> bool {
+priv fn App.wants_world(a: App, key: str, request: u64) -> bool {
     if a.stopped { return false }
-    a.pending_scene == key
+    a.scene_request == request && a.pending_scene == key
 }
 
 /// Keep the previous scene usable while the next one is built. A switch
 /// or cancellation cannot publish a stale mesh or register a failed import.
 priv fn App.prepare_world(mut a: App, mut ui: Ui, key: str)
     needs { Native,FileMove, ui.desktop.Host, std.sys.Host, std.tasks.Tasks } {
+    let request = a.scene_request
     let root = a.paths.assets.clone()
     let cache = std.mem.replace(mut a.assets,.None)
     let done = std.sync.Channel.new<u8>(1)
@@ -262,8 +271,8 @@ priv fn App.prepare_world(mut a: App, mut ui: Ui, key: str)
         }
         // Worker completion does not generate an SDL event. Check again
         // within a frame instead of waiting out the normal idle timeout.
-        while a.wants_world(key) && done.try_recv().is_err() { a.pump(mut ui,6) }
-        if !a.wants_world(key) { job.cancel() }
+        while a.wants_world(key,request) && done.try_recv().is_err() { a.pump(mut ui,6) }
+        if !a.wants_world(key,request) { job.cancel() }
         else {
             match job.join_ok() {
                 .Ok(loaded) => {
@@ -280,6 +289,7 @@ priv fn App.prepare_world(mut a: App, mut ui: Ui, key: str)
                 },
                 .Err(err) => {
                     a.cancel_scene()
+                    a.scene_error = err.message.clone()
                     a.message(err.message)
                 },
             }

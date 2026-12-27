@@ -134,7 +134,11 @@ pub struct Settings {
 }
 
 pub fn Settings.scene_key(s: Settings) -> str {
-    if s.scene == "litematica" { return s.litematic_path.clone() ?? "studio" }
+    if s.scene == "litematica" {
+        if s.litematic_path is .Some(path) { if custom_scene(path) { return path.clone() } }
+        return "studio"
+    }
+    if s.scene.is_empty() { return "studio" }
     s.scene.clone()
 }
 
@@ -155,7 +159,7 @@ pub fn Settings.register(mut s: Settings, key: str) {
 
 pub fn Settings.activate(mut s: Settings, key: str) {
     let current = s.scene_key()
-    if current == key { return }
+    if key.is_empty() || current == key { return }
     s.register(key)
     let .Some(index) = s.scene_index(key) else { return }
     if s.scene_index(current) is .Some(old) {
@@ -204,11 +208,30 @@ pub fn Settings.normalize(mut s: Settings) {
     s.darken_lighten_exposure = std.num.clamp(s.darken_lighten_exposure, 0.0, 1.0)
     s.noise_saturation = std.num.clamp(s.noise_saturation, 0.0, 1.0)
     s.flood_fill_threshold = std.num.clamp(s.flood_fill_threshold, 0.0, 1.0)
-    s.scene_time %= 24000
-    if s.scene_rotation.len() != 3 { s.scene_rotation = [0.0, 0.0, 0.0] }
-    if s.scene_position.len() != 3 { s.scene_position = [0.0, 0.0, 0.0] }
     if s.checkerboard_colors.len() != 2 { s.checkerboard_colors = Settings {}.checkerboard_colors }
     s.restore_scenes()
+}
+
+/// Old schematic placements could explicitly store [0,0,0] before there
+/// was a position_set flag. A missing array means to use the world spawn.
+/// Check field presence only when migrating an old scene file.
+priv fn Settings.legacy_scene_positions(mut s: Settings, bytes: [u8]) {
+    if s.scene_rotation_version != 0 || (s.litematic_path.is_none() && s.scene_catalog.is_empty()) { return }
+    let fields = std.json.decode_bytes<Map<str,std.json.Value>>(bytes) ?? { return }
+    if (custom_scene(s.scene_key()) || s.scene_catalog.is_empty()) &&
+       fields.contains("scene_position") && !fields.contains("scene_position_set") {
+        s.scene_position_set = true
+    }
+    let entries = fields.lookup_str("scene_catalog") ?? { return }
+    for i in 0..s.scene_catalog.len() {
+        if !custom_scene(s.scene_catalog[i].key()) { continue }
+        let entry = entries.at_view(i) ?? { continue }
+        let saved = entry.get_view("options") ?? { continue }
+        if saved.get_view("position").is_none() || saved.get_view("position_set").is_some() { continue }
+        let .Some(options) = s.scene_catalog[i].options.clone() else { continue }
+        options.position_set = true
+        s.scene_catalog[i].options = .Some(move options)
+    }
 }
 
 pub fn load_settings(path: str) -> Settings needs { std.sys.Fs } fails { Error } {
@@ -216,6 +239,7 @@ pub fn load_settings(path: str) -> Settings needs { std.sys.Fs } fails { Error }
     if exists(path) {
         let bytes = read_file(path, 16777216)?
         settings = decode_settings(bytes,path)?
+        settings.legacy_scene_positions(bytes)
     }
     settings.normalize()
     settings

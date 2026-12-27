@@ -22,6 +22,41 @@ test "perspective raster interpolates texture coordinates, clips behind the eye 
     assert clipped.hit(30,15).is_none()
 }
 
+test "a translucent box blends both sides and samples the nearer one from either direction" {
+    let model = test_box_model()?
+    let img = blank(8,4)
+    let front = [220u8,10,30,128]
+    let back = [60u8,40,250,128]
+    let clear = [0u8,0,0,255]
+    for i in 0..32u64 { put(mut img,i,if i%8 < 4 { front } else { back }) }
+    for turned in [false,true] {
+        let cam = Camera { distance:14.0 }
+        if turned { cam.snap_direction(math.Vec3.Z) }
+        let view = View.new(model,cam,ViewOptions { transparency:.All },41,41)
+        let frame = Frame.new(41,41,clear)
+        frame.model(view,model,img)
+        let color = if turned { over(back,over(front,clear)) } else { over(front,over(back,clear)) }
+        assert texel(frame.pixels,20,20) == color
+        let .Some(hit) = frame.hit(20,20,true) else { fail problem("Missing box") }
+        assert hit.face == (if turned { 5u64 } else { 4u64 })
+    }
+}
+
+test "a ghost quad has uniform opacity across its shared triangle edge and never takes a hit" {
+    let frame = Frame.new(8,8,[0,0,0,255])
+    let img = blank(1,1)
+    put(mut img,0,[255,0,0,255])
+    let q = Quad { p:[
+        math.Vec3.new(-1.0,1.0,-1.0),math.Vec3.new(1.0,1.0,-1.0),
+        math.Vec3.new(1.0,-1.0,-1.0),math.Vec3.new(-1.0,-1.0,-1.0)
+    ], uv:[math.Vec2.ZERO;4] }
+    frame.quad(q,Projection.new(8,8,90.0,0.1),img,Material { ghost:true,editable:true,id:surface_id(0,0,false) })
+    for y in 0..8u32 {
+        for x in 0..8u32 { assert texel(frame.pixels,x,y) == [63,0,0,255] }
+    }
+    assert frame.hit(3,3).is_none() && frame.hit(3,3,true).is_none()
+}
+
 priv fn fixture(name: str) -> image.Image needs { std.sys.Fs } fails { Error } {
     skin_png(read_file("tests/fixtures/steve-$name-v2.1.0.0.png")?)?
 }

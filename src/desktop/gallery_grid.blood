@@ -11,21 +11,26 @@ pub fn gallery_width(viewport: f32, tree: f32, choice: f32) -> f32 {
 
 priv fn App.gallery_header(a: App, mut host: Ui, r: Rect, tree: bool) needs { Native,std.sys.Fs } {
     let t = host.colors
-    let title = host.tr("Gallery")
+    // Leave all five actions accessible even at 200% interface zoom.
+    let compact = r.w < 480.0
+    let back = r.right()-if compact { 46.0f32 } else { 145.0f32 }
+    let actions = back-166.0
+    let title = host.shortened(host.tr("Gallery"),actions-r.x-74.0,20)
     let y = r.y+14.0
     host.text(title,r.x+16.0,y+14.0,t.text,20)
     let x = r.x+host.width(title,20)+30.0
     host.divider(x,y+14.0)
-    if r.w >= 565.0 {
+    if r.w >= 565.0 && x+120.0 <= actions {
         host.labeled(rect(x+12.0,y,108.0,28.0),"sidebar","Folder tree","gallery-tree",0,tree,.Action)
     } else { host.icon_button(rect(x+10.0,y,30.0,28.0),"sidebar","gallery-tree","Folder tree",tree) }
     for j in 0..5u64 {
         let id = ["new","project","folder-plus","import","download"][j]
-        host.icon_button(rect(r.right()-311.0+j.to_f32()*30.0,y,30.0,28.0),id,id,
+        host.icon_button(rect(actions+j.to_f32()*30.0,y,30.0,28.0),id,id,
                        ["New skin","New project","New folder","Import skins","Import player"][j])
     }
-    host.divider(r.right()-154.0,y+14.0)
-    host.labeled(rect(r.right()-145.0,y,129.0,28.0),"arrow-left","Back to editor","gallery-close")
+    host.divider(back-9.0,y+14.0)
+    if compact { host.icon_button(rect(back,y,30.0,28.0),"arrow-left","gallery-close","Back to editor") }
+    else { host.labeled(rect(back,y,129.0,28.0),"arrow-left","Back to editor","gallery-close") }
     host.fill(rect(r.x,r.bottom()-1.0,r.w,1.0),t.line)
 }
 
@@ -110,21 +115,32 @@ priv fn App.gallery_roots(mut a: App, mut host: Ui, area: Rect) needs { Native,s
 }
 
 priv fn App.select_gallery_item(mut a: App) needs { std.sys.Fs } {
-    if !a.browser.select_first { return }
-    a.browser.select_first = false
-    let first: Option<u64> = .None
-    for i in a.browser.list.items {
-        if a.library[i].kind == .Folder { continue }
-        if a.library[i].path == a.browser.selection && a.browser.texture.w > 0 { return }
-        if first.is_none() { first = .Some(i) }
+    // Resolve the cached row by path again if a rescan moved its index.
+    // On ordinary redraws the only work is comparing revision metadata.
+    let j = a.browser.preview_index
+    let selected: Option<u64> = .None
+    if a.browser.selection.is_empty() {
+        if a.browser.preview_key.is_some() { a.browser.clear_preview(); a.browser.select_first = true }
+    } else {
+        if j < a.library.len() && a.library[j].path == a.browser.selection && a.library[j].kind != .Folder {
+            selected = .Some(j)
+        } else {
+            selected = a.library.find_index { item => item.path == a.browser.selection && item.kind != .Folder }
+        }
+        if selected.is_none() { a.browser.clear_preview(); a.browser.select_first = true }
     }
-    if first is .Some(j) {
-        if (try a.gallery_select(j)).is_err() { a.browser.texture = blank(0,0) }
-    } else if !a.browser.filter.is_empty() || !exists(a.browser.selection) {
-        a.browser.texture = blank(0,0)
-        a.browser.project = .None
-        a.browser.selection = ""
-        a.browser.playing = false
+    if a.browser.select_first {
+        let list = a.browser.list
+        if selected.is_none() || !list.items.contains(selected ?? 0) {
+            if list.folders < list.items.len() { selected = .Some(list.items[list.folders]) }
+            else if !a.browser.filter.is_empty() { selected = .None; a.browser.clear_preview() }
+        }
+    }
+    a.browser.select_first = false
+    if selected is .Some(i) {
+        a.browser.preview_index = i
+        if a.browser.preview_key == .Some(a.card_key(i,true)) { return }
+        a.gallery_select(i,true) ?? { return }
     }
 }
 
@@ -143,11 +159,11 @@ pub fn App.draw_gallery(mut a: App, mut host: Ui, r: Rect) needs { Native, std.s
     let height = if stacked { 320.0f32 } else { viewport.h }
     let sidebar = if tree { 210.0f32 } else { 0.0f32 }
     a.browser.tree = rect(r.x,top,sidebar,height)
+    a.update_gallery_list()
     if tree { a.gallery_tree(mut host,a.browser.tree) }
     let width = if stacked { 0.0f32 } else { gallery_width(r.w,sidebar,a.browser.split) }
     if !stacked && a.browser.split == 0.0 { a.browser.split = width }
     let column = rect(r.x+sidebar,top,r.w-sidebar-width,height)
-    a.update_gallery_list()
     a.select_gallery_item()
     let count = a.browser.list.items.len()
     a.browser.roots = ZERO_RECT
@@ -222,4 +238,51 @@ test "gallery uses fixed cards and leaves room for the folder tree" {
     assert gallery_width(1170.0,0.0,0.0) == 456.0
     assert gallery_width(805.0,210.0,0.0) == 320.0
     assert gallery_width(805.0,210.0,500.0) == 395.0
+}
+
+test "gallery detail follows replacement, decoding failure and unsaved edits without reloading on every frame" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("Skins")?
+        ensure_dir(root)?
+        let paths = Paths { config:"",data:"",database:temp.join("library.db")?,cache:"",assets:"." }
+        let a = App { paths:move paths,s:Settings { skin_directories:[root.clone()] },
+                      catalog:model_catalog("."),grass:blank(0,0),gallery:true }
+        let path = join_path(root,"Sample.png")
+        let img = blank(64,64)
+        let bytes = encoded(img)?
+        create_file(path,bytes)?
+        a.refresh()
+        a.gallery_folder(root)
+        a.update_gallery_list()
+        a.select_gallery_item()
+        assert a.browser.selection == path && a.browser.texture.w == 64
+        let revision = a.gallery_revision
+        a.s.gallery_skin_maps = !a.s.gallery_skin_maps
+        a.select_gallery_item()
+        assert a.gallery_revision == revision
+        replace_file(path,"broken",digest(bytes))?
+        a.refresh()
+        a.update_gallery_list()
+        a.select_gallery_item()
+        assert a.browser.texture.w == 0 && !a.browser.preview_error.is_empty() && a.browser.preview == ZERO_RECT
+        put(mut img,4,[42,120,144,255])
+        replace_file(path,encoded(img)?,digest("broken"))?
+        a.refresh()
+        a.update_gallery_list()
+        a.select_gallery_item()
+        assert a.browser.texture.pixels == img.pixels && a.browser.preview_error.is_empty()
+        open_document(mut a.editor,a.paths,path)?
+        a.select_gallery_item()
+        a.browser.camera.yaw = 1.42
+        a.editor.begin()
+        let _ = a.editor.paint(4,0,Paint {},Brush.new(1,false))
+        a.editor.end()
+        a.select_gallery_item()
+        assert texel(a.browser.texture,4,0) == [255,255,255,255]
+        assert a.editor.replay(false).is_some()
+        a.select_gallery_item()
+        assert a.browser.texture.pixels == img.pixels && a.browser.camera.yaw == 1.42
+    }
 }

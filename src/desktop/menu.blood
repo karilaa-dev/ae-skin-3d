@@ -246,8 +246,12 @@ pub fn App.show_menu(mut a: App, id: str, arg: u64 = 0) {
     a.popup_arg = arg
     a.popup_index = .None
     a.popup_scroll = 0.0
-    a.hover = .None
-    a.invalidate()
+    a.redraw = true
+    if a.hover.is_some() || a.face.is_some() {
+        a.hover = .None
+        a.face = .None
+        a.refresh_hover()
+    }
 }
 
 pub fn App.draw_menu(mut a: App, mut ui: Ui) needs { Native, std.sys.Fs } {
@@ -256,7 +260,7 @@ pub fn App.draw_menu(mut a: App, mut ui: Ui) needs { Native, std.sys.Fs } {
     let m = a.menu()
     let t = ui.colors
     let picking = picking_model(a.popup)
-    let find = picking && !a.picker.search.value.is_empty()
+    let find = picking && (!a.picker.search.value.is_empty() || !a.picker.search.marked_line.is_empty())
     let header = if find { 37.0f32 } else { 0.0f32 }
     if picking && !a.picker.listening { a.picker.listening = Native.start_text(ui.window) }
     let height = 10.0f32+header
@@ -277,11 +281,10 @@ pub fn App.draw_menu(mut a: App, mut ui: Ui) needs { Native, std.sys.Fs } {
     ui.action(box,"ignore")
     if find {
         let text = rect(box.x+6.0,box.y+6.0,box.w-12.0,29.0)
-        let empty = a.picker.search.value.is_empty()
         let hint = if a.picker.folder.is_empty() { "Search models…" } else { a.picker.folder.clone() }
-        ui.input_line(rect(text.x,text.y,text.w-if empty { 0.0f32 } else { 30.0f32 },text.h),
-                      "picker-find",field_text(a.picker.search),hint,field_cursor(a.picker.search),!empty)
-        if !empty { ui.icon_button(rect(text.right()-28.0,text.y,28.0,29.0),"x","picker-clear","Clear search") }
+        ui.input_line(rect(text.x,text.y,text.w-30.0,text.h),
+                      "picker-find",field_text(a.picker.search),hint,field_cursor(a.picker.search),true)
+        ui.icon_button(rect(text.right()-28.0,text.y,28.0,29.0),"x","picker-clear","Clear search")
     }
     let area = rect(box.x+5.0,box.y+5.0+header,box.w-10.0,box.h-10.0-header)
     ui.clip(area)

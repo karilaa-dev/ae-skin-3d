@@ -73,20 +73,38 @@ pub fn sky_pixel(src: image.Image, day: Day, fog: math.Vec3, eye: math.Vec3, ray
     float_pixel(sky)
 }
 
-pub fn Frame.sky(mut f: Frame, view: View, src: image.Image, day: Day) {
-    if src.w < 256 || src.h < 288 { return }
-    let inverse = view.world_eye.try_inverse() ?? { return }
+@derive(Copy)
+struct SkyRaster {
+    inverse: math.Mat4
+    eye: math.Vec3
+    step: math.Vec3
+    projection: Projection
+    day: Day
+    fog: math.Vec3
+}
+
+fn SkyRaster.new(view: View, src: image.Image, day: Day) -> Option<SkyRaster> {
+    if src.w < 256 || src.h < 288 { return .None }
+    let inverse = view.world_eye.try_inverse() ?? { return .None }
     let eye = inverse.transform_point3(math.Vec3.ZERO)
     let forward = inverse.transform_vector3(math.Vec3.NEG_Z).normalize_or_zero()
     let fog = day.fog(forward.x)
-    if f.live { f.geometry.sky(view,inverse,eye,fog,day); return }
     let step = inverse.transform_vector3(math.Vec3.X).scale(1.0 / view.world_projection.focal)
-    for y in 0..f.pixels.h {
-        let base = inverse.transform_vector3(view.world_projection.ray(0.5,y.to_f32()+0.5))
-        let row = y.to_u64()*f.pixels.w.to_u64()
-        for x in 0..f.pixels.w {
-            let ray = base.add(step.scale(x.to_f32())).normalize_or_zero()
-            put(mut f.pixels,row+x.to_u64(),sky_pixel(src,day,fog,eye,ray))
-        }
-    }
+    .Some(SkyRaster { inverse,eye,fog,day,step,projection:view.world_projection })
+}
+
+fn SkyRaster.row(s: SkyRaster, y: u32) -> math.Vec3 {
+    s.inverse.transform_vector3(s.projection.ray(0.5,y.to_f32()+0.5))
+}
+
+fn SkyRaster.sample(s: SkyRaster, src: image.Image, base: math.Vec3, x: u32) -> [u8;4] {
+    let ray = base.add(s.step.scale(x.to_f32())).normalize_or_zero()
+    sky_pixel(src,s.day,s.fog,s.eye,ray)
+}
+
+pub fn Frame.sky(mut f: Frame, view: View, src: image.Image, day: Day) {
+    let sky = SkyRaster.new(view,src,day) ?? { return }
+    if f.live { f.geometry.sky(view,sky.inverse,sky.eye,sky.fog,day); return }
+    f.pending_sky = .Some(sky)
+    f.finish_sky(src,false)
 }

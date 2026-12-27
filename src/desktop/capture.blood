@@ -77,7 +77,7 @@ pub fn App.deliver_capture(mut a: App) needs { Native, ui.desktop.Host, std.sys.
             let dest = if extension(file).is_empty() { "$file.png" } else { file.clone() }
             if extension(dest) != "png" { fail problem("Use a PNG filename") }
             if (a.editor.docs.any { d => d.path == dest }) { fail problem("Choose a file outside the open skins") }
-            save_bytes(dest,bytes)?
+            save_bytes(dest,bytes,dest == file)?
             a.message("Screenshot saved")
         }
     } else {

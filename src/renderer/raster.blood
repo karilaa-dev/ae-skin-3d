@@ -11,6 +11,11 @@ pub struct Frame {
     priv paint_depth: Vec<f32>
     priv paint_id: Vec<u64>
     priv sample_id: Vec<u64>
+    // Software equivalent of the GPU backdrop. Before the skin is drawn,
+    // every world pixel has equal paint and display depth and no hit ID.
+    priv world_pixels: Vec<u8> = []
+    priv world_depth: Vec<f32> = []
+    pending_sky: Option<SkyRaster> = .None
 }
 
 pub fn Frame.width(f: Frame) -> u32 { if f.live { f.geometry.width } else { f.pixels.w } }
@@ -25,12 +30,49 @@ pub fn Frame.begin(mut f: Frame, live: bool, width: u32, height: u32, background
         f = Frame.new(width,height,background)
     } else {
         f.geometry.reset(width,height,background)
-        for i in 0..f.depth.len() {
-            f.depth[i] = 0.0
-            f.paint_depth[i] = 0.0
-            f.paint_id[i] = 0
-            f.sample_id[i] = 0
-            put(mut f.pixels,i,background)
+        std.slice.fill(mut f.depth,0.0f32)
+        std.slice.fill(mut f.paint_depth,0.0f32)
+        std.slice.fill(mut f.paint_id,0u64)
+        std.slice.fill(mut f.sample_id,0u64)
+        for i in 0..f.depth.len() { put(mut f.pixels,i,background) }
+    }
+}
+
+fn Frame.discard_world(mut f: Frame) {
+    f.world_pixels = []
+    f.world_depth = []
+}
+
+fn Frame.remember_world(mut f: Frame) {
+    // At most 48 MiB for a 3072 × 2048 software preview.
+    if f.live || f.depth.len() > 6291456 { return }
+    if f.world_depth.len() != f.depth.len() {
+        f.world_pixels = f.pixels.pixels.clone()
+        f.world_depth = f.depth.clone()
+    } else {
+        let _ = std.slice.copy_from(mut f.world_pixels,f.pixels.pixels)
+        let _ = std.slice.copy_from(mut f.world_depth,f.depth)
+    }
+}
+
+fn Frame.restore_world(mut f: Frame) -> bool {
+    if f.live || f.world_depth.is_empty() || f.world_depth.len() != f.depth.len() { return false }
+    let _ = std.slice.copy_from(mut f.pixels.pixels,f.world_pixels)
+    let _ = std.slice.copy_from(mut f.depth,f.world_depth)
+    let _ = std.slice.copy_from(mut f.paint_depth,f.world_depth)
+    true
+}
+
+// All depth-writing fragments already contain their final background.
+// Skip the cost of the clouds, sun, moon and stars behind solid ground.
+fn Frame.finish_sky(mut f: Frame, atlas: image.Image, gaps_only: bool) {
+    let sky = std.mem.replace(mut f.pending_sky,.None) ?? { return }
+    for y in 0..f.pixels.h {
+        let base = sky.row(y)
+        let row = y.to_u64()*f.pixels.w.to_u64()
+        for x in 0..f.pixels.w {
+            let i = row+x.to_u64()
+            if !gaps_only || f.depth[i] == 0.0 { put(mut f.pixels,i,sky.sample(atlas,base,x)) }
         }
     }
 }
@@ -56,9 +98,19 @@ pub struct Hit {
 }
 
 priv const ACCESSORY_BIT: u64 = 0x4000000000000000
+priv const FLAT_LAYER_BIT: u64 = 0x8000000000000000
 
 pub fn surface_id(part: u64, side: u64, accessory: bool) -> u64 {
     ((part + 1) << 35) | (side << 32) | (if accessory { ACCESSORY_BIT } else { 0 })
+}
+
+/// A raised wall takes precedence over its own flat editing surface.
+/// Two flat faces still compete by depth, including when the base is hidden
+/// and the far face was submitted first. The tag is outside the Hit fields.
+fn paint_target(current: u64, id: u64, editable: bool, pick_only: bool) -> Option<u64> {
+    if !pick_only { return .Some(if editable { id } else { 0u64 }) }
+    if !editable || id == 0 || (current & FLAT_LAYER_BIT == 0 && (current >> 35) == (id >> 35)) { return .None }
+    .Some(id | FLAT_LAYER_BIT)
 }
 
 pub fn Frame.hit(f: Frame, x: i32, y: i32, sample: bool = false) -> Option<Hit> {
@@ -161,6 +213,9 @@ pub fn Frame.ground_rows(mut f: Frame, view: View, floor: Quad, src: image.Image
     let step = inv.transform_vector3(math.Vec3.X).scale(1.0/p.focal)
     if step.y != 0.0 { return false }
     let origin = inv.transform_point3(math.Vec3.ZERO).sub(floor.p[0])
+    // The studio floor is one-sided. Let the user orbit underneath a skin
+    // to paint the soles, matching the culled triangles in the live view.
+    if origin.y <= 0.0 { return true }
     let width = floor.p[1].x-floor.p[0].x
     let height = floor.p[0].z-floor.p[3].z
     let du = (floor.uv[1].x-floor.uv[0].x)/width
@@ -199,7 +254,7 @@ pub fn Frame.ground_rows(mut f: Frame, view: View, floor: Quad, src: image.Image
     true
 }
 
-priv fn triangle(mut f: Frame, a: Vertex, b: Vertex, c: Vertex, src: image.Image, mat: Material) {
+priv fn triangle(mut f: Frame, a: Vertex, b: Vertex, c: Vertex, src: image.Image, mat: Material, sky_atlas: image.Image) {
     let w = if f.live { f.geometry.width.to_f32() } else { f.pixels.w.to_f32() }
     let h = if f.live { f.geometry.height.to_f32() } else { f.pixels.h.to_f32() }
     let bx = b.x - a.x
@@ -229,7 +284,11 @@ priv fn triangle(mut f: Frame, a: Vertex, b: Vertex, c: Vertex, src: image.Image
             let dx = x.to_f32() + 0.5 - a.x
             let wb = (dx * cy - dy * cx) * inv
             let wc = (dy * bx - dx * by) * inv
-            if wb < -0.0000005 || wc < -0.0000005 || wb + wc > 1.0000005 { continue }
+            // Ghosts leave depth untouched. Give each shared fan edge to
+            // exactly one triangle so the diagonal doesn't blend twice.
+            if mat.ghost {
+                if wb < 0.0 || wc <= 0.0 || wb + wc > 1.0 { continue }
+            } else if wb < -0.0000005 || wc < -0.0000005 || wb + wc > 1.0000005 { continue }
             let i = row + x
             let z = a.z + (b.z - a.z) * wb + (c.z - a.z) * wc
             let d = bias + z
@@ -248,9 +307,11 @@ priv fn triangle(mut f: Frame, a: Vertex, b: Vertex, c: Vertex, src: image.Image
             let rgba = pixel_at(src, ty * src.w.to_u64() + tx)
             let alpha = if mat.solid { 255u8 } else { rgba[3] }
             let id = if mat.id == 0 { 0u64 } else { mat.id | (ty << 16) | tx }
-            if !mat.ghost && d > f.paint_depth[i] && !(mat.pick_only && (f.paint_id[i] >> 35) == (id >> 35)) && ((mat.editable && !mat.masked) || alpha > mat.alpha_cutoff) {
-                f.paint_depth[i] = d
-                f.paint_id[i] = if mat.editable { id } else { 0 }
+            if !mat.ghost && d > f.paint_depth[i] && ((mat.editable && !mat.masked) || alpha > mat.alpha_cutoff) {
+                if paint_target(f.paint_id[i],id,mat.editable,mat.pick_only) is .Some(target) {
+                    f.paint_depth[i] = d
+                    f.paint_id[i] = target
+                }
             }
             if mat.pick_only || alpha <= mat.alpha_cutoff || d <= f.depth[i] { continue }
             if mat.ghost { alpha /= 4 }
@@ -263,7 +324,17 @@ priv fn triangle(mut f: Frame, a: Vertex, b: Vertex, c: Vertex, src: image.Image
                 color = float_pixel(rgb_float(color).lerp(mat.fog,fog))
                 color[3] = alpha
             }
-            if alpha < 255 { color = over(color, pixel_at(f.pixels, i)) }
+            if alpha < 255 {
+                let back = pixel_at(f.pixels,i)
+                // A translucent fragment can be the first to cover a ray.
+                // Blend it against the actual sky, then keep normal ordering.
+                if f.depth[i] == 0.0 {
+                    if f.pending_sky is .Some(sky) {
+                        back = sky.sample(sky_atlas,sky.row(y.to_u32()),x.to_u32())
+                    }
+                }
+                color = over(color,back)
+            }
             put(mut f.pixels, i, color)
             if !mat.ghost {
                 f.depth[i] = d
@@ -276,6 +347,10 @@ priv fn triangle(mut f: Frame, a: Vertex, b: Vertex, c: Vertex, src: image.Image
 /// Clip the whole polygon to the camera depth range before triangulation. This
 /// also handles a hand crossing the camera and looking down a long floor.
 pub fn Frame.quad(mut f: Frame, q: Quad, proj: Projection, src: image.Image, mat: Material) {
+    f.textured_quad(q,proj,src,mat,src)
+}
+
+fn Frame.textured_quad(mut f: Frame, q: Quad, proj: Projection, src: image.Image, mat: Material, sky_atlas: image.Image) {
     if src.w == 0 || src.h == 0 { return }
     let points = [Vertex {}; 6]
     let n: u64 = 0
@@ -302,5 +377,5 @@ pub fn Frame.quad(mut f: Frame, q: Quad, proj: Projection, src: image.Image, mat
         last = i
     }
     if n < 3 { return }
-    for i in 2..n { triangle(mut f, points[0], points[i - 1], points[i], src, mat) }
+    for i in 2..n { triangle(mut f, points[0], points[i - 1], points[i], src, mat,sky_atlas) }
 }

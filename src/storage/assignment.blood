@@ -6,20 +6,21 @@ priv fn store_choice(mut doc: Document, paths: Paths, from: str, to: str) -> boo
     if doc.read_only { fail problem("This skin is read-only") }
     if doc.project.model != from { fail problem("The selected model has changed") }
     if doc.layered {
-        let saved = load_project(doc.path)?
-        if saved.digest != doc.digest || saved.project.model != doc.stored_model { fail problem("The project changed on disk") }
-        let img = saved.project.layers[0].texture
-        if img.w != doc.width() || img.h != doc.height() { return false }
+        let saved = check_project(doc.path,doc.digest,"The project changed on disk")?
+        if saved.manifest.model != doc.stored_model { fail problem("The project changed on disk") }
+        if saved.size != [doc.width(),doc.height()] { return false }
         if doc.stored_model != to {
             // Retain unknown fields and the original version. A model-only
             // change must never rewrite layers, reference images or presets.
             let file = join_path(doc.path,MANIFEST)
-            let data = read_file(file,16777216)?
-            if digest(data) != saved.manifest_hash { fail problem("The project changed on disk") }
-            let fields = std.json.decode_bytes<Map<str,std.json.Value>>(data) ?? { fail problem("Invalid project manifest") }
+            let fields = std.json.decode_bytes<Map<str,std.json.Value>>(saved.data) ?? { fail problem("Invalid project manifest") }
             fields.insert("model",.Str(to.clone()))
-            replace_file(file,std.json.encode_pretty(fields),saved.manifest_hash)?
-            doc.digest = load_project(doc.path)?.digest
+            let data = encode_manifest(fields)?
+            replace_file(file,data,std.enc.hex_str(saved.hashes[0..32]))?
+            // Keep the source hashes we verified. A concurrent outside edit
+            // must still conflict with the next save, even after assignment.
+            let _ = std.slice.copy_from(mut saved.hashes[0..32],std.crypto.sha256(data))
+            doc.digest = digest(saved.hashes)
         }
     } else {
         let data = read_file(doc.path)?
@@ -58,6 +59,7 @@ test "gallery model changes preserve active tab, project layers, external edits 
         let paths = Paths { database: temp.join("test.db")?,cache:"",config:"",assets:".",data:"" }
         let p = Project.new("Base",blank(64,64))
         p.model = STEVE.clone()
+        p.notes.push(Note { kind:.Reference,id:2,name:"Guide",reference:blank(8,16) })
         let _ = save_project(dir,p,"")?
         let e = Editor {}
         let _ = e.open("active",p.clone(),false,false)
@@ -70,6 +72,7 @@ test "gallery model changes preserve active tab, project layers, external edits 
         assert e.active == 0 && e.docs[1].dirty()
         let on_disk = load_project(dir)?
         assert on_disk.project.model == ALEX && on_disk.project.layers.len() == 1
+        assert on_disk.digest == e.docs[1].digest && on_disk.project.notes[0].reference.w == 8
         assert e.docs[1].project.layers.len() == 2
         assert e.replay(false).is_some() && e.active == 1 && e.docs[1].project.model == STEVE
         assert e.replay(true).is_some()

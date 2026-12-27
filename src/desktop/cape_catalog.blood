@@ -24,33 +24,38 @@ pub fn App.cape_selection(a: App) -> Option<u64> {
     if k < a.capes.len() && a.capes[k].name.lower().contains(a.input.value.trim().lower()) { .Some(k) } else { .None }
 }
 
+priv fn cape_columns(width: f32) -> u64 {
+    ((width+7.0)/126.0).floor().clamp(1.0,5.0).to_u64()
+}
+
 pub fn App.cape_catalog(mut a: App, mut host: Ui) needs { Native,std.sys.Fs } {
     let t = host.colors
-    let height = (host.h*0.5).min(380.0)
-    let box = host.modal(665.0,height+150.0,"Official capes")
+    let box = host.fitted_modal(665.0,(host.h*0.5).min(380.0)+150.0,"Official capes")
     let find = rect(box.x+17.0,box.y+57.0,box.w-34.0,24.0)
     host.widget(Widget { kind:.Field,bounds:find,label:"Search the catalog…",active:true },"cape-search")
     host.icon("search",rect(find.x+8.0,find.y,15.0,find.h),t.muted,14.0)
     let text = rect(find.x+18.0,find.y,find.w-38.0,find.h)
-    if a.input.value.is_empty() { host.text(host.tr("Search the catalog…"),text.x+8.0,text.cy(),t.muted) }
-    else {
-        host.input_contents(text,field_text(a.input),"",field_cursor(a.input),true)
+    host.input_contents(text,field_text(a.input),host.tr("Search the catalog…"),field_cursor(a.input),true)
+    if !a.input.value.is_empty() || !a.input.marked_line.is_empty() {
         host.icon_button(rect(find.right()-24.0,find.y,24.0,24.0),"x","clear-cape-search","Clear search",false,0,true,12.0)
     }
-    let list = rect(find.x,find.bottom()+12.0,find.w,height)
+    let list = rect(find.x,find.bottom()+12.0,find.w,box.h-150.0)
     let matches: Vec<u64> = []
     let query = a.input.value.trim().lower()
     for i in 0..a.capes.len() { if a.capes[i].name.lower().contains(query) { matches.push(i) } }
-    let total = ((matches.len()+4)/5).to_f32()*120.0-8.0
+    let columns = cape_columns(list.w)
+    let step = (list.w/columns.to_f32()).floor()
+    let height = list.h.min(112.0)
+    let total = ((matches.len()+columns-1)/columns).to_f32()*(height+8.0)-8.0
     a.popup_scroll = a.popup_scroll.clamp(0.0,(total-list.h).max(0.0))
     a.popup_bounds = list
     host.clip(list)
     for n in 0..matches.len() {
-        let y = list.y+(n/5).to_f32()*120.0-a.popup_scroll
-        if y+112.0 <= list.y || y >= list.bottom() { continue }
+        let y = list.y+(n/columns).to_f32()*(height+8.0)-a.popup_scroll
+        if y+height <= list.y || y >= list.bottom() { continue }
         let j = matches[n]
         let active = a.cape_choice == .Some(j)
-        let box = rect(list.x+(n%5).to_f32()*126.0,y,119.0,112.0)
+        let box = rect(list.x+(n%columns).to_f32()*step,y,step-7.0,height)
         host.rounded(box,if active { t.accent } else { t.line },6.0)
         host.rounded(box.inset(1.0),if active { t.selected } else if host.over(box) { t.hover } else { t.panel },5.0)
         let key = "official-cape/$j"
@@ -58,14 +63,17 @@ pub fn App.cape_catalog(mut a: App, mut host: Ui) needs { Native,std.sys.Fs } {
             if (try a.capes[j].thumbnail()) is .Ok(img) { let _ = host.upload(key,img) }
         }
         let label = a.capes[j].name.clone()
-        let wrap = host.width(label,12) > box.w-6.0
-        let start = y+if wrap { 7.0f32 } else { 16.0f32 }
-        if host.sprites.get_cloned(key) is .Some(texture) { host.blit(texture,rect(box.cx()-18.0,start,36.0,57.0)) }
-        let title = rect(box.x+2.0,start+61.0,box.w-4.0,19.0)
+        let compact = height < 112.0
+        let wrap = !compact && host.width(label,12) > box.w-6.0
+        let start = y+if compact { 5.0f32 } else if wrap { 7.0f32 } else { 16.0f32 }
+        let h = if compact { height-33.0 } else { 57.0f32 }
+        let w = if compact { h*0.625 } else { 36.0f32 }
+        if host.sprites.get_cloned(key) is .Some(texture) { host.blit(texture,rect(box.cx()-w*0.5,start,w,h)) }
+        let title = rect(box.x+2.0,start+h+4.0,box.w-4.0,19.0)
         if wrap && (try label.split_once(" ")) is .Ok(words) {
             host.center(words.before,title,t.text,12)
             host.center(words.after,rect(title.x,title.bottom(),title.w,19.0),t.text,12)
-        } else { host.center(label,title,t.text,12) }
+        } else { host.center(host.shortened(label,title.w,12),title,t.text,12) }
         host.action(box,"cape-select",j,label)
     }
     host.unclip()
@@ -78,4 +86,12 @@ pub fn App.cape_catalog(mut a: App, mut host: Ui) needs { Native,std.sys.Fs } {
               if a.modal_error.is_empty() { t.muted } else { t.danger },13,false,list.w-171.0)
     host.box_button(rect(list.right()-155.0,bottom,66.0,28.0),"Cancel","cancel")
     host.box_button(rect(list.right()-81.0,bottom,81.0,28.0),"Use cape","accept",true,a.cape_selection().is_some())
+}
+
+test "the cape picker keeps every column reachable at high interface zoom" {
+    assert cape_columns(631.0) == 5
+    assert cape_columns(520.0) == 4
+    assert cape_columns(400.0) == 3
+    // 700-point minimum window at 200 percent, less dialog and list margins.
+    assert cape_columns(350.0-12.0-34.0) == 2
 }

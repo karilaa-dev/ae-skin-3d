@@ -72,12 +72,12 @@ pub fn App.set_value(mut a: App, id: u64, x: i32) {
         },
         BRIGHTNESS => { a.s.light_level = x.to_u32() },
         ANGLE => { a.s.light_angle = x },
-        SPREAD => { a.spread = x.to_f32()/100.0; a.invalidate(); return },
+        SPREAD => { a.spread = x.to_f32()/100.0; a.redraw_view(); return },
         FOV => { a.s.first_person_fov = x.to_u32() },
         TIME_OF_DAY => { a.s.scene_time = x.to_u32() },
         _ => { return },
     }
-    a.changed()
+    if id == EFFECT { a.changed() } else { a.changed_view() }
 }
 
 pub fn App.value_slider(a: App, mut ui: Ui, r: Rect, id: u64, title_width: f32) needs { Native } {
@@ -122,8 +122,9 @@ pub fn App.reset_slider(mut a: App, id: str, key: u64) {
                 a.adjust_pref(Settings {}.pref_color(i)[key].to_f32()/255.0)
                 a.drag = ""
             }
+            return
         },
-        "scene-time" => { a.scenes.options.time = 6000; a.scenes.dirty = true; return },
+        "scene-time" => { a.scenes.options.time = 6000; return },
         "hue" => {
             let old = a.hsv_channels
             a.hsv_channels = true

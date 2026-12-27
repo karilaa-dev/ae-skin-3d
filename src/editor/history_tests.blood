@@ -82,6 +82,48 @@ test "hidden layers and read-only documents cannot be painted" {
     assert !e.docs[1].dirty() && e.undo.len() == 1
 }
 
+test "structural history keeps only changed pixels through reorders, paint and deletion" {
+    let p = Project.new("Base",solid([17,19,23,255]))
+    assert p.add("Hat",solid([41,43,47,255]))
+    p.notes.push(Note { kind:.Reference,name:"Source",id:3,reference:solid([67,71,73,255]) })
+    p.notes.push(Note { kind:.Text,name:"Label" })
+    let e = Editor {}
+    let id = e.open("a",p.clone(),true,false)
+    let next = p.clone()
+    assert next.move_layer(1,0)
+    next.layers[0].name = "Hood"
+    let note = next.notes.remove(0)?
+    next.notes.push(move note)
+    next.notes[1].position = [1.0,2.0]
+    assert e.commit("Reorder",move next)
+    let .Some(first) = e.undo[0].other else { assert false; return }
+    assert first.layers.len() == 2 && first.references.len() == 1
+    for layer in first.other.layers { assert layer.texture.pixels.is_empty() }
+    assert first.other.notes[0].reference.pixels.is_empty()
+    click(mut e,1,2,Paint {},Brush {})
+    let changed = e.docs[0].project.clone()
+    assert changed.remove(1)
+    put(mut changed.notes[1].reference,0,[2,3,5,255])
+    assert e.commit("Replace reference",move changed)
+    for _ in 0..2u32 {
+        assert e.replay(false) == .Some(id)
+        assert e.docs[0].project.notes[1].reference.pixels == p.notes[0].reference.pixels
+        assert texel(e.docs[0].project.layers[0].texture,1,2) == [255;4]
+        assert e.replay(false) == .Some(id)
+        assert e.replay(false) == .Some(id)
+        assert e.docs[0].project.valid() && !e.docs[0].dirty()
+        for i in 0..2u64 { assert e.docs[0].project.layers[i].texture.pixels == p.layers[i].texture.pixels }
+        assert e.docs[0].project.notes[0].reference.pixels == p.notes[0].reference.pixels
+        assert e.replay(true) == .Some(id)
+        assert e.replay(true) == .Some(id)
+        assert e.replay(true) == .Some(id)
+        assert e.docs[0].project.valid() && e.docs[0].dirty()
+        assert e.docs[0].project.layers.len() == 1 && e.docs[0].project.layers[0].name == "Hood"
+        assert texel(e.docs[0].project.layers[0].texture,1,2) == [255;4]
+        assert pixel_at(e.docs[0].project.notes[1].reference,0) == [2,3,5,255]
+    }
+}
+
 test "clipped previews equal a full layer dab for every brush tool and blend order" {
     let src = blank(9,6)
     for k in 0..54u64 {

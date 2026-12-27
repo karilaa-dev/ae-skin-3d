@@ -17,7 +17,11 @@ pub fn App.project_panel(mut a: App, mut host: Ui, box: Rect) needs { Native, st
     for j in 0..3u64 {
         let width = widths[j]*scale
         let id = ["layers-pane","presets-pane","notes"][j]
-        host.press(rect(x,y+3.0,width-2.0,24.0),labels[j],id,.Segment,0,a.pane == ["layers","presets","notes"][j])
+        let active = a.pane == ["layers","presets","notes"][j]
+        let cell = rect(x,y+3.0,width-2.0,24.0)
+        if scale < 0.77 {
+            host.icon_button(cell,["project","controls","note-ink"][j],id,labels[j],active,0,true,14.0,true)
+        } else { host.press(cell,labels[j],id,.Segment,0,active) }
         x += width
     }
     if notes {
@@ -34,30 +38,42 @@ pub fn App.project_panel(mut a: App, mut host: Ui, box: Rect) needs { Native, st
     host.unclip()
 }
 
+// A fixed action row can consume the entire pane at the highest zoom.
+// Let it scroll away until the list has room for at least one full row.
+priv fn project_list(area: Rect, scroll: f32) -> Rect {
+    let shift = if area.h < 71.0 { scroll.min(37.0) } else { 0.0f32 }
+    rect(area.x+4.0,area.y+37.0-shift,area.w-8.0,(area.h-37.0+shift).max(0.0))
+}
+
 priv fn App.layer_panel(mut a: App, mut host: Ui, area: Rect) needs { Native, std.sys.Fs } {
     let i = a.editor.active
     let t = host.colors
     let count = a.editor.docs[i].project.layers.len()
     let active = a.editor.docs[i].project.active
-    let y = area.y+5.0
-    let step = ((area.w-103.0)/6.0).min(26.0)
+    let rows = count.to_f32()*34.0
+    let scale = list_wheel_scale(area.h-37.0,34.0,51.0)
+    let scroll = list_offset(mut a.layers_scroll,rows+78.0+37.0-area.h,scale)
+    let list = project_list(area,scroll)
+    let y = list.y-32.0
+    let compact = area.w < 223.0
+    let step = if compact { 30.0f32 } else { ((area.w-103.0)/6.0).min(26.0) }
     let can = [true,true,true,active+1<count,active>0,count>1]
     for j in 0..6u64 {
+        if compact && j >= 2 { break }
         let icon = ["plus","import","clone","arrow-up","arrow-down","delete"][j]
         let id = ["layer-plus","import-layers","layer-clone","layer-arrow-up","layer-arrow-down","layer-delete"][j]
         let hint = ["New transparent layer","Import layers","Duplicate layer","Move layer up","Move layer down","Delete layer"][j]
         host.icon_button(rect(4.0+j.to_f32()*step,y,step,27.0),icon,id,hint,false,0,can[j],15.0)
     }
     let merge = a.layers.can_merge(a.editor.docs[i].project)
-    host.box_button(rect(4.0+6.0*step,y,62.0,28.0),"Merge","layer-merge",false,merge)
+    if compact { host.icon_button(rect(64.0,y,30.0,28.0),"more","layer-more","More layer options") }
+    else { host.box_button(rect(4.0+6.0*step,y,62.0,28.0),"Merge","layer-merge",false,merge) }
     host.icon_button(rect(area.right()-33.0,y,30.0,28.0),"download","save-as","Export as PNG")
-    let list = rect(area.x+4.0,area.y+37.0,area.w-8.0,(area.h-37.0).max(0.0))
-    let rows = count.to_f32()*34.0
-    a.layers_scroll = a.layers_scroll.clamp(0.0,(rows+78.0-list.h).max(0.0))
     host.clip(list)
+    let start = area.y+37.0-scroll
     for j in 0..count {
         let k = count-j-1
-        let r = rect(list.x,list.y+j.to_f32()*34.0-a.layers_scroll,list.w,34.0)
+        let r = rect(list.x,start+j.to_f32()*34.0,list.w,34.0)
         if r.bottom() <= list.y || r.y >= list.bottom() { continue }
         let selected = k == active || a.layers.ids.contains(a.editor.docs[i].project.layers[k].id)
         let visible = a.editor.docs[i].project.layers[k].visible
@@ -69,7 +85,7 @@ priv fn App.layer_panel(mut a: App, mut host: Ui, area: Rect) needs { Native, st
         host.text(a.editor.docs[i].project.layers[k].name,r.x+64.0,r.cy(),if visible { t.text } else { t.muted },13,false,r.w-99.0)
         host.icon_button(rect(r.right()-33.0,r.y+2.0,28.0,30.0),"rename","layer-edit","Rename layer",false,k, true,15.0)
     }
-    let at = list.y+rows+16.0-a.layers_scroll
+    let at = start+rows+16.0
     let hint = if a.layers.ids.len() < 2 {
         if std.os.macos() { "Cmd-click to select layers or Shift-click for a range" }
         else { "Ctrl-click to select layers or Shift-click for a range" }
@@ -83,14 +99,17 @@ priv fn App.preset_panel(mut a: App, mut host: Ui, area: Rect) needs { Native, s
     let i = a.editor.active
     let t = host.colors
     let count = a.editor.docs[i].project.presets.len()
-    host.box_button(rect(4.0,area.y+5.0,124.0,28.0),"Save as preset…","preset-save")
-    host.icon_button(rect(area.right()-35.0,area.y+5.0,30.0,28.0),"download","save-as","Export as PNG")
-    let list = rect(4.0,area.y+37.0,area.w-8.0,(area.h-37.0).max(0.0))
     let rows = count.to_f32()*34.0
-    a.presets_scroll = a.presets_scroll.clamp(0.0,(rows+84.0-list.h).max(0.0))
+    let scale = list_wheel_scale(area.h-37.0,34.0,51.0)
+    let scroll = list_offset(mut a.presets_scroll,rows+84.0+37.0-area.h,scale)
+    let list = project_list(area,scroll)
+    let y = list.y-32.0
+    host.box_button(rect(4.0,y,124.0f32.min(area.w-43.0),28.0),if area.w < 167.0 { "Save preset…" } else { "Save as preset…" },"preset-save")
+    host.icon_button(rect(area.right()-35.0,y,30.0,28.0),"download","save-as","Export as PNG")
+    let start = area.y+37.0-scroll
     host.clip(list)
     for j in 0..count {
-        let r = rect(list.x,list.y+j.to_f32()*34.0-a.presets_scroll,list.w,33.0)
+        let r = rect(list.x,start+j.to_f32()*34.0,list.w,33.0)
         if r.bottom() <= list.y || r.y >= list.bottom() { continue }
         let name = a.editor.docs[i].project.presets[j].name.clone()
         let label = host.shortened(name,r.w-108.0)
@@ -102,8 +121,17 @@ priv fn App.preset_panel(mut a: App, mut host: Ui, area: Rect) needs { Native, s
             host.icon_button(rect(r.right()-92.0+30.0*k.to_f32(),r.y+2.0,29.0,29.0),icon,id,["Update preset","Rename preset","Delete preset"][k],false,j)
         }
     }
-    host.wrap(host.tr("Each preset remembers layer order and visibility. Editing a shared layer changes every preset that uses it."),12.0,list.y+15.0+rows-a.presets_scroll,list.w-14.0,t.muted,4)
+    host.wrap(host.tr("Each preset remembers layer order and visibility. Editing a shared layer changes every preset that uses it."),12.0,start+15.0+rows,list.w-14.0,t.muted,4)
     host.unclip()
+}
+
+test "project lists can scroll past their action row when the sidebar is short" {
+    let short = rect(0.0,71.0,137.0,38.0)
+    assert project_list(short,0.0).y == short.y+37.0
+    assert project_list(short,37.0).h >= 34.0
+    assert project_list(short,300.0).bottom() == short.bottom()
+    let normal = rect(0.0,71.0,260.0,180.0)
+    assert project_list(normal,51.0) == rect(4.0,108.0,252.0,143.0)
 }
 
 /// Fit the entire texture in the same 32 × 32 checkerboard used for layer

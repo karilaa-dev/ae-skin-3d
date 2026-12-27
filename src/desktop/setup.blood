@@ -4,14 +4,46 @@ priv fn choose_folders() -> Vec<str> needs { Native, ui.desktop.Host } fails { E
     choose(Picker { title:"Open Folder",folder:true,multiple:true })?
 }
 
+priv fn readable_library(path: str) -> bool needs { std.sys.Fs } {
+    // A successful stat alone does not guarantee the scanner can enumerate it.
+    is_dir(path) && (try std.sys.Fs.list(path)).is_ok()
+}
+
 priv fn include_folders(mut s: Settings, selected: Vec<str>) -> u64 needs { std.sys.Fs } {
     let invalid = 0u64
     for path in selected {
         let dir = std.sys.Fs.resolve(path) ?? { invalid += 1; continue }
-        if !is_dir(dir) { invalid += 1; continue }
+        if !readable_library(dir) { invalid += 1; continue }
         if !s.skin_directories.contains(dir) { s.skin_directories.push(move dir) }
     }
     invalid
+}
+
+// Earlier releases used this directory before library roots were recorded.
+// Never create it on a fresh install or let it override an explicit choice.
+priv fn restore_library(mut s: Settings, data: str) -> bool needs { std.sys.Fs } {
+    if s.skin_directories.is_empty() {
+        let _ = include_folders(mut s,[join_path(data,"Skins")])
+    }
+    !s.skin_directories.is_empty()
+}
+
+priv fn finish_setup(mut s: Settings, config: str) needs { std.sys.Fs } fails { Error } {
+    // Serialize the read and write across setup windows. The settings file
+    // itself is atomically replaced, so use the same stable lock as before.
+    let directory = parent(config)
+    ensure_dir(directory)?
+    let lock = join_path(directory,"library-setup.lock")
+    let fd = std.sys.Fs.open(lock,.ReadWriteCreateNoFollow) ?? { fail problem("Cannot open the library setup lock") }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd,.Exclusive) ?? { fail problem("Cannot lock the library settings") }
+    let latest = load_settings(config)?
+    if latest.skin_directories.is_empty() {
+        latest.skin_directories = s.skin_directories.clone()
+        latest.layout = s.layout.clone()
+        save_settings(config,latest)?
+    }
+    s = move latest
 }
 
 pub fn add_folders(mut s: Settings) -> bool needs { Native, ui.desktop.Host, std.sys.Fs } fails { Error } {
@@ -117,9 +149,11 @@ priv fn Setup.action(mut page: Setup, mut s: Settings, ui: Ui, item: Control)
         },
         "start" => {
             if s.skin_directories.is_empty() { return .None }
-            for path in s.skin_directories {
-                if !is_dir(path) {
+            for i in 0..s.skin_directories.len() {
+                let path = s.skin_directories[i]
+                if !readable_library(path) {
                     page.layout = false
+                    page.offset = std.num.min(i,last_offset(s.skin_directories.len()))
                     page.focus = .None
                     let _ = Native.set_title(ui.window,nul("Choose skin folders"))
                     fail problem("Folder unavailable. Remove or reconnect ${basename(path)}.")
@@ -132,20 +166,30 @@ priv fn Setup.action(mut page: Setup, mut s: Settings, ui: Ui, item: Control)
     .None
 }
 
-pub fn setup(paths: Paths, mut s: Settings) -> bool needs { Native, ui.desktop.Host, std.sys.Fs } fails { Error } {
+// The desktop can deliver a file-open request before the editor window
+// exists. Keep those separate from folders dropped onto the setup window.
+priv fn queue_setup_open(mut pending: Vec<str>, e: Event) -> bool {
+    if e.window != 0 { return false }
+    if e.kind == DROP_FILE && !e.text.is_empty() { pending.push(e.text.clone()) }
+    e.kind == DROP_FILE || e.kind == DROP_BEGIN || e.kind == DROP_COMPLETE
+}
+
+pub fn setup(paths: Paths, mut s: Settings, mut pending_files: Vec<str>) -> bool needs { Native, ui.desktop.Host, std.sys.Fs } fails { Error } {
+    if restore_library(mut s,paths.data) { return true }
     let ui = Ui.create(paths.assets,"Choose skin folders",584,476,false,true)?
     defer Ui.close(move ui)
     let page = Setup {}
     ui.setup_art()
-    ui.resize(1.0,true)
+    ui.resize(1.0)
     ui.setup_page(s,page)
     let _ = Native.show(ui.window)
     loop {
         let e = ui.event(1000) ?? { continue }
         if e.kind == QUIT || e.kind == CLOSE { return false }
+        if queue_setup_open(mut pending_files,e) { continue }
         if e.window != 0 && e.window != ui.id { continue }
         let command: Option<Control> = .None
-        if e.kind == RESIZED || e.kind == EXPOSED { ui.resize(1.0,true) }
+        if e.kind == RESIZED || e.kind == EXPOSED { ui.resize(1.0) }
         else if e.kind == KEY_DOWN { command = page.key(mut s,ui.controls,e) }
         else if e.kind == BLUR || e.kind == LEAVE {
             ui.cancel_pointer()
@@ -175,13 +219,45 @@ pub fn setup(paths: Paths, mut s: Settings) -> bool needs { Native, ui.desktop.H
                 .Err(err) => { page.message = err.message.clone() },
                 .Ok(.Some(false)) => { return false },
                 .Ok(.Some(true)) => {
-                    if (try save_settings(paths.config,s)) is .Err(err) { page.message = err.message.clone() }
+                    if (try finish_setup(mut s,paths.config)) is .Err(err) { page.message = err.message.clone() }
                     else { return true }
                 },
                 .Ok(.None) => {},
             }
         }
         ui.setup_page(s,page)
+    }
+}
+
+test "windowless opens during setup are queued in order without consuming explicit folder drops" {
+    let files: Vec<str> = []
+    assert queue_setup_open(mut files,Event { kind:DROP_BEGIN,window:0 })
+    assert queue_setup_open(mut files,Event { kind:DROP_FILE,window:0,text:"Skin.png" })
+    assert !queue_setup_open(mut files,Event { kind:DROP_FILE,window:1,text:"Library" })
+    assert queue_setup_open(mut files,Event { kind:DROP_FILE,window:0,text:"skin-project.json" })
+    assert queue_setup_open(mut files,Event { kind:DROP_COMPLETE,window:0 })
+    assert files.len() == 2 && files[0] == "Skin.png" && files[1] == "skin-project.json"
+}
+
+test "first run reuses existing legacy libraries and keeps choices saved by another setup window" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let legacy = temp.join("Skins")?
+        let config = temp.join("settings.json")?
+        let s = Settings {}
+        assert !restore_library(mut s,temp.path()) && !exists(legacy)
+        ensure_dir(legacy)?
+        assert restore_library(mut s,temp.path()) && s.skin_directories.len() == 1 && s.skin_directories[0] == legacy
+        let other = temp.join("Library")?
+        ensure_dir(other)?
+        s = Settings { skin_directories:[other.clone()],layout:"floating" }
+        finish_setup(mut s,config)?
+        let second = Settings { skin_directories:[legacy.clone()],layout:"toolbars" }
+        finish_setup(mut second,config)?
+        assert second.skin_directories == s.skin_directories && second.layout == "floating"
+        assert restore_library(mut second,temp.path()) && second.skin_directories[0] == other
+        assert load_settings(config)?.skin_directories == second.skin_directories
     }
 }
 

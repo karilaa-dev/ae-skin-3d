@@ -1,7 +1,7 @@
 namespace skin
 
-/// Keep the original face order for alpha blending. Groups share one
-/// texture atlas, pass, and bounding box for drawing and ray queries.
+/// Groups share one texture atlas, pass, and bounding box for drawing and
+/// ray queries. Only the opaque terrain pass groups by direction.
 @derive(Copy)
 pub struct FaceGroup {
     first: u64, end: u64, slot: u32
@@ -11,7 +11,47 @@ pub struct FaceGroup {
     plane: f32 = 0.0
 }
 
+// Group parallel walls once, so the renderer can skip entire runs facing
+// away. Preserve the original order of translucent and non-axis faces.
+priv fn direction_bucket(face: WorldFace) -> u64 {
+    if face.translucent { return 7 }
+    if face.kind != .Block { return 6 }
+    let p = face.quad.p
+    let n = p[1].sub(p[0]).cross(p[3].sub(p[0]))
+    if n.x == 0.0 && n.z == 0.0 { return if n.y > 0.0 { 0 } else { 1 } }
+    if n.y == 0.0 && n.z == 0.0 { return if n.x > 0.0 { 2 } else { 3 } }
+    if n.x == 0.0 && n.y == 0.0 { return if n.z > 0.0 { 4 } else { 5 } }
+    6
+}
+
+priv fn Chunk.order_terrain(mut chunk: Chunk) {
+    let n = chunk.faces.len()
+    if n < 64 { return }
+    let offsets = [0u64;8]
+    let buckets = Vec.with_capacity<u8>(n)
+    for face in chunk.faces {
+        let bucket = direction_bucket(face)
+        offsets[bucket] += 1
+        buckets.push(bucket.to_u8())
+    }
+    let next = 0u64
+    for i in 0..8u64 {
+        if offsets[i] == n { return }
+        let count = offsets[i]
+        offsets[i] = next
+        next += count
+    }
+    let ordered = Vec.filled(n,chunk.faces[0])
+    for i in 0..n {
+        let bucket = buckets[i].to_u64()
+        ordered[offsets[bucket]] = chunk.faces[i]
+        offsets[bucket] += 1
+    }
+    chunk.faces = move ordered
+}
+
 pub fn Chunk.group_faces(mut chunk: Chunk) {
+    chunk.order_terrain()
     chunk.groups.clear()
     for i in 0..chunk.faces.len() {
         let face = chunk.faces[i]
@@ -23,12 +63,15 @@ pub fn Chunk.group_faces(mut chunk: Chunk) {
             low = low.min(p)
             high = high.max(p)
         }
+        chunk.low = if i == 0 { low } else { chunk.low.min(low) }
+        chunk.high = if i == 0 { high } else { chunk.high.max(high) }
         let n = chunk.groups.len()
         let normal = if face.kind == .Block { face.quad.normal() } else { math.Vec3.ZERO }
         let plane = normal.dot(face.quad.p[0])
         if n > 0 {
             let last = chunk.groups[n-1]
-            if i-last.first < 32 && last.slot == slot && last.mob == mob && last.translucent == face.translucent {
+            if i-last.first < 32 && last.slot == slot && last.mob == mob && last.translucent == face.translucent &&
+               (face.translucent || last.normal == normal || last.normal == math.Vec3.ZERO || i-last.first < 8) {
                 last.low = last.low.min(low)
                 last.high = last.high.max(high)
                 last.end = i+1
@@ -44,6 +87,23 @@ pub fn Chunk.group_faces(mut chunk: Chunk) {
 
 pub fn FaceGroup.facing(group: FaceGroup, eye: math.Vec3) -> bool {
     group.normal == math.Vec3.ZERO || group.normal.dot(eye) >= group.plane-0.0001
+}
+
+test "terrain groups reject rear faces without reordering glass and foliage" {
+    let chunk = Chunk { center:math.Vec3.ZERO }
+    let x = math.Vec3.X
+    let y = math.Vec3.Y
+    for i in 0..96u64 {
+        let q = Quad { p:[math.Vec3.ZERO,x,x.add(y),y],uv:[math.Vec2.ZERO;4] }
+        if i%2 == 0 { q.p = [math.Vec3.ZERO,y,x.add(y),x] }
+        chunk.faces.push(WorldFace { quad:q,light:i.to_u8(),translucent:i%3 == 0 })
+    }
+    chunk.group_faces()
+    assert chunk.groups.len() == 3
+    assert chunk.groups[0].facing(math.Vec3.Z) && !chunk.groups[0].facing(math.Vec3.NEG_Z)
+    assert chunk.groups[1].facing(math.Vec3.NEG_Z) && !chunk.groups[1].facing(math.Vec3.Z)
+    assert chunk.groups[2].first == 64 && chunk.groups[2].translucent
+    for i in 0..32u64 { assert chunk.faces[64+i].light == (3*i).to_u8() }
 }
 
 priv fn slab(a: f32, b: f32, origin: f32, direction: f32, mut near: f32, mut far: f32) -> bool {

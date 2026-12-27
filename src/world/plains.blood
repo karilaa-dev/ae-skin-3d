@@ -14,6 +14,7 @@ pub fn plains() -> Schematic fails { Error } {
         scene.states.push(BlockState { name: "minecraft:$block" })
     }
     for z in -48i32..49i32 {
+        check_scene_load()?
         for x in -48i32..49i32 {
             let h = hill(x,z)
             for y in -4i32..h { scene.set(pos(x,y,z),if y == h-1 { 1 } else { 2 })? }

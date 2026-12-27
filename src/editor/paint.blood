@@ -93,13 +93,6 @@ priv fn random_signed(mut seed: u64) -> f64 {
     (x >> 11).to_f64() / 4503599627370496.0 - 1.0
 }
 
-priv fn brush_index(brush: Brush, x: u32, y: u32, k: u64, img: image.Image) -> Option<u64> {
-    let px = x.to_i64() - (brush.w / 2).to_i64() + (k % brush.w.to_u64()).to_i64()
-    let py = y.to_i64() - (brush.h / 2).to_i64() + (k / brush.w.to_u64()).to_i64()
-    if px < 0 || py < 0 || px >= img.w.to_i64() || py >= img.h.to_i64() { return .None }
-    .Some(py.to_u64() * img.w.to_u64() + px.to_u64())
-}
-
 pub fn Stroke.dab(mut s: Stroke, mut img: image.Image, x: u32, y: u32, paint: Paint,
                   brush: Brush, mut stamp: Stamp, preview: bool) {
     if x >= img.w || y >= img.h || s.previous == .Some([x, y]) { return }
@@ -114,8 +107,10 @@ pub fn Stroke.dab(mut s: Stroke, mut img: image.Image, x: u32, y: u32, paint: Pa
     let stamping = paint.tool == .Stamp
     if stamping {
         if paint.shift {
-            stamp.brush = brush.clone()
-            stamp.pixels = Vec.filled(brush.alpha.len(), [0, 0, 0, 0])
+            if !preview {
+                stamp.brush = brush.clone()
+                stamp.pixels = Vec.filled(brush.alpha.len(), [0, 0, 0, 0])
+            }
         } else if stamp.brush != brush || stamp.pixels.len() != brush.alpha.len() {
             stamp.pixels.clear()
             return
@@ -123,37 +118,51 @@ pub fn Stroke.dab(mut s: Stroke, mut img: image.Image, x: u32, y: u32, paint: Pa
     }
     let limited = !paint.incremental || paint.tool is .Eraser | .Noise
     let inverse = paint.inverted != paint.shift
-    for k in 0..brush.alpha.len() {
-        if brush.alpha[k] == 0 { continue }
-        let .Some(i) = brush_index(brush, x, y, k, img) else { continue }
-        let old = pixel_at(img, i)
-        if stamping && paint.shift {
-            stamp.pixels[k] = old
-            if preview { put(mut img, i, [255, 255, 255, old[3]]) }
-            continue
-        }
-        let sampled = if stamping { stamp.pixels[k] } else { ink }
-        let opacity = paint.primary[3].to_f32() / 255.0
-        if stamping { opacity *= sampled[3].to_f32() / 255.0 }
-        let coverage = (brush.alpha[k].to_f32() * opacity).to_u32()
-        let touched = s.touched.lookup(i) ?? Touch { before: old, coverage: 0 }
-        if limited && touched.coverage > 0 {
-            if touched.coverage >= sampled[3].to_u32() { continue }
-            coverage = std.num.min(coverage, sampled[3].to_u32() - touched.coverage)
-        }
-        let strength = std.num.clamp(paint.exposure, 0.0, 1.0) * (coverage.to_f32() / 255.0)
-        let result: [u8; 4] = match paint.tool {
-            .Eraser => [0, 0, 0, 0]
-            .Pencil | .Stamp => paint_over([sampled[0], sampled[1], sampled[2], coverage.to_u8()], old)
-            .DodgeBurn => dodge_burn(old, strength, inverse)
-            .DarkenLighten => lightness(old, (if inverse { -strength } else { strength }) / 5.0)
-            .Noise => brightness(old, random_signed(mut s.seed) * std.num.clamp(paint.noise, 0.0, 1.0).to_f64())
-            _ => old
-        }
-        if old != result {
-            touched.coverage = std.num.min(255u32, touched.coverage + coverage)
-            s.touched.insert(i, touched)
-            put(mut img, i, result)
+    let primary = paint.primary[3].to_f32() / 255.0
+    let exposure = std.num.clamp(paint.exposure, 0.0, 1.0)
+    let noise = std.num.clamp(paint.noise, 0.0, 1.0).to_f64()
+    // A custom mask can be much larger than a skin. Walk just its overlap,
+    // preserving the original row stride for clipped stamp samples.
+    let area = brush.footprint(x,y,img.w,img.h)
+    let left = (brush.w/2 - (x-area.x)).to_u64()
+    let top = (brush.h/2 - (y-area.y)).to_u64()
+    for row in 0..area.h.to_u64() {
+        let first = (top+row)*brush.w.to_u64()+left
+        let dest = (area.y.to_u64()+row)*img.w.to_u64()+area.x.to_u64()
+        for col in 0..area.w.to_u64() {
+            let k = first+col
+            if brush.alpha[k] == 0 { continue }
+            let i = dest+col
+            let old = pixel_at(img, i)
+            if stamping && paint.shift {
+                if preview { put(mut img, i, [255, 255, 255, old[3]]) }
+                else { stamp.pixels[k] = old }
+                continue
+            }
+            let sampled = if stamping { stamp.pixels[k] } else { ink }
+            let opacity = if stamping { primary * (sampled[3].to_f32() / 255.0) } else { primary }
+            let coverage = (brush.alpha[k].to_f32() * opacity).to_u32()
+            if (paint.tool == .Pencil && coverage == 255 && sampled[3] == 255 && old == sampled) ||
+               (paint.tool == .Eraser && old == [0;4]) { continue }
+            let touched = s.touched.lookup(i) ?? Touch { before: old, coverage: 0 }
+            if limited && touched.coverage > 0 {
+                if touched.coverage >= sampled[3].to_u32() { continue }
+                coverage = std.num.min(coverage, sampled[3].to_u32() - touched.coverage)
+            }
+            let strength = exposure * (coverage.to_f32() / 255.0)
+            let result: [u8; 4] = match paint.tool {
+                .Eraser => [0, 0, 0, 0]
+                .Pencil | .Stamp => paint_over([sampled[0], sampled[1], sampled[2], coverage.to_u8()], old)
+                .DodgeBurn => dodge_burn(old, strength, inverse)
+                .DarkenLighten => lightness(old, (if inverse { -strength } else { strength }) / 5.0)
+                .Noise => brightness(old, random_signed(mut s.seed) * noise)
+                _ => old
+            }
+            if old != result {
+                touched.coverage = std.num.min(255u32, touched.coverage + coverage)
+                s.touched.insert(i, touched)
+                put(mut img, i, result)
+            }
         }
     }
 }
@@ -213,7 +222,14 @@ priv fn flood(mut s: Stroke, mut img: image.Image, x: u32, y: u32, ink: [u8; 4],
             if tolerance > 0 {
                 visited[i] = 1
                 let old = pixel_at(img, i)
-                if old != ink { s.runs.push(Patch { start: i, count: 1, rgba: old }) }
+                if old != ink {
+                    // Every changed pixel receives the same ink. A contiguous
+                    // span of equal originals can therefore swap as one patch.
+                    let n = s.runs.len()
+                    if i > lo && n > 0 && s.runs[n-1].start+s.runs[n-1].count == i && s.runs[n-1].rgba == old {
+                        s.runs[n-1].count += 1
+                    } else { s.runs.push(Patch { start: i, count: 1, rgba: old }) }
+                }
             }
             put(mut img, i, ink)
             let up = row > top && matches_target(img, i - stride, target, tolerance, visited)

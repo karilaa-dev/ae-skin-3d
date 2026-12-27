@@ -59,7 +59,7 @@ pub fn read_batch(targets: Vec<IndexTarget>, cache: str, byte_budget: u64 = 6710
             batch.changed = true
             continue
         }
-        let data = read_file(path,if project { 16777216u64 } else { 134217728u64 }) ?? { batch.skipped.push(item.index); continue }
+        let data = read_file(path,if project { MANIFEST_LIMIT } else { 134217728u64 }) ?? { batch.skipped.push(item.index); continue }
         bytes += data.len()
         if project {
             let manifest = std.json.decode_bytes<Manifest>(data) ?? { batch.skipped.push(item.index); continue }

@@ -264,7 +264,7 @@ All shortcuts can be viewed and customized in **Keyboard shortcuts…** (**AE Sk
 
 ## Build from source
 
-Install [Blood](https://github.com/anomalyco/blood#get-started) at the version pinned in [package.blood](package.blood). The editor uses Blood UI for controls, SDL3 for windows and rendering, and SDL3_ttf for text.
+Install [Blood](https://github.com/anomalyco/blood#get-started) at the version pinned in [package.blood](package.blood). The editor uses Blood UI for controls and SDL3 for windows and rendering. Text uses the macOS system font through Core Text on Mac and SDL3_ttf on Windows and Linux.
 
 | Platform | Prerequisites |
 | --- | --- |
@@ -287,6 +287,7 @@ blood --frozen check
 blood --frozen test
 blood --frozen run --release
 blood --frozen run --release -- "/path/to/skin.png"
+blood --frozen run --release -- "/path/to/scene.litematic"
 ```
 
 After editing source, use `blood check`, `blood test` and `blood run --release` to pick up changes. Development builds use the checkout's `assets/` directory. Set `AE_SKIN_ASSETS` to the checkout root when running a standalone development binary elsewhere.
@@ -304,6 +305,13 @@ mkdir -p target/release
 blood build --release -o target/release/ae-skin-3d
 bash packaging/package-appimage.sh target/release/ae-skin-3d dist/ae-skin-3d-linux-x86_64.AppImage
 bash tests/linux_package.sh dist/ae-skin-3d-linux-x86_64.AppImage
+```
+
+To time orbiting, hovering and painting, run the viewport benchmark under X11 with Pillow, python-xlib and xdotool. It generates the two Litematica scenes in a temporary folder and waits for terrain to appear before timing. The larger scene contains 365,083 non-air blocks. Keep the display and graphics driver the same when comparing builds. To check the software fallback, set `SDL_RENDER_DRIVER=software`.
+
+```sh
+xvfb-run -a -s "-screen 0 1600x1000x24" python3 tests/viewport_perf.py target/release/ae-skin-3d \
+  --scene plains meadow192 meadow320 --scenario orbit hover paint --rounds 3
 ```
 
 For a version bump, edit `version` in [package.blood](package.blood) and run `python3 packaging/build_info.py` to refresh the development defaults. Release tags must match that version with a leading `v`. CI writes the build channel and run number into its checkout before compiling.

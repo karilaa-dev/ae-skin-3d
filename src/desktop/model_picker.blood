@@ -85,6 +85,7 @@ pub fn ModelPicker.rows(p: ModelPicker, mut menu: Menu, catalog: Vec<ModelEntry>
 }
 
 pub fn App.picker_input(mut a: App, mut ui: Ui, area: Rect, trigger: str, index: u64, e: Event) needs { Native } {
+    a.popup_index = .None
     match trigger {
         "picker-find" => {
             if e.clicks > 1 { a.picker.search.select_all() }
@@ -105,22 +106,44 @@ pub fn App.picker_input(mut a: App, mut ui: Ui, area: Rect, trigger: str, index:
 pub fn App.picker_done(mut a: App, ui: Ui) needs { Native } {
     if a.picker.listening && a.field.is_empty() { let _ = Native.stop_text(ui.window) }
     a.picker = ModelPicker {}
+    a.popup_index = .None
     a.popup = ""
+}
+
+priv fn picker_target(menu: Menu, selected: Option<u64>) -> Option<MenuItem> {
+    if selected is .Some(i) {
+        if i < menu.rows.len() && menu.rows[i].enabled && !menu.rows[i].id.is_empty() { return .Some(menu.rows[i].clone()) }
+        return .None
+    }
+    for row in menu.rows {
+        if row.id == "change-model" || row.id == "template-model" || row.id == "gallery-assign" {
+            return .Some(row.clone())
+        }
+    }
+    .None
 }
 
 pub fn App.picker_key(mut a: App, mut ui: Ui, e: Event) needs { Native,FileMove,std.sys.Host,ui.desktop.Host } fails { Error } {
     if e.key == 27 { a.picker_done(ui); return }
-    if e.key == 8 && a.picker.search.value.is_empty() { a.picker.folder = model_parent(a.picker.folder); a.popup_scroll = 0.0; return }
-    if e.key == 13 || e.scancode == 88 {
-        let menu = a.menu()
-        for row in menu.rows {
-            if row.id != "change-model" && row.id != "template-model" && row.id != "gallery-assign" { continue }
-            a.picker_done(ui)
-            a.command(mut ui,row.id,row.arg)?
-            return
+    if e.key == 8 && a.picker.search.value.is_empty() { a.picker_input(mut ui,ZERO_RECT,"picker-up",0,e); return }
+    if e.kind == KEY_DOWN && (e.scancode == 81 || e.scancode == 82 ||
+                              (a.picker.search.value.is_empty() && (e.scancode == 74 || e.scancode == 77))) {
+        let _ = a.menu_key(mut ui,e)?
+        if !a.picker.search.value.is_empty() && a.popup_index is .Some(i) {
+            // The search field occupies the top 37 points of a filtered menu.
+            a.popup_scroll = a.popup_scroll.max((i+1).to_f32()*28.0+47.0-a.popup_bounds.h)
         }
+        return
+    }
+    if e.key == 13 || e.scancode == 40 || e.scancode == 88 {
+        let .Some(row) = picker_target(a.menu(),a.popup_index) else { return }
+        if row.id.starts_with("picker-") { a.picker_input(mut ui,ZERO_RECT,row.id,row.arg,e); return }
+        a.picker_done(ui)
+        a.command(mut ui,row.id,row.arg)?
+        return
     }
     edit_field(mut a.picker.search,e,false)
+    a.popup_index = .None
     a.popup_scroll = 0.0
 }
 
@@ -146,4 +169,49 @@ test "grouped model picker keeps original ids and searches nested custom models"
     p.rows(mut found,catalog,ALEX,"gallery-assign")
     assert found.rows[0].id == "gallery-assign" && found.rows[0].arg == 7
     assert presentation(catalog[7].id) == "Custom/Beasts/Bébé"
+}
+
+test "model picker Enter honors a highlighted folder or filtered row and ignores empty results" {
+    let entries: Vec<ModelEntry> = [ModelEntry { id:"Mobs/Cow",path:"" },ModelEntry { id:"Mobs/Cat",path:"" }]
+    let p = ModelPicker {}
+    let m = Menu {}
+    p.rows(mut m,entries,"","gallery-assign",false)
+    let folder = picker_target(m,.Some(0)) ?? { fail problem("Missing folder") }
+    assert folder.id == "picker-folder" && picker_target(m,.None).is_none()
+    p.folder = p.child(entries[folder.arg].id)
+    m = Menu {}
+    p.rows(mut m,entries,"","gallery-assign",false)
+    assert (picker_target(m,.Some(0)) ?? { fail problem("Missing back row") }).id == "picker-up"
+    p.search.set("Mobs/C")
+    m = Menu {}
+    p.rows(mut m,entries,"","gallery-assign",false)
+    assert (picker_target(m,.None) ?? { fail problem("First match") }).arg == 1
+    assert (picker_target(m,.Some(1)) ?? { fail problem("Highlighted match") }).arg == 0
+    p.search.set("no matches")
+    m = Menu {}
+    p.rows(mut m,entries,"","gallery-assign",false)
+    assert picker_target(m,.Some(0)).is_none() && picker_target(m,.None).is_none()
+}
+
+test "keyboard navigation enters and exits model folders and scrolls below the search field" {
+    provide { std.sys.Host,Native,FileMove,std.os.Libc,ui.desktop.DesktopSys,ui.desktop.Host.Live } {
+        let paths = Paths { config:"",data:"",database:"",cache:"",assets:"" }
+        let ui = Ui { window:0,id:1,renderer:0,root:"",regular:"",bold:"" }
+        let a = App { paths:move paths,s:Settings {},grass:blank(0,0),popup:"gallery-choices",
+                      catalog:[ModelEntry { id:"Mobs/Cow",path:"" },ModelEntry { id:"Mobs/Cat",path:"" }] }
+        a.popup_bounds = rect(0.0,0.0,240.0,75.0)
+        let down = Event { kind:KEY_DOWN,window:1,scancode:81 }
+        let enter = Event { kind:KEY_DOWN,window:1,scancode:40,key:13 }
+        a.handle(mut ui,down)?
+        assert a.popup_index == .Some(0)
+        a.handle(mut ui,enter)?
+        assert a.popup == "gallery-choices" && a.picker.folder == "Mobs" && a.popup_index.is_none()
+        a.handle(mut ui,down)?
+        a.handle(mut ui,enter)?
+        assert a.picker.folder.is_empty() && a.popup_index.is_none()
+        a.picker.search.set("Mobs/")
+        a.handle(mut ui,down)?
+        a.handle(mut ui,down)?
+        assert a.popup_index == .Some(1) && a.popup_scroll == 28.0
+    }
 }

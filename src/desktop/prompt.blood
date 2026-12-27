@@ -52,6 +52,38 @@ pub fn Ui.modal(mut ui: Ui, w: f32, h: f32, title: str, close: str = "cancel") -
     r
 }
 
+// For dialogs whose contents reflow within the returned bounds.
+fn Ui.fitted_modal(mut ui: Ui, w: f32, h: f32, title: str, close: str = "cancel") -> Rect needs { Native, std.sys.Fs } {
+    ui.modal(w.min(ui.w-12.0),h.min(ui.h-12.0),title,close)
+}
+
+// App.scroll_view accumulates fixed wheel distances. When the viewport
+// cannot show a full row beyond one notch, advance one row per notch.
+// Keep fractional trackpad movement and clamp the stored offset as well.
+fn list_wheel_scale(room: f32, row: f32, step: f32) -> f32 {
+    if room < row+step && row < step { row/step } else { 1.0f32 }
+}
+
+fn list_offset(mut raw: f32, limit: f32, scale: f32) -> f32 {
+    raw = raw.clamp(0.0,limit.max(0.0)/scale)
+    raw*scale
+}
+
+test "a wheel notch cannot skip rows in a one-row list" {
+    for item in [[28.0f32,54.0],[28.0,50.0],[34.0,51.0],[11.0,32.0]] {
+        let row = item[0]
+        let step = item[1]
+        let scale = list_wheel_scale(row,row,step)
+        let raw = step
+        assert (list_offset(mut raw,row*2.0,scale)-row).abs() < 0.001
+        raw += step*3.0
+        assert (list_offset(mut raw,row*2.0,scale)-row*2.0).abs() < 0.001
+        raw -= step
+        assert (list_offset(mut raw,row*2.0,scale)-row).abs() < 0.001
+        assert list_wheel_scale(200.0,row,step) == 1.0
+    }
+}
+
 pub fn Ui.wrap(mut ui: Ui, value: str, x: f32, y: f32, width: f32, rgb: u32, limit: u32 = 3) needs { Native } {
     let words = value.split(" ")
     let line = ""
@@ -75,7 +107,7 @@ pub fn App.draw_prompt(mut a: App, mut ui: Ui) needs { Native, std.sys.Fs } {
     if a.dialog == "download" || a.dialog == "downloading" {
         let busy = a.dialog == "downloading"
         let extra = if a.modal_error.is_empty() { 0.0f32 } else { 44.0f32 }
-        let r = ui.modal(380.0,138.0+extra,"Download player skin")
+        let r = ui.fitted_modal(380.0,138.0+extra,"Download player skin")
         let box = rect(r.x+17.0,r.y+57.0,r.w-34.0,24.0)
         if busy {
             ui.widget(Widget { kind:.Field,bounds:box,enabled:false },"ignore")
@@ -97,23 +129,26 @@ pub fn App.draw_prompt(mut a: App, mut ui: Ui) needs { Native, std.sys.Fs } {
         return
     }
     let h = if a.prompt.input { 243.0f32 } else { 211.0f32 }
-    let r = ui.modal(474.0,h,a.prompt.title)
+    let r = ui.fitted_modal(474.0,h,a.prompt.title)
     let x = r.x+22.0
     let w = r.w-44.0
     ui.wrap(a.prompt.detail,x,r.y+64.0,w,t.muted,if a.prompt.input { 2 } else { 3 })
-    if a.prompt.input { a.text_field(mut ui,rect(x,r.y+99.0,w,34.0),"answer",a.input.value) }
+    if a.prompt.input { a.text_field(mut ui,rect(x,r.y+99.0,w,34.0f32.min(r.h-196.0)),"answer",a.input.value) }
     ui.wrap(a.modal_error,x,r.bottom()-85.0,w,t.danger,2)
     let y = r.bottom()-52.0
-    ui.box_button(rect(r.right()-246.0,y,98.0,33.0),"Cancel","cancel")
+    let step = ((w-16.0)/3.0).floor()
+    let ok = 115.0f32.min(step)
+    let cancel = 98.0f32.min(step)
+    ui.box_button(rect(x+w-ok-11.0-cancel,y,cancel,33.0),"Cancel","cancel")
     if a.dialog == "confirm-close" || a.dialog == "confirm-quit" {
-        ui.box_button(rect(x,y,104.0,33.0),"Discard","discard")
+        ui.box_button(rect(x,y,104.0f32.min(step),33.0),"Discard","discard")
     }
-    ui.box_button(rect(r.right()-137.0,y,115.0,33.0),a.prompt.button,"accept",true)
+    ui.box_button(rect(x+w-ok,y,ok,33.0),a.prompt.button,"accept",true)
 }
 
 pub fn App.folder_prompt(a: App, mut host: Ui, folder: str) needs { Native,std.sys.Fs } {
     let extra = if a.modal_error.is_empty() { 0.0f32 } else { 26.0f32 }
-    let r = host.modal(410.0,171.0+extra,"New folder")
+    let r = host.fitted_modal(410.0,171.0+extra,"New folder")
     let w = r.w-34.0
     let path = host.shortened(folder,w)
     host.text(path,r.x+17.0,r.y+68.0,host.colors.muted)
@@ -121,20 +156,21 @@ pub fn App.folder_prompt(a: App, mut host: Ui, folder: str) needs { Native,std.s
     a.dialog_footer(mut host,r,"Create folder",false)
 }
 
-priv fn App.library_prompt(a: App, mut host: Ui) needs { Native,std.sys.Fs } {
-    let w = 376.0f32
+priv fn App.library_prompt(mut a: App, mut host: Ui) needs { Native,std.sys.Fs } {
+    let w = 376.0f32.min(host.w-46.0)
     let lines = host.wrap_lines(a.prompt.detail,w-6.0)
-    let body = if a.prompt.input { 24.0f32 } else { lines.len().to_f32().min(9.0)*21.0 }
     let extra = if a.modal_error.is_empty() { 0.0f32 } else { 26.0f32 }
+    let total = lines.len().to_f32()*21.0
+    let body = if a.prompt.input { 24.0f32 } else { total.min(189.0).min(host.h-126.0-extra) }
     let r = host.modal(w+34.0,114.0+body+extra,a.prompt.title)
     if a.prompt.input {
         a.text_field(mut host,rect(r.x+17.0,r.y+57.0,w,24.0),"answer",a.input.value,host.tr("Name"))
     } else {
-        let top = a.prompt.scroll.clamp(0.0,(lines.len().to_f32()-9.0).max(0.0)*21.0)
+        a.prompt.scroll = a.prompt.scroll.clamp(0.0,(total-body).max(0.0))
         let box = rect(r.x+17.0,r.y+57.0,w,body)
         host.clip(box)
         for i in 0..lines.len() {
-            let y = box.y+i.to_f32()*21.0+10.5-top
+            let y = box.y+i.to_f32()*21.0+10.5-a.prompt.scroll
             if y+11.0 >= box.y && y-11.0 <= box.bottom() { host.text(lines[i],box.x,y,host.colors.text,13,false,box.w) }
         }
         host.unclip()
@@ -144,10 +180,10 @@ priv fn App.library_prompt(a: App, mut host: Ui) needs { Native,std.sys.Fs } {
 
 priv fn App.dialog_footer(a: App, mut host: Ui, r: Rect, button: str, danger: bool) needs { Native } {
     let y = r.bottom()-45.0
-    let w = (host.width(host.tr(button))+22.0).clamp(58.0,214.0)
+    let cancel = (host.width(host.tr("Cancel"))+22.0).clamp(66.0,148.0)
+    let w = (host.width(host.tr(button))+22.0).clamp(58.0,214.0f32.min(r.w-42.0-cancel))
     let x = r.right()-17.0-w
     if !a.modal_error.is_empty() { host.text(a.modal_error,r.x+17.0,y-17.0,host.colors.danger,13,false,r.w-34.0) }
-    let cancel = (host.width(host.tr("Cancel"))+22.0).clamp(66.0,148.0)
     host.box_button(rect(x-cancel-8.0,y,cancel,28.0),"Cancel","cancel")
     host.press(rect(x,y,w,28.0),button,"accept",if danger { .Danger } else { .Primary })
 }

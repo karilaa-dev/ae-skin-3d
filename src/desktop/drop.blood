@@ -1,5 +1,28 @@
 namespace skin
 
+/// Finder and command-line launches have no drop target. Route a scene to
+/// the background loader without attempting to decode it as a skin.
+pub fn App.open_path(mut a: App, path: str) needs { std.sys.Fs } fails { Error } {
+    if extension(path) == "litematic" { a.request_scene(path,true) }
+    else { a.open_file(path,true)? }
+    a.gallery = false
+}
+
+/// SDL sends Finder's Open With requests as windowless drops. They have
+/// no pointer target, and must open the source document even in Gallery.
+/// Wait for the current edit or dialog to finish before switching tabs.
+pub fn App.open_pending_documents(mut a: App, ui: Ui) needs { Native, std.sys.Fs } {
+    if a.pending_documents.is_empty() || !a.dialog.is_empty() || !a.drag.is_empty() ||
+       a.placement.active || a.walk.active.is_some() || ui.kit.pressed.is_some() { return }
+    let files = std.mem.replace(mut a.pending_documents,[])
+    if picking_model(a.popup) { a.picker_done(ui) }
+    a.popup = ""
+    a.blur(ui)
+    for path in files {
+        if (try a.open_path(path)) is .Err(err) { a.message(err.message) }
+    }
+}
+
 pub fn App.drop_files(mut a: App, ui: Ui) needs { Native, std.sys.Fs } fails { Error } {
     let files: Vec<str> = std.mem.replace(mut a.drops,[])
     if a.placement.active || files.is_empty() || !a.dialog.is_empty() { return }
@@ -11,7 +34,7 @@ pub fn App.drop_files(mut a: App, ui: Ui) needs { Native, std.sys.Fs } fails { E
     for file in files {
         match extension(file) {
             "xml" | "tcn" => a.import_model(ui,file)?,
-            "litematic" => a.request_scene(file),
+            "litematic" => a.request_scene(file,true),
             "json" => a.open_file(file,true)?,
             "png" => skins.push(file.clone()),
             "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ppm" | "qoi" => {
@@ -84,7 +107,24 @@ pub fn App.drag_entry(mut a: App, ui: Ui) needs { Native } {
     if a.drag_over != path { a.drag_over = move path; a.hover_since = Native.ticks() }
 }
 
+/// Losing keyboard focus ends edits but must never apply a pending move
+/// to a folder the pointer happened to be hovering over.
+pub fn App.cancel_drag(mut a: App) {
+    a.input.release()
+    a.picker.search.release()
+    a.editor.end()
+    a.last_texel = .None
+    a.drag = ""
+    a.drag_button = 0
+    a.drag_path = ""
+    a.drag_over = ""
+}
+
 pub fn App.end_drag(mut a: App, ui: Ui, e: Event) needs { Native,FileMove, std.sys.Fs, ui.desktop.Host } fails { Error } {
+    a.drag_button = 0
+    // A folder may have expanded under the pointer since the last motion.
+    // Resolve the destination against the actual release coordinates.
+    if a.drag == "entry" { a.drag_entry(ui) }
     if a.drag == "note-draw" || a.drag == "note-move" || a.drag == "note-resize" {
         if (try a.finish_note(ui)) is .Err(err) { a.drag = ""; fail problem(err.message) }
     }
@@ -133,6 +173,7 @@ pub fn App.end_drag(mut a: App, ui: Ui, e: Event) needs { Native,FileMove, std.s
         let folder = std.mem.replace(mut a.drag_path,"")
         a.gallery_folder(folder)
     }
+    if drag == "start-entry" { a.drag_path = "" }
     if drag == "entry" {
         let path = std.mem.replace(mut a.drag_path,"")
         let dir = std.mem.replace(mut a.drag_over,"")
@@ -145,6 +186,34 @@ pub fn App.end_drag(mut a: App, ui: Ui, e: Event) needs { Native,FileMove, std.s
         }
     }
     if ui.target(ui.mx,ui.my).is_none() { a.point(ui.mx,ui.my) }
+}
+
+test "Finder opens the source PNG after a dialog without importing it into the gallery" {
+    provide { std.sys.Host,Native,FileMove,std.os.Libc,ui.desktop.DesktopSys,ui.desktop.Host.Live } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("Skins")?
+        ensure_dir(root)?
+        let paths = Paths { config:"",data:"",database:temp.join("library.db")?,cache:"",assets:"." }
+        let host = Ui { window:0,id:1,renderer:0,root:"",regular:"",bold:"" }
+        let a = App { paths:move paths,s:Settings { skin_directories:[root.clone()] },gallery:true,
+                      dialog:"settings",catalog:model_catalog("."),grass:blank(0,0) }
+        let file = temp.join("Original.png")?
+        create_file(file,encoded(blank(64,64))?)?
+        a.handle(mut host,Event { kind:DROP_BEGIN,window:0 })?
+        a.handle(mut host,Event { kind:DROP_FILE,window:0,text:file.clone() })?
+        a.handle(mut host,Event { kind:DROP_COMPLETE,window:0 })?
+        a.open_pending_documents(host)
+        assert !a.has_doc() && a.pending_documents.len() == 1
+        a.dialog = ""
+        a.open_pending_documents(host)
+        assert a.path() == file && !a.gallery && a.pending_documents.is_empty()
+        assert !exists(join_path(root,"Original.png"))
+        let scene = "tests/fixtures/scene-details.litematic"
+        a.handle(mut host,Event { kind:DROP_FILE,window:0,text:scene.clone() })?
+        a.open_pending_documents(host)
+        assert a.pending_scene == scene && a.path() == file && a.pending_reload
+    }
 }
 
 test "canvas drops add layers or references as one undoable project edit" {

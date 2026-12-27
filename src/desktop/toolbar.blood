@@ -70,7 +70,7 @@ pub fn App.tabs(mut a: App, mut ui: Ui, r: Rect) needs { Native, std.sys.Fs } {
             if active { ui.fill(rect(x,r.bottom()-2.0,w-1.0,2.0),t.accent) }
             let title = ui.shortened(basename(doc.path),w-42.0)
             let label = ui.label(title,13,false,doc.temporary)
-            ui.blit(label,rect(x+11.0,(tab.cy()-label.h*0.5).round(),label.w,label.h),if active { t.text } else { t.muted })
+            ui.blit(label,rect(x+11.0,tab.cy()-label.h*0.5,label.w,label.h),if active { t.text } else { t.muted })
             let hit = rect(x.max(area.x),r.y,tab.right().min(area.right())-x.max(area.x),r.h)
             ui.action(hit,"tab",i,doc.path)
             let close = rect(tab.right()-27.0,tab.cy()-10.0,20.0,20.0)

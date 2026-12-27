@@ -4,6 +4,7 @@ namespace skin
 /// chunk indices belong to the currently installed scene, in draw order.
 pub struct TerrainPass {
     pub cached: bool
+    pub revision: u64 = 0
     pub projection: Projection
     pub view: math.Mat4
     pub inverse: math.Mat4
@@ -18,10 +19,48 @@ pub fn WorldFace.atlas(f: WorldFace) -> u32 {
     match f.kind { .Sign => SIGN_ATLAS, .Entity | .Mob => ENTITY_ATLAS, _ => BLOCKS_ATLAS }
 }
 
-/// The fallback projects only visible faces, so large schematics do not
-/// require a second, full copy on the device. A flat world is just a few
-/// repeating quads with a special UV basis.
-pub fn World.resident(w: World) -> bool { !w.flat && w.faces > 0 && w.faces <= 196608 }
+/// The repeating superflat sheet uses a different UV basis. Other worlds
+/// stream visible ranges into GPU pages regardless of total mesh size.
+pub fn World.resident(w: World) -> bool { !w.flat && w.faces > 0 }
+
+/// A box is hidden only when all eight corners lie beyond a single
+/// plane. Testing the outermost corner avoids clipping visible edges.
+@derive(Copy)
+struct ClipPlane {
+    axis: math.Vec3
+    extent: math.Vec3
+    offset: f32
+}
+
+priv fn clip_plane(v: math.Vec4) -> ClipPlane {
+    let axis = math.Vec3.new(v.x,v.y,v.z)
+    ClipPlane { axis, extent:axis.abs(),offset:v.w+0.001 }
+}
+
+fn clip_planes(view: math.Mat4, p: Projection) -> [ClipPlane;6] {
+    let rows = view.transpose()
+    let x = rows.x_axis
+    let y = rows.y_axis
+    let z = rows.z_axis
+    let w = rows.w_axis
+    let u = z.scale(-0.5*p.width/p.focal)
+    let v = z.scale(-0.5*p.height/p.focal)
+    [clip_plane(u.add(x)),clip_plane(u.sub(x)),clip_plane(v.add(y)),clip_plane(v.sub(y)),
+     clip_plane(z.neg().sub(w.scale(p.near))),clip_plane(z.add(w.scale(p.far)))]
+}
+
+fn FaceGroup.visible(batch: FaceGroup, planes: [ClipPlane;6]) -> bool {
+    in_frustum(batch.low,batch.high,planes)
+}
+
+fn in_frustum(low: math.Vec3, high: math.Vec3, planes: [ClipPlane;6]) -> bool {
+    let center = high.add(low).scale(0.5)
+    let half = high.sub(low).scale(0.5)
+    for plane in planes {
+        if plane.axis.dot(center)+plane.offset + plane.extent.dot(half) < 0.0 { return false }
+    }
+    true
+}
 
 priv fn Chunk.trace_range(c: Chunk, first: u64, end: u64, images: WorldTextures, from: math.Vec3, ray: math.Vec3, near: f32, far: f32, purpose: RayPurpose, mobs: bool) -> f32 {
     let d = far

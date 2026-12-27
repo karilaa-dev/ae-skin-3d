@@ -40,14 +40,22 @@ pub fn App.resize_texture(mut a: App, grow: bool) needs { std.sys.Fs } fails { E
     a.apply_resize(w,h,true,id)?
 }
 
+/// These settings change the view while the flattened texture, its GPU
+/// upload and the raised layer mesh can all retain their current revision.
+pub fn App.changed_view(mut a: App) {
+    a.config_dirty = true
+    a.redraw_view()
+}
+
 pub fn App.change_zoom(mut a: App, delta: i32) {
     let level = if delta == 0 { 100u32 } else if delta < 0 { 75u32 } else { 200u32 }
     for step in [75u32,90,100,110,125,150,175,200] {
         if delta < 0 && step < a.s.interface_zoom { level = step }
         if delta > 0 && step > a.s.interface_zoom { level = step; break }
     }
+    if a.s.interface_zoom == level { return }
     a.s.interface_zoom = level
-    a.changed()
+    a.changed_view()
 }
 
 pub fn App.open_entry(mut a: App, index: u64, pinned: bool) needs { std.sys.Fs } fails { Error } {
@@ -80,11 +88,11 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
     }
     match id {
         "tool" => a.set_tool(arg),
-        "mode" => { if arg != 1 { a.close_preview() }; a.set_mode(arg) },
+        "mode" => { a.close_preview(); a.set_mode(arg) },
         "preview" => a.toggle_preview(ui)?,
         "cycle" => {
             let next = match a.current_view() { 0 => 1u64, 1 => 2, _ => 0 }
-            if next != 1 { a.close_preview() }
+            a.close_preview()
             a.set_mode(next)
         },
         "walk" => a.start_walk(ui)?,
@@ -105,8 +113,8 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
             a.create_new("new",name)?
         },
         "close-window" => a.close_request(ui,"quit",0)?,
-        "show-mobs" => { a.s.scene_show_mobs = !a.s.scene_show_mobs; a.changed() },
-        "auto-update" => { a.s.auto_update = !a.s.auto_update; a.changed() },
+        "show-mobs" => { a.s.scene_show_mobs = !a.s.scene_show_mobs; a.changed_view() },
+        "auto-update" => { a.s.auto_update = !a.s.auto_update; a.config_dirty = true },
         "updates" => {
             a.updates.manual = true
             a.message("Checking for updates…")
@@ -146,7 +154,7 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
         "double" | "halve" => a.resize_texture(id == "double")?,
         "larger" => a.set_brush(a.brush.w+1,a.s.brush_circle),
         "smaller" => a.set_brush(a.brush.w-1,a.s.brush_circle),
-        "set-hand" => { a.s.first_person_left_hand = arg == 0; a.changed() },
+        "set-hand" => { a.s.first_person_left_hand = arg == 0; a.changed_view() },
         "shading" => { a.paint.inverted = arg == 1; a.invalidate() },
         "brush-shape" => a.set_brush(a.brush.w,arg == 1),
         "set-channels" => { a.hsv_channels = arg == 1 },
@@ -187,14 +195,14 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
             a.save_palette()
         },
         "channels" => { a.hsv_channels = !a.hsv_channels },
-        "color-options" => { a.s.square_color_picker = !a.s.square_color_picker; a.changed() },
+        "color-options" => { a.s.square_color_picker = !a.s.square_color_picker; a.config_dirty = true },
         "project-explorer" => { a.pane = if a.pane == "explorer" { "layers" } else { "explorer" } },
         "presets-pane" => { a.pane = "presets" },
         "note-edit-item" | "note-delete-item" => {
             a.notes.selected = .Some(arg)
             a.note_command(ui,if id == "note-edit-item" { "note-rename" } else { "note-delete" },arg)?
         },
-        "note-reset" => { a.sheet = Sheet {}; a.invalidate() },
+        "note-reset" => { a.sheet = Sheet {} },
         "layer-edit" => {
             a.select_layer(arg,false,false)
             a.layer_command(ui,"layer-rename",arg)?
@@ -204,18 +212,18 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
             if a.gallery { a.browser.query = ""; a.gallery_scroll = 0.0; a.browser.select_first = true }
             else { a.query = ""; a.filter() }
         },
-        "sidebar" => { a.sidebar = !a.sidebar; a.invalidate() },
-        "toolbar" => { a.toolbar = !a.toolbar; a.invalidate() },
-        "fullscreen" => { a.full = !a.full; let _ = Native.fullscreen(ui.window,a.full); a.invalidate() },
-        "grass" => { a.s.grass = !a.s.grass; a.changed() },
-        "ghost" => { a.s.ghost = !a.s.ghost; a.changed() },
-        "checker" => { a.s.checkerboard = !a.s.checkerboard; a.changed() },
-        "guide" => { a.s.texture_overlay = !a.s.texture_overlay; a.changed() },
-        "grid" => { a.s.grid = !a.s.grid; a.changed() },
+        "sidebar" => { a.sidebar = !a.sidebar; a.redraw_view() },
+        "toolbar" => { a.toolbar = !a.toolbar; a.redraw_view() },
+        "fullscreen" => { a.full = !a.full; let _ = Native.fullscreen(ui.window,a.full); a.redraw_view() },
+        "grass" => { a.s.grass = !a.s.grass; a.changed_view() },
+        "ghost" => { a.s.ghost = !a.s.ghost; a.changed_view() },
+        "checker" => { a.s.checkerboard = !a.s.checkerboard; a.config_dirty = true },
+        "guide" => { a.s.texture_overlay = !a.s.texture_overlay; a.config_dirty = true },
+        "grid" => { a.s.grid = !a.s.grid; a.config_dirty = true },
         "body" => {
             if arg < 12 {
                 for part in mut a.model.parts { if part.kind == PART_KINDS[arg] { part.visible = !part.visible } }
-                a.invalidate()
+                a.redraw_view()
             }
         },
         "transparency" | "opaque" | "helmet" | "all-transparency" => {
@@ -223,16 +231,16 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
                 "opaque" => "off", "helmet" => "helmet", "all-transparency" => "all",
                 _ => match a.s.transparency { "off" => "helmet", "helmet" => "all", _ => "off" },
             }
-            a.changed()
+            a.changed_view()
         },
         "lighting" => {
             a.s.minecraft_lighting = !a.s.minecraft_lighting
             if a.s.minecraft_lighting && a.world.is_some() { a.s.scene_light_locked = true }
-            a.changed()
+            a.changed_view()
         },
-        "scene-lock" => { a.s.scene_light_locked = !a.s.scene_light_locked; a.changed() },
-        "time-choice" => { a.s.scene_time = arg.to_u32()%24000; a.changed() },
-        "surroundings" => { a.s.light_surroundings = !a.s.light_surroundings; a.changed() },
+        "scene-lock" => { a.s.scene_light_locked = !a.s.scene_light_locked; a.changed_view() },
+        "time-choice" => { a.s.scene_time = arg.to_u32()%24000; a.changed_view() },
+        "surroundings" => { a.s.light_surroundings = !a.s.light_surroundings; a.changed_view() },
         "skin-layers" => { a.s.skin_layers_3d = !a.s.skin_layers_3d; a.s.skin_layers_mod = true; a.changed() },
         "zoom-in" => a.change_zoom(10),
         "zoom-out" => a.change_zoom(-10),
@@ -246,6 +254,7 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
         },
         "destination" | "destination-fold" | "destination-new" | "destination-up" => a.move_action(ui,id,arg),
         "gallery-clear" => a.browser.checked.clear(),
+        "gallery-preview-move" => a.move_gallery_preview(ui)?,
         "gallery-move" => {
             let dest = if !a.browser.folder.is_empty() { a.browser.folder.clone() } else { a.folder.clone() }
             a.begin_move(ui,a.browser.checked.clone(),dest)?
@@ -277,10 +286,10 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
             a.project_from_skin(path)?
         },
         "reverse-sort" => { a.reverse_sort = !a.reverse_sort; a.refresh() },
-        "row-larger" => { a.s.explorer_row_height = std.num.min(a.s.explorer_row_height+1,32766); a.changed() },
-        "row-smaller" => { a.s.explorer_row_height = std.num.max(a.s.explorer_row_height-1,12); a.changed() },
-        "swatch-larger" => { a.s.swatch_size = std.num.min(a.s.swatch_size+1,128); a.changed() },
-        "swatch-smaller" => { a.s.swatch_size = std.num.max(a.s.swatch_size-1,11); a.changed() },
+        "row-larger" => { a.s.explorer_row_height = std.num.min(a.s.explorer_row_height+1,32766); a.config_dirty = true },
+        "row-smaller" => { a.s.explorer_row_height = std.num.max(a.s.explorer_row_height-1,12); a.config_dirty = true },
+        "swatch-larger" => { a.s.swatch_size = std.num.min(a.s.swatch_size+1,128); a.config_dirty = true },
+        "swatch-smaller" => { a.s.swatch_size = std.num.max(a.s.swatch_size-1,11); a.config_dirty = true },
         "switch-palette" => {
             let names = a.s.palette_names()
             if arg < names.len() {
@@ -324,6 +333,7 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
             a.sync_document()?
         },
         "arrange" => {
+            a.close_preview()
             a.s.preview_side = if arg >= 4 { "top" } else { SIDES[arg].clone() }
             if arg >= 4 { a.s.preview_fraction = 0.5 }
             a.set_mode(2)
@@ -342,29 +352,21 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
             if arg < a.model.parts.len() {
                 let name = a.model.parts[arg].name.clone()
                 for part in mut a.model.parts { if part.name == name { part.visible = !part.visible } }
-                a.invalidate()
+                a.redraw_view()
             }
         },
         "show-all" | "hide-outer" => {
             for part in mut a.model.parts { part.visible = id == "show-all" || !part.overlay }
-            a.invalidate()
+            a.redraw_view()
         },
-        "smooth" => { a.s.smooth_lighting = !a.s.smooth_lighting; a.changed() },
+        "smooth" => { a.s.smooth_lighting = !a.s.smooth_lighting; a.changed_view() },
         "change-model" | "template-model" => {
             if arg < a.catalog.len() {
                 let name = a.catalog[arg].id.clone()
                 if id == "template-model" {
                     if (try a.creation_model(name)) is .Err(err) { a.modal_error = err.message.clone() }
                 }
-                else {
-                    a.set_model(ui,name)?
-                    if a.gallery {
-                        a.browser.model = a.model.clone()
-                        a.browser.shells.clear()
-                        a.browser.keys.clear()
-                        a.browser.refresh = true
-                    }
-                }
+                else { a.set_model(ui,name)? }
             }
         },
         "exact-size" => a.ask(ui,id,"Brush size","Enter a size from 1 to 256 pixels.","Apply",.Some("${a.brush.w}")),
@@ -376,14 +378,14 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
                 a.load_brush(files[arg].path)?
             }
         },
-        "dynamic-guides" => { a.s.overlay = .None; a.s.texture_overlay = true; a.load_guide(); a.changed() },
+        "dynamic-guides" => { a.s.overlay = .None; a.s.texture_overlay = true; a.load_guide(); a.config_dirty = true },
         "overlay-file" => {
             let files = a.overlays()
             if arg < files.len() {
                 a.s.overlay = .Some(files[arg].label.clone())
                 a.load_guide()
                 a.s.texture_overlay = true
-                a.changed()
+                a.config_dirty = true
             }
         },
         "capes" => a.show_capes(ui),
@@ -400,7 +402,7 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
                 a.request_scene(key)
             }
         },
-        "scene-import" => { if one_file("Open Litematica scene",["litematic"])? is .Some(path) { a.request_scene(path) } },
+        "scene-import" => { if one_file("Open Litematica scene",["litematic"])? is .Some(path) { a.request_scene(path,true) } },
         "about" => a.ask(ui,id,"AE Skin 3D","Minecraft skin editor · Blood edition. Paint a skin, edit a layered project or preview a model in a scene.","Close"),
         "credits" => a.credits(ui),
         _ => a.show_menu(id,arg),
@@ -417,4 +419,21 @@ pub fn App.save_palette(mut a: App) {
         a.s.swatch_names.push(item.name.clone())
     }
     a.changed()
+}
+
+test "opening menus and changing display settings reuse the composed skin pixels" {
+    provide { std.sys.Host,Native,FileMove,std.os.Libc,ui.desktop.DesktopSys,ui.desktop.Host.Live } {
+        let paths = Paths { config:"",data:"",database:"",cache:"",assets:"" }
+        let host = Ui { window:0,id:1,renderer:0,root:"",regular:"",bold:"" }
+        let a = App { paths:move paths,s:Settings {},catalog:[],grass:blank(0,0),image_dirty:false,render:false,redraw:false }
+        a.show_menu("view")
+        assert a.redraw && !a.render && !a.image_dirty
+        a.popup = ""
+        a.command(mut host,"grid")?
+        assert a.config_dirty && !a.render && !a.image_dirty
+        a.command(mut host,"lighting")?
+        assert a.render && a.preview.dirty && !a.image_dirty
+        a.command(mut host,"skin-layers")?
+        assert a.image_dirty
+    }
 }

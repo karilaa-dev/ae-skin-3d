@@ -6,7 +6,7 @@ pub struct SceneBrowser {
     pub key: str = "studio"
     pub title: str = ""
     pub options: SceneOptions = SceneOptions {}
-    pub spawn: math.Vec3 = math.Vec3.ZERO
+    pub spawn: Option<math.Vec3> = .None
     pub camera: Camera = Camera {}
     pub settings: bool = false
     pub scroll: f32 = 0.0
@@ -16,14 +16,27 @@ pub struct SceneBrowser {
     pub area: Rect = rect(0.0,0.0,0.0,0.0)
 }
 
+/// The settings gear can be opened while a selection is still loading.
+/// Keep edits made in the meantime and resolve only an untouched position.
+pub fn App.scene_loaded(mut a: App, key: str, spawn: math.Vec3) {
+    if !custom_scene(key) { return }
+    a.scene_spawns.insert(key.clone(),spawn)
+    if a.dialog != "scenes" || !a.scenes.settings || a.scenes.key != key { return }
+    a.scenes.spawn = .Some(spawn)
+    if !a.scenes.options.position_set {
+        let i = a.scenes.field
+        let untouched = a.field == "scene-input" && i >= 2 && i < 5 &&
+                        a.input.marked_line.is_empty() && a.input.value == a.scenes.input(i)
+        a.scenes.options.position = a.s.scene_position.clone()
+        if untouched { a.input.set(a.scenes.input(i)); a.input.select_all() }
+    }
+}
+
 priv fn App.edit_scene(mut a: App, key: str) {
     a.scenes.key = key.clone()
     a.scenes.title = a.s.scene_title(key)
     a.scenes.options = a.s.scene_options(key)
-    a.scenes.spawn = math.Vec3.ZERO
-    if key == a.s.scene_key() {
-        if a.world is .Some(terrain) { a.scenes.spawn = terrain.spawn }
-    }
+    a.scenes.spawn = a.scene_spawns.get_cloned(key)
     a.scenes.settings = true
     a.scenes.field = 0
 }
@@ -35,12 +48,28 @@ priv fn App.store_scene(mut a: App) {
         if a.s.scene_index(key) is .Some(i) { a.s.scene_catalog[i].display_name = .Some(a.scenes.title.clone()) }
     }
     let old = a.s.scene_options(key)
-    if old.position != a.scenes.options.position || old.rotation != a.scenes.options.rotation {
-        let _ = a.walk.paused.remove(key)
-    }
+    let moved = old.position != a.scenes.options.position || old.rotation != a.scenes.options.rotation
+    if moved { let _ = a.walk.paused.remove(key) }
     a.s.set_scene_options(key,a.scenes.options)
-    if key == a.s.scene_key() && (old.position != a.scenes.options.position || old.rotation != a.scenes.options.rotation) { a.frame_skin() }
-    a.changed()
+    if key == a.s.scene_key() {
+        if moved { a.frame_skin() }
+        else if old.time != a.scenes.options.time || old.light_locked != a.scenes.options.light_locked ||
+                old.show_mobs != a.scenes.options.show_mobs { a.redraw_view() }
+    }
+    a.config_dirty = true
+}
+
+priv fn App.remove_scene(mut a: App, key: str) {
+    if !custom_scene(key) { return }
+    let active = key == a.s.scene_key()
+    if key == a.pending_scene { a.cancel_scene() }
+    if active { a.world = .None }
+    let _ = a.walk.paused.remove(key)
+    let _ = a.scene_spawns.remove(key)
+    a.s.remove_scene(key)
+    if active { a.frame_skin() }
+    a.scenes.removing = false
+    a.config_dirty = true
 }
 
 priv fn SceneBrowser.input(b: SceneBrowser, index: u64) -> str {
@@ -54,8 +83,12 @@ pub fn App.finish_scene_input(mut a: App, ui: Ui) needs { Native } fails { Error
     if a.field != "scene-input" { return }
     let text = a.input.value.trim()
     let index = a.scenes.field
+    // A focused transform is formatted to three places. Leaving the field
+    // without editing it must not round the saved coordinate or angle.
+    if text == a.scenes.input(index) { a.modal_error = ""; a.blur(ui); return }
     if index == 0 {
         if text.is_empty() || text.len() > 256 { fail problem("Enter a scene name up to 256 bytes long") }
+        if text.contains("\n") || text.contains("\r") { fail problem("Use a single line for the scene name") }
         a.scenes.title = text.clone()
     } else if index == 1 {
         let time = std.num.parse_u32(text) ?? 24000
@@ -65,7 +98,6 @@ pub fn App.finish_scene_input(mut a: App, ui: Ui) needs { Native } fails { Error
         a.scenes.options.position[index-2] = parse_coordinate(text)?
         a.scenes.options.position_set = true
     } else { a.scenes.options.rotation[index-5] = parse_coordinate(text)? }
-    a.scenes.dirty = true
     a.modal_error = ""
     a.blur(ui)
 }
@@ -73,13 +105,17 @@ pub fn App.finish_scene_input(mut a: App, ui: Ui) needs { Native } fails { Error
 pub fn App.scene_action(mut a: App, ui: Ui, id: str, arg: u64) needs { Native, ui.desktop.Host } fails { Error } {
     a.modal_error = ""
     if id == "scene-browser" || id == "scene-settings" || id == "clock" {
+        if a.placement.active { a.placement_action(ui,"place-done",0) }
         a.ask(ui,"scenes","Scenes","","Done")
         a.scenes = SceneBrowser { camera:a.camera }
         if id != "scene-browser" {
             let key = a.s.scene_key()
             a.edit_scene(key)
         }
-        if id == "clock" { a.scenes.field = 1; a.focus(ui,"scene-input",a.scenes.input(1)) }
+        if id == "clock" && a.s.minecraft_lighting && a.scenes.key != "studio" {
+            a.scenes.field = 1
+            a.focus(ui,"scene-input",a.scenes.input(1))
+        }
         return
     }
     if a.dialog != "scenes" { return }
@@ -93,8 +129,9 @@ pub fn App.scene_action(mut a: App, ui: Ui, id: str, arg: u64) needs { Native, u
             else { a.edit_scene(next) }
         },
         "sc-import" => {
-            if one_file("Load a Litematica scene",["litematic"])? is .Some(path) { a.request_scene(path) }
+            if one_file("Load a Litematica scene",["litematic"])? is .Some(path) { a.request_scene(path,true) }
         },
+        "sc-clear-error" => { a.scene_error = "" },
         "sc-settings" => { let active = a.s.scene_key(); a.edit_scene(active) },
         "sc-place" => { a.dismiss(ui); a.begin_placement() },
         "sc-close" | "sc-done" => {
@@ -111,7 +148,10 @@ pub fn App.scene_action(mut a: App, ui: Ui, id: str, arg: u64) needs { Native, u
                 a.scenes.options.time = if reset { 6000 } else { t.clamp(0.0,23999.0).to_u32() }
             } else if arg >= 2 && arg < 5 {
                 let old = a.scenes.options.position[arg-2]
-                a.scenes.options.position[arg-2] = if reset { components(a.scenes.spawn)[arg-2] } else { old+change }
+                if reset {
+                    let spawn = a.scenes.spawn ?? { fail problem("Load this scene before resetting its coordinates") }
+                    a.scenes.options.position[arg-2] = components(spawn)[arg-2]
+                } else { a.scenes.options.position[arg-2] = old+change }
                 a.scenes.options.position_set = true
             } else if arg >= 5 && arg < 8 {
                 let old = a.scenes.options.rotation[arg-5]
@@ -133,16 +173,10 @@ pub fn App.scene_action(mut a: App, ui: Ui, id: str, arg: u64) needs { Native, u
         },
         "sc-back" => { a.scenes.removing = false },
         "sc-confirm" => {
-            if !a.scenes.removing || !custom_scene(key) { return }
-            if key == a.s.scene_key() { a.world = .None }
-            let _ = a.walk.paused.remove(key)
-            a.s.remove_scene(key)
-            a.scenes.removing = false
-            a.changed()
+            if a.scenes.removing { a.remove_scene(key) }
         },
         _ => {},
     }
-    a.scenes.dirty = true
     a.redraw = true
 }
 
@@ -222,6 +256,38 @@ priv fn App.scene_view(mut a: App, mut host: Ui, area: Rect) needs { Native } {
     host.action(area,"sc-orbit")
 }
 
+/// Show progress over the previous preview so switching scenes doesn't
+/// resize it or trigger an expensive render of the outgoing world.
+priv fn App.scene_status(a: App, mut host: Ui, area: Rect) needs { Native,std.sys.Fs } {
+    let t = host.colors
+    let x = area.x+12.0
+    if !a.pending_scene.is_empty() {
+        let bar = rect(area.x,area.y,area.w,42.0)
+        let title = a.s.scene_title(a.pending_scene)
+        let label = host.tr("Loading")
+        let cancel = host.tr("Cancel (Esc)")
+        let w = (host.width(cancel)+24.0).min(bar.w*0.46)
+        host.fill(bar,t.surface)
+        host.fill(rect(bar.x,bar.y,3.0,bar.h),t.accent)
+        host.text(host.shortened("$label $title…",bar.w-w-32.0,14),x,bar.cy(),t.text,14)
+        host.box_button(rect(bar.right()-8.0-w,bar.y+7.0,w,28.0),"Cancel (Esc)","cancel-loading")
+        return
+    }
+    let error = if !a.scenes.settings && !a.modal_error.is_empty() { a.modal_error.clone() } else { a.scene_error.clone() }
+    if error.is_empty() { return }
+    let width = area.w-54.0
+    let lines = host.wrap_lines(error,width)
+    let count = std.num.min(lines.len(),((area.h-28.0)/18.0).floor().clamp(1.0,3.0).to_u64())
+    let bar = rect(area.x,area.y,area.w,28.0+18.0*count.to_f32())
+    host.fill(bar,t.surface)
+    host.fill(rect(bar.x,bar.y,3.0,bar.h),t.danger)
+    host.text(host.tr("Could not load scene"),x,bar.y+14.0,t.text,13,true,width)
+    for i in 0..count {
+        host.text(lines[i],x,bar.y+33.0+i.to_f32()*18.0,t.text,13,false,width)
+    }
+    host.icon_button(rect(bar.right()-36.0,bar.y+6.0,28.0,28.0),"x","sc-clear-error","Dismiss")
+}
+
 pub fn App.draw_scenes(mut a: App, mut host: Ui, r: Rect) needs { Native,std.sys.Fs } {
     let t = host.colors
     let current = a.s.scene_key()
@@ -252,12 +318,16 @@ pub fn App.draw_scenes(mut a: App, mut host: Ui, r: Rect) needs { Native,std.sys
     let height = (w*0.5625).min(480.0).min((r.bottom()-start-if current == "studio" { 16.0 } else { 78.0 }).max(46.0))
     let area = rect(x,start,w,height)
     a.scene_view(mut host,area)
+    a.scene_status(mut host,area)
     if current == "studio" { return }
     let labels = area.bottom()+22.0
-    host.icon("brightness",rect(x,labels-7.0,15.0,14.0),t.muted,14.0)
-    host.text(host.tr("Time of day"),x+19.0,labels,t.muted,12)
-    host.text(day_clock(a.s.scene_time),x,labels+24.0,t.text)
-    let left = x+112.0
+    let left = x
+    if a.s.minecraft_lighting {
+        host.icon("brightness",rect(x,labels-7.0,15.0,14.0),t.muted,14.0)
+        host.text(host.tr("Time of day"),x+19.0,labels,t.muted,12)
+        host.text(day_clock(a.s.scene_time),x,labels+24.0,t.text)
+        left += 112.0
+    }
     if custom {
         let pos = a.s.scene_position
         host.icon("move-axis",rect(left,labels-7.0,15.0,14.0),t.muted,14.0)
@@ -353,4 +423,68 @@ pub fn App.scene_overlay(mut a: App, mut host: Ui) needs { Native,std.sys.Fs } {
         if extra > 0.0 { host.text(a.modal_error,x,r.bottom()-60.0,t.danger,13,false,w) }
     }
     host.box_button(rect(r.right()-72.0,r.bottom()-45.0,55.0,28.0),"Done","sc-close",true)
+}
+
+test "selection resolves only an unset placement and preserves the settings draft" {
+    let paths = Paths { config:"",data:"",database:"",cache:"",assets:"" }
+    let file = "Hill.litematic"
+    let a = App { paths:move paths,s:Settings { scene:"litematica",litematic_path:.Some(file.clone()) },
+                  catalog:[],grass:blank(0,0),dialog:"scenes" }
+    a.s.normalize()
+    a.request_scene(file)
+    a.edit_scene(file)
+    a.scenes.options.time = 18000
+    a.scenes.field = 2
+    a.field = "scene-input"
+    a.input.set("0")
+    let spawn = math.Vec3.new(-45.5,64.0,103.5)
+    a.install_scene(file,World { map:Schematic {},types:[],light:LightField {},spawn })
+    assert a.scenes.spawn == .Some(spawn) && a.scenes.options.position == components(spawn)
+    assert a.input.value == "-45.5"
+    a.field = ""
+    a.store_scene()
+    assert a.s.scene_position == components(spawn) && a.s.scene_time == 18000
+    a.request_scene(file,true)
+    let moved = math.Vec3.new(402.5,72.0,-303.5)
+    a.install_scene(file,World { map:Schematic {},types:[],light:LightField {},spawn:moved })
+    assert a.s.scene_position == components(moved) && !a.s.scene_position_set
+    assert a.scenes.options.position == components(moved)
+    a.request_scene("studio")
+    a.edit_scene(file)
+    assert a.scenes.spawn == .Some(moved)
+    a.scenes.options.position = [0.0,0.0,0.0]
+    a.scenes.options.position_set = true
+    a.store_scene()
+    a.request_scene(file)
+    a.install_scene(file,World { map:Schematic {},types:[],light:LightField {},spawn })
+    assert a.s.scene_position == [0.0,0.0,0.0] && a.s.scene_position_set
+}
+
+test "removing a pending scene cancels just that load and removing the active one reframes Studio" {
+    let paths = Paths { config:"",data:"",database:"",cache:"",assets:"" }
+    let a = App { paths:move paths,s:Settings {},catalog:[],grass:blank(0,0),dialog:"scenes" }
+    a.s.normalize()
+    let file = "Coast.litematic"
+    a.install_scene(file,World { map:Schematic {},types:[],light:LightField {} })
+    a.s.register("Lake.litematic")
+    a.request_scene("Lake.litematic")
+    a.remove_scene("Lake.litematic")
+    assert a.pending_scene.is_empty() && a.s.scene_index("Lake.litematic").is_none()
+    assert a.s.scene_key() == file && a.world.is_some()
+    let feet = [1.0f64,2.0,3.0]
+    a.walk.paused.insert(file.clone(),Walker { feet,entry:feet,previous:feet })
+    a.request_scene(file,true)
+    let previous = a.scene_request
+    a.request_scene(file,true)
+    assert a.scene_request != previous && a.pending_scene == file
+    a.cancel_scene()
+    assert a.s.scene_key() == file && a.world.is_some() && a.walk.paused.contains(file)
+    a.request_scene(file,true)
+    a.install_scene(file,World { map:Schematic {},types:[],light:LightField {} })
+    assert !a.walk.paused.contains(file)
+    a.request_scene("plains")
+    a.scenes.camera.distance = 2.0
+    a.remove_scene(file)
+    assert a.pending_scene == "plains" && a.s.scene_key() == "studio" && a.world.is_none()
+    assert a.scenes.camera.distance == 80.0 && a.scene_spawns.is_empty()
 }

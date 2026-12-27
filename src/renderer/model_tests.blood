@@ -45,6 +45,79 @@ test "Techne archive chooses the first XML entry without extracting into the lib
     }
 }
 
+fn test_box_model() -> Model fails { Error } {
+    parse_model("Custom/Box","<Techne><Model><TextureSize>8,4</TextureSize><Shape><Size>2,2,2</Size></Shape></Model></Techne>")?
+}
+
+test "a custom model without an embedded texture falls back to its UV face guide" {
+    let model = test_box_model()?
+    let atlas = model.base()?
+    let guide = model.base(false)?
+    assert atlas.pixels == guide.pixels
+    assert texel(atlas,0,0) == [255,255,255,0]
+    assert texel(atlas,2,2) == [127,127,0,255]
+    assert texel(atlas,3,2) != texel(atlas,2,2)
+}
+
+test "orbit follows the rotated center and a captured placement anchor keeps the terrain still" {
+    provide { std.sys.Host } {
+        let model = load_model("assets/Models/Players/Steve.xml",STEVE)?
+        let feet = math.Vec3.new(8.5,40.0,-3.0)
+        for angles in [math.Vec3.new(0.0,0.0,75.0),math.Vec3.new(90.0,32.0,0.0),math.Vec3.new(31.0,-24.0,72.0)] {
+            let body = orientation(angles)
+            let camera = Camera {}
+            camera.face_from(body.transform_vector3(math.Vec3.Z),body.transform_vector3(math.Vec3.X))
+            let opt = ViewOptions { world:true,feet,rotation:angles }
+            let view = View.new(model,camera,opt,300,240)
+            let center = view.eye.transform_point3(view.placement.transform_point3(view.bounds.center))
+            assert center.sub(math.Vec3.new(0.0,0.0,-camera.distance)).length() < 0.0002
+            opt.anchor = .Some(view.bounds.orbit_anchor(feet,body))
+            let fixed = View.new(model,camera,opt,300,240)
+            assert fixed.world_eye == view.world_eye && fixed.eye == view.eye
+            opt.feet = feet.add(math.Vec3.new(0.75,0.5,-1.0))
+            opt.rotation = math.Vec3.ZERO
+            let moved = View.new(model,camera,opt,300,240)
+            assert moved.world_eye == fixed.world_eye
+            let pivot = math.Vec3.Y.scale(moved.bounds.ground)
+            assert moved.eye.transform_point3(pivot).sub(moved.world_eye.transform_point3(opt.feet)).length() < 0.0002
+        }
+    }
+}
+
+test "small world ring turns retain the horizontal component near a vertical pole" {
+    for yaw in [89.99f32,-89.99] {
+        let start = math.Vec3.new(20.0,yaw,0.0)
+        let actual = orientation(rotate_axis(start,0,0.001))
+        let expected = rx(0.001).mul(orientation(start))
+        for axis in [math.Vec3.X,math.Vec3.Y,math.Vec3.Z] {
+            assert actual.transform_vector3(axis).sub(expected.transform_vector3(axis)).length() < 0.00001
+        }
+    }
+}
+
+test "detached walk cameras keep the pose and normal lengths independent of the avatar scale" {
+    let walk = WalkView {
+        feet:[5.0,2.0,-3.0], perspective:.Behind, heading:math.Vec2.new(0.6,0.1),body:0.45,eye:1.62,
+        phase:0.1,amplitude:0.03,gait:0.8,stride:0.9,age:3.0,crouching:false,fov:1.0
+    }
+    for perspective in [Perspective.Behind,.Front,.Eyes] {
+        walk.perspective = perspective
+        let opt = ViewOptions { hand:.Left,walk:.Some(walk),clearance:4.0 }
+        let view = View.new(Model {},Camera {},opt,180,120)
+        assert view.options.left_arm
+        if perspective == .Eyes {
+            assert view.options.hand == .Left
+            continue
+        }
+        assert view.options.hand == .None
+        let rotation = axes().mul(math.Mat4.from_rotation_y(walk.body))
+        for normal in [math.Vec3.X,math.Vec3.Y,math.Vec3.Z.scale(1.0/1.15)] {
+            let actual = view.normals.transform_vector3(view.placement.transform_vector3(normal))
+            assert actual.sub(rotation.transform_vector3(normal)).length() < 0.00001
+        }
+    }
+}
+
 test "camera orbit pan zoom hand transforms and texture zoom are independent" {
     let c = Camera {}
     c.orbit(930.0,130.0,48.0)
@@ -63,4 +136,17 @@ test "camera orbit pan zoom hand transforms and texture zoom are independent" {
     let turned = orientation(rotate_axis(angles, 1, 42.0))
     let expected = ry(42.0).mul(orientation(angles))
     assert turned.transform_vector3(math.Vec3.X).sub(expected.transform_vector3(math.Vec3.X)).length() < 0.001
+}
+
+test "fractional zoom includes each sheet grid line in the following texel and excludes the far edge" {
+    let v = SheetView { x:256.58002,y:19.599998,pixel:3.950625,row:3.7625,w:64,h:64 }
+    assert v.at(383.0,v.y) == .Some([32,0])
+    for i in 0..64u32 {
+        let x = v.x+v.pixel*i.to_f32()
+        let y = v.y+v.row*i.to_f32()
+        assert v.at(x,y) == .Some([i,i])
+        if i > 0 { assert v.at(x-0.001,y-0.001) == .Some([i-1,i-1]) }
+    }
+    assert v.at(v.x+64.0*v.pixel,v.y).is_none()
+    assert v.at(v.x,v.y+64.0*v.row).is_none()
 }

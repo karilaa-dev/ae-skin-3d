@@ -15,7 +15,30 @@ pub struct Tag {
 
 pub struct Tags { pub items: Vec<Tag> = [] }
 
-priv struct NbtReader { data: Vec<u8>, pos: u64 = 0, tags: Tags = Tags {} }
+priv struct NbtReader { data: Vec<u8>, pos: u64 = 0, checkpoint: u64 = 0, tags: Tags = Tags {} }
+
+/// Large inventories and scheduled block ticks can outnumber all the
+/// renderable tags. Validate their structure without keeping every entry.
+@derive(Copy, Eq)
+priv enum NbtScope { Root, Regions, Region, Tile, Data, Skip }
+
+priv fn NbtScope.child(context: NbtScope, key: str) -> NbtScope {
+    match context {
+        .Root => match key { "Regions" => .Regions, "Version" => .Data, _ => .Skip },
+        .Regions => .Region,
+        .Region => match key {
+            "Position" | "Size" | "BlockStatePalette" | "BlockStates" | "Entities" => .Data,
+            "TileEntities" => .Tile,
+            _ => .Skip,
+        },
+        .Tile => match key { "Items" => .Skip, "TileNBT" => .Tile, _ => .Data },
+        _ => context,
+    }
+}
+
+priv fn numeric_width(kind: u8) -> u64 {
+    match kind { 1 => 1, 2 => 2, 3 | 5 => 4, 4 | 6 => 8, _ => 0 }
+}
 
 priv fn NbtReader.take(mut r: NbtReader, count: u64) -> u64 fails { Error } {
     if count > r.data.len() - r.pos { fail problem("Truncated NBT data") }
@@ -67,10 +90,13 @@ priv fn NbtReader.string(mut r: NbtReader) -> str fails { Error } {
     java_string(r.data[start..(start+n)])?
 }
 
-priv fn NbtReader.payload(mut r: NbtReader, kind: u8, move name: str, depth: u32) fails { Error } {
-    if depth > 512 || r.tags.items.len() >= 2000000 { fail problem("Excessive NBT nesting or number of tags") }
+priv fn NbtReader.payload(mut r: NbtReader, kind: u8, move name: str, depth: u32, context: NbtScope) fails { Error } {
+    let keep = context != .Skip
+    if depth > 512 || (keep && r.tags.items.len() >= 2000000) { fail problem("Excessive NBT nesting or number of tags") }
+    if r.pos >= r.checkpoint { check_scene_load()?; r.checkpoint = r.pos+65536 }
+    if !keep && numeric_width(kind) != 0 { let _ = r.take(numeric_width(kind))?; return }
     let index = r.tags.items.len()
-    r.tags.items.push(Tag { name: move name, kind })
+    if keep { r.tags.items.push(Tag { name: move name, kind }) }
     match kind {
         1 => {
             let b = r.byte_value()?.to_i32()
@@ -85,28 +111,33 @@ priv fn NbtReader.payload(mut r: NbtReader, kind: u8, move name: str, depth: u32
             let n = r.count()?
             let size = if kind == 7 { 1u64 } else if kind == 11 { 4u64 } else { 8u64 }
             let start = r.take(n * size)?
-            r.tags.items[index].start = start
-            r.tags.items[index].count = n
+            if keep {
+                r.tags.items[index].start = start
+                r.tags.items[index].count = n
+            }
         },
-        8 => { let text = r.string()?; r.tags.items[index].text = move text },
+        8 => { let text = r.string()?; if keep { r.tags.items[index].text = move text } },
         9 => {
             let sub = r.byte_value()?
             let n = r.count()?
             if n > r.data.len() - r.pos || (n != 0 && (sub == 0 || sub > 12)) { fail problem("Invalid NBT list") }
-            r.tags.items[index].count = n
-            for _ in 0..n { r.payload(sub,"",depth + 1)? }
+            if n != 0 && depth >= 512 { fail problem("Excessive NBT nesting") }
+            if keep { r.tags.items[index].count = n }
+            if !keep && numeric_width(sub) != 0 { let _ = r.take(n*numeric_width(sub))? }
+            else { for _ in 0..n { r.payload(sub,"",depth + 1,context)? } }
         },
         10 => {
             loop {
                 let sub = r.byte_value()?
                 if sub == 0 { break }
                 let key = r.string()?
-                r.payload(sub,move key,depth + 1)?
+                let child = context.child(key)
+                r.payload(sub,move key,depth + 1,child)?
             }
         },
         _ => fail problem("Invalid NBT tag"),
     }
-    r.tags.items[index].end = r.tags.items.len()
+    if keep { r.tags.items[index].end = r.tags.items.len() }
 }
 
 priv fn decode_nbt(compressed: [u8]) -> NbtReader fails { Error } {
@@ -114,7 +145,7 @@ priv fn decode_nbt(compressed: [u8]) -> NbtReader fails { Error } {
     let r = NbtReader { data: move data }
     if r.byte_value()? != 10 { fail problem("Expected a compound NBT root") }
     let root = r.string()?
-    r.payload(10,move root,0)?
+    r.payload(10,move root,0,.Root)?
     if r.pos != r.data.len() { fail problem("Unexpected bytes after NBT document") }
     r
 }

@@ -1,6 +1,7 @@
 """Offline checks for build metadata and the files shared by native downloads."""
 import io
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -16,6 +17,20 @@ from windows import compile_resources, records
 
 
 class Distribution(unittest.TestCase):
+    def test_terrain_metal_bindings_match_the_renderer(self):
+        # Symbol names can change each time the GLSL optimizer runs.
+        # Match buffer *types*, since either ordering produces valid Metal.
+        source = (ROOT / "assets/shaders/terrain.vert.metal").read_text()
+        types = dict(re.findall(r"struct\s+(\w+)\s*\{([^}]*)\};", source))
+        bindings = re.findall(r"constant\s+(\w+)\s*&\s*\w+\s*\[\[buffer\((\d+)\)\]\]", source)
+        slots = {int(index): types[name] for name, index in bindings}
+        self.assertEqual(set(slots), {0, 1})
+        self.assertIn("float4x4", slots[0], "Camera must occupy vertex uniform 0")
+        self.assertRegex(slots[1], r"float4\s+\w+\[256\]", "Light table must occupy vertex uniform 1")
+        attributes = re.findall(r"\b(\w+)\s+\w+\s*\[\[attribute\((\d+)\)\]\]", source)
+        self.assertEqual({int(i): fmt for fmt, i in attributes},
+                         {**dict.fromkeys(range(7), "float4"), 7: "uint4"})
+
     def test_development_defaults_follow_the_manifest(self):
         self.assertEqual((ROOT / "src/storage/build.blood").read_text(), build_info.build_info({}))
 

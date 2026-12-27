@@ -72,7 +72,30 @@ test "walk sneaking keeps a foot on the edge and noclip can return from inside t
         assert !p.noclip && p.feet[1] == 1.0
         p.advance(world,145,WalkInput { forward: true })
         let view = p.view()
-        p.pause()
+        p.pause(world)
         assert p.feet == view.feet && p.velocity[2] == 0.0 && p.view().amplitude == 0.0
+    }
+}
+
+test "pausing between physics ticks cannot strand a walker inside a step" {
+    provide { std.sys.Host } {
+        let world = walk_floor()?
+        world.map.set(pos(0,1,1),2)?
+        let p = Walker.new(world,[0.5,1.0,0.68],math.Vec2.ZERO)
+        p.advance(world,75,WalkInput { forward:true })
+        assert p.feet[1] == 1.5 && !world.can_fit(p.view().feet)
+        let top = p.feet
+        p.pause(world)
+        assert p.feet == top && p.grounded && world.can_fit(p.view().feet)
+        p.advance(world,100,WalkInput {})
+        assert p.feet == top
+
+        // Noclip deliberately permits freezing inside the same obstacle.
+        p.toggle_noclip(world)
+        p.advance(world,75,WalkInput { crouch:true })
+        let inside = p.view().feet
+        assert !world.can_fit(inside)
+        p.pause(world)
+        assert p.feet == inside && p.noclip && p.flying && !p.grounded
     }
 }

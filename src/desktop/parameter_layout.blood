@@ -46,6 +46,12 @@ pub fn App.option_hint(a: App) -> str {
     "Drag to orbit, middle-drag to pan, scroll to zoom"
 }
 
+priv fn effect_width(label: f32, room: f32) -> f32 {
+    // A translated tool name can exceed the toolbar's initial estimate.
+    // Keep a complete number editor and let the existing row scroll.
+    room.clamp(label+104.0,label+226.0)
+}
+
 pub fn App.option_rows(a: App, mut host: Ui, room: f32, p: Parameters, floating: bool = false) -> OptionRows needs { Native } {
     let scene = if floating { 0.0f32 } else { p.model_width+38.0 }
     if !floating {
@@ -84,10 +90,9 @@ pub fn App.option_rows(a: App, mut host: Ui, room: f32, p: Parameters, floating:
             }
             if tool is .Pencil | .Stamp | .DodgeBurn | .DarkenLighten { out.incremental = line.place(95.0) }
             if tool is .Fill | .Noise | .DodgeBurn | .DarkenLighten {
-                let width = 226.0f32
-                if !p.compact { width += host.width(host.tr(a.value_range(EFFECT).label))+6.0 }
-                if !p.wrap && !floating { width = width.min((free-line.x).max(0.0)) }
-                out.effect = line.place(width)
+                let label = if p.compact { 0.0f32 } else { host.width(host.tr(a.value_range(EFFECT).label))+6.0 }
+                let available = if p.wrap || floating { label+226.0 } else { free-line.x }
+                out.effect = line.place(effect_width(label,available))
             }
         }
     }
@@ -102,6 +107,13 @@ pub fn App.option_rows(a: App, mut host: Ui, room: f32, p: Parameters, floating:
     out.width = if floating { line.width } else { line.width.max(room) }
     if line.y > 0.0 { out.height = line.y+line.h+13.0 }
     out
+}
+
+test "long tool names cannot collapse the effect number editor" {
+    assert effect_width(0.0,-18.0) == 104.0
+    assert effect_width(120.0,160.0) == 224.0
+    assert effect_width(75.0,230.0) == 230.0
+    assert effect_width(75.0,390.0) == 301.0
 }
 
 pub fn Rect.at_origin(r: Rect, origin: Rect) -> Rect { rect(origin.x+r.x,origin.y+r.y,r.w,r.h) }

@@ -84,6 +84,11 @@ pub struct View {
 
 pub fn axes() -> math.Mat4 { math.Mat4.from_scale(math.Vec3.new(1.0,-1.0,-1.0)) }
 
+priv fn ViewOptions.scene_anchor(opt: ViewOptions, bounds: Bounds, body: math.Mat4) -> math.Vec3 {
+    if opt.hand != .None { return opt.feet }
+    opt.anchor ?? bounds.orbit_anchor(opt.feet,body)
+}
+
 /// The player is authored in texture pixels with Y down. Scenes use blocks
 /// with Y up. Place the feet at the origin of the world-space rotation.
 pub fn View.new(model: Model, cam: Camera, options: ViewOptions, w: u32, h: u32) -> View {
@@ -93,17 +98,17 @@ pub fn View.new(model: Model, cam: Camera, options: ViewOptions, w: u32, h: u32)
     let body = orientation(options.rotation)
     let rot = axes().mul(body).mul(axes())
     let projection = Projection.new(w,h,45.0,8.0)
-    let eye = cam.view(bounds.center)
     let feet = options.feet
-    if options.anchor is .Some(origin) {
-        // While placing, orbit a fixed point on the terrain. The inverse
-        // translation in world_eye then cancels all player motion.
-        let delta = feet.sub(origin).mul(math.Vec3.new(16.0,-16.0,-16.0))
-        eye = eye.mul(math.Mat4.from_translation(delta))
-    }
+    let anchor = options.scene_anchor(bounds,body)
+    let orbit = cam.view(bounds.center)
+    // World geometry depends only on the orbit anchor. During placement
+    // moving the player must leave both the terrain and its depth unchanged.
+    let units = math.Vec3.new(16.0,-16.0,-16.0)
+    let delta = feet.sub(anchor).mul(units)
+    let eye = orbit.mul(math.Mat4.from_translation(delta))
     let placement = translate(0.0,ground,0.0).mul(rot).mul(translate(0.0,-ground,0.0))
-    let world_eye = eye.mul(translate(0.0,ground,0.0)).mul(math.Mat4.from_scale(math.Vec3.new(16.0,-16.0,-16.0)))
-        .mul(math.Mat4.from_translation(feet.neg()))
+    let world_eye = orbit.mul(translate(0.0,ground,0.0)).mul(math.Mat4.from_scale(units))
+        .mul(math.Mat4.from_translation(anchor.neg()))
     let normals = axes()
     let world_projection = projection
     if options.hand != .None {
@@ -121,19 +126,19 @@ pub fn View.new(model: Model, cam: Camera, options: ViewOptions, w: u32, h: u32)
 }
 
 pub fn Frame.grass(mut f: Frame, view: View, src: image.Image) {
-    let feet = view.options.feet
-    let u = feet.x.fract()
-    let v = -feet.z.fract()
+    let anchor = view.options.scene_anchor(view.bounds,orientation(view.options.rotation))
+    let u = anchor.x.fract()
+    let v = -anchor.z.fract()
     let y = -0.015625f32
     let floor = Quad {
-        p: [math.Vec3.new(feet.x-32.0,y,feet.z+32.0), math.Vec3.new(feet.x+32.0,y,feet.z+32.0),
-            math.Vec3.new(feet.x+32.0,y,feet.z-32.0), math.Vec3.new(feet.x-32.0,y,feet.z-32.0)]
+        p: [math.Vec3.new(anchor.x-32.0,y,anchor.z+32.0), math.Vec3.new(anchor.x+32.0,y,anchor.z+32.0),
+            math.Vec3.new(anchor.x+32.0,y,anchor.z-32.0), math.Vec3.new(anchor.x-32.0,y,anchor.z-32.0)]
         uv: [math.Vec2.new(u,v), math.Vec2.new(u+63.99995,v), math.Vec2.new(u+63.99995,v+63.99995), math.Vec2.new(u,v+63.99995)]
     }
     let intensity = if view.options.lighting && view.options.surroundings { daylight(view.options.level) } else { 1.0f32 }
     let color = math.Vec3.splat(intensity)
     if !f.live && f.ground_rows(view,floor,src,color) { return }
-    f.quad(floor.transformed(view.world_eye), view.world_projection, src, Material { slot: GRASS_ATLAS, repeat: true, solid: true, front: color, back: color })
+    f.quad(floor.transformed(view.world_eye), view.world_projection, src, Material { slot: GRASS_ATLAS, repeat: true, solid: true, masked: true, front: color, back: color })
 }
 
 priv fn object_pose(part: Part, model: Model, options: ViewOptions, accessory: bool) -> Option<math.Mat4> {
@@ -152,8 +157,11 @@ priv fn object_pose(part: Part, model: Model, options: ViewOptions, accessory: b
 }
 
 pub fn Frame.model(mut f: Frame, view: View, model: Model, texture: image.Image, accessory: bool = false, shells: Vec<Shell> = []) {
+    if texture.w == 0 || texture.h == 0 { return }
     let opt = view.options
     let aspect = model.w.to_u64() * texture.h.to_u64() == model.h.to_u64() * texture.w.to_u64()
+    let fractional = model.w != 0 && model.h != 0 && (texture.w % model.w != 0 || texture.h % model.h != 0)
+    let atlas = math.Vec2.new(texture.w.to_f32(),texture.h.to_f32())
     let lit = opt.lighting && aspect && (opt.world || model.player() || model.id == CAPE || model.id == ELYTRA)
     // Opaque bases precede outer layers even when Techne interleaves parts.
     for pass in 0..2u32 {
@@ -173,13 +181,29 @@ pub fn Frame.model(mut f: Frame, view: View, model: Model, texture: image.Image,
                     mesh.update(part,texture,opt)
                     f.shell(mesh,view,texture,mv,transform,mat,i,lit)
                 }
+                if !mat.editable || mat.ghost { continue }
                 mat.pick_only = true
                 mat.solid = false
             }
-            for j in 0..6u64 {
+            // Each Techne box is convex. Composite its far side before its
+            // near side so a translucent front doesn't depth-test away the back.
+            let order = [0u64,1,2,3,4,5]
+            if !mat.pick_only && (mat.ghost || !mat.solid) {
+                let back = 0u64
+                for j in 0..6u64 {
+                    let q = part.faces[j]
+                    if mv.transform_point3(q.p[0]).dot(mv.transform_vector3(q.normal())) > 0.0 {
+                        order[j] = order[back]
+                        order[back] = j
+                        back += 1
+                    }
+                }
+            }
+            for j in order {
                 let q = part.faces[j]
+                if fractional { q = q.align_uv(atlas) }
                 mat.id = surface_id(i,j,accessory)
-                if lit {
+                if lit && !mat.pick_only {
                     let normal = view.normals.transform_vector3(transform.transform_vector3(q.normal()))
                     mat.front = entity_light(normal,opt)
                     mat.back = entity_light(normal.neg(),opt)
@@ -195,18 +219,20 @@ priv fn Frame.shell(mut f: Frame, shell: Shell, view: View, texture: image.Image
     let mat = base
     mat.masked = true
     mat.solid = false
+    let previous = math.Vec3.ZERO
     for wall in shell.faces {
         mat.id = surface_id(index,wall.face,false)
-        if lit {
+        if lit && wall.normal != previous {
             let n = view.normals.transform_vector3(pose.transform_vector3(wall.normal))
             mat.front = entity_light(n,view.options)
+            previous = wall.normal
         }
         f.quad(wall.quad.transformed(mv),view.projection,texture,mat)
     }
 }
 
 pub fn prepare_shells(mut shells: Vec<Shell>, model: Model, texture: image.Image, opt: ViewOptions, patch: Option<Face> = .None) {
-    if !opt.layers || !model.player() { return }
+    if !opt.layers || !model.supports_first_person(texture.w,texture.h) { return }
     while shells.len() < model.parts.len() { shells.push(Shell {}) }
     for i in 0..model.parts.len() {
         if raised_part(model.parts[i],opt) { shells[i].update(model.parts[i],texture,opt,patch) }

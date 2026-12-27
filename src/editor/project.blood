@@ -76,14 +76,26 @@ pub fn Project.next_id(p: Project) -> u64 {
 
 priv fn valid_point(xy: [f32; 2]) -> bool { xy[0].abs() < 100000.0 && xy[1].abs() < 100000.0 }
 
+// Match the PNG decoder and the aggregate budget used by the project reader.
+// Reject oversized edits before they can replace a project we can reopen.
+priv const PROJECT_PIXEL_LIMIT: u64 = 134217728
+
+priv fn reserve_pixels(mut budget: u64, img: image.Image) -> bool {
+    let count = img.w.to_u64()*img.h.to_u64()
+    if count == 0 || count > image.DEFAULT_MAX_PIXELS || count > budget || count*4 != img.pixels.len() { return false }
+    budget -= count
+    true
+}
+
 pub fn Project.valid(p: Project) -> bool {
     if p.active >= p.layers.len() { return false }
     let w = p.layers[0].texture.w
     let h = p.layers[0].texture.h
-    if w == 0 || h == 0 { return false }
+    let budget = PROJECT_PIXEL_LIMIT
     let ids: Set<u64> = []
     for l in p.layers {
-        if l.texture.w != w || l.texture.h != h || l.id == std.u64.MAX || !ids.insert(l.id) { return false }
+        if l.texture.w != w || l.texture.h != h || l.id == std.u64.MAX || !ids.insert(l.id) ||
+           !reserve_pixels(mut budget,l.texture) { return false }
     }
     for outfit in p.presets {
         let order = outfit.saved_order()
@@ -101,7 +113,7 @@ pub fn Project.valid(p: Project) -> bool {
     for n in p.notes {
         if !valid_point(n.position) || !(n.scale >= 0.1 && n.scale <= 10.0) { return false }
         if n.kind == .Reference {
-            if n.id == std.u64.MAX || !ids.insert(n.id) || n.reference.w == 0 || n.reference.h == 0 { return false }
+            if n.id == std.u64.MAX || !ids.insert(n.id) || !reserve_pixels(mut budget,n.reference) { return false }
         }
         for stroke in n.strokes {
             if !(stroke.width >= 0.01 && stroke.width <= 100.0) { return false }

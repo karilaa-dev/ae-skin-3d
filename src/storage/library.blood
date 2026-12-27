@@ -133,7 +133,7 @@ pub fn refresh_paths(mut e: Editor, items: Vec<Entry>) needs { std.sys.Fs } {
 pub fn thumbnail(path: str, kind: EntryKind) -> image.Image needs { std.sys.Fs } fails { Error } {
     let img = blank(0, 0)
     if kind == .Project {
-        let bytes = read_file(join_path(path, MANIFEST), 16777216)?
+        let bytes = read_file(join_path(path, MANIFEST), MANIFEST_LIMIT)?
         let m = std.json.decode_bytes<Manifest>(bytes) ?? { fail problem("Invalid project") }
         if m.layers.is_empty() { fail problem("Missing layer") }
         let name = source_name(m, m.layers[0].id, .None)?

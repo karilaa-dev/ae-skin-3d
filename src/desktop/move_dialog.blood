@@ -86,6 +86,21 @@ pub fn App.move_action(mut a: App, ui: Ui, id: str, arg: u64) needs { Native } {
     if !a.prompt.transfer.expanded.remove(path) { let _ = a.prompt.transfer.expanded.insert(move path) }
 }
 
+priv struct MoveFields {
+    top: f32
+    list: f32
+    height: f32
+    compact: bool
+}
+
+priv fn move_fields(window: f32, count: u64, single: bool, error: bool) -> MoveFields {
+    let compact = window < 276.0
+    let top = if compact { 83.0f32 } else { 97.0f32 }
+    let fixed = top+57.0+if single && !compact { 42.0f32 } else { 0.0f32 }+if error { 30.0f32 } else { 0.0f32 }
+    let list = (count.to_f32()*28.0+10.0).clamp(38.0,190.0f32.min(window-12.0-fixed))
+    MoveFields { top,list,height:fixed+list,compact }
+}
+
 pub fn App.move_keys(mut a: App, ui: Ui, e: Event) -> bool needs { Native } {
     if a.prompt.transfer.new_folder || !a.field.is_empty() || e.scancode < 79 || e.scancode > 82 { return false }
     let rows = a.prompt.transfer.rows(a.library)
@@ -100,34 +115,38 @@ pub fn App.move_keys(mut a: App, ui: Ui, e: Event) -> bool needs { Native } {
     if e.scancode == 80 { next = (rows.find_index { j => a.library[j].path == parent(path) }) ?? i }
     a.move_action(ui,"destination",rows[next])
     let y = next.to_f32()*28.0
-    a.prompt.transfer.scroll = a.prompt.transfer.scroll.clamp((y-152.0).max(0.0),y)
+    let fields = move_fields(ui.h,rows.len(),a.prompt.transfer.sources.len() == 1,false)
+    let scale = list_wheel_scale(fields.list-10.0,28.0,50.0)
+    a.prompt.transfer.scroll = a.prompt.transfer.scroll.clamp((y+38.0-fields.list).max(0.0)/scale,y/scale)
     true
 }
 
 pub fn App.move_dialog(mut a: App, mut host: Ui) needs { Native,std.sys.Fs } {
     let t = host.colors
-    let error = if a.modal_error.is_empty() { 0.0f32 } else { 30.0f32 }
     if a.prompt.transfer.new_folder {
         a.folder_prompt(mut host,a.prompt.transfer.folder)
         return
     }
     let rows = a.prompt.transfer.rows(a.library)
     let single = a.prompt.transfer.sources.len() == 1
-    let height = (rows.len().to_f32()*28.0+10.0).clamp(38.0,190.0)
-    let extra = if single { 42.0f32 } else { 0.0f32 }
-    let r = host.modal(460.0,154.0+height+extra+error,a.prompt.title)
-    let x = r.x+17.0
-    let w = r.w-34.0
+    let fields = move_fields(host.h,rows.len(),single,!a.modal_error.is_empty())
     let current = a.prompt.transfer.folder.clone()
     let root = a.s.skin_directories.contains(current)
-    host.box_button(rect(x,r.y+57.0,40.0,28.0),"Up","destination-up",false,!root)
     let location = "${basename(current)}/"
-    host.text(host.shortened(location,w-52.0),x+48.0,r.y+71.0,t.muted)
-    let area = rect(x,r.y+97.0,w,height)
+    let paired = fields.compact && single
+    let title = if paired { "$location · ${a.prompt.title}" } else { a.prompt.title.clone() }
+    let r = host.fitted_modal(460.0,fields.height,title)
+    let x = r.x+17.0
+    let w = r.w-34.0
+    let up = rect(x,r.y+if fields.compact { 48.0 } else { 57.0 },40.0,28.0)
+    host.box_button(up,"Up","destination-up",false,!root)
+    if paired { a.text_field(mut host,rect(x+48.0,up.y,w-48.0,28.0),"answer",a.input.value) }
+    else { host.text(host.shortened(location,w-52.0),x+48.0,up.cy(),t.muted) }
+    let area = rect(x,r.y+fields.top,w,fields.list)
     host.rounded(area,t.line,6.0)
     host.rounded(area.inset(1.0),t.panel,5.0)
-    let scroll = a.prompt.transfer.scroll.clamp(0.0,(rows.len().to_f32()*28.0+10.0-height).max(0.0))
-    a.prompt.transfer.scroll = scroll
+    let scale = list_wheel_scale(area.h-10.0,28.0,50.0)
+    let scroll = list_offset(mut a.prompt.transfer.scroll,rows.len().to_f32()*28.0+10.0-area.h,scale)
     host.clip(area.inset(4.0))
     for i in 0..rows.len() {
         let j = rows[i]
@@ -143,12 +162,23 @@ pub fn App.move_dialog(mut a: App, mut host: Ui) needs { Native,std.sys.Fs } {
         host.text(entry.name,left+45.0,row.cy(),t.text,13,false,(row.right()-left-48.0).max(0.0))
     }
     host.unclip()
-    if single { a.text_field(mut host,rect(x,area.bottom()+10.0,w,32.0),"answer",a.input.value) }
-    if error > 0.0 { host.text(a.modal_error,x,r.bottom()-64.0,t.danger,13,false,w) }
+    if single && !paired { a.text_field(mut host,rect(x,area.bottom()+10.0,w,32.0),"answer",a.input.value) }
+    if !a.modal_error.is_empty() { host.text(a.modal_error,x,r.bottom()-64.0,t.danger,13,false,w) }
     let y = r.bottom()-45.0
     host.box_button(rect(x,y,100.0,28.0),"New folder…","destination-new")
     host.box_button(rect(r.right()-179.0,y,66.0,28.0),"Cancel","cancel")
     host.box_button(rect(r.right()-105.0,y,88.0,28.0),"Move here","accept",true)
+}
+
+test "move destinations retain at least one complete keyboard row with a name and error" {
+    for h in [235.0f32,275.0,276.0,387.0,470.0] {
+        for single in [false,true] {
+            let fields = move_fields(h,100,single,true)
+            assert fields.list >= 38.0 && fields.height <= h-12.0
+            assert fields.top+fields.list+87.0 <= fields.height
+        }
+    }
+    assert move_fields(775.0,100,true,false).height == 386.0
 }
 
 priv fn moved_name(src: str, dir: str) -> str needs { std.sys.Fs } fails { Error } {

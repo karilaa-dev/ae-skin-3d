@@ -17,6 +17,21 @@ pub fn BlockState.property(s: BlockState, key: str, fallback: str = "") -> str {
     s.properties.get(key) ?? fallback.clone()
 }
 
+/// Regions have independent palettes, often repeating the same states.
+/// Share model and collision data even if property order differs in NBT.
+fn BlockState.palette_key(s: BlockState) -> Vec<str> {
+    let key = Vec.with_capacity<str>(1+s.properties.len()*2)
+    key.push(s.name.clone())
+    let names = s.properties.keys()
+    names.sort_by_key { name => name.clone() }
+    for name in move names {
+        let value = s.property(name)
+        key.push(move name)
+        key.push(move value)
+    }
+    key
+}
+
 @derive(Copy)
 pub struct Entity {
     pub position: math.Vec3
@@ -175,7 +190,7 @@ priv fn unpack(mut s: Schematic, data: [u8], origin: Pos, dx: u64, dz: u64, volu
     if data.len() != words * 8 { fail problem("Wrong packed block state array length") }
     let mask = (1u64 << bits) - 1
     let cell = 0u64
-    let layer = dx*dz
+    let per_word = 64/bits
     let checkpoint = 0u64
     while cell < volume {
         if cell >= checkpoint { check_scene_load()?; checkpoint = cell+65536 }
@@ -187,15 +202,23 @@ priv fn unpack(mut s: Schematic, data: [u8], origin: Pos, dx: u64, dz: u64, volu
             cell += (64 - skip) / bits
             continue
         }
-        let value = raw >> skip
-        if skip + bits > 64 { value |= std.bytes.load_u64_be(data,index+8) << (64-skip) }
-        value &= mask
-        if value >= palette.len() { fail problem("Block uses a missing palette entry") }
-        if palette[value] != 0 {
-            let p = pos(origin.x + (cell % dx).to_i32(), origin.y + (cell / layer).to_i32(), origin.z + ((cell / dx) % dz).to_i32())
-            s.set(p,palette[value])?
+        // Decode an X run at a time. Packing continues across both word
+        // and row boundaries, including for palette widths like 3 and 5.
+        let x = cell%dx
+        let row = cell/dx
+        let count = std.num.min(per_word,std.num.min(dx-x,volume-cell))
+        let values = raw >> skip
+        if skip + count*bits > 64 { values |= std.bytes.load_u64_be(data,index+8) << (64-skip) }
+        let p = pos(origin.x+x.to_i32(),origin.y+(row/dz).to_i32(),origin.z+(row%dz).to_i32())
+        for _ in 0..count {
+            if values == 0 && palette[0] == 0 { break }
+            let value = values & mask
+            if value >= palette.len() { fail problem("Block uses a missing palette entry") }
+            if palette[value] != 0 { s.set(p,palette[value])? }
+            values >>= bits
+            p.x += 1
         }
-        cell += 1
+        cell += count
     }
 }
 
@@ -225,7 +248,8 @@ priv fn entity_at(t: Tags, i: u64, origin: Pos) -> Option<Entity> {
     .Some(Entity { position: math.Vec3.new(coords[0].to_f32(),coords[1].to_f32(),coords[2].to_f32()), data })
 }
 
-priv fn load_region(mut s: Schematic, r: NbtReader, index: u64, mut remaining: u64) fails { Error } {
+priv fn load_region(mut s: Schematic, r: NbtReader, index: u64, mut remaining: u64, mut shared: Map<Vec<str>,u32>) fails { Error } {
+    if r.tags.items[index].kind != 10 { fail problem("Invalid schematic region") }
     let pos_tag = r.tags.require(index,"Position",10)?
     let size_tag = r.tags.require(index,"Size",10)?
     let at = vector_tag(r.tags,pos_tag) ?? { fail problem("Invalid region position") }
@@ -243,12 +267,22 @@ priv fn load_region(mut s: Schematic, r: NbtReader, index: u64, mut remaining: u
     s.min = pos(std.num.min(s.min.x,x0),std.num.min(s.min.y,y0),std.num.min(s.min.z,z0))
     s.max = pos(std.num.max(s.max.x,x1),std.num.max(s.max.y,y1),std.num.max(s.max.z,z1))
     let pal = r.tags.require(index,"BlockStatePalette",9)?
-    let palette: Vec<u32> = []
+    let palette = Vec.with_capacity<u32>(r.tags.items[pal].count)
     for j in r.tags.children(pal) {
+        if palette.len()%1024 == 0 { check_scene_load()? }
         let state = read_state(r.tags,j)?
         match state.name {
             "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air" | "minecraft:structure_void" => palette.push(0),
-            _ => { palette.push(s.states.len().to_u32()); s.states.push(move state) },
+            _ => {
+                let key = state.palette_key()
+                let id = shared.get(key) ?? {
+                    let next = s.states.len().to_u32()
+                    shared.insert(move key,next)
+                    s.states.push(move state)
+                    next
+                }
+                palette.push(id)
+            },
         }
     }
     let states = r.tags.require(index,"BlockStates",12)?
@@ -258,12 +292,14 @@ priv fn load_region(mut s: Schematic, r: NbtReader, index: u64, mut remaining: u
     // Tile coordinates are relative to the minimum corner. Entity coordinates
     // are relative to the selected corner, even on a reversed axis.
     for tile in r.tags.list(index,"TileEntities") {
+        check_scene_load()?
         let local = vector_tag(r.tags,tile) ?? { continue }
         if local.x < 0 || local.y < 0 || local.z < 0 || local.x.to_u64() >= dx || local.y.to_u64() >= dy || local.z.to_u64() >= dz { continue }
         let location = lo.add(local)
         if s.block(location) != 0 { s.tiles.insert(location,r.tags.find(tile,"TileNBT") ?? tile) }
     }
     for entity in r.tags.list(index,"Entities") {
+        check_scene_load()?
         if entity_at(r.tags,entity,at) is .Some(value) { s.entities.push(move value) }
     }
 }
@@ -277,7 +313,8 @@ pub fn litematic(bytes: [u8]) -> Schematic fails { Error } {
     if list.is_empty() { fail problem("Schematic contains no regions") }
     let scene = Schematic {}
     let remaining = 536870912u64
-    for i in list { load_region(mut scene,r,i,mut remaining)? }
+    let shared: Map<Vec<str>,u32> = []
+    for i in list { load_region(mut scene,r,i,mut remaining,mut shared)? }
     scene.tags = move r.tags
     scene
 }

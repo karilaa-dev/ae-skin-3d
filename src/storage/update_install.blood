@@ -2,6 +2,7 @@ namespace skin
 
 pub const STARTUP_JOB: str = "MCSKIN3D_UPDATE_JOB"
 pub const APPLY_UPDATE: str = "--mcskin-apply-update"
+priv const UPDATE_HELPER_UI: str = "MCSKIN3D_UPDATE_HELPER_UI"
 
 /// The verified download is staged beside its destination so publication
 /// never needs a cross-volume copy. A saved DMG has no restart helper.
@@ -27,10 +28,10 @@ priv fn UpdateJob.executable(j: UpdateJob) -> str {
 
 pub fn writable_install(asset: UpdateAsset, executable: str) -> Option<str> needs { std.sys.Fs } {
     let path = update_install_path(executable,asset.name == MAC_ASSET) ?? { return .None }
-    if asset.name == MAC_ASSET {
-        let probe = update_folder(parent(path)) ?? { return .None }
-        std.sys.Fs.remove(probe) ?? { return .None }
-    }
+    // Both installers need a private sibling directory. Test the same
+    // operation as the download, without opening the running app for write.
+    let probe = update_folder(parent(path)) ?? { return .None }
+    std.sys.Fs.remove(probe) ?? { return .None }
     .Some(path)
 }
 
@@ -41,8 +42,11 @@ pub fn UpdateJob.cancel(j: UpdateJob) needs { std.sys.Fs } {
     }
 }
 
-pub fn UpdateJob.prepare_bundle(j: UpdateJob) needs { std.sys.Host } fails { Error } {
-    inspect_image(j.payload(),.None,std.sys.temp_dir())?
+pub fn UpdateJob.prepare_bundle(j: UpdateJob, temp: str, cancelled: std.sync.Atomic<bool>)
+    needs { std.sys.Fs,std.sys.Process } fails { Error } {
+    if cancelled.load(.Acquire) { fail problem("Update cancelled") }
+    inspect_image(j.payload(),.None,temp)?
+    if cancelled.load(.Acquire) { fail problem("Update cancelled") }
     if !j.manual { copy_update_helper(j.installed,join_path(j.folder,"helper.app"))? }
 }
 
@@ -87,11 +91,18 @@ priv fn checked_job(dir: str, root: str) -> bool needs { std.sys.Fs } {
 // Capture process-global state before the macOS install worker starts.
 pub struct UpdateEnvironment { vars: Vec<str>, temp: str }
 
+/// Direct helper invocations report errors on stderr. Only a helper
+/// detached by the desktop editor needs to show its own error dialog.
+pub fn interactive_update_helper() -> bool needs { std.sys.Env } {
+    std.sys.Env.var(UPDATE_HELPER_UI) == .Some("1")
+}
+
 pub fn update_environment() -> UpdateEnvironment needs { std.sys.Env } {
     let env: Vec<str> = []
     for pair in std.sys.Env.vars() {
         let (key,value) = pair
-        if !key.is_empty() && key.upper() != STARTUP_JOB { env.push("$key=$value") }
+        let name = key.upper()
+        if !key.is_empty() && name != STARTUP_JOB && name != UPDATE_HELPER_UI { env.push("$key=$value") }
     }
     UpdateEnvironment { vars:move env,temp:std.sys.temp_dir() }
 }
@@ -121,7 +132,9 @@ priv fn release_child(move child: std.sys.IoChild) needs { std.sys.Process } fai
 pub fn UpdateJob.handoff(j: UpdateJob) needs { std.sys.Host } fails { Error } {
     if j.manual || !checked_job(j.folder,parent(j.installed)) { fail problem("Invalid staging directory") }
     let args: Vec<str> = [APPLY_UPDATE.clone(),basename(j.installed),j.asset.sha256.clone(),j.asset.name.clone()]
-    let child = update_environment().launch(j.helper(),move args,"")?
+    let env = update_environment()
+    env.vars.push("$UPDATE_HELPER_UI=1")
+    let child = env.launch(j.helper(),move args,"")?
     let ready = join_path(j.folder,"helper-ready")
     let deadline = std.sys.Clock.now().saturating_add(10000000000)
     while std.sys.Clock.now() < deadline {
@@ -370,6 +383,32 @@ pub fn finish_update(dir: str) -> bool needs { std.sys.Host } {
     for item in ["started","cleanup"] { std.sys.Fs.remove(join_path(dir,item)) ?? {} }
     std.sys.Fs.remove(dir) ?? {}
     true
+}
+
+test "portable updates require a writable staging parent and leave no probe" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let exe = temp.join("Portable.exe")?
+        create_file(exe,[7])?
+        let asset = UpdateAsset { name:WINDOWS_ASSET.clone(),url:"",bytes:1,sha256:digest([1]) }
+        assert writable_install(asset,exe) == .Some(exe.clone())
+        // A regular file as the parent fails reliably even in privileged tests.
+        assert writable_install(asset,join_path(exe,"Editor.exe")).is_none()
+        assert std.sys.Fs.list(temp.path())?.len() == 1
+        assert read_file(exe)? == [7u8]
+    }
+}
+
+test "only a desktop-launched helper requests a dialog and neither update flag is inherited" {
+    provide { std.sys.Env.Empty } {
+        assert !interactive_update_helper()
+    }
+    let vars = std.sys.EnvMap.from([(UPDATE_HELPER_UI.clone(),"1"),(STARTUP_JOB.clone(),"stale"),("KEEP","value")])?
+    provide { std.sys.Env.Fixed(move vars) } {
+        assert interactive_update_helper()
+        assert update_environment().vars == ["KEEP=value"]
+    }
 }
 
 test "update staging recognizes both releases and ignores an unrelated directory" {

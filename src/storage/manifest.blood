@@ -1,6 +1,13 @@
 namespace skin
 
 pub const MANIFEST: str = "skin-project.json"
+priv const MANIFEST_LIMIT: u64 = 16777216
+
+priv fn encode_manifest<T: std.Json>(value: T) -> str fails { Error } {
+    let data = std.json.encode_pretty(value)
+    if data.len() > MANIFEST_LIMIT { fail problem("Project metadata exceeds 16 MiB. Reduce the number of notes or strokes before saving.") }
+    move data
+}
 
 // Match the existing on-disk format. The fixed size color and point arrays
 // become JSON arrays here, with their lengths checked before conversion.

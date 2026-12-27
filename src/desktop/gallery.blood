@@ -11,6 +11,10 @@ pub struct Gallery {
     pub checked: Vec<str> = []
     pub camera: Camera = Camera {}
     pub preview: Rect = rect(0.0,0.0,0.0,0.0)
+    preview_scale: f32 = 0.0
+    preview_index: u64 = 0
+    preview_key: Option<CardKey> = .None
+    preview_error: str = ""
     pub texture: image.Image = blank(0,0)
     pub model: Model = Model {}
     pub project: Option<Project> = .None
@@ -88,10 +92,10 @@ pub struct CardKey {
     edit: u64 = 0
 }
 
-fn App.card_key(a: App, j: u64) -> CardKey {
+fn App.card_key(a: App, j: u64, detail: bool = false) -> CardKey {
     let item = a.library[j]
     let key = CardKey { path:item.path.clone(),file:item.id,revision:item.revision.clone(),
-                        model:item.model.clone(),maps:a.s.gallery_skin_maps }
+                        model:item.model.clone(),maps:!detail && a.s.gallery_skin_maps }
     for doc in a.editor.docs {
         if item.path != doc.path { continue }
         key.document = doc.id
@@ -131,6 +135,20 @@ priv fn gallery_entries(library: Vec<Entry>, docs: Vec<Document>, folder: str, f
     directories
 }
 
+// A rescan may lose a nested folder or an entire drive. Prefer the nearest
+// remaining ancestor, then the first available library in scan order.
+priv fn gallery_folder_after_scan(library: Vec<Entry>, folder: str) -> str {
+    let root = ""
+    let closest = ""
+    for item in library {
+        if item.kind != .Folder { continue }
+        if item.path == folder { return folder.clone() }
+        if root.is_empty() && item.depth == 0 { root = item.path.clone() }
+        if item.path.len() > closest.len() && within(folder,item.path) { closest = item.path.clone() }
+    }
+    if closest.is_empty() { root } else { closest }
+}
+
 /// Scrolling or animating the preview does not change the sorted results.
 /// An assignment in an open, unsaved document overrides the library index.
 fn App.update_gallery_list(mut a: App) {
@@ -140,10 +158,22 @@ fn App.update_gallery_list(mut a: App) {
     if !q.filter.is_empty() {
         for doc in a.editor.docs { q.models.push([doc.path.clone(),doc.project.model.clone()]) }
     }
-    if b.list.source is .Some(old) { if q == old { return } }
+    let rescan = true
+    if b.list.source is .Some(old) {
+        if q == old { return }
+        rescan = q.epoch != old.epoch
+    }
+    if rescan && !a.s.skin_directories.is_empty() {
+        let folder = gallery_folder_after_scan(a.library,q.folder)
+        if folder != q.folder {
+            a.gallery_folder(folder)
+            q.folder = move folder
+        }
+    }
     let items = gallery_entries(a.library,a.editor.docs,q.folder,q.filter,q.query.trim().lower(),q.reverse)
     let folders = 0u64
     for i in items { if a.library[i].kind == .Folder { folders += 1 } }
+    if a.browser.selection.is_empty() || !q.filter.is_empty() { a.browser.select_first = true }
     a.browser.list = GalleryList { source:.Some(move q),items:move items,folders }
 }
 
@@ -229,20 +259,61 @@ priv fn App.folder_heads(mut a: App, mut ui: Ui, j: u64, slot: u64, box: Rect) n
     }
 }
 
-pub fn App.gallery_select(mut a: App, index: u64) needs { std.sys.Fs } fails { Error } {
-    let project: Option<Project> = .None
-    let name = ""
-    let texture = blank(0,0)
-    let model = ""
+fn Gallery.clear_preview(mut b: Gallery) {
+    b.selection = ""
+    b.preview_key = .None
+    b.preview_error = ""
+    b.preview = ZERO_RECT
+    b.texture = blank(0,0)
+    b.model = Model {}
+    b.selected_model = ""
+    b.project = .None
+    b.preset = .None
+    b.shells.clear()
+    b.playing = false
+    b.refresh = true
+}
+
+// Presets can move when the project changes. Keep the displayed outfit by
+// name only while refreshing the same project.
+priv fn Gallery.previous_preset(b: Gallery, path: str, project: Project) -> Option<u64> {
+    if b.selection != path { return .None }
+    let k = b.preset ?? { return .None }
+    let .Some(old) = b.project else { return .None }
+    if k >= old.presets.len() { return .None }
+    project.presets.find_index { item => item.name == old.presets[k].name }
+}
+
+pub fn App.gallery_select(mut a: App, index: u64, passive: bool = false) needs { std.sys.Fs } fails { Error } {
     if index >= a.library.len() { return }
-    name = a.library[index].path.clone()
+    let name = a.library[index].path.clone()
     if a.library[index].kind == .Folder {
         a.gallery_folder(name)
         return
     }
-    a.selected = name.clone()
-    a.folder = parent(name)
-    if (a.editor.docs.find_index { doc => doc.path == name }) is .Some(i) {
+    if !passive || a.browser.selection != name {
+        a.selected = name.clone()
+        a.folder = parent(name)
+    }
+    a.browser.select_first = false
+    let result = try a.load_gallery_preview(index,name,passive)
+    if result is .Err(err) {
+        a.browser.clear_preview()
+        a.browser.preview_error = err.message.clone()
+    }
+    a.browser.selection = move name
+    a.browser.preview_index = index
+    a.browser.preview_key = .Some(a.card_key(index,true))
+    a.redraw = true
+    result?
+}
+
+priv fn App.load_gallery_preview(mut a: App, index: u64, name: str, passive: bool) needs { std.sys.Fs } fails { Error } {
+    let project: Option<Project> = .None
+    let texture = blank(0,0)
+    let model = ""
+    let opened = a.editor.docs.find_index { doc => doc.path == name }
+    if opened is .Some(i) {
         texture = a.editor.docs[i].project.composite()
         model = a.editor.docs[i].project.model.clone()
         if a.editor.docs[i].layered {
@@ -257,25 +328,38 @@ pub fn App.gallery_select(mut a: App, index: u64) needs { std.sys.Fs } fails { E
     } else {
         let bytes = read_file(name)?
         texture = skin_png(bytes)?
-        let identity = identify(a.paths.database,name,bytes,texture,"",0,a.paths.cache)?
-        model = identity.model.clone()
+        if passive {
+            // A redraw can run during a background index commit. It must
+            // never start another writer or block waiting for that commit.
+            model = a.library[index].model.clone()
+            if model.is_empty() { model = a.gallery_hint(name,std.crypto.sha256(bytes))? ?? detect_model(bytes,texture) }
+        } else {
+            let identity = identify(a.paths.database,name,bytes,texture,"",0,a.paths.cache)?
+            model = move identity.model
+        }
     }
     let shape = a.get_model(model) ?? a.get_model(STEVE)?
-    a.browser.select_first = false
-    a.browser.selection = move name
+    let preset: Option<u64> = .None
+    if project is .Some(next) {
+        preset = a.browser.previous_preset(name,next)
+        if preset is .Some(j) { texture = next.flatten(next.presets[j].visible) }
+    }
+    let keep_view = passive && a.browser.selection == name && a.browser.selected_model == model &&
+                    a.browser.texture.w == texture.w && a.browser.texture.h == texture.h
+    a.browser.preview_error = ""
     a.browser.model = move shape
     a.browser.texture = move texture
     a.gallery_revision += 1
     a.browser.shells.clear()
     a.browser.project = move project
-    a.browser.preset = .None
+    a.browser.preset = preset
     a.browser.selected_model = model.clone()
-    if a.library[index].model != model {
+    if opened.is_none() && a.library[index].model != model {
         a.library[index].model = model.clone()
         if !a.browser.filter.is_empty() { a.browser.list.source = .None }
     }
-    a.browser.reset_view()
-    a.redraw = true
+    if keep_view { a.browser.refresh = true }
+    else { a.browser.reset_view() }
 }
 
 pub fn App.open_gallery(mut a: App) needs { std.sys.Fs } fails { Error } {
@@ -505,7 +589,7 @@ pub fn App.gallery_card(mut a: App, mut ui: Ui, j: u64, slot: u64, box: Rect, ar
         let line = rect(box.x+6.0,box.bottom()-24.0,box.w-12.0,21.0)
         if ui.over(line) { ui.rounded(line,t.selected) }
         ui.text(card_model_title(name),line.x+1.0,line.cy(),t.muted,11,false,line.w-2.0)
-        if line.y >= area.y && line.bottom() <= area.bottom() { ui.action(line,"card-model",j,"Choose a model") }
+        ui.action(line,"card-model",j,"Choose a model")
     }
 }
 
@@ -516,7 +600,7 @@ pub fn App.gallery_down(mut a: App, ui: Ui, e: Event, id: str, arg: u64) needs {
         return
     }
     if e.button == 3 {
-        if (id == "card" || id == "gallery-node") && arg < a.library.len() {
+        if (id == "card" || id == "gallery-node" || id == "gallery-check") && arg < a.library.len() {
             a.selected = a.library[arg].path.clone()
             a.folder = if a.library[arg].kind == .Folder { a.selected.clone() } else { parent(a.selected) }
         } else {
@@ -532,7 +616,7 @@ pub fn App.gallery_down(mut a: App, ui: Ui, e: Event, id: str, arg: u64) needs {
         a.start_folder_drag(ui,arg)
         return
     }
-    if id == "gallery-check" || e.ctrl && id == "card" {
+    if id == "gallery-check" || (e.ctrl || e.secondary_mod) && id == "card" {
         if arg < a.library.len() { a.browser.toggle_check(a.library[arg].path) }
         return
     }
@@ -542,6 +626,55 @@ pub fn App.gallery_down(mut a: App, ui: Ui, e: Event, id: str, arg: u64) needs {
         a.drag_path = a.browser.selection.clone()
         a.drag = "start-entry"
         a.drag_box = rect(ui.mx,ui.my,1.0,1.0)
+    }
+}
+
+test "a refreshed gallery project preserves its preview preset by name" {
+    let p = Project.new("Base",blank(64,64))
+    p.presets.push(Preset { name:"Jacket",visible:[1] })
+    let b = Gallery { selection:"Hero",project:.Some(p.clone()),preset:.Some(0) }
+    p.presets = [Preset { name:"Boots",visible:[] },Preset { name:"Jacket",visible:[1] }]
+    assert b.previous_preset("Hero",p) == .Some(1)
+    assert b.previous_preset("Other",p).is_none()
+    p.presets.clear()
+    assert b.previous_preset("Hero",p).is_none()
+}
+
+test "gallery recovers from a removed folder and falls back to the next available library" {
+    let paths = Paths { config:"",data:"",database:"",cache:"",assets:"" }
+    let a = App { paths:move paths,s:Settings { skin_directories:["Skins","Archives"] },catalog:[],grass:blank(0,0) }
+    let pack = join_path("Skins","Pack")
+    let removed = join_path(pack,"Old")
+    a.library = [
+        Entry { path:"Skins",name:"Skins",depth:0,kind:.Folder,id:.None,modified:0 },
+        Entry { path:pack.clone(),name:"Pack",depth:1,kind:.Folder,id:.None,modified:0 },
+        Entry { path:removed.clone(),name:"Old",depth:2,kind:.Folder,id:.None,modified:0 },
+        Entry { path:join_path(pack,"Hero.png"),name:"Hero",depth:2,kind:.Skin,id:.None,modified:0 },
+        Entry { path:"Archives",name:"Archives",depth:0,kind:.Folder,id:.None,modified:0 }
+    ]
+    a.gallery_folder(removed)
+    a.update_gallery_list()
+    assert a.browser.folder == removed
+    a.library.retain { item => item.path != removed }
+    a.library_epoch += 1
+    a.update_gallery_list()
+    assert a.browser.folder == pack && a.folder == pack && a.browser.list.items.len() == 1
+    a.library.retain { item => item.path == "Archives" }
+    a.library_epoch += 1
+    a.update_gallery_list()
+    assert a.browser.folder == "Archives" && a.folder == "Archives" && a.browser.list.items.is_empty()
+}
+
+test "both Control and platform clicks toggle a gallery card without opening it" {
+    provide { std.sys.Host,Native } {
+        let paths = Paths { config:"",data:"",database:"",cache:"",assets:"" }
+        let a = App { paths:move paths,s:Settings {},catalog:[],grass:blank(0,0) }
+        let ui = Ui { window:0,id:0,renderer:0,root:"",regular:"",bold:"" }
+        a.library.push(Entry { path:"Pack.png",name:"Pack",kind:.Skin,id:.None,depth:1,modified:0 })
+        a.gallery_down(ui,Event { kind:DOWN,window:0,button:1,secondary_mod:true },"card",0)?
+        assert a.browser.checked.contains("Pack.png") && a.browser.selection.is_empty()
+        a.gallery_down(ui,Event { kind:DOWN,window:0,button:1,ctrl:true },"card",0)?
+        assert a.browser.checked.is_empty() && a.browser.selection.is_empty()
     }
 }
 

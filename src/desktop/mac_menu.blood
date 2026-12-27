@@ -144,7 +144,7 @@ priv fn MacBar.install(mut bar: MacBar, host: Ui, catalog: Vec<ModelEntry>) -> b
 
 pub fn App.mac_menu(mut a: App, host: Ui) -> bool needs { Native } {
     if !std.os.macos() || a.mac.unavailable { return false }
-    if !a.drag.is_empty() && a.mac.target != 0 { return true }
+    if a.mac.target != 0 && (!a.drag.is_empty() || a.mac.blocked && a.walk.active.is_some()) { return true }
     let sections: Vec<Menu> = [a.bar_items("application")]
     for name in BAR_MENUS { sections.push(a.bar_items(name)) }
     let bindings = shortcuts()
@@ -168,6 +168,19 @@ pub fn App.mac_menu(mut a: App, host: Ui) -> bool needs { Native } {
     false
 }
 
+// SDL's Cocoa host queues the key press before AppKit invokes the matching
+// menu equivalent. Only consume the SDL shortcut if the native action was
+// actually queued. Otherwise a disabled menu could swallow local shortcuts.
+pub fn MacBar.pending_key(bar: MacBar, e: Event) -> bool needs { Native } {
+    if !std.os.macos() || bar.target == 0 || bar.blocked || !(e.ctrl || e.secondary_mod || e.alt) { return false }
+    let index = Native.read_number(Native.properties(),c"skin.menu",0)
+    if index <= 0 || index.to_u64() > bar.entries.len() { return false }
+    let row = bar.entries[index.to_u64()-1]
+    if !row.enabled || row.detail.is_empty() { return false }
+    let key = chord(e)
+    row.detail == key || shortcut_alias(row.id,row.detail,key)
+}
+
 pub fn App.poll_menu(mut a: App, mut host: Ui) needs { Native,FileMove,ui.desktop.Host,std.sys.Host } {
     if !std.os.macos() || a.mac.target == 0 { return }
     let props = Native.properties()
@@ -177,6 +190,12 @@ pub fn App.poll_menu(mut a: App, mut host: Ui) needs { Native,FileMove,ui.deskto
     if index.to_u64() > a.mac.entries.len() || !a.dialog.is_empty() || a.walk.active.is_some() { return }
     let row = a.mac.entries[index.to_u64()-1].clone()
     if !row.enabled { return }
+    if row.id == "close-window" && a.detached {
+        if a.preview.ui is .Some(preview) {
+            if Native.keyboard_focus() == preview.window { a.close_preview(); return }
+        }
+    }
+    if picking_model(a.popup) { a.picker_done(host) }
     a.popup = ""
     a.blur(host)
     a.popup_at = rect(12.0,0.0,0.0,0.0)

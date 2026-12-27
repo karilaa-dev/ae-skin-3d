@@ -46,9 +46,17 @@ pub fn App.edit_text(mut a: App, ui: Ui, e: Event) needs { Native } {
     a.redraw = true
 }
 
-pub fn field_origin(s: ui.FieldSelection, mut ui: Ui, text: str, r: Rect) -> f32 needs { Native } {
-    let w = ui.width(text[0..s.caret].clone())
-    (r.x+8.0).min(r.right()-w-8.0)
+struct FieldLayout {
+    x: f32, caret: f32, left: f32, right: f32
+    byte: u64 = 0
+}
+
+fn field_layout(s: ui.FieldSelection, mut ui: Ui, text: str, r: Rect) -> FieldLayout needs { Native } {
+    if mac_field(text,s,r) is .Some(layout) { return layout }
+    let left = ui.width(text[0..s.start()].clone())
+    let right = if s.start() == s.end() { left } else { ui.width(text[0..s.end()].clone()) }
+    let caret = if s.caret == s.start() { left } else { right }
+    FieldLayout { x:(r.x+8.0).min(r.right()-caret-8.0),caret,left,right }
 }
 
 pub fn App.select_at(mut a: App, mut ui: Ui, extend: bool, dragging: bool) needs { Native } {
@@ -60,7 +68,11 @@ pub fn App.select_at(mut a: App, mut ui: Ui, extend: bool, dragging: bool) needs
 
 pub fn point_field(mut field: ui.TextField, mut ui: Ui, box: Rect, extend: bool, dragging: bool) needs { Native } {
     let text = field.value
-    let dx = ui.mx-field_origin(field.selection,mut ui,text,box)
+    if mac_field(text,field.selection,box,.Some(ui.mx)) is .Some(layout) {
+        if dragging { field.drag(layout.byte) } else { field.press(layout.byte,ui.mx,extend,Native.ticks_ns()) }
+        return
+    }
+    let dx = ui.mx-field_layout(field.selection,mut ui,text,box).x
     let lo = 0u64
     let hi = text.len()
     // Bisect by byte index, then snap to the nearer grapheme boundary.
@@ -109,7 +121,7 @@ priv fn field_key(mut field: ui.TextField, e: Event, time: u64) -> ui.FieldActio
         42 => 127i32,74 => 63273,76 => 63272,77 => 63275,79 => 63235,80 => 63234,
         _ => if e.key == 8 { 127 } else if e.key > 32 && e.key <= 126 { e.key.to_i32() } else { return .Pass },
     }
-    let mods = ui.engine.mac_mod_bits(ui.Mods { cmd:e.ctrl && !e.secondary_mod,shift:e.shift,opt:e.alt,ctrl:e.secondary_mod })
+    let mods = ui.engine.mac_mod_bits(ui.Mods { cmd:e.ctrl,shift:e.shift,opt:e.alt,ctrl:e.secondary_mod })
     field.key(ui.engine.HostEvent { kind:ui.engine.EV_KEY,a:code,b:0,mods,t_ns:time })
 }
 

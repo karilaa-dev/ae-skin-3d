@@ -253,6 +253,11 @@ pub fn App.restart_editor(mut a: App) needs { std.sys.Host } fails { Error } {
     a.stopped = true
 }
 
+priv fn App.wants_update(a: App, job: UpdateJob) -> bool {
+    let .Some(current) = a.updates.staged else { return false }
+    !a.stopped && a.dialog == "updating" && current.folder == job.folder
+}
+
 priv fn App.stream_update(mut a: App, mut ui: Ui, job: UpdateJob)
     needs { Native,FileMove,WindowsTrust,ui.desktop.Host,std.sys.Host,http.Client,std.tasks.Tasks } fails { Error } {
     let done = std.sync.Channel.new<u8>(1)
@@ -270,23 +275,47 @@ priv fn App.stream_update(mut a: App, mut ui: Ui, job: UpdateJob)
             let _ = done.send(1)
             result
         }
-        while !a.stopped && a.dialog == "updating" && done.try_recv().is_err() {
+        while a.wants_update(job) && done.try_recv().is_err() {
             while progress.try_recv() is .Ok(percent) { a.updates.percent = percent; a.redraw = true }
             a.pump(mut ui)
         }
-        if a.stopped || a.dialog != "updating" { task.cancel() }
+        if !a.wants_update(job) { task.cancel() }
         else { task.join_ok()? }
     }
-    if a.stopped || a.dialog != "updating" { return }
-    // Native process creation and image mount/detach must stay on the
-    // host thread. Display verification progress before starting it.
+    if !a.wants_update(job) { return }
     a.updates.percent = 100
     a.redraw = true
     a.pump(mut ui,0)
-    if a.stopped || a.dialog != "updating" { return }
-    if job.bundle() { job.prepare_bundle()? }
+    if !a.wants_update(job) { return }
+    if job.bundle() {
+        // Capture the environment on the host thread. Let the worker finish
+        // ejecting the image even if the user dismisses the progress dialog.
+        let temp = std.sys.temp_dir()
+        let cancelled = std.sync.Atomic.new<bool>(false)
+        scope {
+            let prepare = fork {
+                let result = try job.prepare_bundle(temp,cancelled)
+                let _ = done.send(1)
+                result
+            }
+            while !a.stopped && done.try_recv().is_err() {
+                a.pump(mut ui)
+                if !a.wants_update(job) { cancelled.store(true,.Release) }
+            }
+            let result = prepare.join_ok()
+            if !cancelled.load(.Acquire) { result? }
+        }
+        if cancelled.load(.Acquire) { return }
+        // A click may have arrived between the last pump and completion.
+        a.pump(mut ui,0)
+    }
+    a.finish_download(ui,job)?
+}
+
+priv fn App.finish_download(mut a: App, ui: Ui, job: UpdateJob) needs { Native,FileMove,std.sys.Host } fails { Error } {
+    if !a.wants_update(job) { return }
     if job.manual {
-        move_exclusive(file,job.installed)?
+        move_exclusive(job.payload(),job.installed)?
         a.dismiss(ui)
         a.message("Disk image saved. Open the downloaded disk image and drag the app to Applications.")
         return
@@ -300,13 +329,52 @@ pub fn App.run_download(mut a: App, mut ui: Ui)
     needs { Native,FileMove,WindowsTrust,ui.desktop.Host,std.sys.Host,http.Client,std.tasks.Tasks } {
     let .Some(job) = a.updates.staged.clone() else { return }
     if (try a.stream_update(mut ui,job)) is .Err(err) {
-        if a.dialog == "updating" {
+        if a.wants_update(job) {
             a.dismiss(ui)
             a.message(err.message)
         }
     }
-    if a.dialog != "restart" && a.updates.staged.is_some() {
-        job.cancel()
-        a.updates.staged = .None
+    a.cleanup_download(job)
+}
+
+priv fn App.cleanup_download(mut a: App, job: UpdateJob) needs { std.sys.Fs } {
+    // A successful handoff clears staged and gives the helper ownership.
+    let .Some(current) = a.updates.staged else { return }
+    let active = current.folder == job.folder
+    if active && a.dialog == "restart" { return }
+    job.cancel()
+    if active { a.updates.staged = .None }
+}
+
+test "a late verification result cannot publish after Cancel, quit or a new download" {
+    provide { Native,FileMove,std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let job = UpdateJob {
+            folder:update_folder(temp.path())?,installed:temp.join("Editor.dmg")?,manual:true
+            asset:UpdateAsset { name:MAC_ASSET.clone(),url:"",bytes:1,sha256:digest([7]) }
+        }
+        create_file(job.payload(),[7])?
+        let paths = Paths { config:"",data:"",database:"",cache:"",assets:"" }
+        let a = App { paths:move paths,s:Settings {},catalog:[],grass:blank(0,0),dialog:"updating" }
+        let ui = Ui { window:0,id:0,renderer:0,root:"",regular:"",bold:"" }
+        a.updates.staged = .Some(job.clone())
+        assert a.wants_update(job)
+        a.dismiss(ui)
+        a.finish_download(ui,job)?
+        a.dialog = "updating"
+        a.stopped = true
+        a.finish_download(ui,job)?
+        a.stopped = false
+        let other = job.clone()
+        other.folder = update_folder(temp.path())?
+        a.updates.staged = .Some(other.clone())
+        a.finish_download(ui,job)?
+        assert !exists(job.installed) && read_file(job.payload())? == [7u8]
+        a.cleanup_download(job)
+        assert !exists(job.folder) && a.wants_update(other) && exists(other.folder)
+        a.dismiss(ui)
+        a.cleanup_download(other)
+        assert !exists(other.folder) && a.updates.staged.is_none()
     }
 }

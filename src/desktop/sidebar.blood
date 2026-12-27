@@ -24,14 +24,13 @@ pub fn Ui.input_contents(mut ui: Ui, r: Rect, text: str, hint: str, cursor: ui.F
         if active { ui.fill(rect(r.x+8.0,r.y+5.0,1.0,r.h-10.0),t.text) }
     }
     else {
-        let x = if active { field_origin(cursor,mut ui,text,r) } else { r.x+8.0 }
+        let x = r.x+8.0
         ui.clip(r.inset(3.0))
         if active {
-            let left = ui.width(text[0..cursor.start()].clone())
-            let right = ui.width(text[0..cursor.end()].clone())
-            if right > left { ui.fill(rect(x+left,r.y+4.0,right-left,r.h-8.0),t.selected) }
-            let caret = ui.width(text[0..cursor.caret].clone())
-            ui.fill(rect(x+caret,r.y+6.0,1.0,r.h-12.0),t.text)
+            let layout = field_layout(cursor,mut ui,text,r)
+            x = layout.x
+            if layout.right > layout.left { ui.fill(rect(x+layout.left,r.y+4.0,layout.right-layout.left,r.h-8.0),t.selected) }
+            ui.fill(rect(x+layout.caret,r.y+6.0,1.0,r.h-12.0),t.text)
         }
         ui.text(text,x,r.cy(),t.text)
         ui.unclip()

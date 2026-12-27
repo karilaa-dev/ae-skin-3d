@@ -64,7 +64,7 @@ pub fn project_preview(folder: str) -> Project needs { std.sys.Fs } fails { Erro
 
 priv fn read_manifest(folder: str) -> (Manifest,Vec<u8>) needs { std.sys.Fs } fails { Error } {
     if !is_dir(folder) { fail problem("Expected a project folder") }
-    let data = read_file(join_path(folder, MANIFEST), 16777216)?
+    let data = read_file(join_path(folder, MANIFEST), MANIFEST_LIMIT)?
     let m = std.json.decode_bytes<Manifest>(data) ?? { fail problem("Invalid project manifest") }
     if m.version < 1 || m.version > 3 { fail problem("Unsupported project version ${m.version}") }
     (move m,move data)
@@ -80,7 +80,7 @@ priv fn read_project(folder: str, mode: ProjectRead) -> LoadedProject needs { st
         manifest_hash = std.enc.hex_32(hash)
         hashes.push_bytes(hash)
     }
-    let budget: u64 = 134217728
+    let budget = PROJECT_PIXEL_LIMIT
     let seen: Set<u64> = []
     for l in m.layers {
         if !seen.insert(l.id) { fail problem("Duplicate layer ID") }
@@ -124,38 +124,47 @@ priv fn read_project(folder: str, mode: ProjectRead) -> LoadedProject needs { st
                     manifest: move m, manifest_hash: move manifest_hash }
 }
 
-priv fn check_source(folder: str, name: str, mut hashes: Vec<u8>, mut budget: u64) needs { std.sys.Fs } fails { Error } {
+priv fn check_source(folder: str, name: str, mut hashes: Vec<u8>, mut budget: u64) -> [u32;2] needs { std.sys.Fs } fails { Error } {
     let bytes = source_bytes(folder,name)?
     let caps = image.Caps { max_pixels:std.num.min(budget,image.DEFAULT_MAX_PIXELS) }
     let header = image.probe(bytes,caps) ?? { fail problem("Cannot decode $name") }
     if header.format != .Png { fail problem("Cannot decode $name") }
     budget -= header.w.to_u64()*header.h.to_u64()
     hashes.push_bytes(std.crypto.sha256(bytes))
+    [header.w,header.h]
+}
+
+priv struct CheckedProject {
+    manifest: Manifest
+    data: Vec<u8>
+    hashes: Vec<u8>
+    size: [u32;2]
 }
 
 /// A document's expected digest comes from a validated load or a completed
 /// save. Check the same bytes in manifest, layer and reference order without
 /// decompressing another copy of the entire project for each conflict check.
-priv fn check_project(folder: str, expected: str, conflict: str) -> (Manifest,str) needs { std.sys.Fs } fails { Error } {
+priv fn check_project(folder: str, expected: str, conflict: str) -> CheckedProject needs { std.sys.Fs } fails { Error } {
     let (m,data) = read_manifest(folder)?
     let hash = std.crypto.sha256(data)
     let hashes: Vec<u8> = []
     hashes.push_bytes(hash)
     let seen: Set<u64> = []
-    let budget = 134217728u64
+    let budget = PROJECT_PIXEL_LIMIT
+    let size = [0u32;2]
     for layer in m.layers {
         if !seen.insert(layer.id) { fail problem("Duplicate layer ID") }
-        check_source(folder,source_name(m,layer.id,.None)?,mut hashes,mut budget)?
+        size = check_source(folder,source_name(m,layer.id,.None)?,mut hashes,mut budget)?
     }
     for info in m.overlays {
         if info.content.reference is .Some(item) {
             if !seen.insert(item.id) { fail problem("Duplicate reference ID") }
             let name = source_name(m,item.id,.Some(item.name.clone()))?
-            check_source(folder,name,mut hashes,mut budget)?
+            let _ = check_source(folder,name,mut hashes,mut budget)?
         }
     }
     if seen.len() != m.files.len() || digest(hashes) != expected { fail problem(conflict) }
-    (move m,std.enc.hex_32(hash))
+    CheckedProject { manifest:move m,data:move data,hashes:move hashes,size }
 }
 
 priv struct PendingFile { name: str, data: Vec<u8>, expected: str = "" }
@@ -214,9 +223,17 @@ priv fn stage_outfits(mut plan: Publication, folder: str, p: Project, old: Map<s
 
 priv fn retire_outputs(folder: str, old: Manifest, fresh: Manifest) needs { std.sys.Fs } {
     // The old layer and reference paths have been checked by load_project.
-    for name in old.files.values_view() {
-        if fresh.files.values().contains(name) { continue }
+    for key in old.files.keys_view() {
+        let .Some(name) = old.files.get_cloned(key) else { continue }
         let path = join_path(folder, name)
+        if fresh.files.get_cloned(key) is .Some(next) {
+            if name == next { continue }
+            // A case-only rename can still point to the same file on macOS
+            // and Windows. Only retire it if the files are provably distinct.
+            let a = std.sys.Fs.lstat(path) ?? { continue }
+            let b = std.sys.Fs.lstat(join_path(folder,next)) ?? { continue }
+            if a.file_id().is_none() || b.file_id().is_none() || a.file_id() == b.file_id() { continue }
+        }
         let data = read_file(path) ?? { continue }
         let hash = digest(data)
         if name.ends_with("${hash[0..16]}.png") { std.sys.Fs.remove(path) ?? {} }
@@ -244,9 +261,9 @@ pub fn save_project(folder: str, p: Project, expected: str) -> str needs { std.s
     let old = Manifest { model: "", presets: [], active: 0, show_overlays: true }
     let old_hash = ""
     if !expected.is_empty() {
-        let (previous,hash) = check_project(folder,expected,"Project changed on disk. Reopen it before saving.")?
-        old = move previous
-        old_hash = move hash
+        let previous = check_project(folder,expected,"Project changed on disk. Reopen it before saving.")?
+        old_hash = std.enc.hex_str(previous.hashes[0..32])
+        old = move previous.manifest
     } else if exists(path) { fail problem("A project already exists here") }
     let plan = Publication { meta: Manifest {
         model: p.model.clone(), active: p.active, presets: p.presets.clone(), show_overlays: p.show_overlays
@@ -263,7 +280,7 @@ pub fn save_project(folder: str, p: Project, expected: str) -> str needs { std.s
         plan.meta.overlays.push(note_info(n))
     }
     stage_outfits(mut plan, folder, p, old.preset_files)?
-    let data = std.json.encode_pretty(plan.meta)
+    let data = encode_manifest(plan.meta)?
     if !expected.is_empty() {
         let _ = check_project(folder,expected,"Project changed during save")?
     }

@@ -60,12 +60,19 @@ pub fn walking_view(model: Model, opt: ViewOptions, walk: WalkView, w: u32, h: u
     let projection = if hand { Projection.new(w,h,70.0,0.8) } else { world_projection }
     let placement = math.Mat4.IDENTITY
     let eye = bob
+    let normals = look.transpose()
     if !hand {
         eye = camera.mul(translate(0.0,-walk.eye*16.0,0.0)).mul(axes()).mul(translate(0.0,-bounds.ground,0.0))
         let drop = if walk.crouching { 2.0f32 } else { 0.0f32 }
+        let scale = 0.9375f32
         placement = translate(0.0,bounds.ground+drop,0.0).mul(math.Mat4.from_rotation_y(walk.body))
-            .mul(math.Mat4.from_scale(math.Vec3.splat(0.9375))).mul(translate(0.0,-24.016,0.0))
+            .mul(math.Mat4.from_scale(math.Vec3.splat(scale))).mul(translate(0.0,-24.016,0.0))
+        // Placement shrinks the player, but the lights use the rotated
+        // normals at their original length, including the scaled voxel walls.
+        normals = axes().mul(math.Mat4.from_scale(math.Vec3.splat(1.0/scale)))
     }
-    View { options: opt,projection,world_projection,eye,world_eye,placement,
-        normals: if hand { look.transpose() } else { axes() },bounds }
+    let options = opt
+    if opt.hand != .None { options.left_arm = opt.hand == .Left }
+    options.hand = if !hand { .None } else if options.left_arm { .Left } else { .Right }
+    View { options,projection,world_projection,eye,world_eye,placement,normals,bounds }
 }

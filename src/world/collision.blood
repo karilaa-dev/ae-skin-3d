@@ -200,7 +200,29 @@ pub fn World.walk_spawn(w: World, feet: [f64;3]) -> Option<[f64;3]> {
             p[1] = h
         }
     }
-    .None
+    // A deep solid volume can exhaust all nine local exits. Find its roof
+    // without stepping through empty vertical space or keeping the collision
+    // boxes for an entire column in memory.
+    let body = body_box(feet,false)
+    let roof = feet
+    let boxes: Vec<Collider> = []
+    let x0 = body.lo[0].floor().to_i32()-1
+    let z0 = body.lo[2].floor().to_i32()-1
+    let x1 = body.hi[0].floor().to_i32()+2
+    let z1 = body.hi[2].floor().to_i32()+2
+    for section in w.map.sections {
+        let base = section.base
+        if base.y.to_f64()+17.0 <= roof[1] { continue }
+        let lo = [std.num.max(x0,base.x),base.y,std.num.max(z0,base.z)]
+        let hi = [std.num.min(x1,base.x+16),base.y+16,std.num.min(z1,base.z+16)]
+        if lo[0] >= hi[0] || lo[2] >= hi[2] { continue }
+        boxes.clear()
+        w.collect_boxes(mut boxes,lo,hi)
+        for b in boxes {
+            if body.overlaps(b,0) && body.overlaps(b,2) { roof[1] = roof[1].max(b.hi[1]) }
+        }
+    }
+    if w.can_fit(roof) { .Some(roof) } else { .None }
 }
 
 pub fn World.friction(w: World, p: [f64;3]) -> f64 {

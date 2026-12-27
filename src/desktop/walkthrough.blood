@@ -44,6 +44,19 @@ pub fn App.walk_view(a: App) -> Option<WalkView> {
     .Some(view)
 }
 
+priv fn Camera.walk_heading(camera: Camera, rotation: math.Mat4) -> math.Vec2 {
+    let (sy,cy) = camera.look.x.sin_cos()
+    let (sp,cp) = camera.look.y.sin_cos()
+    let aim = rotation.transform_vector3(math.Vec3.new(-sy*cp,-sp,cy*cp))
+    // Looking straight up or down leaves no horizontal aim. The transformed
+    // left axis still determines which way W should move the player.
+    let yaw = if aim.x*aim.x+aim.z*aim.z < 0.0000000001 {
+        let left = rotation.transform_vector3(math.Vec3.new(cy,0.0,sy))
+        left.z.atan2(left.x)
+    } else { (-aim.x).atan2(aim.z) }
+    math.Vec2.new(yaw,(-aim.y).clamp(-1.0,1.0).asin())
+}
+
 pub fn App.start_walk(mut a: App, ui: Ui) needs { Native } fails { Error } {
     if !a.can_walk() || a.walk.active.is_some() { return }
     let key = a.s.scene_key()
@@ -51,15 +64,14 @@ pub fn App.start_walk(mut a: App, ui: Ui) needs { Native } fails { Error } {
     let player = a.walk.paused.get_cloned(key) ?? {
         let feet = precise(vector3(a.s.scene_position))
         let .Some(spawn) = world.walk_spawn(feet) else { fail problem("No room to walk at this position") }
-        let rotation = orientation(vector3(a.s.scene_rotation))
-        let (sy,cy) = a.camera.look.x.sin_cos()
-        let (sp,cp) = a.camera.look.y.sin_cos()
-        let aim = rotation.transform_vector3(math.Vec3.new(-sy*cp,-sp,cy*cp))
-        Walker.new(world,spawn,math.Vec2.new((-aim.x).atan2(aim.z),(-aim.y).clamp(-1.0,1.0).asin()))
+        Walker.new(world,spawn,a.camera.walk_heading(orientation(vector3(a.s.scene_rotation))))
     }
     if a.walk_view() is .Some(view) { player.look = view.heading }
     a.close_preview()
     if !Native.relative(ui.window,true) { fail native_error("Could not capture the mouse") }
+    // A scene worker pumps events. Capture binds this walk to the world
+    // under the player, so don't replace it when the worker completes.
+    if !a.pending_scene.is_empty() { a.cancel_scene() }
     a.editor.end()
     a.gallery = false
     a.hover = .None
@@ -72,15 +84,17 @@ pub fn App.start_walk(mut a: App, ui: Ui) needs { Native } fails { Error } {
     a.walk.tick = Native.ticks()
     a.walk.hint = "N toggles noclip · F5 changes view · Esc releases the mouse"
     a.walk.until = a.walk.tick+3000
-    a.changed()
+    a.invalidate()
 }
 
 pub fn App.pause_walk(mut a: App, ui: Ui) needs { Native } {
     let .Some(player) = a.walk.active else { return }
     let _ = Native.relative(ui.window,false)
-    player.pause()
-    a.camera.look = math.Vec2.new(0.0,player.look.y)
-    a.walk.paused.insert(a.s.scene_key(),player)
+    if a.world is .Some(world) {
+        player.pause(world)
+        a.camera.look = math.Vec2.new(0.0,player.look.y)
+        a.walk.paused.insert(a.s.scene_key(),player)
+    }
     a.walk.active = .None
     a.walk.keys = WalkInput {}
     a.walk.attack = .None
@@ -102,7 +116,7 @@ pub fn App.walk_event(mut a: App, ui: Ui, e: Event) needs { Native } {
     if e.kind == DOWN && e.button == 1 { a.walk.punch(Native.ticks()) }
     if e.kind == KEY_DOWN || e.kind == KEY_UP {
         let down = e.kind == KEY_DOWN
-        a.walk.keys.sprint = e.ctrl
+        a.walk.keys.sprint = e.control_key
         a.walk.keys.crouch = e.shift
         if down && !e.repeat && (e.key == 'n' || e.scancode == 62) {
             if e.key == 'n' {
@@ -113,6 +127,7 @@ pub fn App.walk_event(mut a: App, ui: Ui, e: Event) needs { Native } {
                 a.walk.hint = match p.perspective { .Eyes => "First person",.Behind => "Third person (rear)",.Front => "Front-facing view" }
             }
             a.walk.until = Native.ticks()+2000
+            // First-person hands and the full model use different shell scales.
             a.invalidate()
         }
         match e.key {
@@ -167,4 +182,45 @@ test "a hand swing spans six ticks after windup and ignores early repeats" {
     assert walk.swing(200) == 0.0
     assert walk.swing(350) == 0.5
     assert walk.swing(500) == 0.0 && walk.attack.is_none()
+}
+
+test "vertical mouselook preserves the player's horizontal heading on entering a walk" {
+    for pitch in [std.f32.HALF_PI,-std.f32.HALF_PI,0.0] {
+        let camera = Camera { look:math.Vec2.new(0.7,pitch) }
+        let heading = camera.walk_heading(ry(90.0))
+        assert (heading.x-(0.7-std.f32.HALF_PI)).abs() < 0.00001
+        assert (heading.y-pitch).abs() < 0.0005
+    }
+    let upright = Camera {}.walk_heading(rx(90.0))
+    assert upright.x.abs() < 0.00001
+}
+
+test "walking uses physical Control and restores the view after changing scenes" {
+    provide { Native } {
+        let paths = Paths { config:"",data:"",database:"",cache:"",assets:"" }
+        let a = App { paths:move paths,s:Settings {},catalog:[],grass:blank(0,0),hand:true,model:Model { id:STEVE } }
+        let ui = Ui { window:0,id:0,renderer:0,root:"",regular:"",bold:"" }
+        let _ = a.editor.open("Skin.png",Project.new("Base",blank(64,64)),false,false)
+        a.s.normalize()
+        let key = "Town.litematic"
+        let world = World { map:Schematic {},types:[],light:LightField {},flat:true }
+        let look = math.Vec2.new(0.8,0.3)
+        let player = Walker.new(world,[1.0,0.0,2.0],look)
+        a.walk.active = .Some(player)
+        a.walk_event(ui,Event { kind:KEY_DOWN,window:0,key:'w',ctrl:true })
+        assert a.walk.keys.forward && !a.walk.keys.sprint
+        a.walk_event(ui,Event { kind:KEY_DOWN,window:0,control_key:true })
+        assert a.walk.keys.sprint
+        a.image_dirty = false
+        a.walk_event(ui,Event { kind:KEY_DOWN,window:0,scancode:62 })
+        let .Some(rear) = a.walk_view() else { fail problem("Missing active walk") }
+        assert a.image_dirty && rear.perspective == .Behind
+        a.walk.active = .None
+        a.walk.paused.insert(key.clone(),player)
+        a.install_scene(key,move world)
+        let .Some(v) = a.walk_view() else { fail problem("Missing paused walk") }
+        assert v.feet == player.feet && v.heading == look
+        a.dialog = "scenes"
+        assert a.walk_view().is_none()
+    }
 }

@@ -55,6 +55,27 @@ priv fn App.gallery_map(mut a: App, mut ui: Ui, well: Rect) needs { Native } {
     a.browser.map_revision = a.gallery_revision
 }
 
+// Keep the gallery's turntable independent of the editor's world placement.
+// In particular, rotating around the feet moves a head-only preview off centre.
+priv fn gallery_view_options(s: Settings, light: bool) -> ViewOptions {
+    let opt = view_options(s)
+    opt.rotation = math.Vec3.ZERO
+    opt.feet = math.Vec3.ZERO
+    opt.world = false
+    opt.lighting = light
+    opt.ghost = false
+    opt.level = 15
+    opt.surroundings = false
+    opt
+}
+
+priv fn Gallery.viewport(mut b: Gallery, well: Rect, scale: f32) {
+    if b.preview == well && b.preview_scale == scale { return }
+    b.preview = well
+    b.preview_scale = scale
+    b.refresh = true
+}
+
 // The gallery and the editor are mutually exclusive views of this window.
 // Both submit to its existing depth attachment and reuse the same buffers.
 priv fn App.gallery_body(mut a: App, mut host: Ui, well: Rect) needs { Native } {
@@ -65,11 +86,7 @@ priv fn App.gallery_body(mut a: App, mut host: Ui, well: Rect) needs { Native } 
             if part.overlay && !a.browser.outer { part.visible = false }
         }
         let cam = a.browser.camera
-        let opt = view_options(a.s)
-        opt.lighting = a.browser.light
-        opt.ghost = false
-        opt.level = 15
-        opt.surroundings = false
+        let opt = gallery_view_options(a.s,a.browser.light)
         if a.browser.playing {
             if model.player() { opt.phase = a.browser.phase; opt.stride = 1.0 }
             else { cam.yaw += a.browser.phase }
@@ -140,13 +157,20 @@ priv fn App.gallery_facts(a: App, mut host: Ui, r: Rect) needs { Native,std.sys.
     }
 }
 
+pub fn App.move_gallery_preview(mut a: App, ui: Ui) needs { Native, std.sys.Fs } fails { Error } {
+    let path = a.browser.selection.clone()
+    if !a.gallery || path.is_empty() { return }
+    a.begin_move(ui,[path.clone()],parent(path))?
+}
+
 pub fn App.gallery_detail(mut a: App, mut host: Ui, r: Rect) needs { Native, std.sys.Fs } {
     let t = host.colors
     host.fill(r,t.panel)
     if a.browser.stacked { host.fill(rect(r.x,r.y,r.w,1.0),t.line) }
     else { host.fill(rect(r.x,r.y,1.0,r.h),t.line) }
     if a.browser.texture.w == 0 {
-        host.center("Select a skin to preview",r,t.muted)
+        if a.browser.preview_error.is_empty() { host.center("Select a skin to preview",r,t.muted) }
+        else { host.center(host.shortened(a.browser.preview_error,r.w-24.0),r,t.danger) }
         return
     }
     let x = r.x+16.0
@@ -166,7 +190,7 @@ pub fn App.gallery_detail(mut a: App, mut host: Ui, r: Rect) needs { Native, std
     let well = rect(x,r.y+78.0,width,(y-r.y-102.0-modes).max(96.0))
     host.rounded(well,t.line,6.0)
     host.rounded(well.inset(1.0),t.surface,5.0)
-    if a.browser.preview.values() != well.values() { a.browser.preview = well; a.browser.refresh = true }
+    a.browser.viewport(well,host.pixel_scale)
     host.action(well,"gallery-orbit")
     if a.browser.maps { a.gallery_map(mut host,well.inset(1.0)) } else { a.gallery_body(mut host,well.inset(2.0)) }
     a.browser.refresh = false
@@ -176,7 +200,7 @@ pub fn App.gallery_detail(mut a: App, mut host: Ui, r: Rect) needs { Native, std
             host.icon_button(rect(well.x+9.0,well.bottom()-38.0,30.0,30.0),if a.browser.playing { "pause" } else { "play" },"gallery-play",
                              if a.browser.playing { "Pause animation" } else { "Play animation" },a.browser.playing)
         }
-        host.icon_button(rect(well.right()-38.0,well.bottom()-38.0,30.0,30.0),"brightness","gallery-light","Minecraft lighting",!a.browser.light)
+        host.icon_button(rect(well.right()-38.0,well.bottom()-38.0,30.0,30.0),"brightness","gallery-light","Minecraft lighting",a.browser.light)
     }
     if a.browser.project is .Some(p) {
         if !p.presets.is_empty() {
@@ -188,6 +212,39 @@ pub fn App.gallery_detail(mut a: App, mut host: Ui, r: Rect) needs { Native, std
     a.gallery_modes(mut host,rect(x,well.bottom()+12.0,width,modes))
     host.fill(rect(x,y,width,1.0),t.line)
     a.gallery_facts(mut host,rect(x,y,width,64.0))
-    host.box_button(rect(x,r.bottom()-44.0,83.0,28.0),"Move to…","move")
+    host.box_button(rect(x,r.bottom()-44.0,83.0,28.0),"Move to…","gallery-preview-move")
     host.box_button(rect(x+91.0,r.bottom()-44.0,width-91.0,28.0),"Open in editor","gallery-open",true)
+}
+
+test "the gallery preview moves the displayed skin even after a different context menu" {
+    provide { std.sys.Host,Native } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("Shown.png")?
+        create_file(file,[0u8])?
+        let ui = Ui { window:0,id:0,renderer:0,root:"",regular:"",bold:"" }
+        let paths = Paths { config:"",data:"",database:"",cache:"",assets:"" }
+        let a = App { paths:move paths,s:Settings {},catalog:[],grass:blank(0,0),gallery:true }
+        a.browser.selection = file.clone()
+        a.selected = temp.join("Other.png")?
+        a.move_gallery_preview(ui)?
+        assert a.dialog == "move" && a.prompt.transfer.sources.len() == 1
+        assert a.prompt.transfer.sources[0] == file && a.prompt.transfer.folder == parent(file)
+    }
+}
+
+test "gallery previews ignore world placement and refresh when only display density changes" {
+    let s = Settings { scene:"custom",scene_position:[8.0,20.0,-5.0],scene_rotation:[90.0,180.0,0.0],
+                       minecraft_lighting:true,skin_layers_3d:true,ghost:true }
+    let opt = gallery_view_options(s,false)
+    assert !opt.world && opt.feet == math.Vec3.ZERO && opt.rotation == math.Vec3.ZERO
+    assert !opt.lighting && !opt.ghost && !opt.surroundings && opt.layers
+    let b = Gallery {}
+    let well = rect(20.0,50.0,300.0,400.0)
+    b.viewport(well,1.0)
+    b.refresh = false
+    b.viewport(well,1.0)
+    assert !b.refresh
+    b.viewport(well,2.0)
+    assert b.refresh && b.preview == well && b.preview_scale == 2.0
 }

@@ -203,16 +203,18 @@ priv fn sign_side(mut chunk: Chunk, t: Tags, tile: u64, b: Board, back: bool, gl
 
 pub fn add_signs(mut w: World, assets: WorldAssets) needs { std.sys.Fs } fails { Error } {
     if w.map.tiles.is_empty() { return }
-    let glyphs = sign_font(assets.root)?
+    let glyphs: Map<u32,Glyph> = []
     let atlas = assets.signs
-    for p in w.map.tiles.keys() {
+    for p in w.map.tiles.keys_view() {
+        check_scene_load()?
         let id = w.map.block(p).to_u64()
         if !w.map.states[id].name.ends_with("_sign") { continue }
+        if glyphs.is_empty() { glyphs = sign_font(assets.root)? }
         let tile = w.map.tiles.get(p) ?? { continue }
         let piece = Chunk { center: p.point().add(math.Vec3.splat(0.5)), radius: 1.5 }
         for back in [false,true] {
             sign_side(mut piece,w.map.tags,tile,board(p,w.map.states[id],back),back,glyphs,atlas,w.light.at(p))
         }
-        if !piece.faces.is_empty() { w.faces += piece.faces.len(); w.chunks.push(move piece) }
+        append_chunk(mut w.chunks,mut w.faces,move piece)?
     }
 }

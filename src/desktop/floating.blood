@@ -45,7 +45,7 @@ priv fn Ui.pill(mut host: Ui, box: Rect) needs { Native } {
 
 priv fn App.floating_view(mut a: App, mut host: Ui, r: Rect) needs { Native, std.sys.Fs } {
     let top = r.y+10.0
-    let model_w = (host.width(a.model.name)+58.0).clamp(92.0,r.w*0.42)
+    let model_w = (host.width(a.model.name)+58.0).clamp(92.0,(r.w*0.42).max(92.0))
     let model = rect(r.x+9.0,top,model_w+40.0,38.0)
     host.pill(model)
     a.model_control(mut host,rect(model.x+4.0,top+4.0,model_w,30.0),true,true)
@@ -87,12 +87,16 @@ priv fn App.floating_view(mut a: App, mut host: Ui, r: Rect) needs { Native, std
 }
 
 priv fn App.floating_tools(mut a: App, mut host: Ui, r: Rect) needs { Native, std.sys.Fs } {
+    let compact = a.tool_width(false)+40.0 > r.w
+    let rows = a.option_rows(mut host,r.w-40.0,Parameters { compact },true)
+    let joined = r.h < 146.0
     let span = 9.0*32.0+95.0
-    let w = span.min(r.w-20.0)
+    let total = span+if joined { rows.width+20.0 } else { 0.0f32 }
+    let w = total.min(r.w-20.0)
     let dock = rect((r.cx()-w*0.5).floor(),r.bottom()-48.0,w,38.0)
     host.pill(dock)
     host.clip(dock.inset(1.0))
-    let start = dock.x-a.docks.dock.fit(dock,span)
+    let start = dock.x-a.docks.dock.fit(dock,total)
     host.tool_strip(a,start+4.0,dock.y+4.0,32.0,false)
     let inks = rect(start+span-76.0,dock.y+5.0,68.0,28.0)
     host.divider(inks.x-9.0,dock.cy())
@@ -109,9 +113,13 @@ priv fn App.floating_tools(mut a: App, mut host: Ui, r: Rect) needs { Native, st
     host.rounded(swap.inset(1.0),host.colors.panel,3.0)
     host.icon("swap",swap,host.colors.text,12.0)
     host.action(inks,"swap",0,"Swap colors (S)")
+    if joined {
+        a.docks.options = ScrollGroup {}
+        a.tool_controls(mut host,rect(start+span+10.0,dock.y+5.0,rows.width,28.0),rows,compact)
+        host.unclip()
+        return
+    }
     host.unclip()
-    let compact = a.tool_width(false)+40.0 > r.w
-    let rows = a.option_rows(mut host,r.w-40.0,Parameters { compact },true)
     let width = (rows.width+20.0).min(r.w-20.0)
     let bar = rect((r.cx()-width*0.5).floor(),dock.y-44.0,width,38.0)
     host.pill(bar)
@@ -121,12 +129,58 @@ priv fn App.floating_tools(mut a: App, mut host: Ui, r: Rect) needs { Native, st
     host.unclip()
 }
 
+// When there is no room for a second view row or a vertical display
+// strip, put the same actions in a single horizontally scrollable row.
+priv fn App.short_view(mut a: App, mut ui: Ui, canvas: Rect) needs { Native, std.sys.Fs } {
+    let texture = a.current_view() == 1
+    let walk = !texture && a.can_walk()
+    let light = !texture && a.s.minecraft_lighting
+    let span = 135.0f32+if a.current_view() == 2 { 50.0f32 } else { 30.0f32 }
+    if !texture { span += 64.0 }
+    if walk { span += 32.0 }
+    if light { span += 32.0 }
+    if a.hand { span += 274.0 }
+    let room = (canvas.w-20.0-a.nav.box.w).max(116.0)
+    let box = rect(canvas.x+10.0,canvas.y+10.0,span.min(room),38.0)
+    a.docks.display = ScrollGroup {}
+    ui.pill(box)
+    ui.clip(box.inset(1.0))
+    let x = box.x+4.0-a.docks.view.fit(box,span)
+    let y = box.y+4.0
+    a.model_control(mut ui,rect(x,y,49.0,30.0),false,true)
+    x += 93.0
+    let modes = a.modes(mut ui,x,box.cy(),true)
+    x += modes+4.0
+    ui.icon_button(rect(x,y,30.0,30.0),"more","display","More view options")
+    x += 32.0
+    if light { ui.icon_button(rect(x,y,30.0,30.0),"brightness","quick-light","Lighting"); x += 32.0 }
+    if walk { ui.icon_button(rect(x,y,30.0,30.0),"walk","walk","Walk around the scene"); x += 32.0 }
+    if !texture {
+        ui.icon_button(rect(x,y,30.0,30.0),"reset","reset-angle","Reset camera")
+        ui.icon_button(rect(x+32.0,y,30.0,30.0),"screenshot","copy-shot","Copy screenshot")
+        x += 64.0
+    }
+    if a.hand { a.hand_controls(mut ui,x+6.0,y+1.0,266.0) }
+    ui.unclip()
+}
+
+priv fn compact_view(canvas: Rect, top: f32, light: bool, hand: bool) -> bool {
+    let display = if light { 70.0f32 } else { 38.0f32 }
+    canvas.h < 190.0 || top+display > canvas.bottom()-98.0 ||
+        hand && canvas.w < 480.0 && top < canvas.y+92.0
+}
+
 pub fn App.floating_controls(mut a: App, mut ui: Ui, canvas: Rect) needs { Native, std.sys.Fs } {
     if !a.has_doc() { return }
-    a.floating_view(mut ui,canvas)
-    a.floating_tools(mut ui,canvas)
     let texture = a.current_view() == 1
     let top = canvas.y+if texture { 10.0f32 } else { 128.0/ui.scale }
+    if compact_view(canvas,top,!texture && a.s.minecraft_lighting,a.hand) {
+        a.short_view(mut ui,canvas)
+        a.floating_tools(mut ui,canvas)
+        return
+    }
+    a.floating_view(mut ui,canvas)
+    a.floating_tools(mut ui,canvas)
     let walk = a.can_walk()
     let n = if texture { 2.0f32 } else if a.s.skin_layers_mod { 4.0f32 } else { 3.0f32 }
     let extra = if texture { 0.0f32 } else if walk { 111.0f32 } else { 79.0f32 }
@@ -137,9 +191,11 @@ pub fn App.floating_controls(mut a: App, mut ui: Ui, canvas: Rect) needs { Nativ
     let x = box.x+4.0
     let y = top+4.0-a.docks.display.fit(box,total,true)
     if !texture && a.s.minecraft_lighting {
-        let level = rect(box.x-59.0,top+32.0,53.0,38.0)
+        let label = if a.world.is_some() { day_clock(a.s.scene_time) } else { "${a.s.light_level}" }
+        let width = (ui.width(label)+33.0).max(53.0)
+        let level = rect(box.x-width-6.0,top+32.0,width,38.0)
         ui.pill(level)
-        ui.labeled(level.inset(4.0),"brightness",if a.world.is_some() { day_clock(a.s.scene_time) } else { "${a.s.light_level}" },"quick-light",0,a.popup == "quick-light",.Action)
+        ui.labeled(level.inset(4.0),"brightness",label,"quick-light",0,a.popup == "quick-light",.Action)
     }
     ui.clip(box.inset(1.0))
     for i in 0..4u64 {
@@ -154,6 +210,17 @@ pub fn App.floating_controls(mut a: App, mut ui: Ui, canvas: Rect) needs { Nativ
     ui.icon_button(rect(x,y,30.0,30.0),"reset","reset-angle","Reset camera")
     ui.icon_button(rect(x,y+32.0,30.0,30.0),"screenshot","copy-shot","Copy screenshot")
     ui.unclip()
+}
+
+test "floating docks share a row only when there is no space for the view controls" {
+    let canvas = rect(252.0,68.0,333.0,293.0)
+    assert !compact_view(canvas,132.0,true,false)
+    assert compact_view(canvas,132.0,true,true)
+    canvas.h = 213.0
+    assert compact_view(canvas,132.0,true,false)
+    assert !compact_view(canvas,132.0,false,false)
+    canvas.h = 141.0
+    assert compact_view(canvas,78.0,false,false)
 }
 
 pub fn App.light_panel(mut a: App, mut host: Ui) needs { Native, std.sys.Fs } {

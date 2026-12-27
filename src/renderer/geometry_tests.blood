@@ -57,6 +57,87 @@ test "software first-person grass agrees with the reference near the horizon" {
     }
 }
 
+test "an empty raised helmet paints the nearest face from behind with the head hidden" {
+    provide { std.sys.Host } {
+        let model = load_model("assets/Models/Players/Steve.xml",STEVE)?
+        for part in mut model.parts { part.visible = part.kind == "Helmet" }
+        let img = blank(64,64)
+        let empty = blank(0,0)
+        let cam = Camera {}
+        cam.snap_direction(math.Vec3.Z)
+        for fast in [true,false] {
+            let view = View.new(model,cam,ViewOptions { layers:true,fast_layers:fast },65,65)
+            let cpu = Frame.new(65,65,[0;4])
+            let live = Frame.new(0,0,[0;4])
+            live.begin(true,65,65,[0;4])
+            cpu.model(view,model,img)
+            live.model(view,model,img)
+            let probe = live.geometry.probe(32,32,img,empty,empty)
+            let .Some(hit) = cpu.hit(32,32) else { fail problem("Missing helmet") }
+            assert hit.face == 5 && hit.x >= 56 && hit.x < 64 && hit.y >= 8 && hit.y < 16
+            assert decode_hit(probe.paint) == .Some(hit)
+            assert cpu.hit(32,32,true).is_none() && probe.sample == 0
+            assert live.geometry.batches.is_empty()
+        }
+    }
+}
+
+test "fractional texture resizing keeps the 3D texel inside the guide and fill rectangle" {
+    let model = test_box_model()?
+    let img = blank(6,3)
+    put(mut img,14,[20,90,140,255])
+    let view = View.new(model,Camera { distance:14.0 },ViewOptions {},41,41)
+    let cpu = Frame.new(41,41,[0;4])
+    let live = Frame.new(0,0,[0;4])
+    live.begin(true,41,41,[0;4])
+    cpu.model(view,model,img)
+    live.model(view,model,img)
+    let bounds = model.parts[0].faces[4].bounds(img.w,img.h)
+    assert bounds == Face { x:2,y:2,w:1,h:1 }
+    let expected = Hit { x:2,y:2,part:0,face:4,accessory:false }
+    for y in 17..24i32 {
+        for x in 17..24i32 {
+            let probe = live.geometry.probe(x,y,img,img,img)
+            assert decode_hit(probe.paint) == .Some(expected) && decode_hit(probe.sample) == .Some(expected)
+            assert cpu.hit(x,y) == .Some(expected) && cpu.hit(x,y,true) == .Some(expected)
+            assert texel(cpu.pixels,x.to_u32(),y.to_u32()) == texel(img,2,2)
+        }
+    }
+}
+
+test "the studio floor allows painting feet from below but blocks a buried skin from above" {
+    provide { std.sys.Host } {
+        let model = load_model("assets/Models/Players/Steve.xml",STEVE)?
+        for part in mut model.parts { part.visible = part.kind == "RightLeg" }
+        let img = blank(64,64)
+        let grass = blank(1,1)
+        put(mut grass,0,[34,180,80,255])
+        for below in [true,false] {
+            let cam = Camera {}
+            cam.snap_direction(if below { math.Vec3.Y } else { math.Vec3.NEG_Y })
+            let pos = if below { math.Vec3.ZERO } else { math.Vec3.Y.scale(-2.0) }
+            let view = View.new(model,cam,ViewOptions { feet:pos },65,65)
+            let cpu = Frame.new(65,65,[0;4])
+            let live = Frame.new(0,0,[0;4])
+            live.begin(true,65,65,[0;4])
+            cpu.grass(view,grass)
+            live.grass(view,grass)
+            cpu.model(view,model,img)
+            live.model(view,model,img)
+            let probe = live.geometry.probe(32,32,img,img,grass)
+            assert decode_hit(probe.paint) == cpu.hit(32,32)
+            assert decode_hit(probe.sample) == cpu.hit(32,32,true)
+            if below {
+                let .Some(hit) = cpu.hit(32,32) else { fail problem("Missing sole") }
+                assert hit.face == 3
+            } else {
+                assert cpu.hit(32,32).is_none()
+                assert texel(cpu.pixels,32,32) == texel(grass,0,0)
+            }
+        }
+    }
+}
+
 test "SDL GPU descriptors and vertex stride match the 64-bit ABI" {
     assert std.mem.size_of<GpuPipelineInfo>() == 168
     assert std.mem.size_of<GpuTarget>() == 64
@@ -72,6 +153,42 @@ priv fn depth_plane(z: f32, kind: Surface) -> WorldFace {
                math.Vec3.new(4.0,4.0,z), math.Vec3.new(-4.0,4.0,z)],
             uv:[math.Vec2.ZERO,math.Vec2.X,math.Vec2.ONE,math.Vec2.Y]
         }
+    }
+}
+
+test "cached software skies and stacked glass preserve every pixel and both depth buffers" {
+    let chunk = Chunk { center:math.Vec3.new(0.0,0.0,-15.0) }
+    let back = depth_plane(-25.0,.Block)
+    let front = depth_plane(-18.0,.Sign)
+    front.translucent = true
+    chunk.faces.push(back)
+    chunk.faces.push(front)
+    chunk.group_faces()
+    let world = World { map:Schematic {},types:[],light:LightField {},chunks:[move chunk],faces:2 }
+    let t = WorldTextures { blocks:blank(2,2),signs:blank(1,1),entities:blank(0,0),sky:blank(256,288) }
+    put(mut t.blocks,0,[181,85,12,255])
+    put(mut t.blocks,1,[76,82,96,117])
+    put(mut t.signs,0,[35,109,214,139])
+    let view = View.new(Model {},Camera {},ViewOptions { world:true },96,72)
+    view.world_eye = math.Mat4.IDENTITY
+    let f = Frame.new(0,0,[0;4])
+    for time in [6000u32,6000,18000,18000] {
+        let day = Day.at(time)
+        let reference = Frame.new(96,72,[0;4])
+        reference.sky(view,t.sky,day)
+        reference.terrain(view,world,t,day,true)
+        let previous = std.mem.replace(mut f.geometry.terrain,.None)
+        f.begin(false,96,72,[0;4])
+        f.landscape(view,world,t,day,true,false,1,move previous)
+        assert f.pixels.pixels == reference.pixels.pixels
+        assert f.depth == reference.depth && f.paint_depth == reference.paint_depth
+        assert f.depth[36*96+48] > 0.0 && f.depth[0] == 0.0
+        // Simulate a foreground draw before the next edit.
+        put(mut f.pixels,0,[1,2,3,255])
+        f.depth[0] = 1.0
+        f.paint_depth[0] = 1.0
+        f.paint_id[0] = surface_id(1,2,false)
+        f.sample_id[0] = f.paint_id[0]
     }
 }
 

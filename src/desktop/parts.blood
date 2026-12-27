@@ -81,6 +81,12 @@ priv fn App.figure(a: App, mut host: Ui, center: f32, top: f32, outer: bool) nee
     }
 }
 
+priv fn part_rows(height: f32, count: u64) -> u64 {
+    // One wheel notch advances two rows. A single-row viewport would
+    // otherwise skip every other part at 200% zoom on a short window.
+    std.num.min(count,((height-205.0)/30.0).clamp(2.0,14.0).to_u64())
+}
+
 pub fn App.draw_parts(mut a: App, mut host: Ui) needs { Native, std.sys.Fs } {
     if !a.has_doc() { return }
     let t = host.colors
@@ -94,7 +100,7 @@ pub fn App.draw_parts(mut a: App, mut host: Ui) needs { Native, std.sys.Fs } {
         }
     }
     let w = if player { 166.0f32 } else { 248.0f32 }
-    let rows = std.num.min(unique.len(),std.num.min(14u64,((host.h-205.0)/30.0).to_u64()))
+    let rows = part_rows(host.h,unique.len())
     let h = if player { 112.0f32 } else { 42.0+rows.to_f32()*30.0 }
     let r = rect(a.parts.box.x.clamp(7.0,host.w-w-7.0),a.parts.box.y.clamp(38.0,host.h-h-33.0),w,h)
     a.parts.box = r
@@ -119,4 +125,10 @@ pub fn App.draw_parts(mut a: App, mut host: Ui) needs { Native, std.sys.Fs } {
             host.toggle(row,part.name,"part",part.visible,index)
         }
     }
+}
+
+test "the minimum height parts picker shows a full scroll step" {
+    assert part_rows(235.0,20) == 2
+    assert part_rows(235.0,1) == 1
+    assert part_rows(775.0,20) == 14
 }

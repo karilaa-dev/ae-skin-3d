@@ -200,17 +200,25 @@ pub fn Shell.update(mut shell: Shell, part: Part, src: image.Image, opt: ViewOpt
     shell.height = src.h
     shell.spans = spans
     shell.alpha.clear()
+    let coverage = 0u8
     if !dense {
         for b in spans {
             for y in b.y..(b.y+b.h) {
                 let start = y.to_u64()*src.w.to_u64()
-                for x in b.x..(b.x+b.w) { shell.alpha.push(coverage_class(src.pixels[(start+x.to_u64())*4+3])) }
+                for x in b.x..(b.x+b.w) {
+                    let a = coverage_class(src.pixels[(start+x.to_u64())*4+3])
+                    shell.alpha.push(a)
+                    coverage |= a
+                }
             }
         }
     }
     shell.scale = g.scale
     shell.fast = opt.fast_layers
     shell.faces.clear()
+    // Completely empty clothing needs only the flat paint targets in
+    // Frame.model. Keep its alpha cache so a later dab can rebuild it.
+    if !dense && coverage == 0 { return }
     let cells: Map<u64,u8> = []
     let samples: Vec<Cell> = []
     let exterior: Vec<Wall> = []
@@ -220,6 +228,7 @@ pub fn Shell.update(mut shell: Shell, part: Part, src: image.Image, opt: ViewOpt
         for i in 0..6u64 {
             let q = part.faces[i]
             if q.normal().dot(normal) < 0.99 { continue }
+            if src.w % 64 != 0 { q = q.align_uv(atlas) }
             let eu = q.uv[1].sub(q.uv[0])
             let ev = q.uv[3].sub(q.uv[0])
             let det = cross2(eu,ev)

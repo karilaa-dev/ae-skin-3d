@@ -69,3 +69,74 @@ test "Litematica decodes packed values across word and negative chunk boundaries
     assert limits(2,-4)? == (-1,2)
     assert (try unpack(mut s,data,pos(0,0,0),12,1,12,palette)).is_err()
 }
+
+test "unrendered inventory data does not consume the tag budget and still checks lengths" {
+    let data: Vec<u8> = []
+    data.push_bytes(b"\x0a\x00\x00\x0a\x00\x07Regions\x0a\x00\x01A")
+    data.push_bytes(b"\x09\x00\x0cTileEntities\x0a")
+    data.push_u32_be(1)
+    data.push_bytes(b"\x0a\x00\x07TileNBT\x09\x00\x05Items\x01")
+    data.push_u32_be(2000001)
+    data.push_bytes(Vec.filled(2000001,0u8))
+    data.push_bytes(b"\x08\x00\x02id\x00\x05chest")
+    data.push_bytes([0u8,0,0,0,0])
+    let r = decode_nbt(std.compress.gzip.compress(data))?
+    let index = r.tags.require(r.tags.require(0,"Regions",10)?,"A",10)?
+    let tile = r.tags.require(r.tags.list(index,"TileEntities")[0],"TileNBT",10)?
+    assert r.tags.items.len() == 7 && r.tags.find(tile,"Items").is_none()
+    assert r.tags.text(tile,"id") == "chest"
+    let bad = b"\x0a\x00\x00\x09\x00\x08Metadata\x03\x00\x00\x00\x02\x00\x00\x00\x00"
+    assert (try decode_nbt(std.compress.gzip.compress(bad))).is_err()
+}
+
+test "overlapping regions reuse equivalent palette entries without losing tile data" {
+    provide { std.sys.Host } {
+        let r = decode_nbt(read_file("tests/fixtures/scene-details.litematic")?)?
+        let index = r.tags.require(r.tags.require(0,"Regions",10)?,"Gallery",10)?
+        let scene = Schematic {}
+        let remaining = 536870912u64
+        let shared: Map<Vec<str>,u32> = []
+        load_region(mut scene,r,index,mut remaining,mut shared)?
+        let count = scene.count
+        let states = scene.states.len()
+        load_region(mut scene,r,index,mut remaining,mut shared)?
+        assert scene.count == count && scene.states.len() == states && scene.tiles.len() == 3
+        let a = BlockState { name:"oak_slab" }
+        let b = BlockState { name:"oak_slab" }
+        a.properties.insert("type","top")
+        a.properties.insert("waterlogged","false")
+        b.properties.insert("waterlogged","false")
+        b.properties.insert("type","top")
+        assert a.palette_key() == b.palette_key()
+        b.properties.insert("type","bottom")
+        assert a.palette_key() != b.palette_key()
+    }
+}
+
+test "packed X runs span words, section boundaries and layers for 2 to 16 bit palettes" {
+    let origin = pos(-17,-1,-3)
+    let volume = 37u64*5*3
+    for bits in 2u64..17 {
+        let size = 1u64<<bits
+        let palette = Vec.with_capacity<u32>(size)
+        for i in 0..size { palette.push(i.to_u32()) }
+        let words = Vec.filled((volume*bits+63)/64,0u64)
+        for i in 0..volume {
+            if i >= 92 && i < 214 { continue }
+            let index = (i*bits)/64
+            let shift = (i*bits)%64
+            let id = (i*5731+7)%size
+            words[index] |= id<<shift
+            if shift+bits > 64 { words[index+1] |= id>>(64-shift) }
+        }
+        let data: Vec<u8> = []
+        for word in words { data.push_u64_be(word) }
+        let scene = Schematic {}
+        unpack(mut scene,data,origin,37,5,volume,palette)?
+        for i in 0..volume {
+            let p = origin.add(pos((i%37).to_i32(),(i/185).to_i32(),(i/37%5).to_i32()))
+            let expected = if i >= 92 && i < 214 { 0u64 } else { (i*5731+7)%size }
+            assert scene.block(p).to_u64() == expected
+        }
+    }
+}

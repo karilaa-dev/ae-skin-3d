@@ -72,7 +72,7 @@ priv fn corner_mask(renderer: u64, radius: u32) -> u64 needs { Native } {
     let handle = Native.texture(renderer,RGBA32,0,size.to_i32(),size.to_i32())
     if handle != 0 {
         let _ = Native.upload(handle,0,image.pixels,size.to_i32()*4)
-        let _ = Native.pixel_mode(handle,1)
+        let _ = Native.pixel_mode(handle,0)
         let _ = Native.texture_blend(handle,1)
     }
     handle
@@ -80,7 +80,10 @@ priv fn corner_mask(renderer: u64, radius: u32) -> u64 needs { Native } {
 
 priv fn Ui.paint_rect(mut host: Ui, box: Rect, color: u32, radius: f32, alpha: u8 = 255) needs { Native } {
     if box.w <= 0.0 || box.h <= 0.0 { return }
-    let d = radius.min(box.w*0.5).min(box.h*0.5).clamp(0.0,32.0).floor()
+    // SDL rounds nine-slice destination margins up to whole points.
+    // Bound them in points before sizing the mask in physical pixels.
+    let margin = radius.min(box.w*0.5).min(box.h*0.5).clamp(0.0,32.0).floor()
+    let d = (margin*host.pixel_scale).round().min(128.0)
     if d >= 1.0 {
         let i = d.to_u64()
         if host.masks[i] == 0 { host.masks[i] = corner_mask(host.renderer,i.to_u32()) }
@@ -89,7 +92,7 @@ priv fn Ui.paint_rect(mut host: Ui, box: Rect, color: u32, radius: f32, alpha: u
         if mask != 0 {
             let _ = Native.tint(mask,rgb[0],rgb[1],rgb[2])
             let _ = Native.alpha(mask,alpha)
-            let _ = Native.nine(host.renderer,mask,0,d,d,d,d,1.0,box.values())
+            let _ = Native.nine(host.renderer,mask,0,d,d,d,d,(margin-0.001)/d,box.values())
             return
         }
     }
@@ -123,7 +126,7 @@ priv fn Ui.paint_widget(mut host: Ui, index: u64) needs { Native } {
             let knob = rect(track.x+2.0+ratio*12.0,track.y+2.0,12.0,12.0)
             host.paint_rect(track,if active { t.accent } else { t.track },8.0,alpha)
             host.paint_rect(knob,t.thumb,6.0)
-            host.paint_image(text,rect(r.x+8.0,(r.cy()-text.h*0.5).round(),text.w,text.h),t.text,alpha,(track.x-r.x-16.0).max(1.0))
+            host.paint_image(text,rect(r.x+8.0,r.cy()-text.h*0.5,text.w,text.h),t.text,alpha,(track.x-r.x-16.0).max(1.0))
             return
         },
         .Range => {
@@ -163,9 +166,9 @@ priv fn Ui.paint_widget(mut host: Ui, index: u64) needs { Native } {
     if kind == .Field { return }
     let gap = if icon.handle != 0 && text.handle != 0 { 6.0f32 } else { 0.0f32 }
     let width = if icon.handle == 0 { 0.0f32 } else { size+gap }
-    let x = (r.cx()-(text.w+width)*0.5).max(r.x).round()
-    if icon.handle != 0 { host.paint_image(icon,rect(x,(r.cy()-size*0.5).round(),size,size),ink,alpha) }
-    if text.handle != 0 { host.paint_image(text,rect(x+width,(r.cy()-text.h*0.5).round(),text.w,text.h),ink,alpha,(r.w-width).max(1.0)) }
+    let x = (r.cx()-(text.w+width)*0.5).max(r.x)
+    if icon.handle != 0 { host.paint_image(icon,rect(x,r.cy()-size*0.5,size,size),ink,alpha) }
+    if text.handle != 0 { host.paint_image(text,rect(x+width,r.cy()-text.h*0.5,text.w,text.h),ink,alpha,(r.w-width).max(1.0)) }
 }
 
 fn Ui.paint_operations(mut host: Ui, first: u64, end: u64) needs { Native } {

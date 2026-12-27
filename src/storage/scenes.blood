@@ -87,11 +87,19 @@ test "catalog edits preserve inactive options and explicit origin placements" {
     assert (try parse_coordinate("NaN")).is_err() && (try parse_coordinate("2147483648")).is_err()
 }
 
+priv fn valid_transform(values: Vec<f32>) -> bool {
+    if values.len() != 3 { return false }
+    for value in values {
+        if !value.is_finite() || value.to_f64() < -2147483648.0 || value.to_f64() > 2147483647.0 { return false }
+    }
+    true
+}
+
 priv fn SceneOptions.restore(mut o: SceneOptions, key: str, upgrade: bool) {
     o.time %= 24000
-    if o.position.len() != 3 { o.position = [0.0,0.0,0.0] }
-    if o.rotation.len() != 3 { o.rotation = [0.0,0.0,0.0] }
-    if custom_scene(key) { o.position_set = true }
+    if !valid_transform(o.position) { o.position = [0.0,0.0,0.0]; o.position_set = false }
+    if !valid_transform(o.rotation) { o.rotation = [0.0,0.0,0.0] }
+    if upgrade && custom_scene(key) && vector3(o.position) != math.Vec3.ZERO { o.position_set = true }
     if upgrade && (key == "plains" || key == "superflat") {
         o.rotation[0] = 0.0
         o.rotation[2] = 0.0
@@ -101,6 +109,7 @@ priv fn SceneOptions.restore(mut o: SceneOptions, key: str, upgrade: bool) {
 /// Before per-scene settings, all environments shared a clock. A saved
 /// position belonged to the last schematic even after switching to Studio.
 pub fn Settings.restore_scenes(mut s: Settings) {
+    if s.litematic_path is .Some(path) { if !custom_scene(path) { s.litematic_path = .None } }
     let active = s.scene_key()
     if active == "studio" { s.scene = "studio" }
     let current = s.scene_options(active)

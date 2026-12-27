@@ -1,0 +1,71 @@
+namespace skin
+
+test "Save All includes a live brush stroke and its saved revision survives undo and redo" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("Layered")?
+        let p = Project.new("Base",blank(8,8))
+        let _ = save_project(dir,p,"")?
+        let a = App { paths:isolated_paths(temp.path()),s:Settings {},catalog:[],grass:blank(0,0) }
+        open_document(mut a.editor,a.paths,dir,false)?
+        a.editor.begin()
+        let _ = a.editor.paint(2,3,Paint { tool:.Eraser },Brush {})
+        assert !a.editor.docs[0].dirty()
+        a.editor.begin()
+        let _ = a.editor.paint(2,3,Paint {},Brush {})
+        assert a.editor.docs[0].dirty()
+        a.save(true)?
+        assert !a.editor.painting && !a.editor.docs[0].dirty()
+        assert a.editor.undo.len() == 1 && !a.editor.docs[0].temporary
+        assert texel(load_project(dir)?.project.layers[0].texture,2,3) == [255;4]
+        assert a.editor.replay(false).is_some() && a.editor.docs[0].dirty()
+        assert a.editor.docs[0].sample(2,3) == .Some([0;4])
+        assert a.editor.replay(true).is_some() && !a.editor.docs[0].dirty()
+    }
+}
+
+test "a case-only reference rename cannot retire the source used by the new manifest" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("Aliases")?
+        let p = Project.new("Base",blank(8,8))
+        p.notes.push(Note { kind:.Reference,id:2,name:"Guide",reference:solid([12,23,34,255]) })
+        let first = save_project(dir,p,"")?
+        let old = load_project(dir)?.manifest.files.get("2")?
+        let path = join_path(dir,old)
+        let alias = join_path(dir,old.lower())
+        // Exercise the shared file identity even on case-sensitive volumes.
+        if !exists(alias) {
+            std.sys.Fs.link_os(std.path.OsPath.from_str(path),std.path.OsPath.from_str(alias))?
+        }
+        p.notes[0].name = "guide"
+        let saved = save_project(dir,p,first)?
+        assert exists(path) && exists(alias)
+        let reopened = load_project(dir)?
+        assert reopened.digest == saved && reopened.project.notes[0].name == "guide"
+        assert reopened.project.notes[0].reference.pixels == p.notes[0].reference.pixels
+    }
+}
+
+test "project limits leave the previous save intact when metadata grows too large" {
+    let budget = 80u64
+    assert reserve_pixels(mut budget,blank(8,8)) && budget == 16
+    assert !reserve_pixels(mut budget,blank(5,4)) && budget == 16
+    assert reserve_pixels(mut budget,blank(4,4)) && budget == 0
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("Limits")?
+        let p = Project.new("Base",solid([5,10,15,255]))
+        let first = save_project(dir,p,"")?
+        put(mut p.layers[0].texture,0,[255;4])
+        // Each control character occupies six bytes once JSON-escaped.
+        p.layers[0].name = std.text.repeat("\x01",MANIFEST_LIMIT/6+1)
+        assert (try save_project(dir,p,first)).is_err()
+        let original = load_project(dir)?
+        assert original.digest == first && original.project.layers[0].name == "Base"
+        assert pixel_at(original.project.layers[0].texture,0) == [5,10,15,255]
+    }
+}

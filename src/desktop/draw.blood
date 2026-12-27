@@ -114,10 +114,14 @@ pub struct Sprite {
     pub revision: u64 = 0
     pub density: f32 = 1.0
     pub monochrome: bool = false
+    // Extra raster margin for type overhangs, outside the measured advance.
+    pub padding: f32 = 0.0
+    pub raster_width: u32 = 0
 }
 
 pub struct Control {
     pub box: Rect
+    pub hit: Option<Rect> = .None
     pub id: str
     pub arg: u64 = 0
     pub tip: str = ""
@@ -139,7 +143,7 @@ pub struct Ui {
     uploads: u64 = 0
     heads: Map<str,Vec<u8>> = []
     checker_colors: [u32;2] = [0;2]
-    masks: [u64;33] = [0;33]
+    masks: [u64;129] = [0;129]
     clip_stack: Vec<Rect> = []
     shot: image.Image = blank(0,0)
     pub root: str
@@ -148,6 +152,9 @@ pub struct Ui {
     pub dictionary: Map<str,str> = Map.new<str,str>()
     pub pixel_scale: f32 = 1.0
     pub scale: f32 = 1.0
+    priv display_scale: f32 = 1.0
+    priv layout_scale: f32 = 1.0
+    priv setup: bool = false
     pub w: f32 = 0.0
     pub h: f32 = 0.0
     pub mx: f32 = -1.0
@@ -155,7 +162,9 @@ pub struct Ui {
     pub colors: Theme = Theme {}
     pub controls: Vec<Control> = []
     pub sprites: Map<str,Sprite> = Map.new<str,Sprite>()
+    icons: Vec<str> = []
     priv fonts: Map<u32,u64> = Map.new<u32,u64>()
+    priv label_bytes: u64 = 0
     priv labels: Map<str,Sprite> = Map.new<str,Sprite>()
     widths: Map<str,f32> = Map.new<str,f32>()
     clipped_labels: Map<str,ClippedLabel> = Map.new<str,ClippedLabel>()
@@ -165,10 +174,12 @@ pub struct Ui {
 
 priv fn system_font(bold: bool) -> str needs { std.sys.Fs } fails { Error } {
     let weight = if bold { "Bold" } else { "Regular" }
+    let ui_weight = if bold { "SemiBold" } else { "Medium" }
     let win = if bold { "segoeuib" } else { "segoeui" }
     let suffix = if bold { " Bold" } else { "" }
     let dejavu = if bold { "-Bold" } else { "" }
     for path in [
+        "/usr/share/fonts/noto/NotoSans-$ui_weight.ttf","/usr/share/fonts/truetype/noto/NotoSans-$ui_weight.ttf",
         "/usr/share/fonts/noto/NotoSans-$weight.ttf", "/usr/share/fonts/truetype/noto/NotoSans-$weight.ttf",
         "/usr/share/fonts/liberation/LiberationSans-$weight.ttf", "/usr/share/fonts/truetype/liberation2/LiberationSans-$weight.ttf",
         "/usr/share/fonts/TTF/DejaVuSans$dejavu.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans$dejavu.ttf",
@@ -176,7 +187,46 @@ priv fn system_font(bold: bool) -> str needs { std.sys.Fs } fails { Error } {
         "C:/Windows/Fonts/$win.ttf", "C:/Windows/Fonts/arial.ttf",
         "/System/Library/Fonts/Supplemental/Arial$suffix.ttf", "/System/Library/Fonts/Helvetica.ttc"
     ] { if exists(path) { return path.clone() } }
+    if std.os.macos() { return "" } // AppKit supplies the system face directly.
     fail problem("No supported system font found. Install Noto Sans, Liberation Sans or DejaVu Sans.")
+}
+
+// SDL window coordinates are points on macOS but physical pixels on
+// per-monitor-aware Windows. Only the latter needs to scale the layout.
+// Leave space for borders and the title bar on a small work area.
+priv fn window_fit(scale: f32, setup: bool, width: i32, height: i32) -> [f32;3] {
+    let w = (width.to_f32()-24.0*scale).max(0.0)
+    let h = (height.to_f32()-48.0*scale).max(0.0)
+    let mw = if setup { 584.0f32 } else { 700.0f32 }
+    let mh = if setup { 476.0f32 } else { 470.0f32 }
+    let factor = scale.min(w/mw).min(h/mh).max(1.0)
+    [factor,w.max(mw),h.max(mh)]
+}
+
+priv fn windows_size(window: u64, setup: bool, scale: f32, initial: bool) -> f32 needs { Native } {
+    let bounds = [0i32;4]
+    let display = Native.display_for_window(window)
+    if display == 0 || !Native.usable_bounds(display,mut bounds) { return scale }
+    let fit = window_fit(scale,setup,bounds[2],bounds[3])
+    let mw = ((if setup { 584.0f32 } else { 700.0f32 })*fit[0]).ceil().to_i32()
+    let mh = ((if setup { 476.0f32 } else { 470.0f32 })*fit[0]).ceil().to_i32()
+    let _ = Native.min_size(window,mw,mh)
+    if initial || setup {
+        let w = if setup { mw } else { (1170.0*fit[0]).min(fit[1]).round().to_i32() }
+        let h = if setup { mh } else { (775.0*fit[0]).min(fit[2]).round().to_i32() }
+        let _ = Native.set_size(window,w,h)
+        if initial { let _ = Native.move_window(window,bounds[0]+(bounds[2]-w)/2,bounds[1]+(bounds[3]-h)/2) }
+    }
+    fit[0]
+}
+
+test "Windows display scaling fits setup and the editor on a small desktop" {
+    assert window_fit(1.0,false,1920,1080)[0] == 1.0
+    assert window_fit(1.25,false,1920,1040)[0] == 1.25
+    assert window_fit(2.0,true,3840,2096)[0] == 2.0
+    let fit = window_fit(1.5,true,1280,720)
+    assert fit[0] > 1.0 && (476.0*fit[0]).round() <= fit[2]
+    assert window_fit(1.0,false,1024,728)[2] == 680.0
 }
 
 pub fn Ui.create(root: str, title: str, w: i32, h: i32, preview: bool = false, setup: bool = false) -> Ui needs { Native, std.sys.Fs } fails { Error } {
@@ -199,13 +249,15 @@ pub fn Ui.create(root: str, title: str, w: i32, h: i32, preview: bool = false, s
     }
     let _ = Native.blend(renderer,1)
     let _ = Native.min_size(window,if setup { w } else if preview { 190 } else { 700 },if setup { h } else if preview { 220 } else { 470 })
+    let display_scale = if std.os.windows() && !preview { Native.display_scale(window).max(1.0) } else { 1.0f32 }
+    let layout_scale = if std.os.windows() && !preview { windows_size(window,setup,display_scale,true) } else { 1.0f32 }
     if (try read_file(join_path(root,"packaging/ae-skin-3d.png"))).ok() is .Some(bytes) {
         if (try png(bytes)).ok() is .Some(img) {
             let surface = Native.surface(img.w.to_i32(),img.h.to_i32(),RGBA32,img.pixels,img.w.to_i32()*4)
             if surface != 0 { let _ = Native.set_icon(window,surface); Native.release_surface(surface) }
         }
     }
-    Ui { window,kit:Toolkit.new(Native.window_id(window),w.to_f32(),h.to_f32()),id: Native.window_id(window),renderer,gpu: if setup { Gpu {} } else { Gpu.open(renderer,root) },regular: move regular,bold: move bold,root: root.clone(),w: w.to_f32(),h: h.to_f32() }
+    Ui { window,setup,display_scale,layout_scale,kit:Toolkit.new(Native.window_id(window),w.to_f32(),h.to_f32()),id: Native.window_id(window),renderer,gpu: if setup { Gpu {} } else { Gpu.open(renderer,root) },regular: move regular,bold: move bold,root: root.clone(),w: w.to_f32(),h: h.to_f32() }
 }
 
 pub fn Ui.cursor(mut host: Ui, kind: u32, window: u64 = 0) needs { Native } {
@@ -232,6 +284,13 @@ pub fn Ui.close(move ui: Ui) needs { Native } {
 }
 
 pub fn Ui.resize(mut ui: Ui, scale: f32, preview: bool = false) needs { Native } {
+    if std.os.windows() && !preview {
+        let display_scale = Native.display_scale(ui.window).max(1.0)
+        if ui.display_scale != display_scale {
+            ui.display_scale = display_scale
+            ui.layout_scale = windows_size(ui.window,ui.setup,display_scale,false)
+        }
+    }
     let w = 0i32
     let h = 0i32
     let _ = Native.size(ui.window,mut w,mut h)
@@ -239,16 +298,21 @@ pub fn Ui.resize(mut ui: Ui, scale: f32, preview: bool = false) needs { Native }
     // use physical pixels, including on a Retina display at 100% UI zoom.
     let pixels = w
     let rows = h
-    let _ = Native.pixel_size(ui.window,mut pixels,mut rows)
+    if !Native.output_size(ui.renderer,mut pixels,mut rows) {
+        let _ = Native.pixel_size(ui.window,mut pixels,mut rows)
+    }
     if w <= 0 || h <= 0 || pixels <= 0 || rows <= 0 { return }
-    ui.scale = if preview { 1.0 } else { scale }
-    let actual = ui.scale*pixels.to_f32()/w.to_f32()
+    ui.scale = if preview { 1.0 } else { scale*ui.layout_scale }
+    let actual = ui.scale*(pixels.to_f32()/w.to_f32())
     if ui.pixel_scale != actual {
         ui.pixel_scale = actual
         ui.widths.clear()
         ui.clipped_labels.clear()
+        for key in std.mem.replace(mut ui.icons,[]) { ui.drop_sprite(key) }
         for item in ui.labels.values_view() { Native.release(item.handle) }
         ui.labels.clear()
+        ui.label_bytes = 0
+        ui.cache.ops.clear()
         for font in ui.fonts.values_view() { Native.close_font(font) }
         ui.fonts.clear()
     }
@@ -263,9 +327,11 @@ pub fn Ui.begin(mut ui: Ui, s: Settings) needs { Native } {
     ui.clip_stack.clear()
     ui.colors = theme(s)
     ui.classic = s.icons == "classic" || s.icons == "original"
-    if ui.labels.len() > 1536 {
+    if ui.labels.len() > 1536 || ui.label_bytes > 33554432 {
         for item in ui.labels.values_view() { Native.release(item.handle) }
         ui.labels.clear()
+        ui.label_bytes = 0
+        ui.cache.ops.clear()
     }
     ui.ink(ui.colors.panel)
     let _ = Native.clear(ui.renderer)
@@ -281,14 +347,15 @@ pub fn Ui.over(ui: Ui, r: Rect) -> bool { r.contains(ui.mx,ui.my) }
 pub fn Ui.action(mut ui: Ui, r: Rect, id: str, arg: u64 = 0, tip: str = "") {
     let n = ui.clip_stack.len()
     let hit = if n == 0 { r } else { r.intersection(ui.clip_stack[n-1]) }
-    if hit.w > 0.0 && hit.h > 0.0 { ui.controls.push(Control { box:hit,id:id.clone(),arg,tip:tip.clone() }) }
+    if hit.w > 0.0 && hit.h > 0.0 { ui.controls.push(Control { box:r,hit:.Some(hit),id:id.clone(),arg,tip:tip.clone() }) }
 }
 
 pub fn Ui.target(ui: Ui, x: f32, y: f32) -> Option<Control> {
     let i = ui.controls.len()
     while i > 0 {
         i -= 1
-        if ui.controls[i].box.contains(x,y) { return .Some(ui.controls[i].clone()) }
+        let hit = ui.controls[i].hit ?? ui.controls[i].box
+        if hit.contains(x,y) { return .Some(ui.controls[i].clone()) }
     }
     .None
 }

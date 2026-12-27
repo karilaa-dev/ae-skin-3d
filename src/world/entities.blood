@@ -314,6 +314,7 @@ pub fn add_entities(mut w: World, assets: WorldAssets) needs { std.sys.Fs } fail
     for entity in w.map.entities {
         pending.push(Entity { position:entity.position,data:entity.data })
         while !pending.is_empty() {
+            check_scene_load()?
             let e = pending.pop() ?? { break }
             let tags = w.map.tags
             let id = vanilla_name(tags.text(e.data,"id"))
@@ -377,12 +378,8 @@ pub fn add_entities(mut w: World, assets: WorldAssets) needs { std.sys.Fs } fail
             for passenger in tags.list(e.data,"Passengers") {
                 pending.push(Entity { position:e.position.add(math.Vec3.Y.scale(seat)),data:passenger })
             }
-            if !piece.faces.is_empty() {
-                if no_floor && w.faces == 0 { w.spawn = e.position.add(math.Vec3.new(1.25,0.0,0.0)) }
-                w.faces += piece.faces.len()
-                if w.faces > 4000000 { fail problem("Too many entity faces") }
-                w.chunks.push(move piece)
-            }
+            if no_floor && w.faces == 0 && !piece.faces.is_empty() { w.spawn = e.position.add(math.Vec3.new(1.25,0.0,0.0)) }
+            append_chunk(mut w.chunks,mut w.faces,move piece)?
         }
     }
 }

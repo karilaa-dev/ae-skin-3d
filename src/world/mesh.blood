@@ -16,6 +16,8 @@ pub struct WorldFace {
 pub struct Chunk {
     pub center: math.Vec3
     pub radius: f32 = 15.0
+    pub low: math.Vec3 = math.Vec3.ZERO
+    pub high: math.Vec3 = math.Vec3.ZERO
     pub faces: Vec<WorldFace> = []
     pub groups: Vec<FaceGroup> = []
 }
@@ -79,15 +81,37 @@ pub fn World.opaque(w: World, p: Pos) -> bool {
     w.types[w.map.block(p).to_u64()].opaque
 }
 
-priv fn draw_block(w: World, p: Pos, id: u64, mut chunk: Chunk, blocks: Blocks) {
+fn append_chunk(mut chunks: Vec<Chunk>, mut count: u64, move piece: Chunk) fails { Error } {
+    if piece.faces.is_empty() { return }
+    if count+piece.faces.len() > 4000000 { fail problem("Scene exceeds the visible face limit") }
+    count += piece.faces.len()
+    chunks.push(move piece)
+}
+
+/// The packed section runs X, Z, Y. Only the six boundary planes need
+/// the global lookup, which can be a hash table in a sparse schematic.
+fn Section.neighbors(section: Section, i: u64, p: Pos, map: Schematic) -> [u64;6] {
+    let cells = section.blocks
+    [
+        (if i >= 256 { cells[i-256] } else { map.block(p.add(NEIGHBORS[0])) }).to_u64(),
+        (if i < 3840 { cells[i+256] } else { map.block(p.add(NEIGHBORS[1])) }).to_u64(),
+        (if i & 240 != 0 { cells[i-16] } else { map.block(p.add(NEIGHBORS[2])) }).to_u64(),
+        (if i & 240 != 240 { cells[i+16] } else { map.block(p.add(NEIGHBORS[3])) }).to_u64(),
+        (if i & 15 != 0 { cells[i-1] } else { map.block(p.add(NEIGHBORS[4])) }).to_u64(),
+        (if i & 15 != 15 { cells[i+1] } else { map.block(p.add(NEIGHBORS[5])) }).to_u64()
+    ]
+}
+
+priv fn draw_block(w: World, p: Pos, id: u64, neighbors: [u64;6], mut chunk: Chunk, blocks: Blocks) {
+    if w.types[id].opaque {
+        let hidden = for neighbor in neighbors {
+            if !w.types[neighbor].opaque { break false }
+        } else { true }
+        if hidden { return }
+    }
+    if w.types[id].liquid != 0 { w.draw_fluid(mut chunk,blocks,p,id,neighbors) }
     let seed = position_seed(p)
     let base = p.point()
-    let neighbors = [0u64;6]
-    for j in 0..6u64 { neighbors[j] = w.map.block(p.add(NEIGHBORS[j])).to_u64() }
-    let hidden = w.types[id].opaque
-    for neighbor in neighbors { if !w.types[neighbor].opaque { hidden = false; break } }
-    if hidden { return }
-    if w.types[id].liquid != 0 { w.draw_fluid(mut chunk,blocks,p,id,neighbors) }
     let cache = [[CornerLight {};4];12]
     let smooth = false
     let first = true
@@ -136,29 +160,41 @@ priv fn flat_mesh(mut w: World) {
 
 pub fn World.build(move map: Schematic, assets: WorldAssets, flat: bool = false) -> World fails { Error } {
     map.decorate_pots()?
-    let types: Vec<BlockType> = []
-    for state in map.states { types.push(assets.blocks.resolve(state)?) }
+    let types = Vec.with_capacity<BlockType>(map.states.len())
+    let physics = Vec.with_capacity<BlockPhysics>(map.states.len())
+    for state in map.states {
+        check_scene_load()?
+        types.push(assets.blocks.resolve(state)?)
+        physics.push(assets.collision.physics(state)?)
+    }
     check_scene_load()?
     let light = make_light(map,types,flat)?
-    let w = World { map: move map, types: move types, light: move light, flat }
-    for state in w.map.states { w.physics.push(assets.collision.physics(state)?) }
+    let w = World { map: move map, types: move types, physics: move physics, light: move light, flat }
     if flat { flat_mesh(mut w); return w }
     w.map.prepare_grid()
     let center = w.map.min.point().add(w.map.max.point()).add(math.Vec3.ONE).scale(0.5)
     let closest = 1e30f32
-    w.spawn = math.Vec3.new(center.x,0.0,center.z)
+    let floor_found = false
+    w.spawn = center
     for part in 0..w.map.sections.len() {
         check_scene_load()?
-        let origin = w.map.sections[part].base.point()
-        let chunk = Chunk { center: origin.add(math.Vec3.splat(8.0)) }
+        let section = w.map.sections[part]
+        let chunk = Chunk { center: section.base.point().add(math.Vec3.splat(8.0)) }
+        let solid = for id in section.blocks {
+            if !w.types[id.to_u64()].opaque { break false }
+        } else { true }
         for i in 0..4096u64 {
-            let id = w.map.sections[part].blocks[i].to_u64()
+            let id = section.blocks[i].to_u64()
             if id == 0 { continue }
-            let p = w.map.sections[part].position(i)
-            draw_block(w,p,id,mut chunk,assets.blocks)
+            if solid && i >= 256 && i < 3840 && i & 240 != 0 && i & 240 != 240 && i & 15 != 0 && i & 15 != 15 { continue }
+            let p = section.position(i)
+            draw_block(w,p,id,section.neighbors(i,p,w.map),mut chunk,assets.blocks)
         }
         for face in chunk.faces {
-            if face.translucent || face.quad.normal().y < 0.99 { continue }
+            // Prefer solid floors. A glass platform or a lake can consist
+            // entirely of translucent faces far from the region origin.
+            if (face.translucent && floor_found) || face.quad.normal().y < 0.99 { continue }
+            if !floor_found && !face.translucent { closest = 1e30; floor_found = true }
             let mid = face.quad.p[0].add(face.quad.p[2]).scale(0.5)
             let d = mid.sub(center)
             let distance = d.x*d.x + d.z*d.z
@@ -167,9 +203,7 @@ pub fn World.build(move map: Schematic, assets: WorldAssets, flat: bool = false)
                 closest = distance
             }
         }
-        w.faces += chunk.faces.len()
-        if w.faces > 4000000 { fail problem("Scene exceeds the visible face limit") }
-        if !chunk.faces.is_empty() { w.chunks.push(move chunk) }
+        append_chunk(mut w.chunks,mut w.faces,move chunk)?
     }
     w
 }
@@ -182,6 +216,12 @@ priv fn build_scene(key: str, assets: WorldAssets) -> World needs { std.sys.Fs }
     add_objects(mut w,assets)?
     add_signs(mut w,assets)?
     add_entities(mut w,assets)?
+    if w.chunks.is_empty() { fail problem("The schematic contains no visible blocks or supported entities") }
+    // Tile and entity geometry is now in the mesh. Interactions only need
+    // the section grid, lighting and physics, not the original NBT tree.
+    w.map.tags = Tags {}
+    w.map.tiles = []
+    w.map.entities = []
     w
 }
 

@@ -1,13 +1,5 @@
 namespace skin
 
-priv fn visible(chunk: Chunk, view: View) -> bool {
-    let p = view.world_eye.transform_point3(chunk.center)
-    let r = chunk.radius*16.0
-    let proj = view.world_projection
-    if p.z > r - proj.near || p.z < -2560.0-r { return false }
-    p.x.abs() < r + (r-p.z)*proj.width*0.5/proj.focal && p.y.abs() < r + (r-p.z)*proj.height*0.5/proj.focal
-}
-
 priv fn draw_surface(mut frame: Frame, face: WorldFace, view: View, assets: WorldTextures, lightmap: [math.Vec3;256], fog: math.Vec3) {
     let q = face.quad.transformed(view.world_eye)
     let tint = lightmap[face.light.to_u64()].mul(face.tint)
@@ -29,24 +21,67 @@ priv fn draw_surface(mut frame: Frame, face: WorldFace, view: View, assets: Worl
     }
     mat.slot = face.atlas()
     match face.kind {
-        .Block | .Prop | .Flat | .Fluid => frame.quad(q,view.world_projection,assets.blocks,mat),
-        .Sign => frame.quad(q,view.world_projection,assets.signs,mat),
-        .Entity | .Mob => frame.quad(q,view.world_projection,assets.entities,mat),
+        .Block | .Prop | .Flat | .Fluid => frame.textured_quad(q,view.world_projection,assets.blocks,mat,assets.sky),
+        .Sign => frame.textured_quad(q,view.world_projection,assets.signs,mat,assets.sky),
+        .Entity | .Mob => frame.textured_quad(q,view.world_projection,assets.entities,mat,assets.sky),
     }
 }
 
-pub fn Frame.terrain(mut frame: Frame, view: View, world: World, assets: WorldTextures, day: Day, show_mobs: bool, resident: bool = false) {
+fn TerrainPass.matches(pass: TerrainPass, view: View, revision: u64) -> bool {
+    pass.revision == revision && pass.view == view.world_eye && pass.projection == view.world_projection
+}
+
+fn Frame.landscape(mut frame: Frame, view: View, world: World, assets: WorldTextures, day: Day, show_mobs: bool,
+                   resident: bool, revision: u64, move previous: Option<TerrainPass>) {
+    if frame.live {
+        frame.sky(view,assets.sky,day)
+        frame.terrain(view,world,assets,day,show_mobs,resident,revision,move previous)
+        return
+    }
+    // Reuse the exact view, including occluders for picking. Camera moves,
+    // lighting changes and a reimport of the same file all invalidate it.
+    if previous is .Some(pass) {
+        if pass.matches(view,revision) && pass.day == day && pass.smooth == view.options.smooth &&
+           pass.mobs == show_mobs && frame.restore_world() {
+            frame.geometry.terrain = move previous
+            return
+        }
+    }
+    frame.pending_sky = SkyRaster.new(view,assets.sky,day)
+    frame.terrain(view,world,assets,day,show_mobs,false,revision)
+    frame.finish_sky(assets.sky,true)
+    frame.remember_world()
+}
+
+pub fn Frame.terrain(mut frame: Frame, view: View, world: World, assets: WorldTextures, day: Day, show_mobs: bool, resident: bool = false,
+                     revision: u64 = 0, move previous: Option<TerrainPass> = .None) {
+    if resident && frame.live {
+        match move previous {
+            .Some(pass) => {
+                if pass.cached && pass.matches(view,revision) {
+                    pass.day = day
+                    pass.smooth = view.options.smooth
+                    pass.mobs = show_mobs
+                    frame.geometry.terrain = .Some(move pass)
+                    return
+                }
+            },
+            .None => {},
+        }
+    }
     let inverse = view.world_eye.try_inverse() ?? { return }
     let eye = inverse.transform_point3(math.Vec3.ZERO)
+    let planes = clip_planes(view.world_eye,view.world_projection)
     let visible_chunks: Vec<u64> = []
     for i in 0..world.chunks.len() {
-        if visible(world.chunks[i],view) { visible_chunks.push(i) }
+        let chunk = world.chunks[i]
+        if chunk.groups.is_empty() || in_frustum(chunk.low,chunk.high,planes) { visible_chunks.push(i) }
     }
     // Transparent pieces composite far-to-near. Probes traverse in reverse.
     visible_chunks.sort_by_key { i => -world.chunks[i].center.sub(eye).length_sq() }
     let pass = TerrainPass {
         projection:view.world_projection,view:view.world_eye,inverse,eye,chunks:move visible_chunks,
-        cached:frame.live && resident && world.resident(),day,smooth:view.options.smooth,mobs:show_mobs
+        cached:frame.live && resident && world.resident(),revision,day,smooth:view.options.smooth,mobs:show_mobs
     }
     if pass.cached {
         frame.geometry.terrain = .Some(move pass)
@@ -62,11 +97,24 @@ pub fn Frame.terrain(mut frame: Frame, view: View, world: World, assets: WorldTe
         for i in 0..256u64 { lightmap[i] = day.lightmap((i>>4).to_u32(),(i&15).to_u32()) }
     }
     for translucent in [false,true] {
-        for i in pass.chunks {
-            for face in world.chunks[i].faces {
-                if face.translucent != translucent || (!show_mobs && face.kind == .Mob) { continue }
-                if face.kind == .Block && face.quad.normal().dot(eye.sub(face.quad.p[0])) < 0.0 { continue }
-                draw_surface(mut frame,face,view,assets,lightmap,fog)
+        for j in 0..pass.chunks.len() {
+            let i = pass.chunks[if translucent { j } else { pass.chunks.len()-1-j }]
+            let chunk = world.chunks[i]
+            if chunk.groups.is_empty() {
+                for face in chunk.faces {
+                    if face.translucent != translucent || (!show_mobs && face.kind == .Mob) { continue }
+                    if face.kind == .Block && face.quad.normal().dot(eye.sub(face.quad.p[0])) < 0.0 { continue }
+                    draw_surface(mut frame,face,view,assets,lightmap,fog)
+                }
+                continue
+            }
+            for group in chunk.groups {
+                if group.translucent != translucent || (group.mob && !show_mobs) || !group.facing(eye) || !group.visible(planes) { continue }
+                for k in group.first..group.end {
+                    let face = chunk.faces[k]
+                    if face.kind == .Block && face.quad.normal().dot(eye.sub(face.quad.p[0])) < 0.0 { continue }
+                    draw_surface(mut frame,face,view,assets,lightmap,fog)
+                }
             }
         }
     }

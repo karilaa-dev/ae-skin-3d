@@ -5,6 +5,7 @@ and Pillow installed. Use the same display and driver settings across binaries.
 Example usage
 
     python tests/viewport_perf.py path/to/editor --rounds 3
+    python tests/viewport_perf.py path/to/editor --scene plains meadow192 meadow320 --scenario orbit paint
     python tests/viewport_perf.py old new --scene studio --scenario hover paint sheet-paint --size 1024 --layers 4
 
 The output is JSON Lines. Intervals are in milliseconds, based on XDamage
@@ -15,6 +16,7 @@ import argparse
 import json
 from pathlib import Path
 import statistics
+import tempfile
 import time
 
 from Xlib import X, display
@@ -22,6 +24,8 @@ from Xlib.ext import damage, xtest
 from PIL import Image, PngImagePlugin
 
 from editor_parity import editor, xdotool
+from linux_desktop import wait_for
+from meadow import meadow
 
 
 def prepare_skin(folder, size, layers):
@@ -115,7 +119,7 @@ def main():
     parser.add_argument("binary", nargs="+", type=Path)
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--seconds", type=float, default=4.1)
-    parser.add_argument("--scene", nargs="+", choices=("studio", "superflat", "plains"),
+    parser.add_argument("--scene", nargs="+", choices=("studio", "superflat", "plains", "meadow64", "meadow192", "meadow320"),
                         default=("studio", "superflat", "plains"))
     parser.add_argument("--scenario", nargs="+", default=("orbit",),
                         choices=("orbit", "hover", "paint", "sheet-hover", "sheet-paint"))
@@ -124,24 +128,48 @@ def main():
     parser.add_argument("--raised", action="store_true")
     args = parser.parse_args()
 
+    with tempfile.TemporaryDirectory() as scratch:
+        run(args, Path(scratch))
+
+
+def run(args, scratch):
     def prepare(folder):
         return prepare_skin(folder, args.size, args.layers)
 
+    fixtures = {}
+    for scene in args.scene:
+        if scene.startswith("meadow"):
+            path = scratch / f"{scene}.litematic"
+            count = meadow(path, int(scene.removeprefix("meadow")))
+            fixtures[scene] = (str(path), count)
+
     for n in range(args.rounds):
         for scene in args.scene:
+            prefs = dict(scene=scene)
+            blocks = None
+            if scene in fixtures:
+                filename, blocks = fixtures[scene]
+                prefs.update(scene="litematica", litematic_path=filename, scene_position_set=True,
+                             scene_position=[0.5, 0, 0.5])
             # Rotate the starting build in each round to reduce order effects.
             offset = n % len(args.binary)
             for scenario in args.scenario:
                 mode = "texture" if scenario.startswith("sheet") else "perspective"
                 for path in args.binary[offset:] + args.binary[:offset]:
-                    with editor(path.resolve(), prepare=prepare, scene=scene, infinite_mouse=False,
+                    with editor(path.resolve(), prepare=prepare, **prefs, infinite_mouse=False,
                                 view_mode=mode, brush_size=8, texture_overlay=False,
                                 skin_layers_3d=args.raised) as app:
-                        time.sleep(0.9 if scene == "studio" else 2.3)
+                        if mode == "perspective" and (blocks or scene == "plains"):
+                            wait_for(lambda: app.color(275, 648, (90, 118, 55)) and
+                                     len(app.image(272, 635, 176, 88).getcolors(16384)) >= 25,
+                                     "visible, textured terrain")
+                            time.sleep(0.4)
+                        else:
+                            time.sleep(0.9 if scene == "studio" else 2.3)
                         result = measure(app, args.seconds, scenario)
                     print(json.dumps(dict(binary=path.name, scene=scene, run=n + 1,
                                           scenario=scenario, size=args.size, layers=args.layers,
-                                          raised=args.raised, **result)), flush=True)
+                                          raised=args.raised, blocks=blocks, **result)), flush=True)
 
 
 if __name__ == "__main__":

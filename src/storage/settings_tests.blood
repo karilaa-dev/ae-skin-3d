@@ -26,6 +26,45 @@ test "settings restore independent locations and retain unrelated preferences" {
     }
 }
 
+test "scene restore distinguishes a missing placement from a saved origin" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("settings.json")?
+        std.sys.write_text(path,r#"{"scene":"litematica","litematic_path":"Hill.litematic",
+            "scene_catalog":[{"id":{"custom":"Hill.litematic"}},
+                {"id":{"custom":"Legacy.litematic"},"options":{"position":[0,0,0]}},
+                {"id":{"custom":"Auto.litematic"},"options":{"position":[0,0,0],"position_set":false}},
+                {"id":{"custom":"Moon.litematic"},"options":{"time":18000}},
+                {"id":{"custom":"Broken.litematic"},"options":{"position":[1],"position_set":true}}]}"#)?
+        let s = load_settings(path)?
+        assert s.scene_key() == "Hill.litematic" && !s.scene_position_set
+        assert s.scene_options("Legacy.litematic").position_set
+        assert !s.scene_options("Auto.litematic").position_set
+        assert s.scene_options("Moon.litematic").time == 18000 && !s.scene_options("Moon.litematic").position_set
+        assert !s.scene_options("Broken.litematic").position_set
+        s.activate("Legacy.litematic")
+        save_settings(path,s)?
+        let again = load_settings(path)?
+        assert again.scene_position_set && again.scene_position == [0.0,0.0,0.0]
+        assert !again.scene_options("Hill.litematic").position_set
+        assert !again.scene_options("Auto.litematic").position_set
+        std.sys.write_text(path,r#"{"scene":"litematica","litematic_path":"Old.litematic","scene_position":[0,0,0]}"#)?
+        assert load_settings(path)?.scene_position_set
+    }
+}
+
+test "an unusable active schematic falls back to Studio without hiding other entries" {
+    let s = Settings { scene:"litematica",litematic_path:.Some(""),scene_time:50000,
+                       scene_position:[1.0],scene_position_set:true,scene_rotation:[1.0,2.0,3e20] }
+    s.register("Lake.litematic")
+    s.normalize()
+    assert s.scene_key() == "studio" && s.scene == "studio" && s.litematic_path.is_none()
+    assert s.scene_index("Lake.litematic").is_some() && s.scene_time == 2000
+    assert !s.scene_position_set && s.scene_position == [0.0,0.0,0.0]
+    assert s.scene_rotation == [0.0,0.0,0.0]
+}
+
 test "the default update channel stays absent when saved over an explicit choice" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.new()?

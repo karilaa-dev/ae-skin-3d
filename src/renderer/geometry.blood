@@ -145,9 +145,11 @@ priv fn Probe.cover(mut p: Probe, a: GpuVertex, b: GpuVertex, c: GpuVertex, face
     let ty = v.clamp(0.0,th-1.0).to_u64()
     let opaque = flags & 1 != 0 || pixel_at(src,ty*src.w.to_u64()+tx)[3] > (if flags & 32 != 0 { 2u8 } else { 0u8 })
     let id = if face.id == 0 { 0u64 } else { face.id | (ty << 16) | tx }
-    if d > p.paint_depth && !(face.pick_only && (p.paint >> 35) == (id >> 35)) && ((face.editable && !face.masked) || opaque) {
-        p.paint_depth = d
-        p.paint = if face.editable { id } else { 0 }
+    if d > p.paint_depth && ((face.editable && !face.masked) || opaque) {
+        if paint_target(p.paint,id,face.editable,face.pick_only) is .Some(target) {
+            p.paint_depth = d
+            p.paint = target
+        }
     }
     if !face.pick_only && opaque && d > p.depth { p.depth = d; p.sample = id }
 }
