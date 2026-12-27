@@ -278,12 +278,6 @@ On Windows, run this script from the checkout root in PowerShell before the Bloo
 ./tools/blood-ui-win.ps1
 ```
 
-On Linux, set the compiler wrapper from the checkout root. It selects the Blood UI backend used by the editor.
-
-```sh
-export BLOOD_CC="$PWD/tools/blood-ui-cc"
-```
-
 On all platforms, fetch the locked dependencies and initialize the workspace once. Run the checks and start the editor with an optional skin path.
 
 ```sh
