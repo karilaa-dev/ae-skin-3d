@@ -110,6 +110,7 @@ pub fn App.drag_entry(mut a: App, ui: Ui) needs { Native } {
 /// Losing keyboard focus ends edits but must never apply a pending move
 /// to a folder the pointer happened to be hovering over.
 pub fn App.cancel_drag(mut a: App) {
+    if a.drag == "view-divider" { a.redraw_view() }
     a.input.release()
     a.picker.search.release()
     a.editor.end()

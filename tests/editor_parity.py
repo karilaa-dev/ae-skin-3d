@@ -138,6 +138,13 @@ def verify_viewport(binary):
         wait_for(lambda: app.image(620, 302, 183, 258).tobytes() != initial, "camera rotation")
         assert chrome == app.image(4, 42, 243, 687).tobytes()
         assert skin.read_bytes() == before
+        rotated = app.image(620, 302, 183, 258).tobytes()
+        app.scenes()
+        xdotool("mousemove", "--window", app.window, "725", "420",
+                "click", "--repeat", "2", "--delay", "85", "1")
+        xdotool("key", "Escape")
+        wait_for(lambda: app.image(620, 302, 183, 258).tobytes() == rotated,
+                 "catalog preview reset preserves the editor camera")
         app.click(1109, 722)
         app.expect(707, 432, (0, 124, 124), "camera reset")
         app.scenes()
@@ -188,8 +195,22 @@ def verify_camera(binary):
         assert model() == stopped, "camera continued after the mouse was released"
 
 
+def copy_view(app):
+    def read_png():
+        result = subprocess.run(
+            ["xclip", "-selection", "clipboard", "-o", "-t", "image/png"],
+            capture_output=True, timeout=5,
+        )
+        if result.returncode == 0 and result.stdout.startswith(b"\x89PNG"):
+            with Image.open(BytesIO(result.stdout)) as image:
+                return image.convert("RGB")
+
+    xdotool("windowfocus", app.window, "key", "ctrl+b")
+    return wait_for(read_png, "hybrid screenshot in clipboard")
+
+
 def verify_split(binary):
-    with editor(binary, view_mode="hybrid", preview_side="top") as app:
+    with editor(binary, view_mode="hybrid", preview_side="top", infinite_mouse=False) as app:
         line = (229, 229, 229)
         app.expect(405, 227, SKY, "top of 3D preview")
         app.expect(330, 447, line, "first row of divider")
@@ -200,18 +221,7 @@ def verify_split(binary):
             # the X11 focus and resize events settle before copying a frame.
             app.move(112, 49)
             time.sleep(0.2)
-            xdotool("windowfocus", app.window, "key", "ctrl+b")
-
-            def read_png():
-                result = subprocess.run(
-                    ["xclip", "-selection", "clipboard", "-o", "-t", "image/png"],
-                    capture_output=True, timeout=5,
-                )
-                if result.returncode == 0 and result.stdout.startswith(b"\x89PNG"):
-                    with Image.open(BytesIO(result.stdout)) as image:
-                        return image.convert("RGB")
-
-            preview = wait_for(read_png, "hybrid screenshot in clipboard")
+            preview = copy_view(app)
             assert preview.size == (911, 590)
             assert preview.getpixel((25, 1)) == SKY
             assert min(preview.getpixel((865, 44))) > 238, "missing view cube"
@@ -221,6 +231,20 @@ def verify_split(binary):
             assert preview.getpixel((455, 421)) == (0, 175, 175)
             assert preview.getpixel((456, 421)) == (255, 255, 255)
             assert preview.getpixel((420, 442)) == (127, 127, 127)
+
+        # Returning to the start of a drag after a round trip through the
+        # other pane should leave both the model and sheet where they were.
+        app.move(702, 300)
+        panes = app.image(623, 210, 178, 497).tobytes()
+        xdotool("mousedown", "1")
+        try:
+            app.move(738, 684)
+            time.sleep(0.12)
+            app.move(702, 300)
+        finally:
+            xdotool("mouseup", "1")
+        time.sleep(0.15)
+        assert app.image(623, 210, 178, 497).tobytes() == panes, "drag across the divider jumped"
 
         app.drag((350, 450), (350, 530))
         app.move(350, 385)
@@ -239,6 +263,62 @@ def verify_split(binary):
                 "click", "--repeat", "2", "--delay", "85", "1")
         app.move(630, 571)
         app.expect(330, 450, line, "double click to restore a 50:50 split")
+
+        # Both the active segment and its chevron open the layout menu.
+        # Move the model to each side, then restore the default from a
+        # non-default split. The 3D pane always owns the saved fraction.
+        for row, divider, sky in [
+            (176, (330, 450), (327, 471)),  # bottom
+            (204, (714, 602), (327, 215)),  # left
+            (232, (714, 602), (812, 215)),  # right
+            (148, (330, 450), (327, 215)),  # top
+        ]:
+            app.click(838, 90)
+            app.click(924, row)
+            app.move(105, 46)
+            app.expect(*divider, line, "divider after switching sides")
+            app.expect(*sky, SKY, "3D pane after switching sides")
+
+        app.drag((350, 450), (350, 526))
+        app.move(110, 46)
+        app.expect(330, 526, line, "custom split before detaching")
+        app.click(860, 90)
+        app.click(936, 261)
+
+        def windows():
+            return xdotool("search", "--onlyvisible", "--name", "3D preview",
+                           check=False).splitlines()
+
+        win = wait_for(windows, "3D preview from Hybrid layout")[0]
+        xdotool("windowfocus", win, "key", "Escape")
+        wait_for(lambda: not windows(), "preview returned to editor")
+        app.expect(330, 526, line, "docking preserves the previous split")
+        xdotool("windowfocus", app.window)
+        app.click(838, 90)
+        app.click(919, 121)
+        app.expect(330, 450, line, "Default restores the equal top split")
+
+
+def verify_fractional_split(binary):
+    if not shutil.which("xclip"):
+        return
+    for zoom, side, size in [(125, "bottom", (846, 649)), (150, "left", (771, 633))]:
+        with editor(binary, layout="floating", view_mode="hybrid", preview_side=side,
+                    preview_fraction=0.39, interface_zoom=zoom) as app:
+            app.move(100, 42)
+            app.expect(418, 245 if side == "left" else 537, SKY, "fractional split")
+            shot = copy_view(app)
+            assert shot.size == size, (side, shot.size, size)
+            # Check the sides away from the skin and the guides. At fractional
+            # scales a separately rounded divider used to leave a white seam.
+            checker = {(127, 127, 127), (80, 80, 80)}
+            if side == "bottom":
+                assert all(shot.getpixel((5, y)) in checker for y in range(396))
+                assert shot.getpixel((5, 396)) == SKY
+                assert shot.getpixel((5, 648)) != (255, 255, 255)
+            else:
+                assert shot.getpixel((299, 5)) == SKY
+                assert all(shot.getpixel((x, 5)) in checker for x in range(300, 771))
 
 
 def verify_detached(binary):
@@ -278,6 +358,20 @@ def verify_detached(binary):
         xdotool("key", "Escape")
         wait_for(lambda: not windows(), "closing just the preview")
         app.expect(707, 432, (0, 124, 124), "return to docked view")
+        # Temporarily replacing the hand view with two windows must render
+        # the whole player in the preview and restore the hand when closed.
+        xdotool("windowfocus", app.window)
+        app.click(869, 90)
+        crosshair = tuple(255 - value for value in SKY)
+        app.expect(715, 450, crosshair, "first person before detaching")
+        app.click(225, 14)
+        app.click(316, 354)
+        win = wait_for(windows, "preview from first person")[0]
+        xdotool("windowsize", "--sync", win, "410", "560", "windowmove", win, "745", "56")
+        Editor(win, app.folder).expect(205, 260, (0, 113, 113), "full model in detached preview")
+        xdotool("windowfocus", win, "key", "Escape")
+        wait_for(lambda: not windows(), "dock the model again")
+        app.expect(715, 450, crosshair, "first person restored after docking")
 
 
 def verify_resize(binary):
@@ -418,6 +512,18 @@ def verify_responsive(binary):
 
 
 def verify_floating(binary):
+    with editor(binary, layout="floating", view_mode="hybrid", preview_side="left") as app:
+        app.expect(648, 160, (246, 246, 246), "view cube below the floating mode controls")
+        app.expect(711, 337, (229, 229, 229), "left split")
+        front = app.image(405, 238, 158, 313).tobytes()
+        app.click(676, 180)
+        wait_for(lambda: app.image(405, 238, 158, 313).tobytes() != front,
+                 "snap at the displaced cube edge")
+        app.click(726, 96)
+        app.expect(714, 150, (255, 255, 255), "layout menu from the floating Hybrid label")
+        xdotool("key", "Escape")
+        app.expect(711, 337, (229, 229, 229), "layout unchanged after menu dismissal")
+
     with editor(binary, layout="floating", interface_zoom=200) as app:
         app.expect(850, 311, (138, 101, 84), "view modes clear the model")
         app.expect(908, 379, (0, 124, 124), "floating viewport")
@@ -488,6 +594,11 @@ def verify_walkthrough(binary):
     with editor(binary, scene="litematica", litematic_path=str(scene),
                 scene_position=[0, 0, 0], scene_position_set=True, infinite_mouse=False) as app:
         app.expect(300, 200, (179, 207, 255), "custom scene")
+
+        def terrain():
+            return app.image(813, 461, 224, 213).tobytes()
+
+        spawn = terrain()
         app.click(869, 90)
         inverted_sky = (76, 48, 0)
         app.expect(715, 450, inverted_sky, "first-person HUD")
@@ -520,6 +631,17 @@ def verify_walkthrough(binary):
         app.expect(715, 450, inverted_sky, "pause and release mouse")
         # The player remains where they stopped even if a skin tab is replaced.
         sky = app.image(275, 203, 455, 190).tobytes()
+        xdotool("key", "alt+1")
+        app.expect(710, 450, (0, 113, 113), "3D after leaving first person")
+        stopped = terrain()
+        assert stopped != spawn, "returning to 3D teleported the player to spawn"
+        xdotool("key", "ctrl+h")
+        app.expect(330, 450, (229, 229, 229), "Hybrid after walking")
+        xdotool("key", "alt+1")
+        wait_for(lambda: terrain() == stopped, "same position after Hybrid")
+        app.click(869, 90)
+        app.expect(715, 450, inverted_sky, "resume editing at eye level")
+        assert app.image(275, 203, 455, 190).tobytes() == sky
         app.click(87, 198)
         wait_for(lambda: xdotool("getwindowname", app.window).startswith("Knight.png"),
                  "another skin in the same world")
@@ -581,6 +703,8 @@ def verify_project(binary):
         xdotool("type", "Layers")
         xdotool("key", "Return")
         app.expect(314, 155, SKY, "preset saved")
+        xdotool("key", "ctrl+h")
+        app.expect(330, 450, (229, 229, 229), "Hybrid project before opening Notes")
         app.click(180, 54)
         app.click(239, 128)
         app.drag((683, 311), (747, 372))
@@ -604,7 +728,7 @@ def verify_project(binary):
 
 if __name__ == "__main__":
     executable = Path(sys.argv[1]).resolve()
-    for verify in (verify_viewport, verify_camera, verify_split, verify_detached, verify_resize,
+    for verify in (verify_viewport, verify_camera, verify_split, verify_fractional_split, verify_detached, verify_resize,
                    verify_gallery, verify_folders, verify_zoomed_sidebar, verify_responsive, verify_floating,
                    verify_brush, verify_scene_launch, verify_placement, verify_walkthrough, verify_library,
                    verify_project):

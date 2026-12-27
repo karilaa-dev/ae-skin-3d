@@ -23,6 +23,10 @@ pub fn Menu.item(mut m: Menu, label: str, id: str, arg: u64 = 0, checked: bool =
 
 pub fn Menu.rule(mut m: Menu) { m.item("","") }
 
+pub fn App.preview_label(a: App) -> str {
+    if a.detached { "Return 3D to editor" } else { "Open 3D preview window" }
+}
+
 pub fn App.menu(a: App) -> Menu needs { std.sys.Fs } {
     let m = if bar_menu(a.popup) { a.bar_items(a.popup) } else { Menu {} }
     let root = a.s.skin_directories.contains(a.selected)
@@ -148,9 +152,14 @@ priv fn App.submenu(a: App, mut m: Menu) needs { std.sys.Fs } {
             }
         },
         "layout" => {
-            m.item("Default","arrange",4)
-            m.rule()
-            for j in 0..4u64 { m.item(["Top","Bottom","Left","Right"][j],"arrange",j,a.s.preview_side == SIDES[j]) }
+            m.width = 244.0
+            m.item("Default","arrange",4,false,true,"reset")
+            let labels = ["3D on top","3D on bottom","3D on left","3D on right"]
+            let icons = ["arrow-up","arrow-down","arrow-left","arrow-right"]
+            for j in 0..4u64 {
+                m.item(labels[j],"arrange",j,a.current_view() == 2 && a.s.preview_side == SIDES[j],true,icons[j])
+            }
+            m.item(a.preview_label(),"preview",0,false,a.detached || a.has_doc(),"external")
         },
         "overlays" => {
             let files = a.overlays()

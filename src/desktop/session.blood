@@ -104,7 +104,6 @@ pub struct App {
     pub toolbar: bool = true
     pub full: bool = false
     pub walk: Walkthrough = Walkthrough {}
-    pub hand: bool = false
     pub swing: f32 = 0.0
     pub spread: f32 = 0.0
     pub phase: f32 = 0.0
@@ -136,7 +135,9 @@ pub struct App {
     pub hsv_channels: bool = false
     pub number_id: u64 = 0
     pub render_micros: u64 = 0
+    pub sheet_micros: u64 = 0
     pub drag: str = ""
+    pub drag_sheet: bool = false
     pub drag_button: u8 = 0
     pub drag_arg: u64 = 0
     pub drag_box: Rect = rect(0.0,0.0,0.0,0.0)
@@ -371,7 +372,11 @@ pub fn App.get_model(a: App, id: str) -> Model needs { std.sys.Fs } fails { Erro
 
 pub fn App.sync_document(mut a: App) needs { std.sys.Fs } fails { Error } {
     a.hover = .None
-    if !a.layered() || a.layers.document != a.editor.docs[a.editor.active].id { a.layers = LayerSelection {} }
+    if !a.layered() || a.layers.document != a.editor.docs[a.editor.active].id {
+        a.layers = LayerSelection {}
+        a.notes = NoteState {}
+        a.leave_notes()
+    }
     if a.layered() {
         a.layers.document = a.editor.docs[a.editor.active].id
         a.layers.sync(a.editor.docs[a.editor.active].project)
@@ -400,7 +405,6 @@ pub fn App.sync_document(mut a: App) needs { std.sys.Fs } fails { Error } {
         a.shells.clear()
     }
     a.sync_pair()?
-    a.hand = a.s.view_mode == "first_person" && a.model.supports_first_person(a.editor.docs[i].width(),a.editor.docs[i].height())
     if a.notes.document != a.editor.docs[i].id || (a.notes.selected ?? 0) >= a.editor.docs[i].project.notes.len() { a.notes.selected = .None }
     if !a.editor.docs[i].layered { a.pane = "colors" }
     else if a.pane == "colors" || a.pane == "explorer" { a.pane = "layers" }
@@ -443,6 +447,8 @@ pub fn App.request_scene(mut a: App, key: str, reload: bool = false) {
     } else if reload || key != a.s.scene_key() || a.world.is_none() {
         a.pending_reload = reload
         a.pending_scene = key.clone()
+    } else {
+        a.frame_scene()
     }
 }
 
@@ -468,8 +474,13 @@ pub fn App.install_scene(mut a: App, key: str, move world: World) {
         a.s.scene_position = [spawn.x,spawn.y,spawn.z]
     }
     a.scene_loaded(key,spawn)
-    a.frame_skin()
+    a.frame_scene()
     a.changed()
+}
+
+priv fn App.frame_scene(mut a: App) {
+    a.frame_skin()
+    if a.paused_player() is .Some(player) { a.camera.look.y = player.look.y }
 }
 
 pub fn App.current(a: App) -> [u8;4] { if a.picking_secondary { a.paint.secondary } else { a.paint.primary } }

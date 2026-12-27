@@ -1,6 +1,7 @@
 namespace skin
 
 pub struct NoteState {
+    pub keep_sheet: bool = false
     pub selected: Option<u64> = .None
     pub tool: u64 = 0
     pub scroll: f32 = 0.0
@@ -10,6 +11,10 @@ pub struct NoteState {
     pub draft: Ink = Ink { points: [],color: [0,0,0,255],width: 1.0 }
     pub document: u64 = 0
     pub revision: u64 = 0
+}
+
+pub fn App.leave_notes(mut a: App) {
+    if a.pane == "notes" { a.pane = "layers" }
 }
 
 pub fn App.add_references(mut a: App, files: Vec<str>) needs { std.sys.Fs } fails { Error } {
@@ -32,8 +37,8 @@ pub fn App.add_references(mut a: App, files: Vec<str>) needs { std.sys.Fs } fail
     a.notes.selected = .Some(selected)
     a.notes.tool = 2
     a.pane = "notes"
-    if a.s.view_mode == "perspective" || a.hand { a.set_mode(1) }
-    a.sheet = Sheet { zoom:0.7 }
+    a.notes.keep_sheet = true
+    a.sheet = Sheet {}
 }
 
 pub fn App.note_command(mut a: App, ui: Ui, id: str, arg: u64) needs { Native, ui.desktop.Host, std.sys.Fs } fails { Error } {
@@ -45,7 +50,7 @@ pub fn App.note_command(mut a: App, ui: Ui, id: str, arg: u64) needs { Native, u
         "notes" => {
             a.pane = "notes"
             a.sidebar = true
-            if a.s.view_mode == "perspective" { a.set_mode(1) }
+            a.notes.keep_sheet = true
             a.invalidate()
         },
         "note-tool" => { a.notes.tool = arg; a.hover = .None; a.invalidate() },

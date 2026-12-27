@@ -24,7 +24,7 @@ pub fn Ui.checker_sheet(mut host: Ui, box: Rect, first: u32, second: u32) needs 
         tile = host.upload("sheet-checker",img)
         host.checker_colors = colors
     }
-    if tile.handle == 0 { host.checker(box,8.0,second,first) }
+    if tile.handle == 0 { host.checker(box,8.0/host.pixel_scale,second,first) }
     else { host.ops.push(.Tile { sprite:tile,box }) }
 }
 

@@ -1,8 +1,17 @@
 namespace skin
 
+// A walk is local to the loaded scene, independent of the active skin.
+// Keep its starting placement so a changed spawn cannot revive an old walk.
+@derive(Copy)
+pub struct PausedWalk {
+    pub player: Walker
+    pub origin: math.Vec3
+    pub rotation: math.Vec3
+}
+
 pub struct Walkthrough {
     pub active: Option<Walker> = .None
-    pub paused: Map<str,Walker> = Map.new<str,Walker>()
+    pub paused: Map<str,PausedWalk> = Map.new<str,PausedWalk>()
     pub keys: WalkInput = WalkInput {}
     pub tick: u64 = 0
     pub hint: str = ""
@@ -30,13 +39,31 @@ pub fn Walkthrough.swing(mut w: Walkthrough, now: u64) -> f32 {
 }
 
 pub fn App.can_walk(a: App) -> bool {
-    a.hand && a.has_doc() && a.world.is_some() && custom_scene(a.s.scene_key()) && a.model.player()
+    a.first_person() && a.world.is_some() && custom_scene(a.s.scene_key())
+}
+
+pub fn App.paused_player(a: App) -> Option<Walker> {
+    if a.world.is_none() || a.walk.active.is_some() || a.walk.paused.len() == 0 { return .None }
+    let .Some(saved) = a.walk.paused.get_cloned(a.s.scene_key()) else { return .None }
+    if saved.origin != vector3(a.s.scene_position) || saved.rotation != vector3(a.s.scene_rotation) { return .None }
+    .Some(saved.player)
+}
+
+// Orbit, picking, screenshots and lighting all need the same player transform.
+// Placement tools and the scene catalog edit the underlying saved transform.
+pub fn App.scene_pose(a: App) -> (math.Vec3,math.Vec3) {
+    if !a.placement.active && a.dialog != "scenes" {
+        if a.paused_player() is .Some(p) {
+            return (world_point(p.feet),math.Vec3.new(0.0,-p.look.x/DEGREE,0.0))
+        }
+    }
+    (vector3(a.s.scene_position),vector3(a.s.scene_rotation))
 }
 
 pub fn App.walk_view(a: App) -> Option<WalkView> {
     if a.walk.active is .Some(p) { return .Some(p.view()) }
-    if !a.can_walk() || a.placement.active || a.dialog == "scenes" { return .None }
-    let .Some(p) = a.walk.paused.get_cloned(a.s.scene_key()) else { return .None }
+    if !a.can_walk() { return .None }
+    let .Some(p) = a.paused_player() else { return .None }
     let view = p.view()
     view.heading.x += a.camera.look.x
     view.heading.y = a.camera.look.y
@@ -59,9 +86,8 @@ priv fn Camera.walk_heading(camera: Camera, rotation: math.Mat4) -> math.Vec2 {
 
 pub fn App.start_walk(mut a: App, ui: Ui) needs { Native } fails { Error } {
     if !a.can_walk() || a.walk.active.is_some() { return }
-    let key = a.s.scene_key()
     let .Some(world) = a.world else { return }
-    let player = a.walk.paused.get_cloned(key) ?? {
+    let player = a.paused_player() ?? {
         let feet = precise(vector3(a.s.scene_position))
         let .Some(spawn) = world.walk_spawn(feet) else { fail problem("No room to walk at this position") }
         Walker.new(world,spawn,a.camera.walk_heading(orientation(vector3(a.s.scene_rotation))))
@@ -93,7 +119,9 @@ pub fn App.pause_walk(mut a: App, ui: Ui) needs { Native } {
     if a.world is .Some(world) {
         player.pause(world)
         a.camera.look = math.Vec2.new(0.0,player.look.y)
-        a.walk.paused.insert(a.s.scene_key(),player)
+        a.walk.paused.insert(a.s.scene_key(),PausedWalk {
+            player,origin:vector3(a.s.scene_position),rotation:vector3(a.s.scene_rotation)
+        })
     }
     a.walk.active = .None
     a.walk.keys = WalkInput {}
@@ -198,7 +226,7 @@ test "vertical mouselook preserves the player's horizontal heading on entering a
 test "walking uses physical Control and restores the view after changing scenes" {
     provide { Native } {
         let paths = Paths { config:"",data:"",database:"",cache:"",assets:"" }
-        let a = App { paths:move paths,s:Settings {},catalog:[],grass:blank(0,0),hand:true,model:Model { id:STEVE } }
+        let a = App { paths:move paths,s:Settings { view_mode:"first_person" },catalog:[],grass:blank(0,0),model:Model { id:STEVE } }
         let ui = Ui { window:0,id:0,renderer:0,root:"",regular:"",bold:"" }
         let _ = a.editor.open("Skin.png",Project.new("Base",blank(64,64)),false,false)
         a.s.normalize()
@@ -216,11 +244,41 @@ test "walking uses physical Control and restores the view after changing scenes"
         let .Some(rear) = a.walk_view() else { fail problem("Missing active walk") }
         assert a.image_dirty && rear.perspective == .Behind
         a.walk.active = .None
-        a.walk.paused.insert(key.clone(),player)
+        a.walk.paused.insert(key.clone(),PausedWalk { player,origin:world.spawn,rotation:math.Vec3.ZERO })
         a.install_scene(key,move world)
         let .Some(v) = a.walk_view() else { fail problem("Missing paused walk") }
         assert v.feet == player.feet && v.heading == look
+        for mode in ["perspective","hybrid","texture"] {
+            a.s.view_mode = mode.clone()
+            let opt = a.options()
+            assert opt.feet == world_point(player.feet) && opt.rotation == math.Vec3.new(0.0,-look.x/DEGREE,0.0)
+            assert opt.walk.is_none() && opt.hand == .None
+            assert a.s.scene_position == [0.0,0.0,0.0] && !a.s.scene_position_set
+        }
+        a.s.view_mode = "first_person"
+        a.detached = true
+        assert a.options().feet == world_point(player.feet) && a.options().hand == .None && a.walk_view().is_none()
+        a.detached = false
+        a.placement.active = true
+        assert a.options().feet == math.Vec3.ZERO && a.walk_view().is_none()
+        a.placement.active = false
         a.dialog = "scenes"
-        assert a.walk_view().is_none()
+        assert a.walk_view().is_none() && a.options().feet == math.Vec3.ZERO
+        a.dialog = ""
+        assert a.walk_view().is_some()
+        a.request_scene("studio")
+        assert a.paused_player().is_none() && a.options().feet == math.Vec3.ZERO
+        a.install_scene(key,World { map:Schematic {},types:[],light:LightField {},flat:true })
+        let .Some(resumed) = a.walk_view() else { fail problem("Missing walk after reloading scene") }
+        assert resumed.feet == player.feet && resumed.heading == look
+        a.reset_angle()
+        let .Some(level) = a.walk_view() else { fail problem("Missing walk after resetting free look") }
+        assert level.feet == player.feet && level.heading == math.Vec2.new(look.x,0.0)
+        a.model.id = CAPE
+        assert a.current_view() == 0 && a.options().feet == world_point(player.feet) && a.walk_view().is_none()
+        a.model.id = STEVE
+        assert a.first_person()
+        a.s.scene_position[0] = 4.0
+        assert a.paused_player().is_none() && a.options().feet.x == 4.0
     }
 }

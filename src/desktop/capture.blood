@@ -3,11 +3,21 @@ namespace skin
 /// Read the canvas before presenting or drawing UI. This includes both
 /// hybrid panes at their real display resolution and excludes the toolbar.
 pub fn Ui.read_canvas(ui: Ui, area: Rect, divider: Rect) -> image.Image needs { Native } fails { Error } {
-    let bounds = [(area.x*ui.pixel_scale).round().to_i32(),(area.y*ui.pixel_scale).round().to_i32(),
-                  (area.w*ui.pixel_scale).round().to_i32(),(area.h*ui.pixel_scale).round().to_i32()]
+    let view = area.pixel_bounds(ui.pixel_scale)
+    let bounds = [view.x.to_i32(),view.y.to_i32(),view.w.to_i32(),view.h.to_i32()]
     let surface = Native.read_surface(ui.renderer,bounds)
     if surface == 0 { fail native_error("Cannot capture the canvas") }
     defer Native.release_surface(surface)
+    let image = surface_pixels(surface)?
+    if divider.w <= 0.0 || divider.h <= 0.0 { return image }
+    let horizontal = divider.w < divider.h
+    let gap = divider.pixel_bounds(ui.pixel_scale)
+    let begin = if horizontal { gap.x-view.x } else { gap.y-view.y }
+    let end = begin+if horizontal { gap.w } else { gap.h }
+    join_panes(image,horizontal,begin.to_u32(),end.to_u32())
+}
+
+fn surface_pixels(surface: u64) -> image.Image needs { Native } fails { Error } {
     // SDL_Surface's public 64-bit ABI starts with flags, format, width,
     // height, pitch, four alignment bytes, and the pixel data pointer.
     let data = [0u8;32]
@@ -18,19 +28,13 @@ pub fn Ui.read_canvas(ui: Ui, area: Rect, divider: Rect) -> image.Image needs { 
     let pitch = std.bytes.load_u32_le(data,16)
     let src = std.bytes.load_u64_le(data,24)
     if src == 0 || w == 0 || h == 0 || w.to_u64()*h.to_u64() > 67108864 || pitch > 0x7fffffff {
-        fail problem("Cannot read the canvas pixels")
+        fail problem("Cannot read the surface pixels")
     }
     let image = blank(w,h)
     if !Native.convert_pixels(w.to_i32(),h.to_i32(),format,src,pitch.to_i32(),RGBA32,mut image.pixels,w.to_i32()*4) {
-        fail native_error("Could not convert screenshot")
+        fail native_error("Could not convert surface")
     }
-    if divider.w <= 0.0 || divider.h <= 0.0 { return image }
-    let horizontal = divider.w < divider.h
-    let from = if horizontal { divider.x-area.x } else { divider.y-area.y }
-    let span = if horizontal { divider.w } else { divider.h }
-    let begin = (from*ui.pixel_scale).round().to_u32()
-    let end = ((from+span)*ui.pixel_scale).round().to_u32()
-    join_panes(image,horizontal,begin,end)
+    image
 }
 
 /// Join the two viewports in display order. The interactive splitter never

@@ -6,6 +6,7 @@ pub const DIVIDER: f32 = 7.0
 pub struct SplitDrag {
     pub start: math.Vec2 = math.Vec2.ZERO
     pub fraction: f32 = 0.5
+    pub live: f32 = 0.5
 }
 
 pub fn SplitDrag.fraction_at(d: SplitDrag, side: str, x: f32, y: f32, bounds: Rect) -> f32 {
@@ -20,17 +21,18 @@ pub fn App.layout_canvas(mut a: App, bounds: Rect) -> Rect {
     let v = bounds
     let f = bounds
     let divider = rect(0.0,0.0,0.0,0.0)
-    if a.placement.active || a.walk.active.is_some() { f.w = 0.0 }
-    else if a.detached || a.s.view_mode == "texture" { v.w = 0.0 }
-    else if a.s.view_mode == "hybrid" {
+    let mode = a.current_view()
+    if mode == 1 { v.w = 0.0 }
+    else if mode == 2 {
         let side = a.s.preview_side.clone()
+        let share = if a.drag == "view-divider" { a.split_drag.live } else { a.s.preview_fraction }
         if side == "left" || side == "right" {
-            v.w = ((bounds.w-DIVIDER)*a.s.preview_fraction).round()
+            v.w = ((bounds.w-DIVIDER)*share).round()
             f.w -= v.w+DIVIDER
             if side == "right" { v.x += f.w+DIVIDER } else { f.x += v.w+DIVIDER }
             divider = rect(v.right().min(f.right()),v.y,DIVIDER,v.h)
         } else {
-            v.h = ((bounds.h-DIVIDER)*a.s.preview_fraction).round()
+            v.h = ((bounds.h-DIVIDER)*share).round()
             f.h -= v.h+DIVIDER
             if side == "bottom" { v.y += f.h+DIVIDER } else { f.y += v.h+DIVIDER }
             divider = rect(v.x,v.bottom().min(f.bottom()),v.w,DIVIDER)
@@ -204,7 +206,7 @@ pub fn App.apply_point(mut a: App, x: f32, y: f32) {
 }
 
 pub fn App.stroke(mut a: App, x: f32, y: f32) {
-    if a.volume.contains(a.last_x,a.last_y) {
+    if !a.drag_sheet && a.volume.contains(a.last_x,a.last_y) {
         let dx = x-a.last_x
         let dy = y-a.last_y
         let n = dx.abs().max(dy.abs()).ceil().clamp(1.0,4096.0).to_u32()
@@ -247,8 +249,11 @@ pub fn App.sync_texture(mut a: App) {
 pub fn App.options(a: App) -> ViewOptions {
     let opt = view_options(a.s)
     opt.world = a.world.is_some()
+    let (feet,rotation) = a.scene_pose()
+    opt.feet = feet
+    opt.rotation = rotation
     if a.placement.active { opt.anchor = .Some(a.placement.anchor) }
-    else if a.hand && a.dialog != "scenes" { opt.hand = if a.s.first_person_left_hand { .Left } else { .Right } }
+    else if a.first_person() { opt.hand = if a.s.first_person_left_hand { .Left } else { .Right } }
     if a.walk_view() is .Some(view) {
         opt.walk = .Some(view)
         opt.feet = world_point(view.feet)
@@ -374,11 +379,11 @@ pub fn Ui.sheet_grid(mut ui: Ui, r: Rect, box: Rect, view: SheetView, c: [u8;4])
     }
     let color = packed(c)
     for x in 0..view.w {
-        let px = (box.x+x.to_f32()*view.pixel).round()
+        let px = ((box.x+x.to_f32()*view.pixel)*ui.pixel_scale).round()/ui.pixel_scale
         if px >= r.x && px <= r.right() { ui.line(px,box.y,px,box.bottom(),color,c[3]) }
     }
     for y in 0..view.h {
-        let py = (box.y+y.to_f32()*view.row).round()
+        let py = ((box.y+y.to_f32()*view.row)*ui.pixel_scale).round()/ui.pixel_scale
         if py >= r.y && py <= r.bottom() { ui.line(box.x,py,box.right(),py,color,c[3]) }
     }
 }
@@ -388,11 +393,12 @@ priv fn SheetView.bounds(v: SheetView) -> Rect {
 }
 
 priv fn App.sheet_background(a: App, mut host: Ui) needs { Native } {
+    let area = a.flat.aligned(host.pixel_scale)
     if a.s.checkerboard && a.s.checkerboard_colors.len() >= 2 {
         let c1 = setting_color(a.s.checkerboard_colors[0],0x7f7f7f)
         let c2 = setting_color(a.s.checkerboard_colors[1],0x505050)
-        host.checker_sheet(a.flat,packed(c1),packed(c2))
-    } else { host.fill(a.flat,packed(setting_color(a.s.background_color,0x87ceeb))) }
+        host.checker_sheet(area,packed(c1),packed(c2))
+    } else { host.fill(area,packed(setting_color(a.s.background_color,0x87ceeb))) }
 }
 
 /// Nearest sampling at an integral texture coordinate selects the following
@@ -435,15 +441,19 @@ priv fn App.draw_atlas(a: App, mut host: Ui, other: bool, stamp: str) -> str nee
             let line = color_hex(setting_color(a.s.guide_line_color,0xffffff))
             let text = color_hex(setting_color(a.s.guide_text_color,0xffffff))
             let name = if other { "paired-guide" } else { "auto-guide" }
-            let w = area.w.round().to_u32()
-            let h = area.h.round().to_u32()
-            key = "$model/${local.x}/${local.y}/${local.w}/${local.h}/${v.pixel}/${v.row}/$w/$h/$line/$text/${a.s.guide_line_size}/${a.s.guide_text_size}"
+            let density = host.pixel_scale
+            let pixels = area.pixel_bounds(density)
+            let w = pixels.w.to_u32()
+            let h = pixels.h.to_u32()
+            let guide = SheetView { x:local.x*density+(area.x*density-pixels.x),y:local.y*density+(area.y*density-pixels.y),
+                w:v.w,h:v.h,pixel:v.pixel*density,row:v.row*density }
+            key = "$model/${guide.x}/${guide.y}/${v.w}/${v.h}/${guide.pixel}/${guide.row}/$w/$h/$line/$text/${a.s.guide_line_size}/${a.s.guide_text_size}"
             if (stamp != key || !host.sprites.contains(name)) && w <= 8192 && h <= 8192 {
-                let surface = if other { dynamic_guides(a.pair.other,a.tiny,a.s,local,w,h) }
-                              else { dynamic_guides(a.model,a.tiny,a.s,local,w,h) }
+                let surface = if other { dynamic_guides(a.pair.other,a.tiny,a.s,guide,w,h) }
+                              else { dynamic_guides(a.model,a.tiny,a.s,guide,w,h) }
                 let _ = host.upload(name,surface)
             }
-            if w <= 8192 && h <= 8192 { host.blit(host.sprites.get(name) ?? Sprite {},area) }
+            if w <= 8192 && h <= 8192 { host.blit(host.sprites.get(name) ?? Sprite {},area.aligned(density)) }
         }
     }
     if !other && a.layered() { host.border(box,0x78879d,200); a.draw_notes(mut host,v) }
@@ -464,8 +474,8 @@ priv fn App.draw_atlas(a: App, mut host: Ui, other: bool, stamp: str) -> str nee
 }
 
 priv fn App.draw_sheet(mut a: App, mut ui: Ui) needs { Native } {
-    ui.clip(a.flat)
-    if a.layered() { ui.fill(a.flat,0x383c45) } else { a.sheet_background(mut ui) }
+    ui.clip(if a.capture.is_empty() { a.flat } else { a.flat.inset(-1.0) })
+    if a.layered() { ui.fill(a.flat.aligned(ui.pixel_scale),0x383c45) } else { a.sheet_background(mut ui) }
     if a.paired() { a.pair_guide_stamp = a.draw_atlas(mut ui,true,a.pair_guide_stamp) }
     a.guide_stamp = a.draw_atlas(mut ui,false,a.guide_stamp)
     a.sheet_revision = a.image_revision
@@ -499,7 +509,9 @@ pub fn App.draw_canvas(mut a: App, mut ui: Ui, r: Rect) needs { Native, std.sys.
         return
     }
     a.sync_texture()
-    ui.clip(if a.capture.is_empty() { r } else { bounds })
+    // SDL clip rectangles truncate logical units. During readback allow
+    // the edge pixels to be drawn, then crop to the exact physical bounds.
+    ui.clip(if a.capture.is_empty() { r } else { bounds.inset(-1.0) })
     if a.volume.w > 0.0 && a.volume.h > 0.0 {
         if a.render {
             let scale = ui.preview_scale(a.volume.w,a.volume.h,a.s.preview_resolution)
@@ -509,9 +521,13 @@ pub fn App.draw_canvas(mut a: App, mut ui: Ui, r: Rect) needs { Native, std.sys.
             a.render_frame(mut ui,w,h)
             a.render_micros = (Native.ticks_ns()-start)/1000
         }
-        a.show_frame(mut ui,a.volume,a.render)
+        a.show_frame(mut ui,a.volume.aligned(ui.pixel_scale),a.render)
     }
-    if a.flat.w > 0.0 && a.flat.h > 0.0 { a.draw_sheet(mut ui) }
+    if a.flat.w > 0.0 && a.flat.h > 0.0 {
+        let start = if a.s.render_benchmark { Native.ticks_ns() } else { 0u64 }
+        a.draw_sheet(mut ui)
+        if a.s.render_benchmark { a.sheet_micros = (Native.ticks_ns()-start)/1000 }
+    }
     a.view_cube(mut ui)
     if !a.capture.is_empty() { ui.ops.push(.Capture { box:bounds,divider }) }
     if a.placement.active { a.placement_ui(mut ui) }

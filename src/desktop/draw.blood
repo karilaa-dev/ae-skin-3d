@@ -12,6 +12,19 @@ pub fn Rect.contains(r: Rect, x: f32, y: f32) -> bool { x >= r.x && y >= r.y && 
 pub fn Rect.values(r: Rect) -> [f32;4] { [r.x,r.y,r.w,r.h] }
 pub fn Rect.inset(r: Rect, d: f32) -> Rect { rect(r.x+d,r.y+d,r.w-2.0*d,r.h-2.0*d) }
 
+// Round shared edges only once. At fractional density the sum of two
+// rounded widths can differ from the width of the combined rectangle.
+pub fn Rect.pixel_bounds(r: Rect, density: f32) -> Rect {
+    let x = (r.x*density).round()
+    let y = (r.y*density).round()
+    rect(x,y,(r.right()*density).round()-x,(r.bottom()*density).round()-y)
+}
+
+pub fn Rect.aligned(r: Rect, density: f32) -> Rect {
+    let p = r.pixel_bounds(density)
+    rect(p.x/density,p.y/density,p.w/density,p.h/density)
+}
+
 pub fn packed(c: [u8;4]) -> u32 { (c[0].to_u32()<<16) | (c[1].to_u32()<<8) | c[2].to_u32() }
 pub fn rgba(c: u32, a: u8 = 255) -> [u8;4] { [((c>>16)&255).to_u8(),((c>>8)&255).to_u8(),(c&255).to_u8(),a] }
 pub fn setting_color(v: Vec<u8>, fallback: u32) -> [u8;4] {

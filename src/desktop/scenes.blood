@@ -472,7 +472,9 @@ test "removing a pending scene cancels just that load and removing the active on
     assert a.pending_scene.is_empty() && a.s.scene_index("Lake.litematic").is_none()
     assert a.s.scene_key() == file && a.world.is_some()
     let feet = [1.0f64,2.0,3.0]
-    a.walk.paused.insert(file.clone(),Walker { feet,entry:feet,previous:feet })
+    a.walk.paused.insert(file.clone(),PausedWalk {
+        player:Walker { feet,entry:feet,previous:feet },origin:math.Vec3.ZERO,rotation:math.Vec3.ZERO
+    })
     a.request_scene(file,true)
     let previous = a.scene_request
     a.request_scene(file,true)

@@ -208,24 +208,36 @@ priv fn App.placement_bounds(a: App) -> Bounds {
     if a.paired() && a.pair.editing_cape { a.pair.other.bounds() } else { a.model.bounds() }
 }
 
-pub fn App.frame_skin(mut a: App) {
-    let rotation = orientation(vector3(a.s.scene_rotation))
-    let feet = vector3(a.s.scene_position)
+pub fn App.front_camera(a: App) -> Camera {
+    let (feet,angles) = a.scene_pose()
+    let rotation = orientation(angles)
     let distance = if a.paired() { 100.0f32 } else { 80.0f32 }
-    let bounds = a.placement_bounds()
-    a.placement.anchor = bounds.orbit_anchor(feet,rotation)
-    a.camera = Camera { distance }
-    a.camera.face_from(rotation.transform_vector3(math.Vec3.Z),rotation.transform_vector3(math.Vec3.X))
     if a.world is .Some(world) {
         if a.textures is .Some(images) {
-            a.camera = world.frame_player(images,bounds,feet,rotation,distance,a.s.scene_show_mobs)
-        }
-        if a.walk.paused.get_cloned(a.s.scene_key()) is .Some(player) {
-            a.camera.look.y = player.look.y
+            return world.frame_player(images,a.placement_bounds(),feet,rotation,distance,a.s.scene_show_mobs)
         }
     }
+    let camera = Camera { distance }
+    camera.face_from(rotation.transform_vector3(math.Vec3.Z),rotation.transform_vector3(math.Vec3.X))
+    camera
+}
+
+pub fn App.frame_skin(mut a: App) {
+    let (feet,angles) = a.scene_pose()
+    a.placement.anchor = a.placement_bounds().orbit_anchor(feet,orientation(angles))
+    a.camera = a.front_camera()
     if a.dialog == "scenes" { a.scenes.camera = a.camera }
     a.redraw_view()
+}
+
+pub fn App.reset_angle(mut a: App) {
+    if a.first_person() {
+        a.camera.look = math.Vec2.ZERO
+        a.redraw_view()
+    } else {
+        a.frame_skin()
+        if !a.placement.active { a.sheet = Sheet {} }
+    }
 }
 
 pub fn App.finish_coordinate(mut a: App, ui: Ui) needs { Native } fails { Error } {
@@ -271,7 +283,7 @@ pub fn App.placement_action(mut a: App, ui: Ui, id: str, arg: u64) needs { Nativ
             a.placement = Placement {}
             a.drag = ""
             a.frame_skin()
-            if a.hand { a.invalidate() }
+            if a.first_person() { a.invalidate() }
         },
         _ => {},
     }

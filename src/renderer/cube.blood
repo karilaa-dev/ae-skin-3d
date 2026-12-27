@@ -55,10 +55,14 @@ priv fn CubeAxes.panel(b: CubeAxes, i: u64) -> Option<CubePanel> {
     .Some(CubePanel { normal,across,up,tile:i.to_u32(),facing,flip })
 }
 
-priv fn CubePanel.intersect(p: CubePanel, front: math.Vec3, origin: math.Vec3) -> Option<CubeHit> {
+priv fn CubePanel.project(p: CubePanel, front: math.Vec3, origin: math.Vec3) -> math.Vec2 {
     let point = origin.add(front.scale((1.0-p.normal.dot(origin))/p.facing))
-    let u = point.dot(p.across)
-    let v = point.dot(p.up)
+    math.Vec2.new(point.dot(p.across),point.dot(p.up))
+}
+
+priv fn CubePanel.intersect(p: CubePanel, front: math.Vec3, uv: math.Vec2) -> Option<CubeHit> {
+    let u = uv.x
+    let v = uv.y
     if u.abs() > 1.00001 || v.abs() > 1.00001 { return .None }
     let dx = u.abs()*32.0-26.0
     let dy = v.abs()*32.0-26.0
@@ -75,7 +79,7 @@ pub fn CubeAxes.hit(b: CubeAxes, x: f32, y: f32) -> Option<CubeHit> {
     let origin = b.right.scale(x).add(b.down.scale(y))
     for i in 0..6u64 {
         let panel = b.panel(i) ?? { continue }
-        if panel.intersect(b.front,origin) is .Some(hit) { return .Some(hit) }
+        if panel.intersect(b.front,panel.project(b.front,origin)) is .Some(hit) { return .Some(hit) }
     }
     .None
 }
@@ -86,17 +90,41 @@ pub fn Camera.snap_direction(mut c: Camera, dir: math.Vec3) {
     c.yaw = if horizontal < 0.001 { 0.0 } else { (-dir.x).atan2(-dir.z) }
 }
 
-priv fn CubeHit.letter(hit: CubeHit, atlas: image.Image) -> f32 {
-    if atlas.w < 256 || atlas.h < 128 { return 0.0 }
-    let x = (hit.u-0.5).clamp(0.0,62.999)
-    let y = (hit.v-0.5).clamp(0.0,62.999)
-    let u = hit.tile%4*64+x.to_u32()
-    let v = hit.tile/4*64+y.to_u32()
-    let ax = x-x.floor()
-    let ay = y-y.floor()
-    let top = texel(atlas,u,v)[0].to_f32()*(1.0-ax)+texel(atlas,u+1,v)[0].to_f32()*ax
-    let low = texel(atlas,u,v+1)[0].to_f32()*(1.0-ax)+texel(atlas,u+1,v+1)[0].to_f32()*ax
-    ((232.0-top*(1.0-ay)-low*ay)/144.0).clamp(0.0,1.0)
+/// The face coordinates are always 64 units wide. Fit actual ink bounds
+/// between the tick marks, independent of font metrics and raster padding.
+pub struct CubeLabel {
+    bitmap: image.Image
+    center: math.Vec2
+    scale: math.Vec2
+}
+
+pub fn CubeLabel.new(move bitmap: image.Image) -> CubeLabel {
+    let left = bitmap.w
+    let top = bitmap.h
+    let right = 0u32
+    let bottom = 0u32
+    for y in 0..bitmap.h {
+        for x in 0..bitmap.w {
+            if bitmap.pixels[(y*bitmap.w+x).to_u64()*4+3] == 0 { continue }
+            left = std.num.min(left,x)
+            top = std.num.min(top,y)
+            right = std.num.max(right,x+1)
+            bottom = std.num.max(bottom,y+1)
+        }
+    }
+    if right == 0 { left = 0; top = 0 }
+    let center = math.Vec2.new((left+right).to_f32()*0.5,(top+bottom).to_f32()*0.5)
+    let sy = ((bottom-top).to_f32()/10.75).max(0.01)
+    let sx = ((right-left).to_f32()/46.0).max(sy)
+    CubeLabel { bitmap:move bitmap,center,scale:math.Vec2.new(sx,sy) }
+}
+
+priv fn CubeLabel.ink(label: CubeLabel, u: f32, v: f32) -> f32 {
+    let x = label.center.x+u*label.scale.x
+    let y = label.center.y+v*label.scale.y
+    if x < 0.0 || y < 0.0 || x >= label.bitmap.w.to_f32() || y >= label.bitmap.h.to_f32() { return 0.0 }
+    let pos = (y.to_u32()*label.bitmap.w+x.to_u32()).to_u64()
+    label.bitmap.pixels[pos*4+3].to_f32()/255.0
 }
 
 /// Project the four corners onto one screen axis. A one-pixel margin
@@ -108,56 +136,107 @@ priv fn CubePanel.extent(p: CubePanel, axis: math.Vec3, unit: f32, size: u32) ->
      ((center+radius)/unit+1.0).ceil().min(size.to_f32()).to_u32()]
 }
 
-priv fn CubeHit.shade(hit: CubeHit, atlas: image.Image, t: Theme, hover: math.Vec3) -> [u8;4] {
-    let active = hit.direction.sub(hover).length_sq() == 0.0
+priv fn CubeHit.color(hit: CubeHit, labels: Vec<CubeLabel>, t: Theme, hover: math.Vec3) -> math.Vec3 {
+    let active = hit.direction == hover
     let fill = if active { t.primary } else if hit.tile > 3 { t.selected } else if hit.tile > 1 { t.panel } else { t.surface }
-    let dx = (hit.u-32.0).abs()
-    let dy = (hit.v-32.0).abs()
-    let tick = (5.0-dx.min(dy)).clamp(0.0,1.0)*(1.2-(dx.max(dy)-26.0).abs()).clamp(0.0,1.0)
+    let dx = hit.u-32.0
+    let dy = hit.v-32.0
     let ink = rgb_vec(if active { t.primary_text } else { t.text })
-    let base = rgb_vec(fill).lerp(ink,0.28*tick)
-    let shade = rgb_vec(t.input).lerp(base,(hit.inset-1.0).clamp(0.0,1.0))
-    let c = float_pixel(shade.lerp(ink,hit.letter(atlas)))
-    c[3] = channel(hit.inset.to_f64())
-    c
+    let base = rgb_vec(fill)
+    if hit.inset < 1.5 { return rgb_vec(t.input).lerp(base,(hit.inset-0.5).max(0.0)) }
+    if dy.abs() < 5.5 && dx.abs() < 23.5 && hit.tile.to_u64() < labels.len() {
+        return base.lerp(ink,labels[hit.tile.to_u64()].ink(dx,dy))
+    }
+    if dx.abs().min(dy.abs()) < 4.5 && (dx.abs().max(dy.abs())-26.0).abs() < 0.7 { return base.lerp(ink,0.36) }
+    base
 }
 
-pub fn CubeAxes.paint(b: CubeAxes, atlas: image.Image, size: u32, t: Theme, hover: math.Vec3) -> image.Image {
+// Map one physical pixel to a parallelogram on the face. Supersample
+// strokes, silhouettes and hover boundaries, leaving flat fills cheap.
+// A pixel on a shared edge can receive coverage from both adjacent faces.
+priv fn CubePanel.raster(p: CubePanel, mut img: image.Image, b: CubeAxes, labels: Vec<CubeLabel>, t: Theme, hover: math.Vec3, unit: f32) {
+    let cols = p.extent(b.right,unit,img.w)
+    let rows = p.extent(b.down,unit,img.h)
+    let center = p.project(b.front,math.Vec3.ZERO)
+    let step_x = p.project(b.front,b.right.scale(unit)).sub(center)
+    let step_y = p.project(b.front,b.down.scale(unit)).sub(center)
+    let radius = unit*0.71/p.facing
+    let n = if img.w < 180 { 4u32 } else { 3u32 }
+    let count = (n*n).to_f32()
+    for y in rows[0]..rows[1] {
+        let down = b.down.scale((y.to_f32()+0.5)*unit-2.0)
+        for x in cols[0]..cols[1] {
+            let origin = b.right.scale((x.to_f32()+0.5)*unit-2.0).add(down)
+            let uv = p.project(b.front,origin)
+            let u = uv.x.abs()
+            let v = uv.y.abs()
+            if u.max(v) > 1.0+radius { continue }
+            let idx = (y*img.w+x).to_u64()
+            let rim = u.max(v)+radius >= 0.95 || u.min(v)+radius >= 0.81
+            let text = v <= 0.18+radius && u <= 0.74+radius
+            let tick = (u.max(v)-0.8125).abs() < 0.025+radius && u.min(v) < 0.15+radius
+            let highlight = hover != math.Vec3.ZERO && (u-0.58).abs().min((v-0.58).abs()) <= radius
+            if !rim && !text && !tick && !highlight {
+                let hit = p.intersect(b.front,uv) ?? { continue }
+                put(mut img,idx,float_pixel(hit.color(labels,t,hover)))
+                continue
+            }
+            let sum = math.Vec3.ZERO
+            let samples = 0.0f32
+            for j in 0..n {
+                let row = uv.add(step_y.scale((j.to_f32()+0.5)/n.to_f32()-0.5))
+                for i in 0..n {
+                    let sub = row.add(step_x.scale((i.to_f32()+0.5)/n.to_f32()-0.5))
+                    let hit = p.intersect(b.front,sub) ?? { continue }
+                    sum = sum.add(hit.color(labels,t,hover))
+                    samples += 1.0
+                }
+            }
+            if samples == 0.0 { continue }
+            if samples < count {
+                let old = pixel_at(img,idx)
+                let weight = (old[3].to_f32()*count/255.0).round().min(count-samples)
+                sum = sum.add(rgb_vec(packed(old)).scale(weight))
+                samples += weight
+            }
+            let pixel = float_pixel(sum.scale(1.0/samples))
+            pixel[3] = (samples*255.0/count).round().to_u8()
+            put(mut img,idx,pixel)
+        }
+    }
+}
+
+pub fn CubeAxes.paint(b: CubeAxes, labels: Vec<CubeLabel>, size: u32, t: Theme, hover: math.Vec3) -> image.Image {
     let img = blank(size,size)
     if size == 0 { return img }
     let unit = 4.0f32/size.to_f32()
-    // Earlier faces win shared edges in hit(), so paint them last.
     for i in 0..6u64 {
         let panel = b.panel(5-i) ?? { continue }
-        let cols = panel.extent(b.right,unit,size)
-        let rows = panel.extent(b.down,unit,size)
-        for y in rows[0]..rows[1] {
-            let down = b.down.scale((y.to_f32()+0.5)*unit-2.0)
-            for x in cols[0]..cols[1] {
-                let origin = b.right.scale((x.to_f32()+0.5)*unit-2.0).add(down)
-                let hit = panel.intersect(b.front,origin) ?? { continue }
-                put(mut img,y.to_u64()*size.to_u64()+x.to_u64(),hit.shade(atlas,t,hover))
-            }
-        }
+        panel.raster(mut img,b,labels,t,hover,unit)
     }
     img
 }
 
-test "the projected orientation cube agrees with ray hits at every pixel" {
-    let atlas = blank(1,1)
+test "projected cube coverage matches subpixel rays including shared edges and poles" {
     let t = theme(Settings {})
-    let hover = math.Vec3.NEG_Z
     for angles in [[0.0f32,0.0],[0.57,-0.19],[2.9,0.2],[0.785398,0.785398],[-0.00002,1.570796]] {
         let cube = Camera { yaw:angles[0],pitch:angles[1] }.cube()
-        let img = cube.paint(atlas,61,t,hover)
-        let unit = 4.0f32/61.0
+        let img = cube.paint([],61,t,math.Vec3.NEG_Z)
+        let partial = 0u32
         for y in 0..61u32 {
             for x in 0..61u32 {
-                let h = cube.hit((x.to_f32()+0.5)*unit-2.0,(y.to_f32()+0.5)*unit-2.0)
-                let color = if h is .Some(hit) { hit.shade(atlas,t,hover) } else { [0u8;4] }
-                assert texel(img,x,y) == color
+                let coverage = 0u32
+                for i in 0..16u32 {
+                    let u = (x*4+i%4).to_f32()+0.5
+                    let v = (y*4+i/4).to_f32()+0.5
+                    if cube.hit(u/61.0-2.0,v/61.0-2.0).is_some() { coverage += 1 }
+                }
+                let alpha = texel(img,x,y)[3]
+                assert alpha == (coverage.to_f32()*255.0/16.0).round().to_u8()
+                if alpha > 0 && alpha < 255 { partial += 1 }
             }
         }
+        assert partial > 10
     }
 }
 

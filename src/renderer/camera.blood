@@ -147,7 +147,7 @@ pub fn SheetView.at(view: SheetView, x: f32, y: f32) -> Option<[u32; 2]> {
 }
 
 pub fn Sheet.zoom_about(mut s: Sheet, point: math.Vec2, steps: f32) {
-    let next = (s.zoom * 1.2f32.pow(steps)).clamp(0.06, 256.0)
+    let next = (s.zoom * 1.15f32.pow(steps)).clamp(0.05, 150.0)
     s.offset = point.add(s.offset.sub(point).scale(next / s.zoom))
     s.zoom = next
 }

@@ -49,10 +49,10 @@ priv fn App.floating_view(mut a: App, mut host: Ui, r: Rect) needs { Native, std
     let model = rect(r.x+9.0,top,model_w+40.0,38.0)
     host.pill(model)
     a.model_control(mut host,rect(model.x+4.0,top+4.0,model_w,30.0),true,true)
-    let corner = if a.hand { 0.0f32 } else if a.current_view() == 1 { 38.0f32 } else { 118.0f32 }
+    let corner = if a.first_person() { 0.0f32 } else if a.current_view() == 1 { 38.0f32 } else { 118.0f32 }
     let side = model.w.max(corner)
     let free = r.w-2.0*(side+16.0)
-    let hand = if a.hand { 283.0f32 } else { 0.0f32 }
+    let hand = if a.first_person() { 283.0f32 } else { 0.0f32 }
     let named = free >= 332.0+hand
     let extra = if a.current_view() == 2 { 16.0f32 } else { 0.0f32 }
     let width = (if named { 314.0f32 } else { 134.0f32 })+extra+hand
@@ -71,15 +71,14 @@ priv fn App.floating_view(mut a: App, mut host: Ui, r: Rect) needs { Native, std
         let id = if i == 3 { "hand" } else { "mode" }
         let active = a.current_view() == i
         let enabled = i != 3 || a.supports_hands()
-        if named { host.labeled(cell,MODE_ICONS[i],MODE_NAMES[i],id,i,active,.Action,enabled) }
+        if i == 2 && active {
+            host.hybrid_trigger(rect(left,y,w+16.0,30.0),named,false)
+            left += 16.0
+        } else if named { host.labeled(cell,MODE_ICONS[i],MODE_NAMES[i],id,i,active,.Action,enabled) }
         else { host.icon_button(cell,MODE_ICONS[i],id,MODE_NAMES[i],active,i,enabled) }
         left += w+2.0
-        if i == 2 && active {
-            host.icon_button(rect(left-2.0,y,16.0,30.0),"chevron-down","layout","Preview layout",false,0,true,12.0)
-            left += 16.0
-        }
     }
-    if a.hand {
+    if a.first_person() {
         host.divider(left+6.0,box.cy())
         a.hand_controls(mut host,left+15.0,y+1.0,266.0)
     }
@@ -139,7 +138,7 @@ priv fn App.short_view(mut a: App, mut ui: Ui, canvas: Rect) needs { Native, std
     if !texture { span += 64.0 }
     if walk { span += 32.0 }
     if light { span += 32.0 }
-    if a.hand { span += 274.0 }
+    if a.first_person() { span += 274.0 }
     let room = (canvas.w-20.0-a.nav.box.w).max(116.0)
     let box = rect(canvas.x+10.0,canvas.y+10.0,span.min(room),38.0)
     a.docks.display = ScrollGroup {}
@@ -160,7 +159,7 @@ priv fn App.short_view(mut a: App, mut ui: Ui, canvas: Rect) needs { Native, std
         ui.icon_button(rect(x+32.0,y,30.0,30.0),"screenshot","copy-shot","Copy screenshot")
         x += 64.0
     }
-    if a.hand { a.hand_controls(mut ui,x+6.0,y+1.0,266.0) }
+    if a.first_person() { a.hand_controls(mut ui,x+6.0,y+1.0,266.0) }
     ui.unclip()
 }
 
@@ -174,7 +173,7 @@ pub fn App.floating_controls(mut a: App, mut ui: Ui, canvas: Rect) needs { Nativ
     if !a.has_doc() { return }
     let texture = a.current_view() == 1
     let top = canvas.y+if texture { 10.0f32 } else { 128.0/ui.scale }
-    if compact_view(canvas,top,!texture && a.s.minecraft_lighting,a.hand) {
+    if compact_view(canvas,top,!texture && a.s.minecraft_lighting,a.first_person()) {
         a.short_view(mut ui,canvas)
         a.floating_tools(mut ui,canvas)
         return

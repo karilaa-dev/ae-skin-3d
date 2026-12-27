@@ -28,10 +28,10 @@ pub fn App.tool_width(a: App, compact: bool) -> f32 {
 pub fn App.parameters(a: App, room: f32) -> Parameters {
     let light = a.current_view() != 1 && a.s.minecraft_lighting
     let model = 55.0f32+if a.model.name.is_empty() { 37.5f32 } else { a.model.name.len().to_f32()*7.5 }
-    let hand = if a.hand { 274.0f32 } else { 0.0f32 }
+    let hand = if a.first_person() { 274.0f32 } else { 0.0f32 }
     let available = room-28.0
     let full = model+38.0+hand+if light { 379.0f32 } else { 0.0f32 }
-    let small = model+38.0+hand+if light || a.hand { 9.0f32 } else { 0.0f32 } +
+    let small = model+38.0+hand+if light || a.first_person() { 9.0f32 } else { 0.0f32 } +
         if light { if a.world.is_some() { 100.0f32 } else { 76.0f32 } } else { 0.0f32 }
     let folded = a.world.is_some() || a.tool_width(false)+full > available
     let compact = folded && a.tool_width(false)+small > available
@@ -202,8 +202,8 @@ pub fn App.detail_row(mut a: App, mut host: Ui, r: Rect, p: Parameters, rows: Op
     let y = scene.y
     a.model_control(mut host,rect(x,y,p.model_width,28.0),p.named)
     x += p.model_width+38.0
-    if a.hand || p.lighting { host.divider(x+8.0,y+14.0); x += 17.0 }
-    if a.hand {
+    if a.first_person() || p.lighting { host.divider(x+8.0,y+14.0); x += 17.0 }
+    if a.first_person() {
         a.hand_controls(mut host,x,y,266.0)
         x += 274.0
     }

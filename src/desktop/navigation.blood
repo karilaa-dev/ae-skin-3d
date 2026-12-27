@@ -1,5 +1,14 @@
 namespace skin
 
+@derive(Copy,Eq)
+pub struct CubeKey {
+    pub size: u32
+    pub yaw: f32
+    pub pitch: f32
+    pub hover: math.Vec3
+    pub colors: Theme
+}
+
 pub struct Navigation {
     pub box: Rect = rect(0.0,0.0,0.0,0.0)
     pub target: math.Vec3 = math.Vec3.ZERO
@@ -7,8 +16,109 @@ pub struct Navigation {
     pub velocity: math.Vec2 = math.Vec2.ZERO
     pub moved_at: u64 = 0
     pub last_tick: u64 = 0
-    pub last: str = ""
-    pub labels: image.Image = blank(0,0)
+    pub last: Option<CubeKey> = .None
+    pub labels: Vec<CubeLabel> = []
+}
+
+// Rasterize native glyphs only once. The projected faces reuse these masks
+// at every angle, display scale and theme, including during a drag.
+priv fn Ui.cube_label(ui: Ui, text: str) -> Option<image.Image> needs { Native } {
+    if mac_label(text,14,true,false,5.0,true) is .Some(line) { return .Some(move line.bitmap) }
+    let font = Native.font(nul(ui.bold),70.0)
+    if font == 0 { return .None }
+    defer Native.close_font(font)
+    let surface = Native.label(font,text,0xffffffff)
+    if surface == 0 { return .None }
+    defer Native.release_surface(surface)
+    let bitmap = surface_pixels(surface) ?? { return .None }
+    .Some(move bitmap)
+}
+
+priv fn Ui.cube_labels(ui: Ui) -> Vec<CubeLabel> needs { Native, std.sys.Fs } {
+    let labels: Vec<CubeLabel> = []
+    let names = ["FRONT","BACK","TOP","BOTTOM","LEFT","RIGHT"]
+    for name in names {
+        let .Some(bitmap) = ui.cube_label(name) else { break }
+        labels.push(CubeLabel.new(move bitmap))
+    }
+    if labels.len() == 6 { return labels }
+    // Retain the bundled artwork on systems without a usable UI font.
+    labels.clear()
+    let file = join_path(ui.root,"assets/icons/original/cube_sides.png")
+    let atlas = png(read_file(file) ?? []) ?? blank(0,0)
+    for i in 0..6u32 {
+        let bitmap = blank(64,64)
+        if atlas.w >= 256 && atlas.h >= 128 {
+            for y in 0..64u32 {
+                for x in 0..64u32 {
+                    let red = texel(atlas,(i%4)*64+x,(i/4)*64+y)[0].to_f64()
+                    bitmap.pixels[(y*64+x).to_u64()*4+3] = channel((232.0-red)/144.0)
+                }
+            }
+        }
+        labels.push(CubeLabel.new(move bitmap))
+    }
+    labels
+}
+
+test "front lettering keeps ink and antialiased edges at native and Retina resolution" {
+    provide { Native } {
+        let bitmap = if std.os.macos() {
+            let line = mac_label("FRONT",14,true,false,5.0,true) ?? { fail problem("Missing Core Text mask") }
+            move line.bitmap
+        } else {
+            // Padded alpha mask with stems and counters, independent of installed fonts.
+            let mask = blank(240,70)
+            for y in 10..60u32 {
+                for x in 20..220u32 {
+                    if x%40 < 10 || y < 18 { mask.pixels[(y*mask.w+x).to_u64()*4+3] = 255 }
+                }
+            }
+            move mask
+        }
+        let labels: Vec<CubeLabel> = [CubeLabel.new(move bitmap)]
+        let t = theme(Settings { theme:"gray" })
+        for scale in [1u32,2] {
+            let img = Camera {}.cube().paint(labels,120*scale,t,math.Vec3.ZERO)
+            let solid = 0u32
+            let partial = 0u32
+            for y in (54*scale)..(66*scale) {
+                for x in (37*scale)..(83*scale) {
+                    let red = texel(img,x,y)[0]
+                    if red > 168 { solid += 1 }
+                    else if red > 65 { partial += 1 }
+                }
+            }
+            assert solid > 20*scale*scale && partial > 15*scale
+        }
+    }
+}
+
+priv fn cube_bounds(v: Rect, zoom: f32, density: f32, floating_side: str) -> Rect {
+    // Leave the floating mode bar and the right-hand tool strip clear.
+    let offset = if floating_side == "left" { 52.0f32.min(v.h*0.5) } else { 0.0f32 }
+    let side = ((v.w*0.45).min(v.h-offset).min(120.0/zoom)*density).round()/density
+    let left = if floating_side == "bottom" { v.x } else { v.right()-side }
+    rect((left*density).round()/density,((v.y+offset)*density).round()/density,side,side)
+}
+
+test "direction cube and its picking rectangle stay together across floating and Retina layouts" {
+    let pane = rect(259.0,68.0,452.0,681.0)
+    for zoom in [1.0f32,1.25,1.5,2.0] {
+        for pixels in [1.0f32,1.25,1.5,2.0] {
+            let scale = pixels*zoom
+            let standard = cube_bounds(pane,zoom,scale,"")
+            let left = cube_bounds(pane,zoom,scale,"left")
+            let bottom = cube_bounds(pane,zoom,scale,"bottom")
+            assert left.w == standard.w && (left.w*scale-120.0*pixels).abs() < 0.001
+            assert (left.y-standard.y-52.0).abs()*scale < 1.0
+            assert (bottom.x-pane.x).abs() < 0.5 && bottom.y == standard.y
+            let nav = Navigation { box:left }
+            let .Some(hit) = nav.hit(Camera {},left.cx(),left.cy()) else { fail problem("Missing front face") }
+            assert hit.direction == math.Vec3.NEG_Z
+            assert nav.hit(Camera {},standard.cx(),standard.cy()).is_none()
+        }
+    }
 }
 
 pub fn Navigation.hit(n: Navigation, camera: Camera, x: f32, y: f32) -> Option<CubeHit> {
@@ -20,29 +130,26 @@ pub fn Navigation.hit(n: Navigation, camera: Camera, x: f32, y: f32) -> Option<C
 pub fn App.view_cube(mut a: App, mut ui: Ui) needs { Native, std.sys.Fs } {
     let v = a.volume
     a.nav.box = rect(0.0,0.0,0.0,0.0)
-    if v.w <= 0.0 || v.h <= 0.0 || a.placement.active { return }
-    // Cube size follows the window points, independently of interface zoom.
-    let side = (v.w*0.45).min(v.h).min(120.0/ui.scale)
-    if !a.hand && a.has_doc() {
-        let box = rect(v.right()-side,v.y,side,side)
-        a.nav.box = box
-        if a.nav.labels.w == 0 {
-            let file = join_path(a.paths.assets,"assets/icons/original/cube_sides.png")
-            a.nav.labels = png(read_file(file) ?? []) ?? blank(1,1)
-        }
-        let hover = math.Vec3.ZERO
-        if a.capture.is_empty() && a.dialog.is_empty() && a.popup.is_empty() && a.drag.is_empty() {
-            if a.nav.hit(a.camera,ui.mx,ui.my) is .Some(hit) { hover = hit.direction }
-        }
-        let size = (box.w*ui.pixel_scale).round().to_u32()
-        let key = "$size/${a.camera.yaw}/${a.camera.pitch}/${hover.x}/${hover.y}/${hover.z}/${ui.colors.accent}/${ui.colors.panel}"
-        if a.nav.last != key || !ui.sprites.contains("orientation") {
-            let img = a.camera.cube().paint(a.nav.labels,size,ui.colors,hover)
-            let _ = ui.upload("orientation",img)
-            a.nav.last = move key
-        }
-        ui.blit(ui.sprites.get("orientation") ?? Sprite {},box)
+    if v.w <= 0.0 || v.h <= 0.0 || a.placement.active || a.first_person() || !a.has_doc() { return }
+    let floating = a.s.layout == "floating" && a.toolbar && a.current_view() == 2
+    // Keep the cube at 120 window points. On Windows ui.scale also
+    // includes the display's DPI factor, which must survive rasterization.
+    let zoom = a.s.interface_zoom.to_f32()/100.0
+    let box = cube_bounds(v,zoom,ui.pixel_scale,if floating && a.capture.is_empty() { a.s.preview_side } else { "" })
+    a.nav.box = box
+    if a.nav.labels.is_empty() { a.nav.labels = ui.cube_labels() }
+    let hover = math.Vec3.ZERO
+    if a.capture.is_empty() && a.dialog.is_empty() && a.popup.is_empty() && a.drag.is_empty() {
+        if a.nav.hit(a.camera,ui.mx,ui.my) is .Some(hit) { hover = hit.direction }
     }
+    let size = (box.w*ui.pixel_scale).round().to_u32()
+    let key = CubeKey { size,yaw:a.camera.yaw,pitch:a.camera.pitch,hover,colors:ui.colors }
+    if a.nav.last != .Some(key) || !ui.sprites.contains("orientation") {
+        let img = a.camera.cube().paint(a.nav.labels,size,ui.colors,hover)
+        let _ = ui.upload("orientation",img)
+        a.nav.last = .Some(key)
+    }
+    ui.blit(ui.sprites.get("orientation") ?? Sprite {},box)
 }
 
 priv fn camera_buttons(v: Rect, cube: Rect, width: f32) -> Rect {
@@ -85,7 +192,7 @@ pub fn App.move_camera(mut a: App, host: Ui, dx: f32, dy: f32) {
     let scale = host.pixel_scale
     match a.drag {
         "rotate" => {
-            if a.hand && !a.placement.active { a.camera.turn(dx*scale,dy*scale) }
+            if a.first_person() { a.camera.turn(dx*scale,dy*scale) }
             else { a.camera.orbit(a.volume.w,dx,dy) }
         },
         "zoom" => a.camera.zoom(-dy*scale/16.0),

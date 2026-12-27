@@ -218,6 +218,32 @@ priv fn Ui.paint_widget(mut host: Ui, index: u64) needs { Native } {
     if text.handle != 0 { host.paint_image(text,rect(x+width,r.cy()-text.h*0.5,text.w,text.h),ink,alpha,(r.w-width).max(1.0)) }
 }
 
+// SDL's software renderer truncates the last partial tile (and sometimes
+// the tile before it) at fractional scales. Place each tile on the physical
+// pixel grid and clip the source of the final tile to match its destination.
+priv fn Ui.paint_tiles(host: Ui, tile: Sprite, box: Rect) needs { Native } {
+    if tile.w <= 0.0 || tile.h <= 0.0 { return }
+    let scale = host.pixel_scale
+    if scale == 1.0 {
+        let _ = Native.repeat_image(host.renderer,tile.handle,0,1.0,box.values())
+        return
+    }
+    let p = box.pixel_bounds(scale)
+    let y = p.y
+    while y < p.bottom() {
+        let h = tile.h.min(p.bottom()-y)
+        let x = p.x
+        while x < p.right() {
+            let w = tile.w.min(p.right()-x)
+            let src = [0.0f32,0.0,w,h]
+            let dest = [(x+0.001)/scale,(y+0.001)/scale,(w+0.001)/scale,(h+0.001)/scale]
+            let _ = Native.blit(host.renderer,tile.handle,.Some(src),dest)
+            x += tile.w
+        }
+        y += tile.h
+    }
+}
+
 fn Ui.paint_operations(mut host: Ui, first: u64, end: u64) needs { Native } {
     for i in first..end {
         let op = host.ops[i]
@@ -225,7 +251,7 @@ fn Ui.paint_operations(mut host: Ui, first: u64, end: u64) needs { Native } {
             .Fill { box,color,radius,alpha } => host.paint_rect(box,color,radius,alpha),
             .Image { sprite,box,tint,alpha,width } => host.paint_image(sprite,box,tint,alpha,width),
             .Component { index } => host.paint_widget(index),
-            .Tile { sprite,box } => { let _ = Native.repeat_image(host.renderer,sprite.handle,0,1.0,box.values()) },
+            .Tile { sprite,box } => host.paint_tiles(sprite,box),
             .Border { box,color,alpha } => {
                 host.ink(color,alpha)
                 let _ = Native.outline(host.renderer,box.values())

@@ -98,7 +98,7 @@ pub fn App.bar_items(a: App, name: str) -> Menu {
             m.item("Reset camera","reset-angle",0,false,true,"reset")
             m.rule()
             m.item("3D preview layout…","layout",0,false,true,"hybrid")
-            m.item(if a.detached { "Close 3D preview window" } else { "Open 3D preview window" },"preview",0,false,open,"external")
+            m.item(a.preview_label(),"preview",0,false,a.detached || open,"external")
             m.rule()
             m.item("Grid","grid",0,a.s.grid,true,"grid")
             m.item("Checkerboard","checker",0,a.s.checkerboard,true,"checker")

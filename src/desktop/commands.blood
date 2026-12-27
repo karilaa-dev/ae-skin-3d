@@ -2,7 +2,8 @@ namespace skin
 
 pub fn App.set_tool(mut a: App, index: u64) {
     if index >= 9 { return }
-    a.editor.end()
+    a.cancel_drag()
+    a.leave_notes()
     a.paint.tool = TOOLS[index]
     a.invalidate()
 }
@@ -15,10 +16,17 @@ pub fn App.set_brush(mut a: App, size: u32, circle: bool) {
     a.changed()
 }
 
-pub fn App.set_mode(mut a: App, index: u64) {
-    if index >= 3 { return }
+pub fn App.set_mode(mut a: App, ui: Ui, index: u64) needs { Native } {
+    if index >= 4 || (index == 3 && !a.supports_hands()) { return }
+    a.cancel_drag()
+    a.close_preview()
+    a.leave_notes()
+    a.notes.keep_sheet = false
+    if a.placement.active {
+        if index == 0 { return }
+        a.placement_action(ui,"place-done",0)
+    }
     a.s.view_mode = MODES[index].clone()
-    a.hand = false
     a.hover = .None
     a.changed()
 }
@@ -87,23 +95,18 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
         return
     }
     match id {
-        "tool" => a.set_tool(arg),
-        "mode" => { a.close_preview(); a.set_mode(arg) },
+        "tool" => {
+            if a.placement.active { a.placement_action(ui,"place-done",0) }
+            a.set_tool(arg)
+        },
+        "mode" => a.set_mode(ui,arg),
         "preview" => a.toggle_preview(ui)?,
         "cycle" => {
             let next = match a.current_view() { 0 => 1u64, 1 => 2, _ => 0 }
-            a.close_preview()
-            a.set_mode(next)
+            a.set_mode(ui,next)
         },
         "walk" => a.start_walk(ui)?,
-        "hand" => {
-            if a.has_doc() && a.model.supports_first_person(a.editor.docs[a.editor.active].width(),a.editor.docs[a.editor.active].height()) {
-                a.close_preview()
-                a.hand = true
-                a.s.view_mode = if a.hand { "first_person" } else { "perspective" }
-                a.changed()
-            }
-        },
+        "hand" => a.set_mode(ui,3),
         "refresh" => a.refresh(),
         "quick-new" => {
             a.chosen_model = if a.has_doc() { a.model.id.clone() } else { STEVE.clone() }
@@ -175,7 +178,7 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
             if a.has_doc() && !a.gallery { a.hover = .None; a.capture = id.clone(); a.invalidate() }
         },
         "screen-color" => a.pick_screen()?,
-        "reset-angle" => { a.frame_skin(); a.sheet = Sheet {} },
+        "reset-angle" => a.reset_angle(),
         "ink" => { a.choose_ink(arg == 1) },
         "swap" => {
             let c = a.paint.primary
@@ -333,10 +336,9 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
             a.sync_document()?
         },
         "arrange" => {
-            a.close_preview()
+            a.set_mode(ui,2)
             a.s.preview_side = if arg >= 4 { "top" } else { SIDES[arg].clone() }
             if arg >= 4 { a.s.preview_fraction = 0.5 }
-            a.set_mode(2)
         },
         "parts" => {
             if a.has_doc() {
@@ -435,5 +437,44 @@ test "opening menus and changing display settings reuse the composed skin pixels
         assert a.render && a.preview.dirty && !a.image_dirty
         a.command(mut host,"skin-layers")?
         assert a.image_dirty
+    }
+}
+
+test "Hybrid, detached preview, Notes and first person share one effective view" {
+    provide { std.sys.Host,Native,FileMove,std.os.Libc,ui.desktop.DesktopSys,ui.desktop.Host.Live } {
+        let paths = Paths { config:"",data:"",database:"",cache:"",assets:"" }
+        let host = Ui { window:0,id:1,renderer:0,root:"",regular:"",bold:"" }
+        let a = App { paths:move paths,s:Settings {},catalog:[],grass:blank(0,0),model:Model { id:STEVE } }
+        let _ = a.editor.open("Test",Project.new("Base",blank(64,64)),true,false)
+        a.s.preview_fraction = 0.34
+        a.command(mut host,"arrange",2)?
+        a.show_menu("layout")
+        let menu = a.menu()
+        assert menu.rows.len() == 6 && menu.rows[3].label == "3D on left" && menu.rows[3].checked
+        assert menu.rows[5].id == "preview" && menu.rows[5].label == "Open 3D preview window"
+        a.detached = true
+        assert a.menu().rows[5].label == "Return 3D to editor" && !a.menu().rows[3].checked
+        assert a.current_view() == 1 && a.s.view_mode == "hybrid"
+        a.popup = ""
+        a.command(mut host,"mode",2)?
+        assert !a.detached && a.current_view() == 2 && a.s.preview_side == "left" && a.s.preview_fraction == 0.34
+        a.command(mut host,"notes")?
+        assert a.current_view() == 1 && a.pane == "notes" && a.s.view_mode == "hybrid"
+        a.command(mut host,"tool",1)?
+        assert a.current_view() == 1 && a.pane == "layers"
+        a.command(mut host,"cycle")?
+        assert a.current_view() == 2 && !a.notes.keep_sheet
+        a.command(mut host,"arrange",4)?
+        assert a.s.preview_side == "top" && a.s.preview_fraction == 0.5
+        a.command(mut host,"hand")?
+        a.camera = Camera { yaw:1.0,look:math.Vec2.new(0.4,0.2),distance:48.0 }
+        a.sheet.zoom = 1.8
+        a.command(mut host,"reset-angle")?
+        assert a.first_person() && a.camera.look == math.Vec2.ZERO
+        assert a.camera.yaw == 1.0 && a.camera.distance == 48.0 && a.sheet.zoom == 1.8
+        a.command(mut host,"notes")?
+        assert !a.first_person() && a.options().hand == .None && a.s.view_mode == "first_person"
+        a.command(mut host,"mode",0)?
+        assert a.current_view() == 0 && a.pane == "layers" && !a.notes.keep_sheet
     }
 }

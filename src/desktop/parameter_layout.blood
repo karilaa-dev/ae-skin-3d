@@ -41,7 +41,7 @@ priv fn OptionLine.place(mut line: OptionLine, w: f32, h: f32 = 28.0) -> Rect {
 pub fn App.option_hint(a: App) -> str {
     if a.layered() && a.pane == "notes" { return "Right-drag to pan, scroll to zoom" }
     if a.paint.tool == .Dropper { return "Click for primary, Shift-click for secondary" }
-    if a.hand { return "Drag to look around" }
+    if a.first_person() { return "Drag to look around" }
     if a.current_view() == 1 { return "Drag to pan, scroll to zoom" }
     "Drag to orbit, middle-drag to pan, scroll to zoom"
 }
@@ -55,8 +55,8 @@ priv fn effect_width(label: f32, room: f32) -> f32 {
 pub fn App.option_rows(a: App, mut host: Ui, room: f32, p: Parameters, floating: bool = false) -> OptionRows needs { Native } {
     let scene = if floating { 0.0f32 } else { p.model_width+38.0 }
     if !floating {
-        if a.hand || p.lighting { scene += 9.0 }
-        if a.hand { scene += 274.0 }
+        if a.first_person() || p.lighting { scene += 9.0 }
+        if a.first_person() { scene += 274.0 }
         if p.lighting { scene += if !p.folded { 368.0f32 } else if a.world.is_some() { 100.0f32 } else { 76.0f32 } }
     }
     let out = OptionRows {}
