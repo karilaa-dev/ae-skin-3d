@@ -118,6 +118,33 @@ test "detached walk cameras keep the pose and normal lengths independent of the 
     }
 }
 
+test "walking keeps sleeves and trouser overlays on their own joints" {
+    provide { std.sys.Host } {
+        for name in ["Steve","Alex"] {
+            let model = load_model("assets/Models/Players/$name.xml","Players/$name")?
+            let opt = ViewOptions { swing:0.25 }
+            let walk = Walker.new(walk_floor()?,[0.5,1.0,0.5],math.Vec2.ZERO).view()
+            walk.gait = 0.8
+            walk.stride = 0.9
+            for crouch in [false,true] {
+                walk.crouching = crouch
+                let pairs = 0u32
+                for limb in model.parts {
+                    if limb.kind != "LeftLeg" && limb.kind != "RightLeg" &&
+                       limb.kind != "LeftArm" && limb.kind != "RightArm" { continue }
+                    let pose = avatar_pose(limb,model,opt,walk,false)
+                    for layer in model.parts {
+                        if layer.kind != "${limb.kind}Armor" { continue }
+                        assert avatar_pose(layer,model,opt,walk,false) == pose
+                        pairs += 1
+                    }
+                }
+                assert pairs == 4
+            }
+        }
+    }
+}
+
 test "camera orbit pan zoom hand transforms and texture zoom are independent" {
     let c = Camera {}
     c.orbit(930.0,130.0,48.0)

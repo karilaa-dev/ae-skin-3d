@@ -117,7 +117,8 @@ pub fn App.pump(mut a: App, mut ui: Ui, idle: i32 = 65) needs { Native,FileMove,
     if std.os.linux() && (a.clipboard_active || dragging) {
         while Native.gtk_events_pending() != 0 { let _ = Native.gtk_iterate(0) }
     }
-    let wait = if dragging || a.wayland.source != 0 || a.walk.active.is_some() { 8i32 } else if animating || moving { 14i32 } else { idle }
+    let walking = a.walk.active.is_some() && !a.walk.suspended
+    let wait = if dragging || a.wayland.source != 0 || walking { 8i32 } else if animating || moving { 14i32 } else { idle }
     let _ = a.poll_inputs(mut ui,wait,false)
     if a.config_dirty && a.drag.is_empty() {
         if (try a.store()) is .Err(err) { a.message(err.message); a.config_dirty = false }

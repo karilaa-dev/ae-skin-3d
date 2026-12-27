@@ -11,6 +11,7 @@ pub struct PausedWalk {
 
 pub struct Walkthrough {
     pub active: Option<Walker> = .None
+    pub suspended: bool = false
     pub paused: Map<str,PausedWalk> = Map.new<str,PausedWalk>()
     pub keys: WalkInput = WalkInput {}
     pub tick: u64 = 0
@@ -113,28 +114,53 @@ pub fn App.start_walk(mut a: App, ui: Ui) needs { Native } fails { Error } {
     a.invalidate()
 }
 
-pub fn App.pause_walk(mut a: App, ui: Ui) needs { Native } {
+// Switching applications releases input but keeps the walk and F5 camera.
+// Drop held keys and pending jumps since their releases may go to another app.
+priv fn App.suspend_walk(mut a: App, ui: Ui) needs { Native } {
+    if a.walk.suspended { return }
     let .Some(player) = a.walk.active else { return }
     let _ = Native.relative(ui.window,false)
-    if a.world is .Some(world) {
-        player.pause(world)
+    if a.world is .Some(world) { player.pause(world) }
+    a.walk.active = .Some(player)
+    a.walk.suspended = true
+    a.walk.keys = WalkInput {}
+    a.walk.attack = .None
+    a.paint.shift = false
+    a.swing = 0.0
+    a.redraw_view()
+}
+
+pub fn App.pause_walk(mut a: App, ui: Ui) needs { Native } {
+    a.suspend_walk(ui)
+    let .Some(player) = a.walk.active else { return }
+    if a.world.is_some() {
         a.camera.look = math.Vec2.new(0.0,player.look.y)
         a.walk.paused.insert(a.s.scene_key(),PausedWalk {
             player,origin:vector3(a.s.scene_position),rotation:vector3(a.s.scene_rotation)
         })
     }
     a.walk.active = .None
-    a.walk.keys = WalkInput {}
-    a.walk.attack = .None
-    a.paint.shift = false
-    a.swing = 0.0
+    a.walk.suspended = false
     a.invalidate()
 }
 
 pub fn App.walk_event(mut a: App, ui: Ui, e: Event) needs { Native } {
     let .Some(p) = a.walk.active else { return }
-    if e.kind == BLUR || (e.kind == KEY_DOWN && e.key == 27) { a.pause_walk(ui); return }
+    if e.kind == BLUR { a.suspend_walk(ui); return }
     if e.kind == EXPOSED || e.kind == RESIZED { a.invalidate(); return }
+    if a.walk.suspended {
+        if e.kind != FOCUS { return }
+        if !Native.relative(ui.window,true) {
+            a.pause_walk(ui)
+            a.message("Could not capture the mouse")
+            return
+        }
+        a.walk.suspended = false
+        a.walk.tick = Native.ticks()
+        a.redraw_view()
+        return
+    }
+    if e.kind == KEY_DOWN && e.key == 27 { a.pause_walk(ui); return }
     if e.kind == MOTION {
         let c = Camera { look: p.look }
         c.turn(e.dx,e.dy)
@@ -171,6 +197,7 @@ pub fn App.walk_event(mut a: App, ui: Ui, e: Event) needs { Native } {
 }
 
 pub fn App.advance_walk(mut a: App) needs { Native } {
+    if a.walk.suspended { return }
     let .Some(p) = a.walk.active else { return }
     let .Some(world) = a.world else { return }
     let now = Native.ticks()

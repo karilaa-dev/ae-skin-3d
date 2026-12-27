@@ -591,7 +591,22 @@ def verify_placement(binary):
 
 def verify_walkthrough(binary):
     scene = ROOT / "tests/fixtures/scene-details.litematic"
-    with editor(binary, scene="litematica", litematic_path=str(scene),
+
+    def add_boots(folder):
+        # A bare outer layer hides a legwear/arm joint mix-up. Put bright
+        # pixels only on the two cuffs so we can locate them in both views.
+        path = folder / "Hero.png"
+        with Image.open(path) as skin:
+            tags = PngImagePlugin.PngInfo()
+            tags.add_text("Model", skin.info["Model"])
+            tags.add_text("ModelChecked", "1")
+            dressed = skin.convert("RGBA")
+        for y in (44, 60):
+            dressed.paste((255, 0, 255, 255), (0, y, 16, y + 4))
+        dressed.save(path, pnginfo=tags)
+        return path.name
+
+    with editor(binary, prepare=add_boots, scene="litematica", litematic_path=str(scene),
                 scene_position=[0, 0, 0], scene_position_set=True, infinite_mouse=False) as app:
         app.expect(300, 200, (179, 207, 255), "custom scene")
 
@@ -610,7 +625,7 @@ def verify_walkthrough(binary):
         xdotool("key", "F5")
         # Sample a patch of the blue-green shirt. The idle pose moves slightly.
         def rear_view():
-            shirt = app.image(704, 517, 20, 20)
+            shirt = app.image(704, 500, 20, 20)
             return all(r < 10 and 90 < g < 158 and abs(g - b) < 8
                        for (r, g, b) in (shirt.getpixel(point) for point in [(0, 0), (9, 8), (19, 19)]))
 
@@ -621,12 +636,56 @@ def verify_walkthrough(binary):
             return any(g > 215 and b < 24 and r > 140 for _, (r, g, b) in area.getcolors(74 * 29))
 
         wait_for(lit_sign, "glowing sign on the platform")
+
+        def boots_on_feet():
+            body = app.image(664, 530, 100, 100)
+
+            def boot(x, y):
+                r, g, b = body.getpixel((x - 664, y - 530))
+                return r > 90 and g < 5 and b > 90
+
+            return boot(702, 617) and boot(727, 617) and not boot(679, 545) and not boot(750, 545)
+
+        wait_for(boots_on_feet, "legwear on the feet in rear view")
+        # Xvfb has no Alt-Tab switcher. Move keyboard focus to the desktop,
+        # then back to the editor, just as a window manager would.
+        info = subprocess.check_output(["xwininfo", "-root", "-int"], text=True)
+        root = info.split("Window id: ")[1].split()[0]
+        xdotool("windowfocus", "--sync", root)
+        time.sleep(0.25)
+        assert rear_view(), "focus loss left walk mode"
+        xdotool("windowfocus", "--sync", app.window)
+        xdotool("key", "F5")
+        wait_for(lambda: app.color(715, 450, (127, 84, 64), 32), "front camera after focus returns")
+        wait_for(boots_on_feet, "legwear on the feet in front view")
+        xdotool("key", "F5")
+        app.expect(715, 450, inverted_sky, "first person after cycling the walk camera")
+        xdotool("key", "F5")
+        wait_for(rear_view, "rear camera before moving")
+
+        def platform():
+            return app.image(290, 460, 320, 220).tobytes()
+
+        # Noclip removes ground collision as a possible reason for stopping.
+        # Let the flight FOV settle before comparing the wooden platform.
         xdotool("key", "n")
+        time.sleep(1.25)
+        initial = platform()
         xdotool("keydown", "w")
         try:
             time.sleep(0.25)
+            xdotool("windowfocus", "--sync", root)
         finally:
             xdotool("keyup", "w")
+        # The editor never receives the physical W release.
+        time.sleep(0.2)
+        still = platform()
+        assert still != initial, "W did not move the player"
+        time.sleep(0.25)
+        assert platform() == still, "walk advanced while unfocused"
+        xdotool("windowfocus", "--sync", app.window)
+        time.sleep(0.35)
+        assert platform() == still, "stuck movement or a camera jump after regaining focus"
         xdotool("key", "Escape")
         app.expect(715, 450, inverted_sky, "pause and release mouse")
         # The player remains where they stopped even if a skin tab is replaced.

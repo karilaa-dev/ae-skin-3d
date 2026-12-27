@@ -16,7 +16,8 @@ pub fn avatar_pose(part: Part, model: Model, opt: ViewOptions, view: WalkView, a
     } else if part.kind == "Head" || part.kind == "Helmet" {
         angles = math.Vec3.new(view.heading.y,wrap_angle(view.heading.x-view.body),0.0)
         if view.crouching { offset.y = 4.2 }
-    } else if part.kind.contains("Arm") {
+    } else if part.kind == "RightArm" || part.kind == "RightArmArmor" ||
+              part.kind == "LeftArm" || part.kind == "LeftArmArmor" {
         offset = math.Vec3.new(-5.0*twist.cos()*side,2.0,5.0*twist.sin()*side)
         angles = math.Vec3.new(-gait*side,twist,0.0)
         if side < 0.0 { angles.x += twist }
@@ -30,7 +31,8 @@ pub fn avatar_pose(part: Part, model: Model, opt: ViewOptions, view: WalkView, a
         if view.crouching { offset.y += 3.2; angles.x += 0.4 }
         angles.z += side*((view.age*0.09).cos()*0.05+0.05)
         angles.x += side*(view.age*0.067).sin()*0.05
-    } else if part.kind.contains("Leg") {
+    } else if part.kind == "RightLeg" || part.kind == "RightLegArmor" ||
+              part.kind == "LeftLeg" || part.kind == "LeftLegArmor" {
         offset = math.Vec3.new(-1.9*side,12.0,if view.crouching { 4.0 } else { 0.0 })
         angles = math.Vec3.new(1.4*gait*side,0.005*side,0.005*side)
     } else { return part.pose }
