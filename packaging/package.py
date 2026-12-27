@@ -25,9 +25,11 @@ def build_app(app, executable, version):
     resources = contents / "Resources"
     resources.mkdir()
     copy_resources(resources)
-    # Existing releases look for these exact bundle and icon paths when validating updates.
+    # Let iconutil encode the small icons. PNG in icp4/icp5 can look fine in
+    # Preview but render as noise in Finder. Older updaters require this path.
+    subprocess.run(["/usr/bin/iconutil", "-c", "icns", "-o", resources / "MCSkin3D.icns",
+                    ROOT / "packaging/ae-skin-3d.iconset"], check=True)
     # Finder localizes the matching on-disk bundle name via InfoPlist.strings.
-    shutil.copyfile(ROOT / "packaging/ae-skin-3d.icns", resources / "MCSkin3D.icns")
     localized = resources / "en.lproj"
     localized.mkdir()
     with (localized / "InfoPlist.strings").open("wb") as strings:

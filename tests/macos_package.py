@@ -7,9 +7,24 @@ import plistlib
 from pathlib import Path
 import shutil
 import signal
+import struct
 import subprocess
 import tempfile
 import time
+
+
+def verify_icon(icon, directory):
+    # Preview can decode standalone PNG chunks that Finder renders as noise.
+    # Check the installed bundle using the system's icon family decoder.
+    assert icon.name == "MCSkin3D.icns", "The updater requires this icon path"
+    iconset = directory / "decoded.iconset"
+    subprocess.run(["/usr/bin/iconutil", "-c", "iconset", "-o", iconset, icon], check=True)
+    for points in (16, 32, 128, 256, 512):
+        for scale, suffix in ((1, ""), (2, "@2x")):
+            path = iconset / f"icon_{points}x{points}{suffix}.png"
+            image = path.read_bytes()
+            assert image.startswith(b"\x89PNG\r\n\x1a\n"), path
+            assert struct.unpack_from(">II", image, 16) == (points * scale,) * 2, path
 
 
 def await_window(process, marker):
@@ -170,7 +185,9 @@ def verify(dmg, signed):
         assert metadata["CFBundleIdentifier"] == "org.furryllc.aeskin3d"
         assert metadata["CFBundleName"] == "AE Skin 3D"
         assert metadata["CFBundleDisplayName"] == app.stem
-        assert (resources / metadata["CFBundleIconFile"]).stat().st_size > 0
+        verify_icon(resources / metadata["CFBundleIconFile"], directory)
+        subprocess.run(["/usr/bin/swift", Path(__file__).with_name("macos_icon.swift"), app],
+                       check=True, timeout=120)
         strings = plistlib.loads((resources / "en.lproj/InfoPlist.strings").read_bytes())
         assert strings["CFBundleDisplayName"] == "AE Skin 3D"
         finder_name = subprocess.check_output([

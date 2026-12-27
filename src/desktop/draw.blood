@@ -242,6 +242,18 @@ test "Windows display scaling fits setup and the editor on a small desktop" {
     assert window_fit(1.0,false,1024,728)[2] == 680.0
 }
 
+priv fn set_window_icon(window: u64, root: str) needs { Native, std.sys.Fs } {
+    // On Cocoa, SDL_SetWindowIcon overrides the whole app's Dock icon.
+    // Keep the bundle's multiple resolutions even when a preview opens.
+    if std.os.macos() && exists(join_path(root,"MCSkin3D.icns")) { return }
+    let bytes = read_file(join_path(root,"packaging/ae-skin-3d.png")) ?? { return }
+    let img = png(bytes) ?? { return }
+    let surface = Native.surface(img.w.to_i32(),img.h.to_i32(),RGBA32,img.pixels,img.w.to_i32()*4)
+    if surface == 0 { return }
+    let _ = Native.set_icon(window,surface)
+    Native.release_surface(surface)
+}
+
 pub fn Ui.create(root: str, title: str, w: i32, h: i32, preview: bool = false, setup: bool = false) -> Ui needs { Native, std.sys.Fs } fails { Error } {
     let regular = system_font(false)?
     let bold = system_font(true) ?? regular.clone()
@@ -264,12 +276,7 @@ pub fn Ui.create(root: str, title: str, w: i32, h: i32, preview: bool = false, s
     let _ = Native.min_size(window,if setup { w } else if preview { 190 } else { 700 },if setup { h } else if preview { 220 } else { 470 })
     let display_scale = if std.os.windows() && !preview { Native.display_scale(window).max(1.0) } else { 1.0f32 }
     let layout_scale = if std.os.windows() && !preview { windows_size(window,setup,display_scale,true) } else { 1.0f32 }
-    if (try read_file(join_path(root,"packaging/ae-skin-3d.png"))).ok() is .Some(bytes) {
-        if (try png(bytes)).ok() is .Some(img) {
-            let surface = Native.surface(img.w.to_i32(),img.h.to_i32(),RGBA32,img.pixels,img.w.to_i32()*4)
-            if surface != 0 { let _ = Native.set_icon(window,surface); Native.release_surface(surface) }
-        }
-    }
+    set_window_icon(window,root)
     Ui { window,setup,display_scale,layout_scale,kit:Toolkit.new(Native.window_id(window),w.to_f32(),h.to_f32()),id: Native.window_id(window),renderer,gpu: if setup { Gpu {} } else { Gpu.open(renderer,root) },regular: move regular,bold: move bold,root: root.clone(),w: w.to_f32(),h: h.to_f32() }
 }
 
