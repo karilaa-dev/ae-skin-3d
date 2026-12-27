@@ -613,7 +613,7 @@ pub fn App.gallery_down(mut a: App, ui: Ui, e: Event, id: str, arg: u64) needs {
     }
     if id == "gallery-space" { return }
     if (id == "card" || id == "gallery-node") && arg < a.library.len() && a.library[arg].kind == .Folder {
-        a.start_folder_drag(ui,arg)
+        a.start_item_drag(ui,"start-folder",arg)
         return
     }
     if id == "gallery-check" || (e.ctrl || e.secondary_mod) && id == "card" {
@@ -622,11 +622,7 @@ pub fn App.gallery_down(mut a: App, ui: Ui, e: Event, id: str, arg: u64) needs {
     }
     a.gallery_select(arg)?
     if e.clicks > 1 { a.gallery_command("gallery-open",arg)? }
-    else if id == "card" {
-        a.drag_path = a.browser.selection.clone()
-        a.drag = "start-entry"
-        a.drag_box = rect(ui.mx,ui.my,1.0,1.0)
-    }
+    else if id == "card" { a.start_item_drag(ui,"start-entry",arg) }
 }
 
 test "a refreshed gallery project preserves its preview preset by name" {

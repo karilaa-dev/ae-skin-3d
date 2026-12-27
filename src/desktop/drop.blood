@@ -85,18 +85,33 @@ pub fn App.pointer_entry(mut a: App, ui: Ui, e: Event, index: u64) needs { std.s
         return
     }
     a.open_entry(index,e.clicks > 1)?
-    if a.library[index].depth > 0 {
-        a.drag_path = path.clone()
-        a.drag = "start-entry"
-        a.drag_box = rect(ui.mx,ui.my,1.0,1.0)
-    }
+    if a.library[index].depth > 0 { a.start_item_drag(ui,"start-entry",index) }
 }
 
-pub fn App.drag_entry(mut a: App, ui: Ui) needs { Native } {
-    if a.drag == "start-entry" || a.drag == "start-folder" {
+pub fn App.start_item_drag(mut a: App, ui: Ui, kind: str, arg: u64) {
+    if kind == "start-entry" || kind == "start-folder" {
+        if arg >= a.library.len() { return }
+        a.drag_path = a.library[arg].path.clone()
+    }
+    a.drag_arg = arg
+    a.drag = kind.clone()
+    a.drag_box = rect(ui.mx,ui.my,1.0,1.0)
+}
+
+pub fn App.drag_item(mut a: App, ui: Ui) needs { Native } {
+    if a.drag != "entry" {
         if (ui.mx-a.drag_box.x).abs()+(ui.my-a.drag_box.y).abs() < 6.0 { return }
-        if a.s.skin_directories.contains(a.drag_path) { return }
-        a.drag = "entry"
+        match a.drag {
+            "start-layer" => { a.drag = "layer" },
+            "start-swatch" => { a.drag = "swatch" },
+            "start-entry" | "start-folder" => {
+                if a.s.skin_directories.contains(a.drag_path) { return }
+                a.drag = "entry"
+            },
+            _ => { return },
+        }
+        a.after_item_drag = true
+        if a.drag != "entry" { return }
     }
     let path = ""
     if ui.target(ui.mx,ui.my) is .Some(item) {
@@ -105,6 +120,27 @@ pub fn App.drag_entry(mut a: App, ui: Ui) needs { Native } {
         }
     }
     if a.drag_over != path { a.drag_over = move path; a.hover_since = Native.ticks() }
+}
+
+test "a click stays a click until a layer or saved color is dragged" {
+    provide { Native } {
+        let paths = Paths { config:"",data:"",database:"",cache:"",assets:"" }
+        let host = Ui { window:0,id:1,renderer:0,root:"",regular:"",bold:"" }
+        let a = App { paths:move paths,s:Settings {},catalog:[],grass:blank(0,0) }
+        for kind in ["layer","swatch"] {
+            host.mx = 112.0
+            host.my = 138.0
+            a.start_item_drag(host,"start-$kind",5)
+            host.mx += 2.0
+            a.drag_item(host)
+            assert a.drag == "start-$kind"
+            host.my -= 12.0
+            a.drag_item(host)
+            assert a.drag == kind && a.drag_arg == 5
+            a.cancel_drag()
+            assert a.drag.is_empty()
+        }
+    }
 }
 
 /// Losing keyboard focus ends edits but must never apply a pending move
@@ -125,7 +161,7 @@ pub fn App.end_drag(mut a: App, ui: Ui, e: Event) needs { Native,FileMove, std.s
     a.drag_button = 0
     // A folder may have expanded under the pointer since the last motion.
     // Resolve the destination against the actual release coordinates.
-    if a.drag == "entry" { a.drag_entry(ui) }
+    if a.drag == "entry" { a.drag_item(ui) }
     if a.drag == "note-draw" || a.drag == "note-move" || a.drag == "note-resize" {
         if (try a.finish_note(ui)) is .Err(err) { a.drag = ""; fail problem(err.message) }
     }
@@ -165,7 +201,7 @@ pub fn App.end_drag(mut a: App, ui: Ui, e: Event) needs { Native,FileMove, std.s
     }
     if drag == "layer" {
         if ui.target(ui.mx,ui.my) is .Some(target) {
-            if target.id == "layer-select" || target.id == "layer-visible" {
+            if target.id == "layer-select" || target.id == "layer-visible" || target.id == "layer-edit" {
                 a.layer_command(ui,"layer-move",target.arg)?
             }
         }

@@ -52,9 +52,10 @@ pub fn App.explorer(mut a: App, mut ui: Ui, area: Rect) needs { Native, std.sys.
     let shift = if room < size { offset.min(EXPLORER_HEADER) } else { 0.0f32 }
     let scroll = offset-shift
     let top = area.y-shift
-    let title = ui.shortened(ui.tr("Skin explorer"),w-112.0)
+    let project = a.layered()
+    let title = ui.shortened(ui.tr("Skin explorer"),w-if project { 82.0f32 } else { 112.0f32 })
     ui.text(title,12.0,top+18.0,t.text)
-    ui.icon_button(rect(w-94.0,top+4.0,28.0,28.0),"gallery","gallery","Skin gallery")
+    if !project { ui.icon_button(rect(w-94.0,top+4.0,28.0,28.0),"gallery","gallery","Skin gallery") }
     ui.icon_button(rect(w-64.0,top+4.0,28.0,28.0),"refresh","refresh","Refresh library")
     ui.icon_button(rect(w-34.0,top+4.0,28.0,28.0),if a.reverse_sort { "sort-desc" } else { "sort-asc" },"reverse-sort","Reverse sort order")
     let search = rect(12.0,top+38.0,w-24.0,24.0)
@@ -206,6 +207,7 @@ pub fn App.draw(mut a: App, mut ui: Ui) needs { Native, std.sys.Fs } {
     if !a.popup.is_empty() { a.draw_menu(mut ui) }
     if a.walk.active.is_some() { a.walk_overlay(mut ui) }
     else if a.drag.is_empty() { ui.tooltip() }
+    else { a.drag_preview(mut ui) }
     ui.cursor(a.cursor_kind(ui))
     ui.end()
     if !a.capture.is_empty() { a.snapshot = std.mem.replace(mut ui.shot,blank(0,0)) }

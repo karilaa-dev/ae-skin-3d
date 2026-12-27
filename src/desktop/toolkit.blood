@@ -275,6 +275,7 @@ pub fn control_ratio(width: f32, x: f32) -> f32 {
 /// Resolve the cursor against the same clipped regions that handle input.
 pub fn App.cursor_kind(a: App, host: Ui) -> u32 {
     if a.walk.active.is_some() { return 0 }
+    if a.drag == "layer" || a.drag == "swatch" || a.drag == "entry" { return 0 }
     if host.target(host.mx,host.my) is .Some(target) {
         match target.id {
             "sidebar-width" | "gallery-divider" => { return 7 },

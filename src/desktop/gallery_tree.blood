@@ -53,10 +53,3 @@ pub fn App.gallery_tree(mut a: App, mut ui: Ui, area: Rect) needs { Native,std.s
         ui.rounded(rect(list.right()+1.0,list.y+list.h*a.browser.tree_scroll/total,3.0,list.h*list.h/total),t.muted,2.0,128)
     }
 }
-
-pub fn App.start_folder_drag(mut a: App, ui: Ui, index: u64) {
-    if index >= a.library.len() { return }
-    a.drag_path = a.library[index].path.clone()
-    a.drag = "start-folder"
-    a.drag_box = rect(ui.mx,ui.my,1.0,1.0)
-}

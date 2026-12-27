@@ -7,26 +7,32 @@ pub fn App.project_panel(mut a: App, mut host: Ui, box: Rect) needs { Native, st
     let explore = a.pane == "explorer"
     let notes = a.pane == "notes"
     let y = box.y+4.0
-    host.icon_button(rect(4.0,y,30.0,30.0),"folder","project-explorer","Skin explorer",explore)
+    // Reserve the Notes visibility button on every pane so the tabs stay put.
+    let step = ((box.w-10.0)/6.0).floor().min(32.0)
+    host.icon_button(rect(box.x+4.0,y,step-2.0,30.0),"folder","project-explorer","Skin explorer",explore)
+    host.icon_button(rect(box.x+4.0+step,y,step-2.0,30.0),"gallery","gallery","Skin gallery")
     let labels = ["Layers","Presets","Notes"]
-    let widths = [host.width(host.tr("Layers"))+22.0,host.width(host.tr("Presets"))+22.0,host.width(host.tr("Notes"))+22.0]
+    let widths = [host.width(host.tr("Layers")),host.width(host.tr("Presets")),host.width(host.tr("Notes"))]
     let all = widths[0]+widths[1]+widths[2]
-    let scale = ((box.w-76.0)/all).min(1.0)
-    host.rounded(rect(38.0,y+1.0,all*scale+2.0,28.0),t.canvas,6.0)
-    let x = 40.0f32
+    let x = box.x+8.0+2.0*step
+    let room = box.right()-step-2.0-x
+    let padding = ((room-all)/3.0).min(22.0)
+    let compact = padding < 7.0
+    let total = if compact { room.min(96.0) } else { all+padding*3.0 }
+    host.rounded(rect(x-2.0,y+1.0,total+2.0,28.0),t.canvas,6.0)
     for j in 0..3u64 {
-        let width = widths[j]*scale
+        let width = if compact { total/3.0 } else { widths[j]+padding }
         let id = ["layers-pane","presets-pane","notes"][j]
         let active = a.pane == ["layers","presets","notes"][j]
         let cell = rect(x,y+3.0,width-2.0,24.0)
-        if scale < 0.77 {
+        if compact {
             host.icon_button(cell,["project","controls","note-ink"][j],id,labels[j],active,0,true,14.0,true)
         } else { host.press(cell,labels[j],id,.Segment,0,active) }
         x += width
     }
     if notes {
         let visible = a.editor.docs[a.editor.active].project.show_overlays
-        host.icon_button(rect(box.right()-29.0,y,26.0,30.0),if visible { "eye" } else { "eye-off" },"note-show","Show notes and references")
+        host.icon_button(rect(box.right()-step,y,step-4.0,30.0),if visible { "eye" } else { "eye-off" },"note-show","Show notes and references")
     }
     host.fill(rect(box.x,box.y+38.0,box.w,1.0),t.line)
     let area = rect(box.x,box.y+39.0,box.w,(box.h-39.0).max(0.0))
@@ -84,6 +90,11 @@ priv fn App.layer_panel(mut a: App, mut host: Ui, area: Rect) needs { Native, st
         host.head("layer/$j",project_thumbnail(a.editor.docs[i].project.layers[k].texture),thumb)
         host.text(a.editor.docs[i].project.layers[k].name,r.x+64.0,r.cy(),if visible { t.text } else { t.muted },13,false,r.w-99.0)
         host.icon_button(rect(r.right()-33.0,r.y+2.0,28.0,30.0),"rename","layer-edit","Rename layer",false,k, true,15.0)
+        // The stack is displayed top first. Removing the source shifts the
+        // destination one slot, so the insertion edge depends on direction.
+        if a.drag == "layer" && k != active && host.over(r) && a.editor.docs[i].project.layers[active].id == a.drag_arg {
+            host.fill(rect(r.x+2.0,if k > active { r.y } else { r.bottom()-2.0 },r.w-4.0,2.0),t.accent)
+        }
     }
     let at = start+rows+16.0
     let hint = if a.layers.ids.len() < 2 {

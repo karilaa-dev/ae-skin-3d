@@ -137,6 +137,7 @@ pub struct App {
     pub render_micros: u64 = 0
     pub sheet_micros: u64 = 0
     pub drag: str = ""
+    pub after_item_drag: bool = false
     pub drag_sheet: bool = false
     pub drag_button: u8 = 0
     pub drag_arg: u64 = 0

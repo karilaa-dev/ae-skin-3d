@@ -214,15 +214,16 @@ priv fn App.mouse_down(mut a: App, mut ui: Ui, e: Event) needs { Native,FileMove
                 a.select_layer(arg,e.ctrl || e.secondary_mod,e.shift,e.button == 3)
                 if e.button == 3 { a.show_menu("layer-more") }
                 else if e.clicks > 1 { a.command(mut ui,"layer-rename")? }
-                else { a.drag = "layer" }
+                else if a.layered() && a.editor.docs[a.editor.active].project.active == arg {
+                    a.start_item_drag(ui,"start-layer",a.drag_arg)
+                }
             },
             "swatch" => {
                 if e.button == 3 { a.pick_swatch(arg,true) }
                 else if e.clicks > 1 { a.selected_swatch = .Some(arg); a.command(mut ui,"rename-swatch")? }
                 else {
                     a.command(mut ui,id,arg)?
-                    a.drag_arg = arg
-                    a.drag = "swatch"
+                    a.start_item_drag(ui,"start-swatch",arg)
                 }
             },
             "tab" => {
@@ -330,7 +331,7 @@ priv fn App.motion(mut a: App, mut ui: Ui, e: Event) needs { Native } {
         },
         "select-text" => a.select_at(mut ui,true,true),
         "picker-select" => point_field(mut a.picker.search,mut ui,a.drag_box,true,true),
-        "start-entry" | "start-folder" | "entry" => a.drag_entry(ui),
+        "start-entry" | "start-folder" | "start-layer" | "start-swatch" | "entry" => a.drag_item(ui),
         "note-draw" | "note-move" | "note-resize" => a.drag_note(ui.mx,ui.my),
         "surface" | "axis" => a.place_drag(ui.mx,ui.my,e.shift),
         "paint" => a.stroke(ui.mx,ui.my),
@@ -486,7 +487,7 @@ pub fn App.handle(mut a: App, mut ui: Ui, e: Event) needs { Native,FileMove, ui.
     }
     if e.kind == KEY_DOWN && e.key == 27 {
         let pending_drop = match a.drag {
-            "entry" | "start-entry" | "start-folder" | "layer" | "swatch" => true,
+            "entry" | "start-entry" | "start-folder" | "layer" | "start-layer" | "swatch" | "start-swatch" => true,
             _ => false,
         }
         if pending_drop || a.camera_drag() {
@@ -605,6 +606,9 @@ pub fn App.handle(mut a: App, mut ui: Ui, e: Event) needs { Native,FileMove, ui.
     if e.kind == MOTION || e.kind == DOWN || e.kind == UP || e.kind == WHEEL {
         if e.kind == DOWN && (e.button < 1 || e.button > 3 || !a.drag.is_empty() || ui.kit.pressed.is_some()) { return }
         if e.kind == UP && !a.drag.is_empty() && e.button != a.drag_button { return }
+        // SDL can count the press that started a drag as the first click of
+        // a double-click, even after a drop or Escape changed the row.
+        let after_drag = e.kind == DOWN && e.button == 1 && std.mem.replace(mut a.after_item_drag,false)
         if e.kind != MOTION || !a.canvas_motion(ui,e.x/ui.scale,e.y/ui.scale) { a.redraw = true }
         ui.mx = e.x/ui.scale
         ui.my = e.y/ui.scale
@@ -624,7 +628,9 @@ pub fn App.handle(mut a: App, mut ui: Ui, e: Event) needs { Native,FileMove, ui.
             }
         }
         else if e.kind == DOWN {
-            a.mouse_down(mut ui,e)?
+            let press = e.clone()
+            if after_drag { press.clicks = 1 }
+            a.mouse_down(mut ui,press)?
             if !a.drag.is_empty() { a.drag_button = e.button }
         }
         else if e.kind == WHEEL { a.scroll_view(ui,e) }
@@ -722,6 +728,28 @@ test "Hybrid cancels transient resizing on blur and never paints or samples acro
         a.paint.tool = .Dropper
         a.handle(mut host,Event { kind:DOWN,window:1,button:1,x:400.0,y:457.0 })?
         assert a.paint.primary == [155u8,30,7,255]
+    }
+}
+
+test "only a fresh pair of clicks after dragging can rename a layer" {
+    provide { std.sys.Host,Native,FileMove,std.os.Libc,ui.desktop.DesktopSys,ui.desktop.Host.Live } {
+        let paths = Paths { config:"",data:"",database:"",cache:"",assets:"" }
+        let host = Ui { window:0,id:1,renderer:0,root:"",regular:"",bold:"" }
+        let a = App { paths:move paths,s:Settings {},catalog:[],grass:blank(0,0) }
+        let _ = a.editor.open("project",Project.new("Base",blank(1,1)),true,false)
+        host.action(rect(0.0,0.0,180.0,34.0),"layer-select",0)
+        let click = Event { kind:DOWN,window:1,x:50.0,y:12.0,button:1,clicks:1 }
+        a.handle(mut host,click)?
+        a.handle(mut host,Event { kind:MOTION,window:1,x:50.0,y:70.0 })?
+        a.handle(mut host,Event { kind:KEY_DOWN,window:1,key:27 })?
+        let release = Event { kind:UP,window:1,x:50.0,y:12.0,button:1 }
+        a.handle(mut host,release)?
+        click.clicks = 2
+        a.handle(mut host,click)?
+        assert a.dialog.is_empty() && a.drag == "start-layer"
+        a.handle(mut host,release)?
+        a.handle(mut host,click)?
+        assert a.dialog == "layer-rename"
     }
 }
 

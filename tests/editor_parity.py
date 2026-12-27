@@ -420,6 +420,17 @@ def verify_gallery(binary):
         finally:
             xdotool("keyup", "Control_L")
         app.expect(551, 720, BUTTON, "selection bar")
+        # The selection survives cancelling a drag. The source head should
+        # follow the mouse even over the empty space beyond the cards.
+        app.move(67, 215)
+        xdotool("mousedown", "1")
+        try:
+            app.move(312, 375)
+            wait_for(lambda: app.color(334, 397, (47, 32, 13), 8), "skin thumbnail on a Gallery drag")
+            xdotool("key", "Escape")
+            app.expect(334, 397, (255, 255, 255), "Gallery drag preview dismissed")
+        finally:
+            xdotool("mouseup", "1")
         app.click(570, 716)
         app.expect(740, 449, BUTTON, "move dialog")
         app.click(424, 452)
@@ -744,9 +755,39 @@ def verify_project(binary):
         manifest = folder / "skin-project.json"
         wait_for(manifest.is_file, "project created beside the original")
         app.expect(210, 120, (224, 224, 224), "selected base layer")
+        # Open the gallery directly from Layers, then from Skin explorer.
+        for explore in (False, True):
+            if explore:
+                app.click(19, 51)
+                app.expect(24, 210, (224, 224, 224), "project selected in the explorer")
+            app.click(51, 51)
+            app.expect(300, 200, (246, 246, 246), "gallery from the project header")
+            xdotool("key", "Escape")
+            app.expect(314, 155, SKY, "return to project")
+        app.click(92, 51)
+        app.expect(210, 120, (224, 224, 224), "Layers after the Gallery button")
         app.click(15, 89)  # add a blank layer
         app.click(68, 90)  # duplicate
         app.expect(36, 116, (125, 130, 133), "transparent layer checkerboard")
+        app.move(105, 193)
+        xdotool("mousedown", "1")
+        try:
+            app.move(370, 230)
+            app.expect(391, 251, (125, 130, 133), "layer preview above the canvas")
+            app.move(107, 124)
+            app.expect(391, 251, SKY, "preview follows the pointer")
+            app.expect(80, 108, BUTTON, "insertion line above the top layer")
+            xdotool("key", "Escape")
+            wait_for(lambda: not app.color(80, 108, BUTTON), "cancelled insertion")
+        finally:
+            xdotool("mouseup", "1")
+        app.expect(186, 193, (224, 224, 224), "cancel keeps the original layer order")
+        # Press the same spot again. The cancelled drag must not count as
+        # the first click of a double-click and open the rename dialog.
+        app.drag((105, 193), (105, 124))
+        app.expect(186, 124, (224, 224, 224), "drop moves the layer to the top")
+        app.drag((105, 124), (105, 193))
+        app.expect(186, 193, (224, 224, 224), "drop moves the layer back to the bottom")
         app.click(135, 122)
         xdotool("keydown", "Control_L")
         try:
@@ -758,7 +799,7 @@ def verify_project(binary):
         app.expect(396, 346, (255, 255, 255), "merge confirmation")
         xdotool("key", "Escape")
         app.expect(314, 155, SKY, "cancel merge")
-        app.click(128, 51)
+        app.click(147, 51)
         app.click(85, 90)
         app.expect(388, 354, (255, 255, 255), "preset name")
         xdotool("type", "Layers")
@@ -766,7 +807,7 @@ def verify_project(binary):
         app.expect(314, 155, SKY, "preset saved")
         xdotool("key", "ctrl+h")
         app.expect(330, 450, (229, 229, 229), "Hybrid project before opening Notes")
-        app.click(180, 54)
+        app.click(202, 51)
         app.click(239, 128)
         app.drag((683, 311), (747, 372))
         xdotool("key", "ctrl+s")
