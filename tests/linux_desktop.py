@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import signal
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -35,6 +36,26 @@ def first_window(pid):
     )[0]
 
 
+def verify_window_icon(window):
+    # Check the pixels actually handed to the window manager. A surface with
+    # expired backing storage can still report the correct dimensions.
+    with Image.open(Path(__file__).resolve().parents[1] / "packaging/ae-skin-3d.png") as icon:
+        pixels = struct.unpack(f"<{icon.width * icon.height}I", icon.convert("RGBA").tobytes("raw", "BGRA"))
+        expected = (*icon.size, *pixels)
+
+    def read_icon():
+        raw = subprocess.check_output([
+            "xprop", "-id", window, "-notype", "-len", str(8 * len(expected)),
+            "-f", "_NET_WM_ICON", "32c", " = $0+", "_NET_WM_ICON",
+        ], text=True)
+        if raw.startswith("_NET_WM_ICON = "):
+            return tuple(map(int, raw.partition(" = ")[2].split(",")))
+
+    # The preview may become visible before its renderer is ready.
+    actual = wait_for(read_icon, "window icon")
+    assert actual == expected, "window icon does not match the packaged artwork"
+
+
 def choose_library(binary, env, folders, settings):
     def visible(title, pid=None):
         args = ["search", "--onlyvisible", "--all"]
@@ -52,6 +73,7 @@ def choose_library(binary, env, folders, settings):
 
             # Let first-run setup settle before pressing its Add folders button.
             time.sleep(1)
+            verify_window_icon(setup)
             assert not visible("^Open Folder$"), "picker appeared before user interaction"
 
             def open_picker():

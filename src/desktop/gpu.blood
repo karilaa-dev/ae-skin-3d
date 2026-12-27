@@ -40,7 +40,7 @@ priv fn load_shader(device: u64, root: str, stage: u32, name: str = "preview") -
     let code = Native.allocate(bytes.len())
     if code == 0 { return 0 }
     defer Native.free(code)
-    let _ = Native.copy_shader(code,bytes,bytes.len())
+    let _ = Native.write_bytes(code,bytes,bytes.len())
     Native.gpu_shader(device,GpuShaderInfo {
         size: bytes.len(), code, entry: entry.as_ptr(), format: if metal { 16 } else { 2 }
         stage, samplers: stage, uniform_buffers:if name == "terrain" && stage == 0 { 2 } else { 1 }
@@ -166,12 +166,12 @@ priv fn Atlas.write(mut source: Atlas, device: u64, pass: u64, image: image.Imag
         }
     }
     let full = area.w == w && area.h == h
-    if full { let _ = Native.copy_shader(dst,image.pixels,bytes) }
+    if full { let _ = Native.write_bytes(dst,image.pixels,bytes) }
     else {
         let pitch = area.w.to_u64()*4
         for row in 0..area.h.to_u64() {
             let start = ((area.y.to_u64()+row)*w.to_u64()+area.x.to_u64())*4
-            let _ = Native.copy_shader(dst+row*pitch,image.pixels[start..start+pitch],pitch)
+            let _ = Native.write_bytes(dst+row*pitch,image.pixels[start..start+pitch],pitch)
         }
     }
     Native.unmap_transfer(device,source.staging)

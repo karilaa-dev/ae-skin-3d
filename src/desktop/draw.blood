@@ -248,7 +248,13 @@ priv fn set_window_icon(window: u64, root: str) needs { Native, std.sys.Fs } {
     if std.os.macos() && exists(join_path(root,"MCSkin3D.icns")) { return }
     let bytes = read_file(join_path(root,"packaging/ae-skin-3d.png")) ?? { return }
     let img = png(bytes) ?? { return }
-    let surface = Native.surface(img.w.to_i32(),img.h.to_i32(),RGBA32,img.pixels,img.w.to_i32()*4)
+    // SDL_CreateSurfaceFrom borrows its pixels until the surface is destroyed.
+    // A Blood @ptr argument is only valid for the duration of one call.
+    let pixels = Native.allocate(img.pixels.len())
+    if pixels == 0 { return }
+    defer Native.free(pixels)
+    let _ = Native.write_bytes(pixels,img.pixels,img.pixels.len())
+    let surface = Native.surface(img.w.to_i32(),img.h.to_i32(),RGBA32,pixels,img.w.to_i32()*4)
     if surface == 0 { return }
     let _ = Native.set_icon(window,surface)
     Native.release_surface(surface)

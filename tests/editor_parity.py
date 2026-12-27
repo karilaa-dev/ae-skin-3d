@@ -18,7 +18,7 @@ import time
 
 from PIL import Image, ImageGrab, PngImagePlugin
 
-from linux_desktop import first_window, wait_for, xdotool
+from linux_desktop import first_window, verify_window_icon, wait_for, xdotool
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -213,6 +213,7 @@ def verify_split(binary):
     with editor(binary, view_mode="hybrid", preview_side="top", infinite_mouse=False) as app:
         line = (229, 229, 229)
         app.expect(405, 227, SKY, "top of 3D preview")
+        verify_window_icon(app.window)
         app.expect(330, 447, line, "first row of divider")
         app.expect(330, 453, line, "last row of divider")
         app.expect(410, 500, (80, 80, 80), "checkerboard")
@@ -290,6 +291,7 @@ def verify_split(binary):
                            check=False).splitlines()
 
         win = wait_for(windows, "3D preview from Hybrid layout")[0]
+        verify_window_icon(win)
         xdotool("windowfocus", win, "key", "Escape")
         wait_for(lambda: not windows(), "preview returned to editor")
         app.expect(330, 526, line, "docking preserves the previous split")
