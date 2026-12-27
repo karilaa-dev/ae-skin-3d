@@ -69,13 +69,59 @@ priv fn corner_mask(renderer: u64, radius: u32) -> u64 needs { Native } {
             put(mut image,(y*size+x).to_u64(),[255,255,255,(a*255.0).round().to_u8()])
         }
     }
-    let handle = Native.texture(renderer,RGBA32,0,size.to_i32(),size.to_i32())
+    // The same alpha mask is tinted repeatedly in one frame. Streaming
+    // access avoids SDL software's static RLE path reusing a previous tint.
+    let handle = Native.texture(renderer,RGBA32,1,size.to_i32(),size.to_i32())
     if handle != 0 {
         let _ = Native.upload(handle,0,image.pixels,size.to_i32()*4)
         let _ = Native.pixel_mode(handle,0)
         let _ = Native.texture_blend(handle,1)
     }
     handle
+}
+
+// SDL's grid rounds the margins to whole points and the software renderer
+// truncates each scaled slice independently. At fractional zoom that can
+// leave a one-pixel seam. Divide the snapped extent in device pixels first.
+priv fn mask_edges(a: f32, b: f32, d: f32, scale: f32) -> [f32;4] {
+    let lo = (a*scale).round()
+    let hi = (b*scale).round()
+    let inset = d.min(((hi-lo)*0.5).floor())
+    [lo,lo+inset,hi-inset,hi]
+}
+
+priv fn mask_point(pixel: f32, scale: f32) -> f32 {
+    // Keep whole pixels on the same side of truncation after SDL multiplies
+    // by the scale again, including controls scrolling past the origin.
+    (pixel+if pixel < 0.0 { -0.001f32 } else { 0.001f32 })/scale
+}
+
+priv fn Ui.fractional_mask(host: Ui, mask: u64, box: Rect, d: f32) needs { Native } {
+    let s = host.pixel_scale
+    let xs = mask_edges(box.x,box.right(),d,s)
+    let ys = mask_edges(box.y,box.bottom(),d,s)
+    let src = [0.0f32,d,d+2.0,d*2.0+2.0]
+    for j in 0..3u64 {
+        let h = ys[j+1]-ys[j]
+        if h == 0.0 { continue }
+        for i in 0..3u64 {
+            let w = xs[i+1]-xs[i]
+            if w == 0.0 { continue }
+            let from = [src[i],src[j],src[i+1]-src[i],src[j+1]-src[j]]
+            let to = [mask_point(xs[i],s),mask_point(ys[j],s),mask_point(w,s),mask_point(h,s)]
+            let _ = Native.blit(host.renderer,mask,.Some(from),to)
+        }
+    }
+}
+
+test "rounded masks share pixel edges at fractional scale" {
+    assert mask_edges(149.0,243.0,6.0,1.25) == [186.0,192.0,298.0,304.0]
+    assert mask_edges(-1.5,3.5,4.0,1.5) == [-2.0,1.0,2.0,5.0]
+    for s in [0.75f32,1.1,1.25,1.5,1.75,2.1] {
+        for x in [-23.0f32,0.0,71.0,1041.0] {
+            assert (mask_point(x,s)*s).to_i32() == x.to_i32()
+        }
+    }
 }
 
 priv fn Ui.paint_rect(mut host: Ui, box: Rect, color: u32, radius: f32, alpha: u8 = 255) needs { Native } {
@@ -92,7 +138,8 @@ priv fn Ui.paint_rect(mut host: Ui, box: Rect, color: u32, radius: f32, alpha: u
         if mask != 0 {
             let _ = Native.tint(mask,rgb[0],rgb[1],rgb[2])
             let _ = Native.alpha(mask,alpha)
-            let _ = Native.nine(host.renderer,mask,0,d,d,d,d,(margin-0.001)/d,box.values())
+            if host.pixel_scale != host.pixel_scale.floor() { host.fractional_mask(mask,box,d) }
+            else { let _ = Native.nine(host.renderer,mask,0,d,d,d,d,(margin-0.001)/d,box.values()) }
             return
         }
     }

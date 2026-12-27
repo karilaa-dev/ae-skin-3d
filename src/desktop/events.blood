@@ -428,7 +428,7 @@ priv fn App.scroll_view(mut a: App, ui: Ui, e: Event) {
             a.rows_scroll = (a.rows_scroll-e.dy*36.0).clamp(0.0,ui.workspace.header_limit)
         } else if ui.workspace.tabs.contains(ui.mx,py) { a.tab_scroll -= step*50.0 }
         else if ui.workspace.toolbar.contains(ui.mx,py) {
-            a.tools_scroll = (a.tools_scroll-step*40.0).clamp(0.0,(306.0-ui.workspace.toolbar.w).max(0.0))
+            a.tools_scroll = (a.tools_scroll-step*40.0).clamp(0.0,(198.0-ui.workspace.toolbar.w).max(0.0))
         } else if ui.workspace.parameters.contains(ui.mx,py) { a.options_scroll = (a.options_scroll-step*40.0).max(0.0) }
         return
     }

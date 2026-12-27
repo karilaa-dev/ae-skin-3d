@@ -22,7 +22,7 @@ pub fn App.view_cube(mut a: App, mut ui: Ui) needs { Native, std.sys.Fs } {
     a.nav.box = rect(0.0,0.0,0.0,0.0)
     if v.w <= 0.0 || v.h <= 0.0 || a.placement.active { return }
     // Cube size follows the window points, independently of interface zoom.
-    let side = (v.w*0.45).min(120.0/ui.scale)
+    let side = (v.w*0.45).min(v.h).min(120.0/ui.scale)
     if !a.hand && a.has_doc() {
         let box = rect(v.right()-side,v.y,side,side)
         a.nav.box = box
@@ -45,12 +45,28 @@ pub fn App.view_cube(mut a: App, mut ui: Ui) needs { Native, std.sys.Fs } {
     }
 }
 
+priv fn camera_buttons(v: Rect, cube: Rect, width: f32) -> Rect {
+    let r = rect(v.right()-width-10.0,v.bottom()-46.0,width,36.0)
+    // In a shallow pane the buttons would cover the cube and intercept
+    // rotation. Keep them on the opposite side while they share a row.
+    if cube.bottom() > r.y && cube.x >= v.x+width+20.0 { r.x = v.x+10.0 }
+    return r
+}
+
+test "camera buttons stay clear of the orientation cube in a short viewport" {
+    let pane = rect(215.0,249.0,285.0,81.0)
+    let cube = rect(440.0,249.0,60.0,60.0)
+    assert camera_buttons(pane,cube,100.0).right() < cube.x
+    assert camera_buttons(rect(215.0,249.0,285.0,210.0),cube,100.0).right() == 490.0
+    assert camera_buttons(pane,ZERO_RECT,70.0).right() == 490.0
+}
+
 pub fn App.navigation(a: App, mut ui: Ui, floating: bool) needs { Native, std.sys.Fs } {
     let v = a.volume
     if floating || !a.toolbar || v.w < 100.0 || v.h < 46.0 { return }
     let walk = a.can_walk()
     let width = if walk { 100.0f32 } else { 70.0f32 }
-    let r = rect(v.right()-width-10.0,v.bottom()-46.0,width,36.0)
+    let r = camera_buttons(v,a.nav.box,width)
     ui.popup(r)
     let x = r.x+4.0
     if walk { ui.icon_button(rect(x,r.y+3.0,30.0,30.0),"walk","walk","Walk around the scene",a.walk.active.is_some()); x += 31.0 }

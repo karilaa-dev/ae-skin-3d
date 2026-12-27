@@ -357,6 +357,28 @@ def verify_folders(binary):
         app.expect(943, 355, (0, 113, 113), "return to the first library")
 
 
+def verify_zoomed_sidebar(binary):
+    for zoom in (125, 150):
+        with editor(binary, interface_zoom=zoom) as app:
+            scale = zoom / 100
+            selected = (224, 224, 224)
+            app.expect(round(126 * scale), round(173 * scale), selected, "initial selected skin")
+            # The panel starts after two library rows. The solid swatch
+            # must stay black across the joins of its nine rounded slices.
+            app.expect(round(200 * scale), round(260 * scale), (0, 0, 0), "secondary swatch")
+            fill = app.image(round(152 * scale), round(240 * scale),
+                             round(88 * scale), round(42 * scale))
+            assert fill.getbbox() is None, f"gap in the solid swatch at {zoom}%"
+
+            # One wheel step brings the next skin into the second row.
+            app.move(round(85 * scale), round(173 * scale))
+            xdotool("click", "5")
+            app.expect(round(126 * scale), round(145 * scale), selected, "selected skin scrolled up")
+            app.click(round(85 * scale), round(173 * scale))
+            wait_for(lambda: xdotool("getwindowname", app.window).startswith("Knight.png"),
+                     f"scroll and open the next skin at {zoom}%")
+
+
 def verify_responsive(binary):
     with editor(binary, interface_zoom=200) as app:
         app.expect(680, 550, SKY, "viewport below the wrapped toolbar")
@@ -410,6 +432,14 @@ def verify_floating(binary):
         wait_for(lambda: app.image(593, 551, 393, 55).tobytes() != options,
                  "scroll within the floating options bar")
         assert app.image(778, 290, 144, 214).tobytes() == model, "tool scroll zoomed the model"
+
+        xdotool("windowsize", "--sync", app.window, "700", "470")
+        app.expect(372, 134, BUTTON, "active tab beside the compact history buttons")
+        app.move(82, 128)
+        xdotool("click", "--repeat", "8", "5")
+        app.click(159, 195)
+        wait_for(lambda: xdotool("getwindowname", app.window).startswith("Ranger.png"),
+                 "scroll past the explorer header at minimum window size")
 
 
 def verify_brush(binary):
@@ -575,7 +605,7 @@ def verify_project(binary):
 if __name__ == "__main__":
     executable = Path(sys.argv[1]).resolve()
     for verify in (verify_viewport, verify_camera, verify_split, verify_detached, verify_resize,
-                   verify_gallery, verify_folders, verify_responsive, verify_floating,
+                   verify_gallery, verify_folders, verify_zoomed_sidebar, verify_responsive, verify_floating,
                    verify_brush, verify_scene_launch, verify_placement, verify_walkthrough, verify_library,
                    verify_project):
         verify(executable)

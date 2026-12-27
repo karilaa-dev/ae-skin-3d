@@ -43,7 +43,15 @@ pub fn App.explorer(mut a: App, mut ui: Ui, area: Rect) needs { Native, std.sys.
     let w = area.w
     ui.fill(area,t.sidebar)
     ui.clip(area)
-    let top = area.y
+    // On the smallest windows the entire header used to occupy more than
+    // the panel. Let it scroll away when a skin row cannot fit beneath it.
+    let room = area.h-EXPLORER_HEADER
+    let size = a.s.explorer_row_height.to_f32()
+    let total = if a.visible.is_empty() { 46.0f32 } else { a.visible.len().to_f32()*size }
+    let offset = list_offset(mut a.scroll,total-room,list_wheel_scale(room,size,52.0))
+    let shift = if room < size { offset.min(EXPLORER_HEADER) } else { 0.0f32 }
+    let scroll = offset-shift
+    let top = area.y-shift
     let title = ui.shortened(ui.tr("Skin explorer"),w-112.0)
     ui.text(title,12.0,top+18.0,t.text)
     ui.icon_button(rect(w-94.0,top+4.0,28.0,28.0),"gallery","gallery","Skin gallery")
@@ -69,19 +77,15 @@ pub fn App.explorer(mut a: App, mut ui: Ui, area: Rect) needs { Native, std.sys.
         let label = ["New skin","New folder","Import skins","Import Minecraft player","Smaller rows","Larger rows","More options"][j]
         ui.icon_button(rect(x+1.0,y-14.0,step-2.0,28.0),icon,id,label,false,0,true,15.0)
     }
-    let r = rect(area.x,top+102.0,w,(area.h-102.0).max(0.0))
-    let size = a.s.explorer_row_height.to_f32()
-    let total = a.visible.len().to_f32()*size
-    a.scroll = a.scroll.clamp(0.0,(total-r.h).max(0.0))
-    a.library_height = r.h
+    let r = rect(area.x,top+EXPLORER_HEADER,w,(room+shift).max(0.0))
     if r.h <= 0.0 { ui.unclip(); return }
     ui.clip(r)
     ui.action(r,"library-area")
-    let start = (a.scroll/size).floor().to_u64()
+    let start = (scroll/size).floor().to_u64()
     let end = std.num.min(a.visible.len(),start+(r.h/size).ceil().to_u64()+1)
     for j in start..end {
         let i = a.visible[j]
-        let row = rect(6.0,r.y+j.to_f32()*size-a.scroll,w-12.0,size)
+        let row = rect(6.0,r.y+j.to_f32()*size-scroll,w-12.0,size)
         let selected = a.selected == a.library[i].path || a.drag_over == a.library[i].path
         if selected || ui.over(row) { ui.rounded(row,if selected { t.selected } else { t.hover },6.0) }
         let folder = a.library[i].kind == .Folder
@@ -103,9 +107,9 @@ pub fn App.explorer(mut a: App, mut ui: Ui, area: Rect) needs { Native, std.sys.
         }
         ui.action(row,"entry",i,a.library[i].path)
     }
-    if a.visible.is_empty() { ui.center("No matching skins",rect(0.0,r.y,w,46.0),t.muted) }
+    if a.visible.is_empty() { ui.center("No matching skins",rect(0.0,r.y-scroll,w,46.0),t.muted) }
     if total > r.h && ui.over(r) {
-        ui.rounded(rect(w-10.0,r.y+a.scroll*r.h/total,6.0,(r.h*r.h/total).max(10.0)),t.muted,3.0,112)
+        ui.rounded(rect(w-10.0,r.y+scroll*r.h/total,6.0,(r.h*r.h/total).max(10.0)),t.muted,3.0,112)
     }
     ui.unclip()
     ui.unclip()

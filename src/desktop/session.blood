@@ -74,7 +74,6 @@ pub struct App {
     pub strip_color: u32 = std.u32.MAX
     pub cached_hue: f64 = -1.0
     pub wheel: bool = false
-    pub library_height: f32 = 0.0
     pub prefs: Preferences = Preferences {}
     pub drag_path: str = ""
     pub drag_source: u64 = 0

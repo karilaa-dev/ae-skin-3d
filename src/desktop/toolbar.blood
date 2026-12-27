@@ -21,11 +21,24 @@ pub fn App.menubar(a: App, mut ui: Ui) needs { Native } {
     let r = ui.workspace.menus
     ui.fill(r,t.panel)
     let x = 6.0f32
-    let pad = if r.w < 620.0 { 12.0f32 } else { 20.0f32 }
-    for text in ["File","Edit","Skin","Scenes","View","Tools","Settings","Help"] {
-        let w = ui.width(ui.tr(text))+pad
+    let names = ["File","Edit","Skin","Scenes","View","Tools","Settings","Help"]
+    let widths = [0.0f32;8]
+    let total = 0.0f32
+    for i in 0..names.len() {
+        widths[i] = ui.width(ui.tr(names[i]))
+        total += widths[i]
+    }
+    // Allow for both six-point outside margins and seven two-point gaps.
+    // Reduce padding first so Settings and Help stay on screen at high zoom.
+    let room = (r.w-26.0).max(0.0)
+    let pad = ((room-total)/8.0).clamp(4.0,if r.w < 620.0 { 12.0f32 } else { 20.0f32 })
+    let fit = ((room-8.0*pad)/total.max(1.0)).clamp(0.0,1.0)
+    for i in 0..names.len() {
+        let text = names[i]
+        let w = widths[i]*fit+pad
         let id = text.lower()
-        ui.button(rect(x,r.y+3.0,w,26.0),text,id,0,a.popup == id || id == "settings" && a.dialog == "settings")
+        let label = if fit == 1.0 { text.clone() } else { ui.shortened(ui.tr(text),w-2.0) }
+        ui.button(rect(x,r.y+3.0,w,26.0),label,id,0,a.popup == id || id == "settings" && a.dialog == "settings")
         x += w+2.0
     }
     ui.fill(rect(r.x,r.bottom()-1.0,r.w,1.0),t.line)
@@ -36,6 +49,10 @@ pub fn App.tabs(mut a: App, mut ui: Ui, r: Rect) needs { Native, std.sys.Fs } {
     ui.fill(r,t.panel)
     ui.fill(rect(r.x,r.bottom()-1.0,r.w,1.0),t.line)
     let floating = a.toolbar && a.s.layout == "floating"
+    // Leave a usable tab even when the floating layout puts the entire
+    // history strip beside it. Only compress buttons on the narrowest bars.
+    let history = if floating { (r.w-132.0).clamp(98.0,185.0) } else { 0.0f32 }
+    let room = (r.w-history).max(0.0)
     let order = a.editor.tabs()
     let widths: Vec<f32> = []
     let total = 0.0f32
@@ -43,13 +60,13 @@ pub fn App.tabs(mut a: App, mut ui: Ui, r: Rect) needs { Native, std.sys.Fs } {
     for i in order {
         let doc = a.editor.docs[i]
         if i == a.editor.active { active_left = total }
-        let width = (ui.width(basename(doc.path))+45.0).clamp(76.0,244.0)
+        let width = (ui.width(basename(doc.path))+45.0).clamp(76.0,244.0).min(room)
         widths.push(width)
         total += width
     }
-    let room = r.w-if floating { 183.0f32 } else { 0.0f32 }
     let clipped = total > room
-    let area = rect(r.x,r.y,room-if clipped { 56.0f32 } else { 0.0f32 },r.h)
+    let arrow = if clipped { ((room-76.0)*0.5).clamp(16.0,28.0) } else { 0.0f32 }
+    let area = rect(r.x,r.y,(room-2.0*arrow).max(0.0),r.h)
     if a.has_doc() && a.shown_tab != a.editor.docs[a.editor.active].id {
         a.shown_tab = a.editor.docs[a.editor.active].id
         let k = order.find_index { i => i == a.editor.active } ?? 0
@@ -86,25 +103,27 @@ pub fn App.tabs(mut a: App, mut ui: Ui, r: Rect) needs { Native, std.sys.Fs } {
     }
     ui.unclip()
     if clipped {
-        ui.icon_button(rect(area.right()+2.0,r.y+5.0,26.0,26.0),"arrow-left","tabs-back","Previous tabs")
-        ui.icon_button(rect(area.right()+28.0,r.y+5.0,26.0,26.0),"arrow-right","tabs-next","Next tabs")
+        ui.icon_button(rect(area.right()+1.0,r.y+5.0,arrow-1.0,26.0),"arrow-left","tabs-back","Previous tabs",false,0,true,(arrow-2.0).min(16.0))
+        ui.icon_button(rect(area.right()+arrow,r.y+5.0,arrow-1.0,26.0),"arrow-right","tabs-next","Next tabs",false,0,true,(arrow-2.0).min(16.0))
     }
-    if floating { a.history_strip(mut ui,r.right()-185.0,r.cy()-15.0) }
+    if floating { a.history_strip(mut ui,r.right()-history,r.cy()-15.0,history/185.0) }
 }
 
-pub fn App.history_strip(a: App, mut ui: Ui, x: f32, y: f32) needs { Native, std.sys.Fs } {
+pub fn App.history_strip(a: App, mut ui: Ui, x: f32, y: f32, fit: f32 = 1.0) needs { Native, std.sys.Fs } {
     let ready = a.has_doc() && !a.editor.docs[a.editor.active].read_only
     let dirty = a.editor.docs.any { d => d.dirty() && !d.read_only }
-    ui.icon_button(rect(x,y,30.0,30.0),"save","save","Save",false,0,ready)
-    ui.icon_button(rect(x+32.0,y,30.0,30.0),"save-all","save-all","Save all",false,0,dirty)
-    ui.divider(x+70.0,y+15.0)
+    let w = 30.0*fit
+    let size = (w-3.0).min(16.0)
+    ui.icon_button(rect(x,y,w,30.0),"save","save","Save",false,0,ready,size)
+    ui.icon_button(rect(x+32.0*fit,y,w,30.0),"save-all","save-all","Save all",false,0,dirty,size)
+    ui.divider(x+70.0*fit,y+15.0)
     for i in 0..2u64 {
-        let bx = x+79.0+i.to_f32()*48.0
+        let bx = x+(79.0+i.to_f32()*48.0)*fit
         let enabled = if i == 0 { !a.editor.undo.is_empty() } else { !a.editor.redo.is_empty() }
         let key = if i == 0 { "undo" } else { "redo" }
         let title = if i == 0 { "Undo" } else { "Redo" }
-        ui.icon_button(rect(bx,y,30.0,30.0),key,key,title,false,0,enabled)
-        ui.icon_button(rect(bx+30.0,y,16.0,30.0),"chevron-down",if i == 0 { "undo-list" } else { "redo-list" },"$title history",false,0,enabled,12.0)
+        ui.icon_button(rect(bx,y,w,30.0),key,key,title,false,0,enabled,size)
+        ui.icon_button(rect(bx+w,y,16.0*fit,30.0),"chevron-down",if i == 0 { "undo-list" } else { "redo-list" },"$title history",false,0,enabled,(16.0*fit).min(12.0))
     }
 }
 
@@ -157,7 +176,7 @@ pub fn App.modes(a: App, mut ui: Ui, x: f32, cy: f32, compact: bool) -> f32 need
 pub fn App.tools_row(a: App, mut ui: Ui, r: Rect) needs { Native, std.sys.Fs } {
     let t = ui.colors
     ui.fill(r,t.panel)
-    let offset = a.tools_scroll.min((306.0-r.w).max(0.0))
+    let offset = a.tools_scroll.min((198.0-r.w).max(0.0))
     let x = r.x+10.0-offset
     let y = r.y+6.0
     ui.clip(r)
@@ -165,7 +184,8 @@ pub fn App.tools_row(a: App, mut ui: Ui, r: Rect) needs { Native, std.sys.Fs } {
     ui.divider(x+181.0,y+15.0)
     let separate = r.w < 496.0
     if separate { y += 30.0 }
-    ui.tool_strip(a,if separate { x } else { x+193.0 },y,32.0,false)
+    let pitch = ((r.w-18.0)/9.0).clamp(20.0,32.0)
+    ui.tool_strip(a,if separate { x } else { x+193.0 },y,pitch,false)
     let wrap = wrap_tools(r.w)
     let room = r.w-if wrap { 10.0f32 } else { 486.0f32 }
     let compact = room < 211.0

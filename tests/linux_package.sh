@@ -32,3 +32,4 @@ run_desktop() {
 run_desktop linux_desktop.py
 run_desktop editor_parity.py
 SDL_RENDER_DRIVER=opengl run_desktop editor_parity.py
+SDL_RENDER_DRIVER=software run_desktop editor_parity.py

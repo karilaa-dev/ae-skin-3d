@@ -76,7 +76,9 @@ pub fn App.option_rows(a: App, mut host: Ui, room: f32, p: Parameters, floating:
             let pick = !note && tool == .Dropper && !std.os.linux()
             if pick { out.mode = line.place(134.0) }
             if !pick || !p.compact {
-                let size = if p.wrap { room } else { free-line.x }
+                // On a short, narrow editor a third line for the hint
+                // would push the model and lighting buttons out of view.
+                let size = if p.wrap && (room >= 300.0 || host.h >= 390.0) { room } else { free-line.x }
                 if p.wrap || floating { size = size.min(host.width(host.tr(a.option_hint()))) }
                 if size > 0.0 { out.hint = line.place(size,label_height) }
             }

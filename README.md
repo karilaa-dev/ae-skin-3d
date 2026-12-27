@@ -296,7 +296,7 @@ After editing GLSL in `assets/shaders/`, run `tools/compile-preview-shaders` wit
 
 ### Testing downloads
 
-The [desktop workflow](.github/workflows/desktop.yml) builds each pull request for all three platforms. Windows and macOS launch the packaged editor in a fresh profile and check that the updater rejects builds without the release signature, even with the correct digest. The macOS test also checks cancellation. Signed release builds must complete replacement and restart. The Linux tests extract the AppImage and use Xvfb to exercise first launch, editing and the viewport with Vulkan and the OpenGL fallback.
+The [desktop workflow](.github/workflows/desktop.yml) builds each pull request for all three platforms. Windows and macOS launch the packaged editor in a fresh profile and check that the updater rejects builds without the release signature, even with the correct digest. The macOS test also checks cancellation and draws a test scene with the packaged Metal shaders when a device is available. Signed release builds must complete replacement and restart. The Linux tests extract the AppImage and use Xvfb to exercise first launch, editing and the viewport with Vulkan, OpenGL and SDL software rendering.
 
 To repeat the Linux package tests on a machine with the [CI dependencies](.github/actions/build-desktop/action.yml), run the following from the checkout root.
 

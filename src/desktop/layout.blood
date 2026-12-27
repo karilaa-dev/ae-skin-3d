@@ -38,9 +38,15 @@ pub fn picker_side(w: f32, h: f32) -> f32 {
     ((w-24.0).min(h*0.34).min(320.0)-22.0).max(0.0).floor()
 }
 
+const EXPLORER_HEADER: f32 = 102.0
+
 pub fn color_panel_size(s: WorkspaceSpec) -> f32 {
     let available = s.height-26.0-if s.menus { 32.0f32 } else { 0.0f32 }
-    let explorer_min = if s.project { 302.0f32.min(available*0.45) } else { 100.0f32.min(available*0.35) }
+    // Reserve two default rows below the filter and actions, or one below
+    // the extra project tabs. Both panes can scroll in smaller windows.
+    let rows = EXPLORER_HEADER+3.0+if s.project { 39.0f32+25.0 } else { 50.0f32 }
+    let preferred = if s.project { 302.0f32.min(available*0.45).max(rows) } else { rows }
+    let explorer_min = preferred.min((available-104.0).max(available*0.46)).floor()
     let width = s.sidebar-1.0
     let field = picker_side(width,s.height)
     let above_fold = 36.0f32 + 10.0 + 75.0 + 10.0 + field + 10.0
@@ -149,7 +155,7 @@ test "workspace matches the editor's fixed rows, responsive tools and color pick
     s.width = 845.0
     s.height = 575.0
     w.update(s)
-    assert w.canvas.y == 181.0 && w.library.h == 100.0
+    assert w.canvas.y == 181.0 && w.library.h == 155.0
     s.width = 710.0
     w.update(s)
     assert w.toolbar.h == 103.0 && w.canvas.y == 211.0
@@ -165,4 +171,17 @@ test "workspace matches the editor's fixed rows, responsive tools and color pick
     s.menus = false
     w.update(s)
     assert w.canvas.y == 36.0
+}
+
+test "a small window at 200 percent leaves both sidebar panes usable" {
+    let w = Workspace {}
+    let s = WorkspaceSpec { width:500.0, height:360.0, sidebar:215.0 }
+    w.update(s)
+    assert w.library.h-3.0-EXPLORER_HEADER >= 50.0
+    s.project = true
+    w.update(s)
+    assert w.library.h-3.0-39.0-EXPLORER_HEADER >= 25.0
+    s.height = 235.0
+    w.update(s)
+    assert w.library.h-3.0-39.0 >= 34.0 && w.colors.h-36.0 > 50.0
 }
