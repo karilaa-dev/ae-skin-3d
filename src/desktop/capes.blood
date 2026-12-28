@@ -1,0 +1,245 @@
+namespace skin
+
+pub struct Cape {
+    pub name: str
+    pub path: str
+    pub release: str
+    pub reference: str
+    pub hash: str
+}
+
+pub fn official_capes(root: str) -> Vec<Cape> needs { std.sys.Fs } fails { Error } {
+    let dir = join_path(root,"assets/OfficialCapes")
+    let data = read_file(join_path(dir,"catalog.xml"),1048576)?
+    let items: Vec<Cape> = []
+    for row in xml_elements(data)? {
+        if row.tag != "cape" { continue }
+        let id = row.attribute("id")
+        if !safe_name(id) { fail problem("Invalid official cape filename") }
+        items.push(Cape { name: row.attribute("name"), path: join_path(dir,"$id.png"),
+                          release: row.attribute("released"), reference: row.attribute("reference"), hash: row.attribute("sha256") })
+    }
+    // Descending release day, then ascending display name. A bare year
+    // denotes January 1, as it does in the original asset catalog.
+    items.sort_by_key { c =>
+        let day = if c.release.len() == 4 { "${c.release}-01-01" } else { c.release.clone() }
+        let digits = std.num.parse_u32(day.replace("-","")) ?? 0
+        "${200000000-digits}/${c.name}"
+    }
+    items
+}
+
+pub fn Cape.image(c: Cape) -> image.Image needs { std.sys.Fs } fails { Error } {
+    let bytes = read_file(c.path,4194304)?
+    if digest(bytes) != c.hash { fail problem("The bundled cape ${c.name} has changed") }
+    skin_png(bytes)?
+}
+
+pub struct Pair {
+    pub enabled: bool = false
+    pub player: u64 = 0
+    pub cape: u64 = 0
+    pub editing_cape: bool = false
+    pub elytra: bool = false
+    pub accessory: Model = Model {}
+    pub other: Model = Model {}
+    pub texture: image.Image = blank(0,0)
+}
+
+pub fn is_accessory(id: str) -> bool { id == CAPE || id == ELYTRA }
+pub fn is_player(id: str) -> bool { id == STEVE || id == ALEX || id == "Players/Steve (Minimal)" || id == "Players/Alex (Minimal)" }
+
+pub fn Editor.index_of(e: Editor, id: u64) -> Option<u64> {
+    e.docs.find_index { doc => doc.id == id }
+}
+
+pub fn App.paired(a: App) -> bool { a.pair.enabled && a.pair.texture.w > 0 }
+
+pub fn App.sync_pair(mut a: App) needs { std.sys.Fs } fails { Error } {
+    if !a.pair.enabled { return }
+    a.pair.texture = blank(0,0)
+    if !a.has_doc() { a.pair.enabled = false; return }
+    let i = a.editor.active
+    let active = a.editor.docs[i].id
+    if a.model.player() { a.pair.player = active; a.pair.editing_cape = false }
+    else if is_accessory(a.model.id) { a.pair.cape = active; a.pair.editing_cape = true }
+    else { a.pair.enabled = false; return }
+    let other = if a.pair.editing_cape { a.pair.player } else { a.pair.cape }
+    let .Some(j) = a.editor.index_of(other) else {
+        if a.pair.editing_cape { a.pair.enabled = false } else { a.pair.cape = 0 }
+        return
+    }
+    let id = a.editor.docs[j].project.model.clone()
+    if (a.pair.editing_cape && !is_player(id)) || (!a.pair.editing_cape && !is_accessory(id)) || i == j {
+        a.pair.enabled = false
+        return
+    }
+    let display = if a.pair.elytra { ELYTRA.clone() } else { CAPE.clone() }
+    if a.pair.accessory.id != display { a.pair.accessory = a.get_model(display)? }
+    if a.pair.other.id != id { a.pair.other = a.get_model(id)? }
+    a.editor.docs[i].temporary = false
+    a.editor.docs[j].temporary = false
+    a.pair.texture = a.editor.docs[j].project.composite()
+    a.shells.clear()
+}
+
+pub fn App.edit_slot(mut a: App, cape: bool) needs { std.sys.Fs } fails { Error } {
+    let id = if cape { a.pair.cape } else { a.pair.player }
+    let .Some(i) = a.editor.index_of(id) else { fail problem("Select a texture for this slot") }
+    if a.editor.docs[i].read_only { fail problem("Official capes are read-only. Save a copy to edit one.") }
+    a.editor.select(i)
+    a.sync_document()?
+}
+
+pub fn App.combine(mut a: App) needs { std.sys.Fs } fails { Error } {
+    if a.has_doc() {
+        if a.model.player() { a.pair.player = a.editor.docs[a.editor.active].id }
+        else if is_accessory(a.model.id) { a.pair.cape = a.editor.docs[a.editor.active].id }
+    }
+    if a.editor.index_of(a.pair.player).is_none() {
+        for doc in a.editor.docs {
+            if is_player(doc.project.model) { a.pair.player = doc.id; break }
+        }
+    }
+    if a.editor.index_of(a.pair.cape).is_none() {
+        for doc in a.editor.docs {
+            if is_accessory(doc.project.model) { a.pair.cape = doc.id; break }
+        }
+    }
+    if a.editor.index_of(a.pair.player).is_none() {
+        for entry in a.library {
+            if entry.kind == .Folder { continue }
+            let e = Editor {}
+            if (try open_document(mut e,a.paths,entry.path)).is_err() { continue }
+            if is_player(e.docs[0].project.model) {
+                open_document(mut a.editor,a.paths,entry.path)?
+                a.pair.player = a.editor.docs[a.editor.active].id
+                break
+            }
+        }
+    }
+    if a.editor.index_of(a.pair.player).is_none() { fail problem("Open a Steve or Alex skin first") }
+    a.pair.enabled = true
+    a.edit_slot(false)?
+}
+
+pub fn App.use_official(mut a: App, index: u64) needs { Native, std.sys.Fs } fails { Error } {
+    if index >= a.capes.len() { return }
+    let img = a.capes[index].image()?
+    a.combine()?
+    let path = "[Official capes]/${a.capes[index].name}.png"
+    if (a.editor.docs.find_index { doc => doc.read_only && doc.path == path }) is .Some(j) {
+        a.pair.cape = a.editor.docs[j].id
+    } else {
+        let p = Project.new("Cape",move img)
+        p.model = CAPE.clone()
+        a.pair.cape = a.editor.open(path,move p,false,true)
+    }
+    a.edit_slot(false)?
+    a.message(a.capes[index].name)
+    a.invalidate()
+}
+
+pub fn App.slot_menu(a: App, mut m: Menu) {
+    if a.popup == "skin-cape" {
+        m.item("Skin + Cape","combine",0,a.pair.enabled)
+        m.item("Official capes…","capes")
+        m.item("Choose skin","skin-slot")
+        m.item("Choose cape or elytra","cape-slot")
+        if a.pair.enabled {
+            m.rule()
+            m.item("Edit skin","edit-slot",0,!a.pair.editing_cape)
+            m.item("Edit cape","edit-slot",1,a.pair.editing_cape,a.paired())
+            m.item("Remove cape","clear-cape",0,false,a.paired())
+            m.item("Spread elytra","spread",0,a.spread > 0.0)
+        }
+    } else {
+        let cape = a.popup == "cape-slot"
+        m.width = 250.0
+        if cape {
+            m.item("Clear accessory","clear-cape")
+            m.item("Official capes…","capes")
+        }
+        for j in 0..a.library.len() {
+            let entry = a.library[j]
+            if entry.kind == .Folder { continue }
+            let id = entry.model.clone()
+            if (a.editor.docs.find_index { doc => doc.path == entry.path }) is .Some(k) { id = a.editor.docs[k].project.model.clone() }
+            if !(if cape { is_accessory(id) } else { is_player(id) }) { continue }
+            let title = entry.name.clone()
+            for root in a.s.skin_directories {
+                if within(entry.path,root) {
+                    title = std.path.relative_in(std.path.host_flavor(),root,entry.path)
+                    break
+                }
+            }
+            m.item(title,"select-slot",j)
+        }
+    }
+}
+
+pub fn App.pair_command(mut a: App, id: str, arg: u64) needs { std.sys.Fs, Native, ui.desktop.Host } fails { Error } {
+    match id {
+        "combine" => {
+            if a.pair.enabled { a.pair.enabled = false; a.pair.editing_cape = false; a.invalidate() }
+            else { a.combine()? }
+        },
+        "skin-slot" | "cape-slot" => {
+            a.browser.index = indexed_models(a.paths.database) ?? []
+            a.filter_models()
+            a.show_menu(id)
+        },
+        "accessory-mode" => {
+            a.pair.elytra = arg == 1
+            a.sync_pair()?
+            a.invalidate()
+        },
+        "select-slot" => {
+            if arg >= a.library.len() { return }
+            let path = a.library[arg].path.clone()
+            let edit = a.pair.editing_cape
+            open_document(mut a.editor,a.paths,path)?
+            let i = a.editor.active
+            let model = a.editor.docs[i].project.model.clone()
+            if is_accessory(model) { a.pair.cape = a.editor.docs[i].id }
+            else if is_player(model) { a.pair.player = a.editor.docs[i].id }
+            else { a.sync_document()?; fail problem("Incompatible model for this slot") }
+            if a.editor.index_of(a.pair.player).is_none() { a.combine()? }
+            a.pair.enabled = true
+            a.edit_slot(edit)?
+        },
+        "browse-cape" | "browse-skin" => {
+            if one_file("Choose a texture",["png","json"],a.folder)? is .Some(file) {
+                a.open_file(file,true)?
+                if id == "browse-cape" && !is_accessory(a.model.id) {
+                    let i = a.editor.active
+                    if a.editor.docs[i].width() != a.editor.docs[i].height()*2 { fail problem("Choose a 2:1 cape or elytra image") }
+                    let _ = a.editor.model(CAPE)
+                    remember_model(mut a.editor.docs[i],a.paths)?
+                    a.sync_document()?
+                }
+                if id == "browse-skin" && !a.model.player() { fail problem("Choose a player skin") }
+                a.combine()?
+            }
+        },
+        "edit-slot" => a.edit_slot(arg == 1)?,
+        "clear-cape" => { a.edit_slot(false)?; a.pair.cape = 0; a.sync_pair()? },
+        "spread" => { a.spread = if a.spread > 0.0 { 0.0 } else { 1.0 }; a.invalidate() },
+        "use-cape" => a.use_official(arg)?,
+        _ => {},
+    }
+}
+
+test "bundled official cape catalog references 51 unchanged images" {
+    provide { std.sys.Host } {
+        let capes = official_capes(".")?
+        assert capes.len() == 51
+        for i in 1..capes.len() {
+            if capes[i].release == capes[i-1].release { assert capes[i-1].name < capes[i].name }
+        }
+        for item in capes {
+            let img = item.image()?
+            assert img.w == 2*img.h && img.w >= 64
+        }
+    }
+}

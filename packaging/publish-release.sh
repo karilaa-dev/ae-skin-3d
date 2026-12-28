@@ -41,19 +41,39 @@ if [[ -n "$tag_sha" && "$tag_sha" != "$GITHUB_SHA" ]]; then
     fi
 fi
 
-# The workflow serializes publication, but same-commit runs can finish out of order.
-# Listing also finds an incomplete draft so a failed first publication can be retried.
-previous_title=$(gh api --paginate "$repo/releases" --jq '.[] | select(.tag_name == "nightly") | .name')
-if [[ $previous_title =~ ^Nightly\ ([0-9]+)\.([0-9]+)\  ]]; then
-    if (( BASH_REMATCH[1] > AE_SKIN_BUILD_RUN || (BASH_REMATCH[1] == AE_SKIN_BUILD_RUN && BASH_REMATCH[2] > GITHUB_RUN_ATTEMPT) )); then
-        echo "A newer nightly build is already published."
-        exit 0
+# Builds can finish out of order. Compare the same UTC stamp the editor uses,
+# then fall back to the dated title for nightlies published before the stamp.
+# Listing also finds a draft so a failed first publication can be retried.
+if [[ ${AE_SKIN_BUILD_UTC:?build time is required} != "${AE_SKIN_NIGHTLY_DATE:?nightly date is required}T"??:??:??Z ]]; then
+    echo "Nightly date must match the UTC build time." >&2
+    exit 1
+fi
+published_nightly_is_newer() {
+    local title_pattern='^Nightly ([0-9]+)\.([0-9]+) · ([0-9]{4}-[0-9]{2}-[0-9]{2})$'
+    [[ $1 =~ $title_pattern ]] || return 1
+    local run=${BASH_REMATCH[1]} attempt=${BASH_REMATCH[2]} day=${BASH_REMATCH[3]}
+    if [[ $day != "$AE_SKIN_NIGHTLY_DATE" ]]; then
+        [[ $day > $AE_SKIN_NIGHTLY_DATE ]]
+        return
     fi
+    local stamp_pattern='^<!-- ae-skin-build-utc: ([0-9-]+T[0-9:]+Z) -->$'
+    if [[ $2 =~ $stamp_pattern && ${BASH_REMATCH[1]} != "$AE_SKIN_BUILD_UTC" ]]; then
+        [[ ${BASH_REMATCH[1]} > $AE_SKIN_BUILD_UTC ]]
+        return
+    fi
+    (( run > AE_SKIN_BUILD_RUN || (run == AE_SKIN_BUILD_RUN && attempt > GITHUB_RUN_ATTEMPT) ))
+}
+previous=$(gh api --paginate "$repo/releases" --jq '
+    .[] | select(.tag_name == "nightly") | [.name, ((.body // "") | split("\n")[0])] | @tsv')
+IFS=$'\t' read -r previous_title first_line <<< "$previous"
+if published_nightly_is_newer "$previous_title" "$first_line"; then
+    echo "A newer nightly build is already published."
+    exit 0
 fi
 
 # Stage a distinct set so the previous links keep working throughout the upload.
 build="-nightly-${AE_SKIN_BUILD_RUN}.${GITHUB_RUN_ATTEMPT}"
-title="Nightly ${AE_SKIN_BUILD_RUN}.${GITHUB_RUN_ATTEMPT} · ${AE_SKIN_NIGHTLY_DATE:?nightly date is required}"
+title="Nightly ${AE_SKIN_BUILD_RUN}.${GITHUB_RUN_ATTEMPT} · $AE_SKIN_NIGHTLY_DATE"
 assets=()
 notes="$RUNNER_TEMP/nightly-notes.md"
 base_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
@@ -63,7 +83,8 @@ if [[ -z "$tag_sha" ]]; then
 elif [[ "$tag_sha" == "$GITHUB_SHA" ]]; then
     printf '{"commits": []}\n' > "$comparison"
 fi
-python3 "$script_dir/nightly_changelog.py" "$base_url" "$tag_sha" "$GITHUB_SHA" < "$comparison" > "$notes"
+printf '<!-- ae-skin-build-utc: %s -->\n\n' "$AE_SKIN_BUILD_UTC" > "$notes"
+python3 "$script_dir/nightly_changelog.py" "$base_url" "$tag_sha" "$GITHUB_SHA" < "$comparison" >> "$notes"
 printf '\nBuilt from [`%s`](%s/commit/%s).\n\n### Downloads\n\n' "${GITHUB_SHA:0:12}" "$base_url" "$GITHUB_SHA" >> "$notes"
 for file in "${downloads[@]}"; do
     filename=${file/"$suffix"/"$build$suffix"}

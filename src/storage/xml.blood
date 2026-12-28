@@ -1,0 +1,71 @@
+namespace skin
+
+/// Flat preorder nodes. The exclusive end lets callers skip a folder or
+/// read only direct children without retaining a tree of allocations.
+pub struct Element {
+    pub tag: str
+    pub attributes: Map<str, str> = Map.new<str, str>()
+    pub text: str = ""
+    pub end: u64
+}
+
+pub fn Element.attribute(node: Element, name: str, fallback: str = "") -> str {
+    node.attributes.get(name) ?? fallback.clone()
+}
+
+pub fn child_text(nodes: Vec<Element>, index: u64, name: str, fallback: str = "") -> str {
+    let i = index + 1
+    while i < nodes[index].end {
+        if nodes[i].tag == name { return nodes[i].text.trim() }
+        i = nodes[i].end
+    }
+    fallback.clone()
+}
+
+pub fn xml_elements(bytes: [u8]) -> Vec<Element> fails { Error } {
+    if bytes.len() > 33554432 { fail problem("XML exceeds 32 MiB") }
+    let s = xml.Scanner.new()
+    s.push(bytes)
+    s.finish()
+    let out: Vec<Element> = []
+    let stack: Vec<u64> = []
+    loop {
+        let step = s.next() ?? { fail problem("Malformed XML") }
+        let .Token { token } = step else { break }
+        let buf = s.buffer()
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                if out.len() >= 250000 || stack.len() >= 128 { fail problem("XML nesting or size limit exceeded") }
+                if !out.is_empty() && stack.is_empty() { fail problem("Several XML roots") }
+                let name = std.text.from_utf8_slice(token.local(buf)) ?? { fail problem("Invalid name in XML") }
+                let index = out.len()
+                let node = Element { tag: name.lower(), end: index + 1 }
+                let attrs = token.attrs(buf)
+                loop {
+                    let attr = attrs.next(buf) ?? { break }
+                    node.attributes.insert(xml.decode(attr.local(buf)).lower(), attr.value(buf))
+                }
+                out.push(move node)
+                if token.kind is .StartTag { stack.push(index) }
+            },
+            .EndTag => {
+                let i = stack.pop() ?? { fail problem("Unexpected XML end tag") }
+                if out[i].tag != xml.decode(token.local(buf)).lower() { fail problem("Unmatched XML tag") }
+                out[i].end = out.len()
+            },
+            .Text | .Cdata => {
+                let raw = token.content(buf)
+                let content = if token.kind is .Cdata { std.text.from_utf8_lossy(raw) } else { xml.decode(raw) }
+                if !stack.is_empty() {
+                    out[stack[stack.len() - 1]].text.push(content)
+                } else if !content.trim().is_empty() && content.trim() != "\u{feff}" {
+                    fail problem("Unexpected data outside XML")
+                }
+            },
+            .Declaration => fail problem("XML declarations with external data are unsupported"),
+            .Comment | .Pi => {},
+        }
+    }
+    if !stack.is_empty() || out.is_empty() { fail problem("Incomplete XML") }
+    out
+}

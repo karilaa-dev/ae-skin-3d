@@ -1,0 +1,31 @@
+namespace skin
+
+test "library organization stages projects, preserves imports and refuses collisions" {
+    provide { std.sys.Host, Native,FileMove } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let folder = temp.join("Library")?
+        ensure_dir(folder)?
+        let roots: Vec<str> = [folder.clone()]
+        let img = blank(64,64)
+        put(mut img,1,[5,22,83,245])
+        let png = encoded(img)?
+        let original = import_skin(roots,folder,"Hero",png)?
+        let copy = import_skin(roots,folder,"Hero",png,true)?
+        assert original != copy && read_file(copy)? == png
+        assert (try move_exclusive(original,copy)).is_err()
+        assert read_file(original)? == png && read_file(copy)? == png
+        assert (try import_skin(roots,temp.path(),"Elsewhere",png)).is_err()
+        assert (try import_skin(roots,folder,"../Outside",png)).is_err()
+        assert (try import_skin(roots,folder,"Bad",[1,2,3])).is_err()
+        let project = Project.new("Base",move img)
+        let path = create_project(roots,folder,"Clothes",project)?
+        let actual = load_project(path)?
+        assert actual.project.layers[0].texture.pixels == project.layers[0].texture.pixels
+        assert scan(roots).len() == 4
+        assert (try import_skin(roots,join_path(path,"export"),"Extra",png)).is_err()
+        let renamed = join_path(folder,"Étoile")
+        move_exclusive(path,renamed)?
+        assert !exists(path) && load_project(renamed)?.digest == actual.digest
+    }
+}

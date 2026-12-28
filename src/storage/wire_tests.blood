@@ -1,0 +1,107 @@
+namespace skin
+
+test "project manifest preserves serde note tags and legacy presets" {
+    let item = Note { name: "ref.png", kind: .Reference, id: 17 }
+    let raw = std.json.encode(note_info(item))
+    let content = std.json.Cursor.new(raw).field("content")?
+    assert content.field("reference")?.field("id")?.as_u64()? == 17
+    assert content.get_field("drawing")?.is_none()
+    let n = note_from(std.json.decode<NoteInfo>(raw)?)?
+    assert n.name == item.name && n.id == item.id
+    let old = std.json.decode<Preset>(r#"{"name":"old","visible":[2,1]}"#)?
+    assert old.order.is_empty()
+}
+
+test "create and save check conflicts and do not follow symlinks" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("Hero.png")?
+        create_file(file, "v1")?
+        assert (try create_file(file, "v2")).is_err()
+        replace_file(file, "v3", digest("v1"))?
+        assert (try replace_file(file, "v4", digest("v1"))).is_err()
+        assert file_matches(file, digest("v3"))
+        assert !safe_name("../danger") && !safe_name("con.txt") && safe_name("Layer 1")
+        assert safe_stem("bad:Name", "layer") == "bad_Name"
+    }
+}
+
+test "project save restores layers and notes and preserves edited preset files" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("Hero Project")?
+        let p = Project.new("Base", solid([71, 89, 123, 255]))
+        assert p.add("Coat", solid([12, 41, 111, 128]))
+        let outfit = p.preset("Coat")
+        p.presets.push(move outfit)
+        p.layers[1].visible = false
+        p.notes.push(Note { kind: .Reference, id: 3, name: "sprite.png", reference: solid([1, 2, 3, 4]) })
+        p.notes.push(Note { kind: .Text, name: "test", position: [-1.0, 0.5] })
+        let first = save_project(dir, p, "")?
+        let loaded = load_project(dir)?
+        assert loaded.digest == first
+        assert loaded.project.notes[0].reference.pixels == p.notes[0].reference.pixels
+        assert loaded.project.notes[1].name == "test"
+        assert loaded.project.composite().pixels == p.composite().pixels
+        let file = join_path(dir, "presets/Coat.png")
+        assert png(read_file(file)?)?.pixels == p.flatten([1, 2]).pixels
+        std.sys.write_text(file, "external change")?
+        let second = save_project(dir, p, first)?
+        assert second != first
+        assert file_matches(file, digest("external change"))
+        assert exists(join_path(dir, "presets/Coat (2).png"))
+        assert (try save_project(dir, p, first)).is_err()
+        p.presets.clear()
+        let last = save_project(dir, p, second)?
+        assert !exists(join_path(dir, "presets/Coat (2).png"))
+        let layer_path = join_path(dir, loaded.manifest.files.get("1")?)
+        std.sys.Fs.write(layer_path, encoded(blank(8, 8))?)?
+        assert (try save_project(dir, p, last)).is_err()
+        assert file_matches(file, digest("external change"))
+    }
+}
+
+test "a missing project reference does not block gallery thumbnails or preset previews" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("Gallery Project")?
+        let p = Project.new("Base",solid([123,45,67,255]))
+        let outfit = p.preset("Base outfit")
+        p.presets.push(move outfit)
+        p.notes.push(Note { kind:.Reference,id:2,name:"sprite.png",reference:solid([1,2,3,4]) })
+        let _ = save_project(dir,p,"")?
+        let original = load_project(dir)?
+        let path = join_path(dir,original.manifest.files.get("2")?)
+        std.sys.Fs.remove(path)?
+        let preview = project_preview(dir)?
+        assert preview.composite().pixels == p.composite().pixels
+        assert preview.notes.is_empty() && preview.presets[0].name == "Base outfit"
+        assert (try load_project(dir)).is_err()
+        assert (try save_project(dir,p,original.digest)).is_err()
+        assert !exists(path)
+    }
+}
+
+test "a same-sized replacement reference blocks saving even when the manifest is untouched" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("References")?
+        let p = Project.new("Base",solid([7,6,5,4]))
+        p.notes.push(Note { kind:.Reference,id:2,name:"First",reference:solid([1,2,3,4]) })
+        p.notes.push(Note { kind:.Reference,id:3,name:"Second",reference:solid([5,6,7,8]) })
+        let expected = save_project(dir,p,"")?
+        let saved = load_project(dir)?
+        let source = join_path(dir,saved.manifest.files.get("3")?)
+        let external = encoded(solid([7,6,5,4]))?
+        std.sys.Fs.write(source,external)?
+        put(mut p.layers[0].texture,0,[1,2,3,255])
+        assert (try save_project(dir,p,expected)).is_err()
+        assert file_matches(join_path(dir,MANIFEST),saved.manifest_hash)
+        assert read_file(source)? == external
+        assert load_project(dir)?.project.layers[0].texture.pixels == saved.project.layers[0].texture.pixels
+    }
+}

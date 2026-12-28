@@ -1,0 +1,79 @@
+namespace skin
+
+pub struct Picker {
+    pub title: str = "Open"
+    pub folder: bool = false
+    pub multiple: bool = false
+    pub directory: str = ""
+    pub save_as: str = ""
+    pub extensions: Vec<str> = []
+}
+
+pub fn choose(options: Picker) -> Vec<str> needs { Native, ui.desktop.Host } fails { Error } {
+    let save = !options.save_as.is_empty()
+    if std.os.linux() {
+        if Native.gtk_init(0,0) == 0 { fail problem("Could not open the GTK file picker") }
+        let action = if options.folder { 2i32 } else if save { 1i32 } else { 0i32 }
+        let accept = if save { "_Save" } else { "_Open" }
+        let dialog = Native.gtk_chooser(nul(options.title),0,action,nul(accept),nul("_Cancel"))
+        if dialog == 0 { fail problem("Could not open a file dialog") }
+        defer Native.gtk_unref(dialog)
+        if !options.directory.is_empty() { let _ = Native.gtk_folder(dialog,nul(options.directory)) }
+        if options.multiple && !save { Native.gtk_multiple(dialog,1) }
+        if save { Native.gtk_name(dialog,nul(options.save_as)); Native.gtk_confirm(dialog,1) }
+        if !options.extensions.is_empty() && !options.folder {
+            let filter = Native.gtk_filter_new()
+            for ext in options.extensions {
+                Native.gtk_pattern(filter,nul("*.$ext"))
+                let upper = std.text.ascii_upper_str(ext)
+                Native.gtk_pattern(filter,nul("*.$upper"))
+            }
+            Native.gtk_add_filter(dialog,filter)
+        }
+        let paths: Vec<str> = []
+        let response = Native.gtk_run(dialog)
+        // GTK has run a nested event loop while the editor was modal.
+        // A second click can still be queued on the SDL window underneath.
+        // Leave pending close, resize, drop and keyboard events intact.
+        Native.pump_events()
+        Native.flush_events(DOWN,UP)
+        if response == -3 {
+            let list = Native.gtk_filenames(dialog)
+            defer Native.gtk_free_list(list)
+            let node = list
+            while node != 0 {
+                let ptrs = [0u8;16]
+                let _ = Native.copy_bytes(mut ptrs,node,16)
+                let file = std.bytes.load_u64_le(ptrs,0)
+                node = std.bytes.load_u64_le(ptrs,8)
+                let name = native_text(file)
+                Native.gtk_release(file)
+                if !name.is_empty() { paths.push(move name) }
+            }
+        }
+        Native.gtk_destroy(dialog)
+        while Native.gtk_events_pending() != 0 { let _ = Native.gtk_iterate(0) }
+        return paths
+    }
+    let dir: Option<str> = if options.directory.is_empty() { .None } else { .Some(options.directory.clone()) }
+    if save {
+        let path = ui.desktop.Host.save_file(ui.desktop.SaveFileOptions {
+            title: .Some(options.title.clone()), directory: dir, default_name: .Some(options.save_as.clone()),
+            allowed_extensions: options.extensions.clone()
+        }) ?? { fail problem("Save dialog is unavailable") }
+        if path is .Some(file) { return [file] }
+        return []
+    }
+    let selected = ui.desktop.Host.open_files(ui.desktop.OpenFileOptions {
+        title: .Some(options.title.clone()), directory: dir, can_choose_files: !options.folder,
+        can_choose_directories: options.folder, allows_multiple: options.multiple,
+        allowed_extensions: options.extensions.clone()
+    }) ?? { fail problem("Open dialog is unavailable") }
+    selected ?? []
+}
+
+pub fn one_file(title: str, extensions: Vec<str>, folder: str = "", name: str = "") -> Option<str> needs { Native, ui.desktop.Host } fails { Error } {
+    let result = choose(Picker { title: title.clone(), directory: folder.clone(), save_as: name.clone(), extensions: extensions.clone() })?
+    if result.is_empty() { return .None }
+    .Some(result[0].clone())
+}

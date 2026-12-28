@@ -2,7 +2,9 @@
 import json
 import os
 from pathlib import Path
+import signal
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -34,6 +36,26 @@ def first_window(pid):
     )[0]
 
 
+def verify_window_icon(window):
+    # Check the pixels actually handed to the window manager. A surface with
+    # expired backing storage can still report the correct dimensions.
+    with Image.open(Path(__file__).resolve().parents[1] / "packaging/ae-skin-3d.png") as icon:
+        pixels = struct.unpack(f"<{icon.width * icon.height}I", icon.convert("RGBA").tobytes("raw", "BGRA"))
+        expected = (*icon.size, *pixels)
+
+    def read_icon():
+        raw = subprocess.check_output([
+            "xprop", "-id", window, "-notype", "-len", str(8 * len(expected)),
+            "-f", "_NET_WM_ICON", "32c", " = $0+", "_NET_WM_ICON",
+        ], text=True)
+        if raw.startswith("_NET_WM_ICON = "):
+            return tuple(map(int, raw.partition(" = ")[2].split(",")))
+
+    # The preview may become visible before its renderer is ready.
+    actual = wait_for(read_icon, "window icon")
+    assert actual == expected, "window icon does not match the packaged artwork"
+
+
 def choose_library(binary, env, folders, settings):
     def visible(title, pid=None):
         args = ["search", "--onlyvisible", "--all"]
@@ -51,6 +73,7 @@ def choose_library(binary, env, folders, settings):
 
             # Let first-run setup settle before pressing its Add folders button.
             time.sleep(1)
+            verify_window_icon(setup)
             assert not visible("^Open Folder$"), "picker appeared before user interaction"
 
             def open_picker():
@@ -77,6 +100,25 @@ def choose_library(binary, env, folders, settings):
                     xdotool("windowfocus", dialog, "key", "Return")
                 wait_for(lambda: not visible("^Open Folder$"), "the selected folder")
                 assert not settings.exists()
+
+            # Keyboard navigation must leave both choices provisional. Returning
+            # to the first page preserves the folder order and the layout.
+            def page(name):
+                wait_for(lambda: xdotool("getwindowname", setup) == name, name)
+
+            xdotool("windowfocus", setup, "key", "Return")
+            page("Choose a layout")
+            xdotool("key", "Tab", "Tab", "Return")
+            page("Choose a layout")
+            assert not settings.exists()
+            xdotool("key", "Right", "key", "Escape")
+            page("Choose skin folders")
+            assert not settings.exists()
+            xdotool("key", "Return")
+            page("Choose a layout")
+            xdotool("key", "Left", "key", "BackSpace")
+            page("Choose skin folders")
+            assert not settings.exists()
 
             # After both selections return to the setup window, press Next and then
             # Open editor on the layout page. Both buttons share the same position.
@@ -112,7 +154,7 @@ def verify(binary, profile):
 
     original = skins / "Hero.png"
     moved = skins / "Renamed.png"
-    fixture = Path(__file__).resolve().parents[1] / "crates/library/assets/Steve.png"
+    fixture = Path(__file__).resolve().parents[1] / "assets/Steve.png"
     with Image.open(fixture) as image:
         tags = PngImagePlugin.PngInfo()
         tags.add_text("Model", "Players/Alex")
@@ -209,8 +251,15 @@ def verify_stamp_preview(binary, profile):
                                                   int(geometry["Y"]) + py))[:3]
 
             wait_for(lambda: pixel(x, y) == red, "source texture for sampling")
-            xdotool("mousemove", "--window", window, str(x), str(y),
-                    "keydown", "Shift_L", "click", "1", "keyup", "Shift_L")
+            # Queue the whole Shift-click while the editor is busy. When SDL
+            # pumps the batch, the live Shift state already reflects key-up.
+            app.send_signal(signal.SIGSTOP)
+            try:
+                xdotool("mousemove", "--window", window, str(x), str(y),
+                        "keydown", "Shift_L", "mousedown", "1", "mouseup", "1",
+                        "keyup", "Shift_L")
+            finally:
+                app.send_signal(signal.SIGCONT)
             # The default tree shows the root at y=146, then the two skin rows.
             xdotool("mousemove", "--window", window, "78", "197", "click", "1")
             wait_for(lambda: pixel(x, y) == blue, "target texture before its first stroke")
@@ -241,6 +290,15 @@ def verify_stamp_preview(binary, profile):
                 wait_for(lambda: pixel(x, y) == light, f"restore the {normal} preview")
                 xdotool("mousemove", "--window", window, "20", "15")
                 wait_for(lambda: pixel(x, y) == blue, "unmodified skin after effect preview")
+            assert target.read_bytes() == target_bytes
+            # Queue the context menu and its first item without a delay.
+            # The second click sits over Target in the underlying file list.
+            xdotool("mousemove", "--window", window, "68", "172",
+                    "mousedown", "3", "mouseup", "3",
+                    "mousemove", "--window", window, "152", "186",
+                    "mousedown", "1", "mouseup", "1")
+            manifest = library / "Source Project" / "skin-project.json"
+            wait_for(manifest.is_file, "the context menu to convert Source")
             assert target.read_bytes() == target_bytes
         finally:
             app.terminate()

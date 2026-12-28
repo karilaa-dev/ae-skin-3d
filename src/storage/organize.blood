@@ -1,0 +1,191 @@
+namespace skin
+
+pub fn stem(path: str) -> str {
+    let file = basename(path)
+    let ext = std.path.extension_in(std.path.host_flavor(),file) ?? { return file }
+    file.strip_suffix(".$ext") ?? file.clone()
+}
+
+pub fn within(path: str, folder: str) -> bool {
+    path == folder || std.path.is_under_in(std.path.host_flavor(),path,folder)
+}
+
+/// Ascend to a registered root, checking every component. Project internals
+/// and directory links are never destinations for library operations.
+pub fn checked_folder(roots: Vec<str>, path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let full = std.sys.Fs.resolve(path) ?? { fail problem("Cannot locate $path") }
+    let dir = full.clone()
+    loop {
+        if !is_dir(dir) || project_folder(dir) { fail problem("Choose a normal library folder") }
+        for root in roots {
+            let base = std.sys.Fs.resolve(root) ?? { continue }
+            if base == dir { return full }
+        }
+        let up = parent(dir)
+        if up == dir || up == "." { fail problem("This folder is outside the skin library") }
+        dir = move up
+    }
+}
+
+pub fn available_path(dir: str, name: str, suffix: str, label: str = "New") -> str needs { std.sys.Fs } fails { Error } {
+    if !safe_name(name) { fail problem("Choose a valid file name without slashes or reserved characters") }
+    for n in 0..10000u64 {
+        let file = match n {
+            0 => "$name$suffix", 1 => "$name ($label)$suffix", _ => "$name ($label $n)$suffix",
+        }
+        if !safe_name(file) { fail problem("Choose a shorter file name") }
+        let path = join_path(dir,file)
+        if (try std.sys.Fs.lstat(path)).ok().is_none() { return path }
+    }
+    fail problem("Choose a different name")
+}
+
+// Only these file operations can run in the updater's worker. Keep window
+// and input calls on the main thread in the separate Native service.
+pub shareable extern service FileMove {
+    @target(os = "linux")
+    fn move_linux(dir1: i32, @ptr from: [u8], dir2: i32, @ptr to: [u8], flags: u32) -> i32 = "renameat2"
+    @target(os = "macos")
+    fn move_macos(@ptr from: [u8], @ptr to: [u8], flags: u32) -> i32 = "renamex_np"
+    @target(os = "windows")
+    fn move_windows(@ptr from: [u16], @ptr to: [u16]) -> i32 = "MoveFileW"
+}
+
+/// The standard rename operation can silently overwrite a racing writer.
+pub fn move_exclusive(source: str, dest: str) needs { FileMove } fails { Error } {
+    if source == dest { return }
+    let ok = false
+    if std.os.linux() {
+        ok = FileMove.move_linux(-100,nul(source),-100,nul(dest),1) == 0
+    } else if std.os.target_os() == 1u8 {
+        ok = FileMove.move_macos(nul(source),nul(dest),4) == 0
+    } else if std.os.target_os() == 2u8 {
+        let src = std.utf16.utf8_to_utf16(source)
+        let dst = std.utf16.utf8_to_utf16(dest)
+        src.push(0)
+        dst.push(0)
+        ok = FileMove.move_windows(src,dst) != 0
+    }
+    if !ok { fail problem("Cannot move to $dest. Check the name and permissions.") }
+}
+
+pub fn import_skin(roots: Vec<str>, parent_dir: str, name: str, data: [u8], copy: bool = false)
+    -> str needs { std.sys.Fs } fails { Error } {
+    let dir = checked_folder(roots,parent_dir)?
+    let _ = skin_png(data)?
+    let path = available_path(dir,name,".png",if copy { "Copy" } else { "New" })?
+    create_file(path,data)?
+    path
+}
+
+pub fn create_project(roots: Vec<str>, parent_dir: str, name: str, project: Project)
+    -> str needs { Native,FileMove, std.sys.Fs } fails { Error } {
+    let dir = checked_folder(roots,parent_dir)?
+    let path = available_path(dir,name,"","Copy")?
+    let stage = join_path(dir,".skin-project-${Native.ticks()}")
+    std.sys.Fs.create_dir(stage) ?? { fail problem("Cannot stage the new project") }
+    if (try save_project(stage,project,"")) is .Err(err) {
+        std.sys.Fs.remove_tree(stage) ?? {}
+        fail problem(err.message)
+    }
+    if (try move_exclusive(stage,path)) is .Err(err) {
+        std.sys.Fs.remove_tree(stage) ?? {}
+        fail problem(err.message)
+    }
+    path
+}
+
+pub fn App.organize(mut a: App, source: str, target: str, name: str, copy: bool)
+    needs { Native,FileMove, std.sys.Fs } fails { Error } {
+    let _ = checked_folder(a.s.skin_directories,parent(source))?
+    let dir = checked_folder(a.s.skin_directories,target)?
+    let .Some(index) = (a.library.find_index { it => it.path == source && it.depth > 0 }) else { fail problem("Select a library item") }
+    let kind = a.library[index].kind
+    if !safe_name(name) { fail problem("Enter a valid file name") }
+    if kind != .Skin && within(dir,source) { fail problem("Cannot move a folder inside itself") }
+    if kind == .Skin && extension(name) != "png" { fail problem("Keep the PNG extension") }
+    let st = std.sys.Fs.lstat(source) ?? { fail problem("The source has moved") }
+    if st.file_id() != a.library[index].id { fail problem("The source changed. Refresh and try again.") }
+    let dest = if !copy { join_path(dir,name) } else if kind == .Skin {
+        available_path(dir,stem(name),".png","Copy")?
+    } else { available_path(dir,name,"","Copy")? }
+    if dest == source { return }
+    let folder = std.sys.Fs.stat(dir) ?? { fail problem("Cannot inspect the destination") }
+    let files = transfer_models(a.paths,source,kind)?
+    if copy || st.dev != folder.dev { staged_transfer(source,dest,copy)? }
+    else { move_exclusive(source,dest)? }
+    if !copy { a.remap_files(source,dest) }
+    let indexed = try record_transfer(a.paths.database,dest,files,copy)
+    a.refresh()
+    a.selected = dest.clone()
+    a.folder = if kind == .Folder { dest.clone() } else { dir.clone() }
+    if indexed.is_err() { fail problem("Files transferred to $dest, but the model index could not be updated") }
+    if a.gallery {
+        a.browser.index = indexed_models(a.paths.database) ?? []
+        a.browser.keys.clear()
+        if !a.browser.filter.is_empty() { a.filter_models() }
+    }
+    if copy && kind != .Folder { a.open_file(dest,true)? }
+}
+
+@derive(Eq)
+pub struct ItemStamp {
+    pub id: Option<std.sys.FileId> = .None
+    pub revision: Vec<u8> = []
+    pub manifest: Vec<u8> = []
+}
+
+pub fn item_stamp(path: str) -> ItemStamp needs { std.sys.Fs } fails { Error } {
+    let st = std.sys.Fs.lstat(path) ?? { fail problem("This item has moved. Select it again.") }
+    if st.kind != .File && st.kind != .Dir { fail problem("Select a regular file or a folder") }
+    let stamp = ItemStamp { id:st.file_id(), revision:file_revision(st) }
+    if st.kind == .Dir && project_folder(path) {
+        let manifest = std.sys.Fs.lstat(join_path(path,MANIFEST)) ?? { fail problem("The project has moved") }
+        stamp.manifest = file_revision(manifest)
+    }
+    stamp
+}
+
+pub fn App.trash_item(mut a: App, path: str) needs { Native, std.sys.Fs } fails { Error } {
+    let _ = checked_folder(a.s.skin_directories,parent(path))?
+    let .Some(index) = (a.library.find_index { it => it.path == path && it.depth > 0 }) else { fail problem("Select a library item") }
+    for doc in a.editor.docs {
+        if within(doc.path,path) && doc.dirty() { fail problem("Save or close the edited skin first") }
+    }
+    let st = std.sys.Fs.lstat(path) ?? { fail problem("This file has already moved") }
+    if st.file_id() != a.library[index].id { fail problem("The selected file has changed") }
+    move_to_trash(path)?
+    let closed: Vec<u64> = []
+    for doc in a.editor.docs { if within(doc.path,path) { closed.push(doc.id) } }
+    a.finish_close(closed)?
+    if within(a.browser.selection,path) {
+        a.browser.selection = ""
+        a.browser.texture = blank(0,0)
+        a.browser.project = .None
+        a.browser.refresh = true
+    }
+    if within(a.browser.folder,path) { a.gallery_folder(parent(path)) }
+    if within(a.folder,path) { a.folder = parent(path) }
+    if within(a.selected,path) { a.selected = "" }
+    a.refresh()
+}
+
+test "library prompts detect replaced files and edits to the project manifest" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let skin = temp.join("Hero.png")?
+        create_file(skin,[0u8])?
+        let saved = item_stamp(skin)?
+        assert saved == item_stamp(skin)?
+        std.sys.Fs.rename(skin,temp.join("Moved.png")?)?
+        assert (try item_stamp(skin)).is_err()
+        create_file(skin,[0u8])?
+        assert saved != item_stamp(skin)?
+        let file = temp.join(MANIFEST)?
+        create_file(file,[1u8])?
+        let project = item_stamp(temp.path())?
+        std.sys.Fs.write(file,[2u8,3])?
+        assert project != item_stamp(temp.path())?
+    }
+}

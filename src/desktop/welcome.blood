@@ -1,0 +1,232 @@
+namespace skin
+
+/// Use the editor's own icon and bundled skin. Setup never has to decode
+/// the user's files, index a directory, or start a 3D pipeline for a sample.
+fn Ui.setup_art(mut host: Ui) needs { Native,std.sys.Fs } {
+    let bytes = read_file(join_path(host.root,"packaging/ae-skin-3d.png")) ?? []
+    if (try png(bytes)).ok() is .Some(img) { let _ = host.upload("logo",img) }
+    let skin = read_file(join_path(host.root,"assets/Steve.png")) ?? []
+    if (try skin_png(skin)).ok() is .Some(img) {
+        let _ = host.upload("figure",gallery_thumbnail(img,STEVE,false))
+        let _ = host.upload("face",head_image(img,8))
+    }
+    let _ = host.upload("plane",color_plane(0.0,1.0,false))
+    let _ = host.upload("strip",strip_image([0.0,0.0,1.0],false))
+}
+
+priv fn Ui.setup_header(mut host: Ui, layout: bool) needs { Native,std.sys.Fs } {
+    let t = host.colors
+    host.blit(host.sprites.get("logo") ?? Sprite {},rect(28.0,17.0,30.0,30.0))
+    host.text("AE Skin 3D",69.0,32.0,t.text,15,true)
+    let x = host.w-211.0
+    let circle = rect(x,21.0,22.0,22.0)
+    host.rounded(circle,t.primary,11.0)
+    if layout { host.icon("check",circle,t.primary_text,15.0) }
+    else { host.center("1",circle,t.primary_text,12,true) }
+    host.text("Folders",x+29.0,32.0,if layout { t.muted } else { t.text },13)
+    host.fill(rect(x+83.0,32.0,22.0,1.0),t.line)
+    circle.x += 114.0
+    host.rounded(circle,if layout { t.primary } else { t.line },11.0)
+    if !layout { host.rounded(circle.inset(1.0),t.panel,10.0) }
+    host.center("2",circle,if layout { t.primary_text } else { t.muted },12,true)
+    host.text("Layout",x+143.0,32.0,if layout { t.text } else { t.muted })
+    host.fill(rect(0.0,63.0,host.w,1.0),t.line)
+    host.text(if layout { "Choose your layout" } else { "Choose your skin folders" },28.0,99.0,t.text,22,true)
+    let subtitle = if layout { "Both layouts have the same tools. Choose where you want them." }
+                   else { "Open skins where you keep them, or pick an empty folder to start." }
+    host.text(subtitle,28.0,128.0,t.muted,14)
+}
+
+priv fn Ui.folder_art(mut host: Ui, cx: f32, cy: f32) needs { Native } {
+    let x = cx-40.0
+    let y = cy-32.0
+    // Pixel edges match the artwork in the app icon.
+    let rim = if host.colors.dark { 0xb4efcfu32 } else { 0x175540u32 }
+    host.fill(rect(x+8.0,y+64.0,64.0,4.0),rim,32)
+    host.fill(rect(x+4.0,y+12.0,72.0,48.0),rim)
+    host.fill(rect(x+8.0,y+8.0,24.0,4.0),rim)
+    host.fill(rect(x+8.0,y+16.0,64.0,36.0),0x49996f)
+    host.blit(host.sprites.get("face") ?? Sprite {},rect(x+36.0,y-4.0,32.0,32.0))
+    host.fill(rect(x,y+28.0,80.0,16.0),rim)
+    host.fill(rect(x+4.0,y+44.0,72.0,12.0),rim)
+    host.fill(rect(x+8.0,y+56.0,64.0,8.0),rim)
+    host.fill(rect(x+4.0,y+32.0,72.0,12.0),0xbaf1bc)
+    host.fill(rect(x+8.0,y+44.0,64.0,12.0),0x81d299)
+    host.fill(rect(x+12.0,y+56.0,56.0,4.0),0x67b887)
+    host.fill(rect(x+4.0,y+32.0,72.0,4.0),0xe0ffd7)
+    for d in [-62.0f32,58.0] {
+        let top = if d < 0.0 { y+20.0 } else { y+6.0 }
+        host.fill(rect(cx+d-4.0,top,12.0,4.0),0x62bc86)
+        host.fill(rect(cx+d,top-4.0,4.0,12.0),0x62bc86)
+        host.fill(rect(cx+d*1.25,top+27.0,4.0,4.0),0x90ca9e)
+    }
+}
+
+priv fn Ui.setup_path(mut host: Ui, path: str, width: f32) -> str needs { Native } {
+    if host.width(path,12) <= width { return path.clone() }
+    let tail = path.len()
+    let available = width-host.width("…",12)
+    while tail > 0 {
+        let at = path.prev_grapheme(tail)
+        if host.width(path[at..].clone(),12) > available { break }
+        tail = at
+    }
+    "…${path[tail..]}"
+}
+
+priv fn Ui.setup_folders(mut host: Ui, list: Vec<str>, page: Setup, r: Rect) needs { Native,std.sys.Fs } {
+    let t = host.colors
+    let count = list.len()
+    if count == 0 {
+        let active = page.dropping || host.over(r)
+        let line = shade_between(t.panel,t.primary,if active { 0.95 } else { 0.31 })
+        host.widget(Widget { bounds:r,label:"Choose folders" },"add")
+        host.rounded(r,line,10.0)
+        host.rounded(r.inset(1.0),shade_between(t.panel,t.primary,if active { 0.095 } else { 0.045 }),9.0)
+        host.folder_art(r.cx(),r.cy()-32.0)
+        host.center(if page.dropping { "Release to add folders" } else { "Drop folders here" },
+                    rect(r.x,r.cy()+13.0,r.w,24.0),t.text,16,true)
+        host.center("or click to browse",rect(r.x,r.cy()+42.0,r.w,20.0),t.primary,13)
+        return
+    }
+    let end = std.num.min(page.offset+FOLDER_ROWS,count)
+    let h = (r.h-4.0)/FOLDER_ROWS.to_f32()
+    let box = rect(r.x,r.y,r.w,h*(end-page.offset).to_f32()+4.0)
+    host.rounded(box,if page.dropping { t.primary } else { t.line },9.0)
+    host.rounded(box.inset(1.0),t.panel,8.0)
+    for i in page.offset..end {
+        let y = r.y+2.0+(i-page.offset).to_f32()*h
+        if i > page.offset { host.fill(rect(r.x+12.0,y,r.w-24.0,1.0),t.line) }
+        let icon = rect(r.x+13.0,y+h*0.5-15.0,30.0,30.0)
+        host.rounded(icon,t.selected,6.0)
+        host.icon("folder",icon,t.primary,17.0)
+        let path = list[i]
+        let width = r.w-158.0
+        host.text(basename(path),r.x+55.0,icon.cy()-9.0,t.text,13,true,width)
+        host.text(host.setup_path(path,width),r.x+55.0,icon.cy()+9.0,t.muted,12,false,width)
+        host.button(rect(r.right()-88.0,icon.cy()-14.0,72.0,28.0),"Remove","remove",i)
+    }
+    if count > FOLDER_ROWS {
+        let scale = (r.h-16.0)/count.to_f32()
+        host.rounded(rect(r.right()-9.0,r.y+8.0+scale*page.offset.to_f32(),4.0,scale*FOLDER_ROWS.to_f32()),t.input,2.0)
+    }
+}
+
+priv fn Ui.mini_tools(mut host: Ui, x: f32, y: f32, icons: [str], vertical: bool) needs { Native,std.sys.Fs } {
+    let n = icons.len().to_f32()*12.0+4.0
+    let r = if vertical { rect(x,y,15.0,n) } else { rect(x,y,n,15.0) }
+    host.rounded(r,host.colors.panel,4.0)
+    for j in 0..icons.len() {
+        let dist = j.to_f32()*12.0
+        let box = rect(x+2.0+if vertical { 0.0 } else { dist },y+2.0+if vertical { dist } else { 0.0 },11.0,11.0)
+        if icons[j] == "pencil" { host.rounded(box,host.colors.selected,2.0) }
+        host.icon(icons[j],box,host.colors.text,9.0)
+    }
+}
+
+priv fn Ui.layout_sample(mut host: Ui, r: Rect, floating: bool, selected: bool) needs { Native,std.sys.Fs } {
+    let t = host.colors
+    let title = if floating { "Floating canvas" } else { "Toolbars" }
+    let description = if floating { "Tools float along the sides and bottom of the canvas." } else { "Tools and settings sit in two rows above the canvas." }
+    host.widget(Widget { bounds:r,label:title.clone(),active:selected },"layout",if floating { 1 } else { 0 })
+    let line = if selected { t.primary } else if host.over(r) { t.input } else { t.line }
+    host.rounded(r,line,10.0)
+    host.rounded(r.inset(if selected { 2.0 } else { 1.0 }),if selected { shade_between(t.panel,t.primary,0.035) } else { t.panel },9.0)
+    let box = rect(r.x+12.0,r.y+12.0,r.w-24.0,r.h-100.0)
+    host.rounded(box,t.line,5.0)
+    host.rounded(box.inset(1.0),t.panel,4.0)
+    let x = box.x+5.0
+    let y = box.y+8.0
+    let view = rect(box.x+49.0,box.y+6.0,box.w-50.0,box.h-7.0)
+    host.fill(rect(view.x-1.0,box.y+1.0,1.0,box.h-2.0),t.line)
+    host.rounded(rect(x,y,39.0,4.0),t.line,2.0)
+    for j in 0..3u64 {
+        let cy = y+9.0+j.to_f32()*10.0
+        host.blit(host.sprites.get("face") ?? Sprite {},rect(x+1.0,cy,8.0,8.0))
+        host.rounded(rect(x+12.0,cy+3.0,21.0-j.to_f32()*3.0,3.0),t.input,1.5)
+    }
+    let bottom = box.bottom()-6.0
+    host.rounded(rect(x,bottom-48.0,18.0,10.0),t.input,2.0)
+    host.rounded(rect(x+1.0,bottom-47.0,16.0,8.0),0xffffff,1.0)
+    host.rounded(rect(x+21.0,bottom-48.0,18.0,10.0),0x171717,2.0)
+    host.blit(host.sprites.get("plane") ?? Sprite {},rect(x,bottom-34.0,33.0,34.0))
+    host.blit(host.sprites.get("strip") ?? Sprite {},rect(x+36.0,bottom-34.0,3.0,34.0))
+    if !floating { view.y += 29.0; view.h -= 29.0 }
+    host.fill(view,0x87ceeb)
+    let horizon = view.y+(view.h*0.58).round()
+    host.fill(rect(view.x,horizon,view.w,view.bottom()-horizon),0x99ce65)
+    let figure = rect(view.cx().round()-16.0,view.cy().round()-32.0,32.0,64.0)
+    host.fill(rect(figure.x+7.0,figure.bottom(),18.0,3.0),0x71ad4d)
+    host.blit(host.sprites.get("figure") ?? Sprite {},figure)
+    let tools = ["camera","pencil","eraser","dropper","dodge-burn","fill","noise","stamp"]
+    if floating {
+        host.mini_tools(view.x+5.0,view.y+5.0,["save","undo","redo"],false)
+        host.mini_tools(view.cx()-19.0,view.y+5.0,["model","grid","project"],false)
+        host.mini_tools(view.right()-20.0,view.y+16.0,["brightness","grass","reset","screenshot"],true)
+        host.mini_tools(view.cx()-50.0,view.bottom()-20.0,tools,false)
+    } else {
+        host.mini_tools(view.x+2.0,view.y-30.0,["save","undo","redo"],false)
+        host.mini_tools(view.x+48.0,view.y-30.0,tools,false)
+        host.mini_tools(view.x+2.0,view.y-15.0,["pencil","circle","square"],false)
+        host.mini_tools(view.right()-42.0,view.y-15.0,["model","brightness","grass"],false)
+        host.fill(rect(view.x,view.y-16.0,view.w,1.0),t.line)
+        host.mini_tools(view.right()-33.0,view.bottom()-19.0,["reset","screenshot"],false)
+    }
+    host.text(title,r.x+15.0,box.bottom()+22.0,t.text,15,true)
+    host.wrap(description,r.x+15.0,box.bottom()+46.0,r.w-30.0,t.muted,2)
+    let check = rect(r.right()-34.0,box.bottom()+12.0,19.0,19.0)
+    host.rounded(check,if selected { t.primary } else { t.input },10.0)
+    if selected { host.icon("check",check,t.primary_text,14.0) }
+    else { host.rounded(check.inset(1.0),t.panel,9.0) }
+}
+
+priv fn Ui.setup_focus(mut host: Ui, r: Rect) {
+    let radius = if r.h > 100.0 { 10.0f32 } else { 6.0f32 }
+    host.ops.insert(0,.Fill { box:r.inset(-4.0),color:host.colors.primary,radius:radius+4.0,alpha:122 }) ?? { return }
+    host.ops.insert(1,.Fill { box:r.inset(-2.0),color:host.colors.panel,radius:radius+2.0,alpha:255 }) ?? { return }
+}
+
+fn Ui.setup_page(mut host: Ui, s: Settings, page: Setup) needs { Native,std.sys.Fs } {
+    host.begin(s)
+    // The green on the app icon identifies the primary setup action.
+    if s.accent_color.is_none() {
+        host.colors.primary = if host.colors.dark { 0x94e2bcu32 } else { 0x17593fu32 }
+        host.colors.primary_text = if host.colors.dark { 0x103d2cu32 } else { 0xffffffu32 }
+        host.colors.primary_over = shade_between(host.colors.primary,host.colors.text,0.16)
+        host.colors.primary_down = shade_between(host.colors.primary,host.colors.text,0.28)
+        host.colors.selected = shade_between(host.colors.panel,host.colors.primary,0.12)
+    }
+    let t = host.colors
+    host.setup_header(page.layout)
+    let y = host.h-50.0
+    let count = s.skin_directories.len()
+    if page.layout {
+        let width = (host.w-70.0)*0.5
+        host.layout_sample(rect(28.0,155.0,width,y-203.0),false,s.layout != "floating")
+        host.layout_sample(rect(42.0+width,155.0,width,y-203.0),true,s.layout == "floating")
+        host.labeled(rect(28.0,y,85.0,32.0),"arrow-left","Back","back")
+        host.box_button(rect(host.w-145.0,y,117.0,32.0),"Open editor","start",true)
+    } else {
+        host.setup_folders(s.skin_directories,page,rect(28.0,155.0,host.w-56.0,y-67.0-155.0))
+        host.labeled(rect(28.0,y,135.0,32.0),"folder-plus","Add folders…","add",0,false,if count == 0 { .Primary } else { .Default })
+        host.button(rect(host.w-195.0,y,62.0,32.0),"Quit","quit")
+        host.box_button(rect(host.w-125.0,y,97.0,32.0),"Next","next",count > 0,count > 0)
+    }
+    let info = if page.layout { y-33.0 } else { y-43.0 }
+    if !page.message.is_empty() {
+        host.text(host.shortened(page.message,host.w-56.0,12),28.0,info,t.danger,12)
+    } else if !page.layout {
+        let text = if count > FOLDER_ROWS { "${page.offset+1}–${page.offset+FOLDER_ROWS} of $count folders" }
+                   else if count == 1 { "1 folder" } else if count > 0 { "$count folders" } else { "" }
+        host.text("Change folders later under Library in Settings.",28.0,info,t.muted,12)
+        host.text(text,host.w-28.0-host.width(text,12),info,t.primary,12)
+    } else {
+        host.text("Switch layouts later under Appearance in Settings.",28.0,info,t.muted,12)
+    }
+    host.fill(rect(0.0,y-18.0,host.w,1.0),t.line)
+    if page.focus is .Some(i) {
+        if i < host.controls.len() { host.setup_focus(host.controls[i].box) }
+    }
+    host.cursor(if host.target(host.mx,host.my).is_some() { 11 } else { 0 })
+    host.end()
+}

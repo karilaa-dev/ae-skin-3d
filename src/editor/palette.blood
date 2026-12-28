@@ -1,0 +1,156 @@
+namespace skin
+
+@derive(Eq)
+pub struct Swatch {
+    pub name: str = ""
+    pub color: [u8; 4]
+}
+
+@derive(Eq)
+pub struct Palette {
+    pub name: str = ""
+    pub colors: Vec<Swatch> = []
+}
+
+priv fn clean_line(s: str) -> str { s.replace("\r", " ").replace("\n", " ") }
+
+pub fn Palette.decode(ext: str, bytes: [u8]) -> Palette fails { std.Malformed } {
+    let kind = std.text.ascii_lower_str(ext.trim_matches("."))
+    if kind == "aco" { return read_aco(bytes)? }
+    let pal = Palette {}
+    if kind == "act" {
+        let count = bytes.len() / 3
+        let transparent: u64 = std.u64.MAX
+        if bytes.len() == 772 {
+            count = std.bytes.load_u16_be(bytes, 768).to_u64()
+            if count == 0 { count = 256 }
+            if count > 256 { fail std.Malformed { at: 0 } }
+            transparent = std.bytes.load_u16_be(bytes, 770).to_u64()
+        } else if bytes.len() % 3 != 0 { fail std.Malformed { at: 0 } }
+        for i in 0..count {
+            pal.colors.push(Swatch { color: [bytes[3 * i], bytes[3 * i + 1], bytes[3 * i + 2], if i == transparent { 0 } else { 255 }] })
+        }
+        return pal
+    }
+    let gimp = kind == "gpl" || kind == "gimp"
+    if !gimp && kind != "swtch" { fail std.Malformed { at: 0 } }
+    let text = std.text.from_utf8_slice(bytes)?
+    let lines = text.trim_matches("\u{feff}").lines()
+    if gimp && (lines.is_empty() || lines[0].trim() != "GIMP Palette") { fail std.Malformed { at: 0 } }
+    let count: u64 = if gimp { 3 } else { 4 }
+    for raw in lines {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if gimp && (line.byte(0) < '0' || line.byte(0) > '9') {
+            if line.starts_with("Name:") { pal.name = line[5..line.len()].trim() }
+            continue
+        }
+        let fields = line.split_whitespace()
+        if fields.len() < count { fail std.Malformed { at: 0 } }
+        let c: [u8; 4] = [255, 255, 255, 255]
+        for j in 0..count {
+            let n = std.num.parse_u64(fields[j]) ?? 256
+            if n > 255 { fail std.Malformed { at: 0 } }
+            c[j] = n.to_u8()
+        }
+        pal.colors.push(Swatch { name: std.text.join(fields.slice(count, fields.len()), " "), color: c })
+    }
+    pal
+}
+
+pub fn Palette.encode(p: Palette, ext: str) -> Vec<u8> fails { std.Malformed } {
+    let kind = std.text.ascii_lower_str(ext.trim_matches("."))
+    let out: Vec<u8> = []
+    let gimp = kind == "gpl" || kind == "gimp"
+    if kind == "aco" {
+        if p.colors.len() > 65535 { fail std.Malformed { at: 0 } }
+        out.push_u16_be(2)
+        out.push_u16_be(p.colors.len().to_u16())
+    } else if gimp {
+        out.push_str("GIMP Palette\nName: ${clean_line(p.name)}\n#\n")
+    } else if kind != "swtch" && kind != "act" { fail std.Malformed { at: 0 } }
+    for swatch in p.colors {
+        let c = swatch.color
+        if kind == "act" {
+            for i in 0..3u64 { out.push(c[i]) }
+        } else if kind == "aco" {
+            out.push_u16_be(0)
+            for i in 0..3u64 { out.push_u16_be(c[i].to_u16() * 257) }
+            out.push_u16_be(0)
+            let units = std.utf16.utf8_to_utf16(swatch.name)
+            out.push_u32_be((units.len() + 1).to_u32())
+            for unit in units { out.push_u16_be(unit) }
+            out.push_u16_be(0)
+        } else {
+            out.push_str("${c[0]} ${c[1]} ${c[2]}")
+            if !gimp { out.push_str(" ${c[3]}") }
+            if !swatch.name.is_empty() { out.push_str("\t${clean_line(swatch.name)}") }
+            out.push('\n')
+        }
+    }
+    out
+}
+
+priv fn lab_inverse(x: f64) -> f64 {
+    if x > 6.0 / 29.0 { x * x * x } else { 108.0 / 841.0 * (x - 4.0 / 29.0) }
+}
+
+priv fn lab(l: f64, a: f64, b: f64) -> [u8; 4] {
+    let f = (l + 16.0) / 116.0
+    let x = 0.96422 * lab_inverse(f + a / 500.0)
+    let y = lab_inverse(f)
+    let z = 0.82521 * lab_inverse(f - b / 200.0)
+    [color.to_srgb_u8_f64(3.133856 * x - 1.616867 * y - 0.490615 * z),
+     color.to_srgb_u8_f64(-0.978768 * x + 1.916142 * y + 0.033454 * z),
+     color.to_srgb_u8_f64(0.071945 * x - 0.228991 * y + 1.405243 * z), 255]
+}
+
+priv fn signed16(x: u16) -> f64 { if x >= 32768 { x.to_f64() - 65536.0 } else { x.to_f64() } }
+
+priv fn read_aco(bytes: [u8]) -> Palette fails { std.Malformed } {
+    if bytes.len() == 0 { fail std.Malformed { at: 0 } }
+    let r = std.bytes.Reader.new(bytes)
+    let pal = Palette {}
+    // A version 2 section with names supersedes an earlier version 1 table.
+    while r.remaining() != 0 {
+        let version = r.u16_be() ?? 0
+        if version != 1 && version != 2 { fail std.Malformed { at: 0 } }
+        let count = r.u16_be() ?? { fail std.Malformed { at: 0 } }
+        pal.colors.clear()
+        for _ in 0..count {
+            let space = r.u16_be() ?? { fail std.Malformed { at: 0 } }
+            let r0 = r.u16_be() ?? { fail std.Malformed { at: 0 } }
+            let r1 = r.u16_be() ?? { fail std.Malformed { at: 0 } }
+            let r2 = r.u16_be() ?? { fail std.Malformed { at: 0 } }
+            let r3 = r.u16_be() ?? { fail std.Malformed { at: 0 } }
+            let name = ""
+            if version == 2 {
+                let n = r.u32_be() ?? { fail std.Malformed { at: 0 } }
+                if n.to_u64() * 2 > r.remaining() { fail std.Malformed { at: 0 } }
+                let units: Vec<u16> = []
+                for i in 0..n {
+                    let unit = r.u16_be() ?? { fail std.Malformed { at: 0 } }
+                    if unit != 0 || i + 1 != n { units.push(unit) }
+                }
+                name = std.utf16.utf16_to_utf8_lossy(units)
+            }
+            let a = r0.to_f64() / 65535.0
+            let b = r1.to_f64() / 65535.0
+            let c = r2.to_f64() / 65535.0
+            let d = r3.to_f64() / 65535.0
+            let value: [u8; 4] = match space {
+                0 => [channel(a), channel(b), channel(c), 255]
+                1 => from_hsv(a * 360.0, b, c, 255)
+                2 => [channel(a * d), channel(b * d), channel(c * d), 255]
+                7 => lab(r0.to_f64() / 100.0, signed16(r1) / 100.0, signed16(r2) / 100.0)
+                8 => {
+                    let gray = channel(r0.to_f64() / 10000.0)
+                    [gray, gray, gray, 255]
+                }
+                _ => continue
+            }
+            pal.colors.push(Swatch { name: move name, color: value })
+        }
+    }
+    pal
+}

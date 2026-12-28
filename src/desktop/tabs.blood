@@ -1,0 +1,32 @@
+namespace skin
+
+pub fn App.finish_close(mut a: App, ids: Vec<u64>) needs { std.sys.Fs } fails { Error } {
+    a.editor.close_tabs(ids)
+    a.shown_tab = 0
+    a.sync_document()?
+}
+
+pub fn App.close_request(mut a: App, ui: Ui, which: str, index: u64) needs { Native, std.sys.Fs } fails { Error } {
+    a.editor.end()
+    if which == "quit" {
+        if (a.editor.docs.any { doc => doc.dirty() }) {
+            a.ask(ui,"confirm-quit","Save changes before quitting?",
+                "There are unsaved changes in your open skins. Discarding them cannot be undone.","Save all")
+        } else { a.stopped = true }
+        return
+    }
+    let targets = a.editor.close_targets(which,index)
+    if targets.is_empty() { return }
+    let changes = 0u64
+    for doc in a.editor.docs { if doc.dirty() && targets.contains(doc.id) { changes += 1 } }
+    if changes == 0 { a.finish_close(targets)?; return }
+    if which == "close-tab" {
+        let file = basename(a.editor.docs[index].path)
+        a.ask(ui,"confirm-close","Save changes to $file?","Closing this tab without saving will discard its changes.","Save")
+    } else {
+        let count = targets.len()
+        let detail = if changes == 1 { "One tab has unsaved changes." } else { "$changes tabs have unsaved changes." }
+        a.ask(ui,"confirm-close","Close $count tabs?","$detail Discarding those changes cannot be undone.","Save all")
+    }
+    a.prompt.closing = move targets
+}

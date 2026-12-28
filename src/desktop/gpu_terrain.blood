@@ -1,0 +1,339 @@
+namespace skin
+
+// Each instance is a complete quad. Preserve the original floating-point
+// positions, UVs and tint, and keep the four corner lights in packed bytes.
+@repr(C)
+@derive(Copy)
+pub struct TerrainQuad {
+    x: [f32;4], y: [f32;4], z: [f32;4]
+    u: [f32;4], v: [f32;4]
+    tint: [f32;4], normal: [f32;4]
+    corners: [u32;4]
+}
+
+priv fn terrain_quad(f: WorldFace) -> TerrainQuad {
+    let n = if f.kind == .Block { f.quad.normal() } else { math.Vec3.ZERO }
+    let p = f.quad.p
+    let uv = f.quad.uv
+    let corners = [0u32;4]
+    for i in 0..4u64 {
+        let c = f.smooth[i]
+        corners[i] = c.sky.to_u32() | (c.block.to_u32()<<8) | (c.ambient.to_u32()<<16)
+    }
+    TerrainQuad {
+        x:[p[0].x,p[1].x,p[2].x,p[3].x], y:[p[0].y,p[1].y,p[2].y,p[3].y], z:[p[0].z,p[1].z,p[2].z,p[3].z]
+        u:[uv[0].x,uv[1].x,uv[2].x,uv[3].x], v:[uv[0].y,uv[1].y,uv[2].y,uv[3].y]
+        tint:[f.tint.x,f.tint.y,f.tint.z,f.light.to_f32()], normal:[n.x,n.y,n.z,n.dot(p[0])], corners
+    }
+}
+
+// A page occupies at most 2 MiB. A large import can span many GPU buffers,
+// with no allocation proportional to the whole scene's vertex count.
+priv const PAGE_FACES: u64 = 16384
+
+@derive(Copy)
+struct TerrainPage {
+    chunk: u64
+    buffer: u64 = 0
+    seen: u64 = 0
+}
+
+@derive(Copy)
+struct TerrainRange { page: u64, first: u32, count: u32, slot: u32 }
+
+@derive(Copy, Eq)
+struct Visibility {
+    view: math.Mat4
+    projection: Projection
+    mobs: bool
+}
+
+struct TerrainCache {
+    revision: Option<u64> = .None
+    fence: u64 = 0
+    pages: Vec<TerrainPage> = []
+    starts: Vec<u64> = []
+    ranges: Vec<TerrainRange> = []
+    visibility: Option<Visibility> = .None
+    atlases: [bool;7] = [false;7]
+    frame: u64 = 0
+    radiance: Option<math.Vec3> = .None
+    lights: [f32;1024] = [0.0;1024]
+}
+
+pub fn TerrainCache.close(mut terrain: TerrainCache, device: u64) needs { Native } {
+    if terrain.fence != 0 { Native.release_fence(device,terrain.fence) }
+    for page in terrain.pages {
+        if page.buffer != 0 { Native.release_buffer(device,page.buffer) }
+    }
+    terrain = TerrainCache {}
+}
+
+priv fn TerrainCache.index(mut terrain: TerrainCache, w: World, revision: u64) {
+    let end = 0u64
+    for i in 0..w.chunks.len() {
+        terrain.starts.push(end)
+        end += w.chunks[i].faces.len()
+        while terrain.pages.len()*PAGE_FACES < end { terrain.pages.push(TerrainPage { chunk:i }) }
+    }
+    terrain.revision = .Some(revision)
+}
+
+priv fn TerrainCache.add_range(mut terrain: TerrainCache, start: u64, end: u64, slot: u32) {
+    terrain.atlases[slot] = true
+    let cursor = start
+    while cursor < end {
+        let page = cursor/PAGE_FACES
+        let offset = cursor%PAGE_FACES
+        let take = std.num.min(end-cursor,PAGE_FACES-offset)
+        terrain.pages[page].seen = terrain.frame
+        let n = terrain.ranges.len()
+        let merge = false
+        if n > 0 {
+            let last = terrain.ranges[n-1]
+            merge = last.page == page && last.slot == slot && last.first+last.count == offset.to_u32()
+        }
+        if merge { terrain.ranges[n-1].count += take.to_u32() }
+        else { terrain.ranges.push(TerrainRange { page,first:offset.to_u32(),count:take.to_u32(),slot }) }
+        cursor += take
+    }
+}
+
+priv fn TerrainCache.collect(mut terrain: TerrainCache, w: World, t: TerrainPass) {
+    terrain.frame += 1
+    terrain.ranges.clear()
+    terrain.atlases = [false;7]
+    let planes = clip_planes(t.view,t.projection)
+    // Opaque depth rejects hidden fragments. Keep glass and fluids in
+    // back-to-front order, preserving their order within every chunk.
+    for translucent in [false,true] {
+        for j in 0..t.chunks.len() {
+            let index = t.chunks[if translucent { j } else { t.chunks.len()-1-j }]
+            let start = terrain.starts[index]
+            if w.chunks[index].groups.is_empty() {
+                for i in 0..w.chunks[index].faces.len() {
+                    let f = w.chunks[index].faces[i]
+                    if f.translucent != translucent || (!t.mobs && f.kind == .Mob) { continue }
+                    terrain.add_range(start+i,start+i+1,f.atlas())
+                }
+                continue
+            }
+            for group in w.chunks[index].groups {
+                if group.translucent != translucent || (group.mob && !t.mobs) ||
+                   !group.facing(t.eye) || !group.visible(planes) { continue }
+                terrain.add_range(start+group.first,start+group.end,group.slot)
+            }
+        }
+    }
+}
+
+priv fn TerrainCache.fill_page(terrain: TerrainCache, w: World, page: u64, mut scratch: Vec<TerrainQuad>) {
+    scratch.clear()
+    let start = page*PAGE_FACES
+    for i in terrain.pages[page].chunk..w.chunks.len() {
+        let base = terrain.starts[i]
+        if base >= start+PAGE_FACES { break }
+        let first = start.saturating_sub(base)
+        let end = std.num.min(w.chunks[i].faces.len(),start+PAGE_FACES-base)
+        for j in first..end { scratch.push(terrain_quad(w.chunks[i].faces[j])) }
+    }
+}
+
+priv fn upload_page(device: u64, pass: u64, quads: Vec<TerrainQuad>) -> u64 needs { Native } {
+    let size = quads.len()*std.mem.size_of<TerrainQuad>()
+    if size == 0 { return 0 }
+    let staging = Native.gpu_transfer(device,[0,size.to_u32(),0])
+    if staging == 0 { return 0 }
+    defer Native.release_transfer(device,staging)
+    let dst = Native.map_transfer(device,staging,false)
+    if dst == 0 { return 0 }
+    let _ = Native.copy_terrain(dst,quads,size)
+    Native.unmap_transfer(device,staging)
+    let buffer = Native.gpu_buffer(device,[1,size.to_u32(),0])
+    if buffer != 0 { Native.gpu_upload(pass,[staging,0],[buffer,size<<32],false) }
+    buffer
+}
+
+// At most eight 2 MiB transfers may be pending, even when the first
+// view sees the entire import. A normal frame submits no terrain copies.
+priv fn TerrainCache.send_pages(mut terrain: TerrainCache, device: u64, w: World, pending: Vec<u64>) -> bool needs { Native } {
+    if pending.is_empty() { return true }
+    let scratch = Vec.with_capacity<TerrainQuad>(std.num.min(w.faces,PAGE_FACES))
+    let cursor = 0u64
+    while cursor < pending.len() {
+        if terrain.fence != 0 {
+            if !Native.wait_fences(device,true,[terrain.fence],1) { return false }
+            Native.release_fence(device,terrain.fence)
+            terrain.fence = 0
+        }
+        let cmd = Native.gpu_acquire(device)
+        if cmd == 0 { return false }
+        let pass = Native.gpu_copy(cmd)
+        if pass == 0 { let _ = Native.gpu_cancel(cmd); return false }
+        let end = std.num.min(cursor+8,pending.len())
+        for index in cursor..end {
+            let i = pending[index]
+            terrain.fill_page(w,i,mut scratch)
+            let handle = upload_page(device,pass,scratch)
+            if handle == 0 {
+                Native.gpu_end_copy(pass)
+                let _ = Native.gpu_cancel(cmd)
+                return false
+            }
+            terrain.pages[i].buffer = handle
+        }
+        Native.gpu_end_copy(pass)
+        terrain.fence = Native.submit_fence(cmd)
+        if terrain.fence == 0 { return false }
+        cursor = end
+    }
+    true
+}
+
+pub fn TerrainCache.upload(mut terrain: TerrainCache, device: u64, w: World, revision: u64, t: TerrainPass) -> bool needs { Native } {
+    if terrain.revision != .Some(revision) {
+        terrain.close(device)
+        terrain.index(w,revision)
+    }
+    // Brush strokes, idle animation and time-of-day changes don't change
+    // visibility. Reuse the submitted ranges until the camera moves.
+    let visibility = Visibility { view:t.view,projection:t.projection,mobs:t.mobs }
+    if terrain.visibility == .Some(visibility) { return true }
+    terrain.collect(w,t)
+    let pending: Vec<u64> = []
+    let old: Vec<u64> = []
+    let visible = 0u64
+    for i in 0..terrain.pages.len() {
+        let page = terrain.pages[i]
+        if page.seen == terrain.frame {
+            visible += 1
+            if page.buffer == 0 { pending.push(i) }
+        } else if page.buffer != 0 { old.push(i) }
+    }
+    // Keep the most recently used pages up to 96 MiB, or just the
+    // visible set when it is larger. Evict before allocating new pages.
+    let drop = (visible+old.len()).saturating_sub(48)
+    if drop > 0 {
+        old.sort_by_key { i => terrain.pages[i].seen }
+        for j in 0..std.num.min(drop,old.len()) {
+            let i = old[j]
+            Native.release_buffer(device,terrain.pages[i].buffer)
+            terrain.pages[i].buffer = 0
+        }
+    }
+    if !terrain.send_pages(device,w,pending) { return false }
+    terrain.visibility = .Some(visibility)
+    true
+}
+
+priv fn TerrainCache.update_lights(mut terrain: TerrainCache, day: Day) {
+    if terrain.radiance == .Some(day.radiance) { return }
+    for i in 0..256u64 {
+        let light = day.lightmap((i>>4).to_u32(),(i&15).to_u32())
+        terrain.lights[i*4] = light.x
+        terrain.lights[1+i*4] = light.y
+        terrain.lights[2+i*4] = light.z
+    }
+    terrain.radiance = .Some(day.radiance)
+}
+
+priv fn TerrainCache.uniforms(mut terrain: TerrainCache, cmd: u64, t: TerrainPass) needs { Native } {
+    // SDL GPU exposes a 4 KiB range per Vulkan uniform binding. The
+    // complete lightmap uses all of it, including the fullbright entries.
+    let words = [0.0f32;24]
+    let v = t.view
+    let p = t.projection
+    let offset = 0u64
+    for c in [v.x_axis,v.y_axis,v.z_axis,v.w_axis] {
+        words[offset] = c.x
+        words[offset+1] = c.y
+        words[offset+2] = c.z
+        words[offset+3] = c.w
+        offset += 4
+    }
+    words[16] = 2.0*p.focal/p.width
+    words[17] = 2.0*p.focal/p.height
+    words[20] = t.eye.x
+    words[21] = t.eye.y
+    words[22] = t.eye.z
+    words[23] = if t.smooth { 1.0 } else { 0.0 }
+    terrain.update_lights(t.day)
+    Native.gpu_window(cmd,0,words,96)
+    Native.gpu_window(cmd,1,terrain.lights,4096)
+}
+
+pub fn Gpu.draw_terrain(mut gpu: Gpu, cmd: u64, pass: u64, t: TerrainPass) needs { Native } {
+    if gpu.terrain.ranges.is_empty() { return }
+    Native.gpu_bind(pass,gpu.landscape)
+    gpu.terrain.uniforms(cmd,t)
+    let previous = 0u32
+    let buffer = 0u64
+    for batch in gpu.terrain.ranges {
+        let next = gpu.terrain.pages[batch.page].buffer
+        if next != buffer {
+            Native.gpu_vertices(pass,0,[next,0],1)
+            buffer = next
+        }
+        if previous != batch.slot {
+            Native.gpu_atlas(pass,0,[gpu.sources[batch.slot.to_u64()].texture,gpu.sampler],1)
+            previous = batch.slot
+        }
+        Native.gpu_draw(pass,4,batch.count,0,batch.first)
+    }
+}
+
+test "mesh culling retains boxes crossing the camera or a frustum edge" {
+    let p = Projection {width:100.0,height:60.0,focal:50.0,near:1.0,far:100.0}
+    let planes = clip_planes(math.Mat4.IDENTITY,p)
+    let b = FaceGroup { first:0,end:1,slot:0,translucent:false,mob:false,low:math.Vec3.new(-1.0,-1.0,-2.0),high:math.Vec3.ONE }
+    assert b.visible(planes)
+    b.low = math.Vec3.new(1.9,-1.0,-2.0)
+    b.high = math.Vec3.new(3.0,1.0,-1.0)
+    assert b.visible(planes)
+    b.low.x = 2.1
+    assert !b.visible(planes)
+    b.low = math.Vec3.new(0.0,1.3,-2.0)
+    b.high.y = 3.0
+    assert !b.visible(planes)
+    b.low = math.Vec3.new(0.0,0.0,-110.0)
+    b.high = math.Vec3.new(2.0,2.0,-101.0)
+    assert !b.visible(planes)
+}
+
+test "terrain pages split and merge only contiguous runs using the same atlas" {
+    let cache = TerrainCache { frame:3,pages:[TerrainPage {chunk:0},TerrainPage {chunk:1}] }
+    cache.add_range(PAGE_FACES-4,PAGE_FACES+5,BLOCKS_ATLAS)
+    cache.add_range(PAGE_FACES+5,PAGE_FACES+9,BLOCKS_ATLAS)
+    cache.add_range(PAGE_FACES+9,PAGE_FACES+14,SIGN_ATLAS)
+    assert cache.ranges.len() == 3
+    assert cache.ranges[0].page == 0 && cache.ranges[0].count == 4
+    assert cache.ranges[1].page == 1 && cache.ranges[1].first == 0 && cache.ranges[1].count == 9
+    assert cache.ranges[2].slot == SIGN_ATLAS && cache.ranges[2].count == 5
+    assert cache.pages[0].seen == 3 && cache.pages[1].seen == 3
+}
+
+test "instanced terrain preserves UVs, face planes, corner light and the flat lightmap" {
+    assert std.mem.size_of<TerrainQuad>() == 128
+    let surface = WorldFace {
+        quad:Quad { p:[math.Vec3.ZERO,math.Vec3.X,math.Vec3.ONE,math.Vec3.Y],
+                    uv:[math.Vec2.ZERO,math.Vec2.X,math.Vec2.ONE,math.Vec2.Y] }
+    }
+    surface.smooth[2] = CornerLight { sky:240,block:16,ambient:201 }
+    let q = terrain_quad(surface)
+    assert q.normal == [0.0f32,0.0,1.0,0.0] && q.corners[2] == 0xc910f0
+    surface.kind = .Fluid
+    surface.light = 191
+    let fluid = terrain_quad(surface)
+    assert fluid.normal == [0.0f32;4] && fluid.tint[3] == 191.0
+    assert fluid.u[2] == 1.0 && fluid.v[2] == 1.0
+    let terrain = TerrainCache {}
+    for time in [6000u32,6000,12700,18000,6000] {
+        let day = Day.at(time)
+        terrain.update_lights(day)
+        for i in 0..256u64 {
+            let expected = day.lightmap((i>>4).to_u32(),(i&15).to_u32())
+            assert terrain.lights[4*i] == expected.x && terrain.lights[4*i+1] == expected.y
+            assert terrain.lights[4*i+2] == expected.z && terrain.lights[4*i+3] == 0.0
+        }
+    }
+}

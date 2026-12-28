@@ -1,0 +1,8 @@
+namespace skin
+
+// packaging/build_info.py supplies these values for distribution builds.
+pub const APP_VERSION: str = "0.1.0"
+pub const BUILD_CHANNEL: str = "stable"
+pub const BUILD_TAG: str = ""
+pub const BUILD_RUN: u64 = 0
+pub const BUILD_UTC: str = ""

@@ -1,0 +1,422 @@
+namespace skin
+
+priv fn App.apply_batch(mut a: App, batch: LibraryBatch) needs { std.sys.Fs } fails { Error } {
+    a.finish_batch(batch,try index_batch(a.paths.database,batch.skins))?
+}
+
+test "SQLite metadata follows moves and distinguishes identical live siblings" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let db = t.join("library.sqlite3")?
+        let a = t.join("A.png")?
+        let b = t.join("B.png")?
+        let c = t.join("Étoile.png")?
+        let img = blank(64, 64)
+        let data = encoded(img)?
+        create_file(a, data)?
+        create_file(b, data)?
+        let first = identify(db, a, data, img, ALEX)?
+        let second = identify(db, b, data, img, STEVE)?
+        assert first.id > 0 && first.id != second.id
+        std.sys.Fs.rename(a, c)?
+        let moved = identify(db, c, data, img)?
+        assert moved.id == first.id && moved.model == ALEX
+        assert identify(db, b, data, img)?.model == STEVE
+    }
+}
+
+priv fn isolated_paths(dir: str) -> Paths {
+    Paths { config: join_path(dir, "settings.json"), data: dir.clone(), database: join_path(dir, "library.sqlite3"), cache: "", assets: "." }
+}
+
+test "open paint rename save undo and reopen in an isolated library" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let paths = isolated_paths(temp.path())
+        let src = temp.join("Hero.png")?
+        let dest = temp.join("Moved.png")?
+        let original = blank(64, 64)
+        create_file(src, encoded(original)?)?
+        let e = Editor {}
+        open_document(mut e, paths, src, false)?
+        assert e.model(ALEX)
+        remember_model(mut e.docs[0], paths)?
+        e.begin()
+        let _ = e.paint(1, 2, Paint {}, Brush {})
+        e.end()
+        std.sys.Fs.rename(src, dest)?
+        let items = scan([temp.path()])
+        assert filter_library(items, "MOVE").len() == 2
+        refresh_paths(mut e, items)
+        assert e.docs[0].path == dest
+        save_document(mut e, paths, 0)?
+        assert !exists(src) && !e.docs[0].dirty()
+        assert texel(skin_png(read_file(dest)?)?, 1, 2) == [255, 255, 255, 255]
+        assert e.replay(false).is_some()
+        save_document(mut e, paths, 0)?
+        e.close(0)
+        open_document(mut e, paths, dest)?
+        assert e.docs[0].project.model == ALEX
+        assert e.docs[0].project.composite().pixels == original.pixels
+        replace_file(dest, "external", e.docs[0].digest)?
+        assert (try save_document(mut e, paths, 0)).is_err()
+        assert file_matches(dest, digest("external"))
+    }
+}
+
+test "temporary tabs commit on edit even after undo and conversion reads its selected source" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let a = App { paths:isolated_paths(temp.path()),s:Settings {},catalog:[],grass:blank(0,0) }
+        let first = temp.join("One.png")?
+        let second = temp.join("Two.png")?
+        let third = temp.join("Three.png")?
+        let pixels = encoded(blank(64,64))?
+        for file in [first.clone(),second.clone(),third.clone()] { create_file(file,pixels)? }
+        open_document(mut a.editor,a.paths,first,false)?
+        open_document(mut a.editor,a.paths,second,false)?
+        assert a.editor.docs.len() == 1 && a.path() == second && a.editor.docs[0].temporary
+        a.editor.begin()
+        let _ = a.editor.paint(10,10,Paint {},Brush {})
+        a.editor.end()
+        assert a.editor.replay(false).is_some()
+        assert !a.editor.docs[0].dirty() && !a.editor.docs[0].temporary
+        open_document(mut a.editor,a.paths,third,false)?
+        assert a.editor.docs.len() == 2 && a.path() == third
+        assert a.editor.replay(true).is_some()
+        a.editor.select(1)
+        let unsaved = a.project_source(second)?
+        let closed = a.project_source(first)?
+        assert texel(unsaved.layers[0].texture,10,10) == [255,255,255,255]
+        assert texel(closed.layers[0].texture,10,10) == [0,0,0,0]
+        assert a.path() == third && a.editor.docs.len() == 2 && a.editor.undo.len() == 1
+        assert read_file(second)? == pixels
+        a.editor.toggle_pin(1)
+        open_document(mut a.editor,a.paths,first,false)?
+        assert a.editor.docs.len() == 3 && a.editor.tabs() == [1u64,0,2]
+    }
+}
+
+test "library tree transfers preserve different models for identical files and the open history" {
+    provide { std.sys.Host,Native,FileMove } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("Skins")?
+        let source = join_path(root,"Team")
+        let sub = join_path(source,"Players")
+        ensure_dir(sub)?
+        let a = App { paths:isolated_paths(temp.path()),s:Settings { skin_directories:[root.clone()] },catalog:[],grass:blank(0,0) }
+        let x = join_path(source,"one.png")
+        let y = join_path(sub,"two.png")
+        let img = blank(64,64)
+        let raw = encoded(img)?
+        create_file(x,raw)?
+        create_file(y,raw)?
+        let first = identify(a.paths.database,x,raw,img,ALEX)?
+        let second = identify(a.paths.database,y,raw,img,STEVE)?
+        open_document(mut a.editor,a.paths,y)?
+        a.s.last_skin = .Some(y.clone())
+        a.editor.begin()
+        let _ = a.editor.paint(3,3,Paint {},Brush {})
+        a.editor.end()
+        a.refresh()
+        a.organize(source,root,"Copy",true)?
+        let copied_x = join_path(root,"Copy/one.png")
+        let copied_y = join_path(root,"Copy/Players/two.png")
+        let x2 = identify(a.paths.database,copied_x,raw,img)?
+        let y2 = identify(a.paths.database,copied_y,raw,img)?
+        assert x2.id != first.id && y2.id != second.id && x2.id != y2.id
+        assert x2.model == ALEX && y2.model == STEVE
+        assert a.editor.docs.len() == 1 && a.path() == y
+        a.organize(source,root,"Moved",false)?
+        let moved_y = join_path(root,"Moved/Players/two.png")
+        assert a.path() == moved_y && a.s.last_skin == .Some(moved_y.clone())
+        assert a.editor.docs[0].dirty() && a.editor.docs[0].database_id == second.id
+        assert identify(a.paths.database,moved_y,raw,img)?.id == second.id
+        assert a.editor.replay(false).is_some() && !a.editor.docs[0].dirty()
+        assert a.editor.replay(true).is_some()
+        save_document(mut a.editor,a.paths,0)?
+        assert texel(skin_png(read_file(moved_y)?)?,3,3) == [255,255,255,255]
+        assert read_file(copied_y)? == raw
+    }
+}
+
+test "watcher follows the original behind an identical replacement and blocks stale saves" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let paths = isolated_paths(temp.path())
+        let file = temp.join("Original.png")?
+        let moved = temp.join("Moved.png")?
+        let before = encoded(blank(64,64))?
+        create_file(file,before)?
+        let e = Editor {}
+        open_document(mut e,paths,file)?
+        let id = e.docs[0].database_id
+        e.begin()
+        let _ = e.paint(3,7,Paint {},Brush {})
+        e.end()
+        std.sys.Fs.rename(file,moved)?
+        create_file(file,before)?
+        assert (try save_document(mut e,paths,0)).is_err()
+        assert (try assign_model(mut e,paths,file,STEVE,ALEX)).is_err()
+        assert e.docs[0].dirty() && e.docs[0].project.model == STEVE
+        refresh_paths(mut e,scan([temp.path()]))
+        assert e.docs[0].path == moved && e.docs[0].database_id == id
+        save_document(mut e,paths,0)?
+        assert read_file(file)? == before && read_file(moved)? != before
+        assert e.replay(false).is_some()
+        assert e.docs[0].path == moved
+    }
+}
+
+test "interrupted publication wins over old pixels even after a cross-device copy and delete" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let paths = isolated_paths(temp.path())
+        let file = temp.join("Skin.png")?
+        let copy = temp.join("Another.png")?
+        let moved = temp.join("Renamed.png")?
+        let original = blank(64,64)
+        let before = encoded(original)?
+        let resized = blank(128,128)
+        let after = encoded(resized)?
+        create_file(file,before)?
+        let e = Editor {}
+        open_document(mut e,paths,file)?
+        let id = e.docs[0].database_id
+        e.docs[0].project.model = "Custom/New"
+        publish_skin(paths,e.docs[0],after)?
+        // End the first editor session before the replacement is indexed.
+        create_file(moved,read_file(file)?)?
+        std.sys.Fs.remove(file)?
+        create_file(copy,before)?
+        let sibling = identify(paths.database,copy,before,original)?
+        assert sibling.id != id
+        let recovered = identify(paths.database,moved,after,resized)?
+        assert recovered.id == id && recovered.model == "Custom/New"
+        assert identify(paths.database,copy,before,original)?.id == sibling.id
+        assert identify(paths.database,moved,after,resized)?.id == id
+        assert (try publish_skin(paths,e.docs[0],before)).is_err()
+        assert read_file(moved)? == after
+    }
+}
+
+test "model detection survives indexing and rename and only reports an automatic choice once" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let db = temp.join("library.sqlite3")?
+        let skin = blank(64,64)
+        put(mut skin,24*64+45,[255,20,30,255])
+        let file = temp.join("Skin.png")?
+        let moved = temp.join("Renamed.png")?
+        let manual = temp.join("Manual.png")?
+        let bytes = encoded(skin)?
+        create_file(file,bytes)?
+        let first = identify(db,file,bytes,skin)?
+        assert first.model == ALEX
+        std.sys.Fs.rename(file,moved)?
+        assert identify(db,moved,bytes,skin)?.id == first.id
+        assert take_detection_notice(db,first.id)? == .Some(ALEX.clone())
+        assert take_detection_notice(db,first.id)?.is_none()
+        put(mut skin,12*64+12,[0,70,5,255])
+        let data = encoded(skin)?
+        create_file(manual,data)?
+        let initial = identify(db,manual,data,skin)?
+        let _ = identify(db,manual,data,skin,STEVE)?
+        assert take_detection_notice(db,initial.id)?.is_none()
+    }
+}
+
+test "library batches reject changed revisions and follow unique moves across restarts" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let paths = isolated_paths(temp.path())
+        let root = temp.join("Skins")?
+        ensure_dir(root)?
+        let file = join_path(root,"Alpha.png")
+        let other = join_path(root,"Beta.png")
+        let renamed = join_path(root,"Renamed.png")
+        let manual = join_path(root,"Manual.png")
+        let config = Settings { skin_directories:[root.clone()],last_skin:.Some(file.clone()) }
+        let a = App { paths:paths.clone(),s:config.clone(),catalog:[],grass:blank(0,0) }
+        let bytes = encoded(blank(64,64))?
+        let new = encoded(blank(128,128))?
+        create_file(file,bytes)?
+        create_file(other,bytes)?
+        create_file(manual,new)?
+        a.refresh()
+        let work = a.index_targets()
+        assert work.len() == 3
+        let batch = read_batch(work,"")
+        replace_file(other,new,digest(bytes))?
+        let choice = identify(paths.database,manual,new,skin_png(new)?,ALEX)?
+        a.apply_batch(batch)?
+        let hints = indexed_models(paths.database)?
+        assert !hints.contains(other) && hints.contains(file) && a.rescan
+        assert hints.get(manual)?.model == ALEX && hints.get(manual)?.id == choice.id
+        a.refresh()
+        let changed = a.index_targets()
+        assert changed.len() == 1 && changed[0].file == other
+        a.apply_batch(read_batch(changed,""))?
+        assert indexed_models(paths.database)?.get(other)?.encoded == digest(new)
+        std.sys.Fs.rename(file,renamed)?
+        let b = App { paths:paths.clone(),s:config.clone(),catalog:[],grass:blank(0,0) }
+        b.refresh()
+        assert b.s.last_skin == .Some(renamed.clone())
+        let pending = b.index_targets()
+        assert pending.len() == 1 && pending[0].file == renamed
+        b.apply_batch(read_batch(pending,""))?
+        assert indexed_models(paths.database)?.get(renamed)?.id == hints.get(file)?.id
+        open_document(mut b.editor,paths,renamed)?
+        b.editor.begin()
+        let _ = b.editor.paint(0,0,Paint {},Brush {})
+        b.editor.end()
+        create_file(file,bytes)?
+        std.sys.Fs.remove(renamed)?
+        b.refresh()
+        let targets = b.index_targets()
+        b.apply_batch(read_batch(targets,""))?
+        assert b.path() == file && b.editor.docs[0].dirty()
+        save_document(mut b.editor,paths,0)?
+        assert read_file(file)? != bytes
+    }
+}
+
+test "an unchanged watch scan preserves pending rows and a changed snapshot replaces them" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("Skins")?
+        ensure_dir(root)?
+        let a = App { paths:isolated_paths(temp.path()),s:Settings { skin_directories:[root.clone()] },
+                      catalog:[],grass:blank(0,0) }
+        let path = join_path(root,"A.png")
+        let bytes = encoded(blank(64,64))?
+        create_file(path,bytes)?
+        create_file(join_path(root,"B.png"),bytes)?
+        a.refresh()
+        let epoch = a.library_epoch
+        a.library[1].thumbnail = blank(16,16)
+        a.library[1].model = ALEX.clone()
+        let _ = a.waiting.pop()?
+        a.redraw = false
+        a.check_library = true
+        a.apply_scan(scan(a.s.skin_directories),true)
+        assert a.library_epoch == epoch && a.waiting.len() == 1 && !a.check_library && !a.redraw
+        assert a.library[1].model == ALEX && a.library[1].thumbnail.w == 16
+        assert !same_library(a.library,scan(a.s.skin_directories,true))
+        let replaced = scan(a.s.skin_directories)
+        replaced[1].revision = "different bytes"
+        assert !same_library(a.library,replaced)
+        let renamed = join_path(root,"C.png")
+        std.sys.Fs.rename(path,renamed)?
+        a.apply_scan(scan(a.s.skin_directories),true)
+        assert a.library_epoch == epoch+1 && a.redraw && a.library[2].path == renamed
+        assert a.library[1].model.is_empty() && a.library[2].thumbnail.w == 0
+        let batch = read_batch(a.index_targets(),"")
+        assert (try a.finish_batch(batch,.Err(.Busy))).is_err()
+        assert a.waiting.is_empty()
+        a.apply_scan(scan(a.s.skin_directories),true)
+        assert a.waiting == [2u64,1] && a.library_epoch == epoch+1
+        let retry = read_batch(a.index_targets(),"")
+        a.apply_batch(retry)?
+        a.apply_scan(scan(a.s.skin_directories),true)
+        assert a.waiting.is_empty() && a.library[1].indexed && a.library[2].indexed
+    }
+}
+
+test "a partial indexing batch resumes in order before later targets" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("Skins")?
+        ensure_dir(root)?
+        let a = App { paths:isolated_paths(temp.path()),s:Settings { skin_directories:[root.clone()] },
+                      catalog:[],grass:blank(0,0) }
+        let bytes = encoded(blank(64,64))?
+        for name in ["A.png","B.png","C.png","D.png"] { create_file(join_path(root,name),bytes)? }
+        a.refresh()
+        for i in 1..5u64 {
+            let work = a.index_targets()
+            assert work.len() == 5-i && work[0].index == i
+            let batch = read_batch(work,"",bytes.len()+1)
+            assert batch.indices == [i]
+            a.apply_batch(batch)?
+        }
+        assert a.waiting.is_empty() && indexed_models(a.paths.database)?.len() == 4
+    }
+}
+
+test "identical PNGs share decode work across a batch but have independent legacy choices" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("Skins")?
+        ensure_dir(root)?
+        let cache = temp.join("Cache")?
+        ensure_dir(cache)?
+        let a = App { paths:isolated_paths(temp.path()),s:Settings { skin_directories:[root.clone()] },
+                      catalog:[],grass:blank(0,0) }
+        let image = blank(64,64)
+        let first = encoded(image)?
+        put(mut image,15,[15,25,50,255])
+        let other = encoded(image)?
+        let third = join_path(root,"C.png")
+        create_file(join_path(root,"A.png"),first)?
+        create_file(join_path(root,"B.png"),other)?
+        create_file(third,first)?
+        create_file(join_path(root,"D.png"),first)?
+        let st = std.sys.Fs.stat(third)?
+        let ticks = 621355968000000000i64 + st.modified.ns / 100
+        let key = digest("${third.upper()}\n${st.len}\n$ticks").upper()
+        create_file(join_path(cache,key),"Mobs/Wolf")?
+        a.refresh()
+        let jobs = a.index_targets()
+        let batch = read_batch(jobs,cache,2*image.pixels.len()+first.len()*3+other.len())
+        assert batch.skins.len() == 4 && batch.remaining.is_empty()
+        assert batch.skins[0].encoded == batch.skins[2].encoded && batch.skins[1].pixels != batch.skins[2].pixels
+        assert batch.skins[2].path == third && batch.skins[0].stat.file_id() != batch.skins[2].stat.file_id()
+        assert batch.skins[0].legacy.is_none() && batch.skins[2].legacy == .Some("Mobs/Wolf") && batch.skins[3].legacy.is_none()
+    }
+}
+
+test "batching identical skins preserves individual IDs, conflicting assignments and moves" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let db = temp.join("library.sqlite3")?
+        let image = blank(64,64)
+        let bytes = encoded(image)?
+        let records: Vec<SkinFingerprint> = []
+        for i in 0..5u64 {
+            let path = temp.join("Copy $i.png")?
+            create_file(path,bytes)?
+            records.push(fingerprint(path,std.sys.Fs.stat(path)?,bytes,image,""))
+        }
+        records[0].legacy = .Some("Mobs/Wolf")
+        records[2].legacy = .Some(ALEX.clone())
+        records[3].detected = STEVE.clone()
+        let results = index_batch(db,records)?
+        assert results[0].model == "Mobs/Wolf" && results[1].model == "Mobs/Wolf"
+        assert results[2].model == ALEX && results[3].model == STEVE
+        let ids: Set<i64> = []
+        for result in results { assert result.id > 0 && ids.insert(result.id) }
+        let renamed = temp.join("Renamed.png")?
+        std.sys.Fs.rename(records[1].path,renamed)?
+        let fresh = temp.join("New copy.png")?
+        create_file(fresh,bytes)?
+        let moved = fingerprint(renamed,std.sys.Fs.stat(renamed)?,bytes,image,"")
+        let other = fingerprint(fresh,std.sys.Fs.stat(fresh)?,bytes,image,"")
+        let next = index_batch(db,[moved.clone(),other.clone(),other.clone(),moved.clone()])?
+        assert next[0].id == results[1].id && next[3].id == next[0].id
+        assert !ids.contains(next[1].id) && next[1].id == next[2].id
+        assert next[2].model == other.detected
+    }
+}

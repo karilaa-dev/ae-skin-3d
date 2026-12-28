@@ -1,0 +1,44 @@
+namespace skin
+
+/// Resolve a hint against the final controls for the frame. A popup, a
+/// rescan or a drag can replace the control under a stationary pointer.
+pub struct Tooltip {
+    label: str = ""
+    since: u64 = 0
+    visible: bool = false
+}
+
+pub fn Ui.hover_tip(mut host: Ui, moving: bool) needs { Native } {
+    if moving {
+        if host.target(host.mx,host.my) is .Some(ctrl) {
+            if !ctrl.tip.is_empty() {
+                if host.hint.label != ctrl.tip { host.hint = Tooltip { label:ctrl.tip.clone(),since:Native.ticks() } }
+                return
+            }
+        }
+    }
+    host.hint = Tooltip {}
+}
+
+pub fn Ui.tip_due(mut host: Ui) -> bool needs { Native } {
+    if !host.hint.label.is_empty() && !host.hint.visible && Native.ticks() >= host.hint.since+450 {
+        host.hint.visible = true
+        return true
+    }
+    false
+}
+
+pub fn Ui.tooltip(mut host: Ui) needs { Native } {
+    if !host.hint.visible { return }
+    let .Some(control) = host.target(host.mx,host.my) else { host.hint = Tooltip {}; return }
+    if control.tip != host.hint.label { host.hint = Tooltip {}; return }
+    let message = host.shortened(host.tr(control.tip),host.w.min(512.0)-36.0)
+    let width = host.width(message)+18.0
+    let x = (host.mx+11.0).clamp(6.0,host.w-width-6.0)
+    let y = if host.my+50.0 < host.h { host.my+18.0 } else { host.my-37.0 }
+    let r = rect(x,y,width,28.0)
+    host.rounded(rect(x-2.0,y+2.0,width+4.0,30.0),0x0d1420,6.0,24)
+    host.rounded(r,host.colors.line,6.0)
+    host.rounded(r.inset(1.0),host.colors.panel,5.0)
+    host.text(message,x+9.0,r.cy(),host.colors.text)
+}

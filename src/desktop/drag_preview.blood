@@ -1,0 +1,66 @@
+namespace skin
+
+// Keep the drop target visible, even when the pointer reaches a window edge.
+priv fn drag_bounds(x: f32, y: f32, width: f32, w: f32, h: f32) -> Rect {
+    let left = if x+width+18.0 <= w { x+14.0 } else { x-width-14.0 }
+    let top = if y+54.0 <= h { y+14.0 } else { y-50.0 }
+    rect(left.clamp(4.0,w-width-4.0),top,width,36.0)
+}
+
+// This is paint only. A normal popup would register a hit target of its
+// own, stealing the drop on the next pointer event.
+priv fn Ui.drag_label(mut host: Ui, name: str, count: u64 = 1) -> Rect needs { Native } {
+    let extra = if count > 1 { "  +${count-1}" } else { "" }
+    let suffix = host.width(extra)
+    let text = host.shortened(name,host.w.min(308.0)-56.0-suffix)
+    let width = host.width(text)+suffix+48.0
+    let r = drag_bounds(host.mx,host.my,width,host.w,host.h)
+    let t = host.colors
+    host.rounded(rect(r.x-2.0,r.y+2.0,r.w+4.0,r.h+2.0),0x0d1420,9.0,42)
+    host.rounded(r,t.input,7.0)
+    host.rounded(r.inset(1.0),t.panel,6.0)
+    host.text(text,r.x+38.0,r.cy(),t.text)
+    if count > 1 { host.text(extra,r.right()-10.0-suffix,r.cy(),t.muted) }
+    rect(r.x+6.0,r.y+6.0,24.0,24.0)
+}
+
+pub fn App.drag_preview(mut a: App, mut host: Ui) needs { Native, std.sys.Fs } {
+    if host.mx < 0.0 || host.my < 0.0 || host.mx >= host.w || host.my >= host.h { return }
+    let index = a.drag_arg
+    if a.drag == "layer" && a.layered() {
+        let doc = a.editor.active
+        let active = a.editor.docs[doc].project.active
+        if a.editor.docs[doc].project.layers[active].id != index { return }
+        let box = host.drag_label(a.editor.docs[doc].project.layers[active].name)
+        host.head("drag-layer",project_thumbnail(a.editor.docs[doc].project.layers[active].texture),box)
+    } else if a.drag == "entry" && index < a.library.len() && a.library[index].path == a.drag_path {
+        let count = if a.gallery && a.browser.checked.contains(a.drag_path) { a.browser.checked.len() } else { 1u64 }
+        let name = if a.library[index].kind == .Skin { stem(a.library[index].name) } else { a.library[index].name.clone() }
+        let box = host.drag_label(name,count)
+        match a.library[index].kind {
+            .Folder => host.icon("folder",box,host.colors.text,18.0),
+            .Project => host.icon("project",box,host.colors.text,18.0),
+            .Skin => {
+                host.checker(box,6.0,0x7d8285,0x9ca0a2)
+                a.library_head(mut host,index,"drag-entry",box)
+            },
+        }
+    } else if a.drag == "swatch" && index < a.palette.colors.len() {
+        let color = a.palette.colors[index].color
+        let name = a.palette.colors[index].name.clone()
+        let box = host.drag_label(if name.is_empty() { color_hex(color) } else { move name })
+        if color[3] < 255 { host.checker(box,6.0,0xffffff,0x999999) }
+        host.fill(box,packed(color),color[3])
+        host.border(box,host.colors.line)
+    }
+}
+
+test "drag previews stay in the window and clear the pointer" {
+    for x in [0.0f32,165.0,349.0] {
+        for y in [0.0f32,100.0,234.0] {
+            let r = drag_bounds(x,y,300.0,350.0,235.0)
+            assert r.x >= 4.0 && r.right() <= 346.0
+            assert r.y >= 4.0 && r.bottom() <= 231.0 && !r.contains(x,y)
+        }
+    }
+}

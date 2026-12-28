@@ -1,0 +1,72 @@
+namespace skin
+
+// 64-bit SDL_gpu.h layouts. Passing these by reference lets SDL borrow the
+// descriptor for just the call. The renderer owns the device and textures.
+@repr(C)
+@derive(Copy)
+pub struct GpuShaderInfo {
+    size: u64, code: u64, entry: u64, format: u32, stage: u32, samplers: u32
+    storage_textures: u32 = 0, storage_buffers: u32 = 0, uniform_buffers: u32 = 1, props: u32 = 0
+}
+
+@repr(C)
+@derive(Copy)
+pub struct GpuTextureInfo {
+    kind: u32 = 0, format: u32 = 60, usage: u32 = 4 // D32_FLOAT, depth/stencil target
+    w: u32, h: u32, layers: u32 = 1, levels: u32 = 1, samples: u32 = 0, props: u32 = 0
+}
+
+@repr(C)
+@derive(Copy)
+pub struct GpuTarget {
+    texture: u64, mip: u32 = 0, layer: u32 = 0
+    r: f32, g: f32, b: f32, a: f32 = 1.0
+    load: u32 = 1, store: u32 = 0 // CLEAR and STORE
+    resolve: u64 = 0, resolve_mip: u32 = 0, resolve_layer: u32 = 0
+    cycle: u8 = 0, cycle_resolve: u8 = 0, pad: u16 = 0
+}
+
+@repr(C)
+@derive(Copy)
+pub struct GpuDepth {
+    texture: u64, clear: f32 = 0.0, load: u32 = 1, store: u32 = 1 // CLEAR and DONT_CARE
+    stencil_load: u32 = 2, stencil_store: u32 = 1
+    cycle: u8 = 1, stencil: u8 = 0, mip: u8 = 0, layer: u8 = 0
+}
+
+@repr(C)
+@derive(Copy)
+pub struct GpuPipelineInfo {
+    vertex: u64, fragment: u64
+    buffers: u64, buffer_count: u32 = 1, attributes: u64, attribute_count: u32 = 4
+    input_padding: u32 = 0 // End of SDL_GPUVertexInputState (8-byte alignment)
+    primitive: u32 = 0 // TRIANGLELIST
+    fill: u32 = 0, cull: u32 = 0, front: u32 = 0
+    bias: f32 = 0.0, clamp: f32 = 0.0, slope: f32 = 0.0
+    depth_bias: u8 = 0, depth_clip: u8 = 1, pad: u16 = 0
+    samples: u32 = 0, sample_mask: u32 = 0, mask_flags: u32 = 0
+    compare: u32 = 5 // GREATER, reciprocal depth
+    stencil_ops: [u32;8] = [0;8]
+    read_mask: u8 = 0, write_mask: u8 = 0, depth_test: u8 = 1, depth_write: u8 = 1
+    stencil: u32 = 0
+    colors: u64, color_count: u32 = 1, depth_format: u32 = 60, has_depth: u8 = 1
+    padding: [u8;7] = [0;7]
+    props: u32 = 0
+}
+
+@repr(C)
+@derive(Copy)
+pub struct GpuVertex {
+    x: f32, y: f32, z: f32, flags: f32
+    u: f32 = 0.0, v: f32 = 0.0, ox: f32 = 0.0, oy: f32 = 0.0
+    red: f32 = 0.0, green: f32 = 0.0, blue: f32 = 0.0, pad: f32 = 0.0
+    ux: f32 = 0.0, uy: f32 = 0.0, vx: f32 = 0.0, vy: f32 = 0.0
+}
+
+@repr(C)
+@derive(Copy)
+pub struct GpuRegion {
+    texture: u64, mip: u32 = 0, layer: u32 = 0
+    x: u32 = 0, y: u32 = 0, z: u32 = 0
+    width: u32, height: u32, depth: u32 = 1
+}

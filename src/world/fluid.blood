@@ -1,0 +1,167 @@
+namespace skin
+
+/// Full boundary coverage blocks flow at a waterlogged slab or stair. Use
+/// 16 rows of 16 bits for each axis-aligned boundary of the baked model.
+pub fn Variant.barriers(variant: Variant) -> u8 {
+    let rows = [0u32;96]
+    for face in variant.faces {
+        let d = face.dir
+        let lo = math.Vec3.ONE
+        let hi = math.Vec3.ZERO
+        for p in face.quad.p { lo = lo.min(p); hi = hi.max(p) }
+        let y = d < 2
+        let z = d >= 2 && d < 4
+        let edge = if d%2 == 0 { hi } else { lo }
+        let plane = if y { edge.y } else if z { edge.z } else { edge.x }
+        if (plane-(d%2).to_f32()).abs() > 0.0001 { continue }
+        let u0 = ((if d < 4 { lo.x } else { lo.z }).clamp(0.0,1.0)*16.0).round().to_u32()
+        let u1 = ((if d < 4 { hi.x } else { hi.z }).clamp(0.0,1.0)*16.0).round().to_u32()
+        let v0 = ((if y { lo.z } else { lo.y }).clamp(0.0,1.0)*16.0).round().to_u64()
+        let v1 = ((if y { hi.z } else { hi.y }).clamp(0.0,1.0)*16.0).round().to_u64()
+        let bits = (1u32 << u1)-(1u32 << u0)
+        for j in v0..v1 { rows[d*16+j] |= bits }
+    }
+    let mask = 0u8
+    for d in 0..6u64 {
+        let complete = 65535u32
+        for j in 0..16u64 { complete &= rows[d*16+j] }
+        if complete == 65535 { mask |= 1u8 << d.to_u8() }
+    }
+    mask
+}
+
+pub fn BlockType.surface_mask(b: BlockType) -> u8 {
+    let name = b.name
+    let shaped = name.ends_with("_slab") || name.ends_with("_stairs") || name.ends_with("_shelf") ||
+        match name {
+            "daylight_detector" | "enchanting_table" | "end_portal_frame" | "farmland" | "lectern" | "dirt_path" |
+            "sculk_sensor" | "calibrated_sculk_sensor" | "sculk_shrieker" | "snow" | "stonecutter" | "piston" |
+            "sticky_piston" | "piston_head" => true, _ => false,
+        }
+    if !shaped || b.opaque { return 0 }
+    let flags = 0u8
+    for group in b.groups {
+        let all = 63u8
+        for choice in group.list { all &= choice.barriers() }
+        flags |= all
+    }
+    flags
+}
+
+priv fn World.fluid_units(w: World, p: Pos, kind: u32) -> u32 {
+    let i = w.map.block(p).to_u64()
+    if w.types[i].liquid != kind { return 0 }
+    let level = w.types[i].level
+    if level >= 8 { 8 } else { 8-level }
+}
+
+priv fn World.fluid_height(w: World, p: Pos, kind: u32) -> f32 {
+    let amount = w.fluid_units(p,kind)
+    if amount == 0 { return if w.types[w.map.block(p).to_u64()].full { -1.0 } else { 0.0 } }
+    if w.fluid_units(p.add(NEIGHBORS[1]),kind) > 0 { return 1.0 }
+    amount.to_f32()/9.0
+}
+
+pub fn World.fluid_corner(w: World, p: Pos, kind: u32, dx: i32, dz: i32) -> f32 {
+    let x = w.fluid_height(p.add(pos(dx,0,0)),kind)
+    let z = w.fluid_height(p.add(pos(0,0,dz)),kind)
+    let across = if x > 0.0 || z > 0.0 { w.fluid_height(p.add(pos(dx,0,dz)),kind) } else { -1.0f32 }
+    let sum = 0.0f32
+    let weights = 0.0f32
+    for h in [w.fluid_height(p,kind),x,z,across] {
+        if h == 1.0 { return 1.0 }
+        if h < 0.0 { continue }
+        let weight = if h >= 0.8 { 10.0f32 } else { 1.0f32 }
+        sum += weight*h
+        weights += weight
+    }
+    sum/weights.max(1.0)
+}
+
+priv fn World.flow(w: World, p: Pos, kind: u32) -> math.Vec2 {
+    let dir = math.Vec2.ZERO
+    let amount = w.fluid_units(p,kind).to_f32()
+    for i in 2..6u64 {
+        let n = NEIGHBORS[i]
+        let neighbor = p.add(n)
+        let other = w.fluid_units(neighbor,kind).to_f32()
+        if other == 0.0 {
+            if w.types[w.map.block(neighbor).to_u64()].full { continue }
+            other = w.fluid_units(neighbor.add(NEIGHBORS[0]),kind).to_f32()
+            if other == 0.0 { continue }
+            other -= 8.0
+        }
+        dir = dir.add(math.Vec2.new(n.x.to_f32(),n.z.to_f32()).scale(amount-other))
+    }
+    dir.normalize_or_zero()
+}
+
+priv fn Chunk.liquid(mut chunk: Chunk, blocks: Blocks, base: math.Vec3, tint: math.Vec3, sky: u8, side: u64,
+                     sprite: u64, points: [math.Vec3;4], coords: [math.Vec2;4]) {
+    let quad = Quad { p: points,uv: coords }
+    for j in 0..4u64 {
+        quad.p[j] = points[j].add(base)
+        quad.uv[j] = blocks.uv(blocks.fluid[sprite],coords[j].x,coords[j].y)
+    }
+    let shade = [0.5f32,1.0,0.8,0.8,0.6,0.6][side]
+    // The software rasterizer shades both windings of fluid surfaces.
+    chunk.faces.push(WorldFace { quad,kind: .Fluid,light: sky,tint: tint.scale(shade),translucent: sprite < 3 })
+}
+
+pub fn World.draw_fluid(w: World, mut chunk: Chunk, blocks: Blocks, cell: Pos, id: u64, neighbors: [u64;6]) {
+    let kind = w.types[id].liquid
+    if kind == 0 || w.types[id].opaque { return }
+    let visible = [false;6]
+    for d in 0..6u64 {
+        let other = w.types[neighbors[d]]
+        visible[d] = other.liquid != kind && (w.types[id].barriers & (1u8 << d.to_u8())) == 0 &&
+            (d == 1 || (!other.opaque && (other.barriers & (1u8 << (d.to_u8() ^ 1))) == 0))
+    }
+    if visible == [false;6] { return }
+    let water = kind == 1
+    let still = if water { 0u64 } else { 3u64 }
+    let tint = if water { math.Vec3.new(63.0,118.0,228.0).scale(1.0/255.0) } else { math.Vec3.ONE }
+    let here = w.light.at(cell)
+    let above = w.light.at(cell.add(NEIGHBORS[1]))
+    let light = std.num.max(here&240,above&240) | std.num.max(here&15,above&15)
+    let origin = cell.point()
+    let unit = [math.Vec2.ZERO,math.Vec2.Y,math.Vec2.ONE,math.Vec2.X]
+    let top = [math.Vec3.ZERO;4]
+    let base = [math.Vec3.ZERO;4]
+    for i in 0..4u64 {
+        let dx = if unit[i].x == 0.0 { -1i32 } else { 1i32 }
+        let dz = if unit[i].y == 0.0 { -1i32 } else { 1i32 }
+        let h = w.fluid_corner(cell,kind,dx,dz)
+        top[i] = math.Vec3.new(unit[i].x,h-if visible[1] { 0.001 } else { 0.0 },unit[i].y)
+        base[i] = math.Vec3.new(unit[i].x,if visible[0] { 0.001 } else { 0.0 },unit[i].y)
+    }
+    if visible[1] {
+        let flow = w.flow(cell,kind)
+        let coords = unit
+        let sprite = still
+        if flow.length_sq() > 0.0 {
+            let c = flow.y*0.25
+            let s = -flow.x*0.25
+            let mid = math.Vec2.splat(0.5)
+            coords = [mid.add(math.Vec2.new(-c-s,-c+s)),mid.add(math.Vec2.new(-c+s,c+s)),
+                      mid.add(math.Vec2.new(c+s,c-s)),mid.add(math.Vec2.new(c-s,-c-s))]
+            sprite += 1
+        }
+        chunk.liquid(blocks,origin,tint,light,1,sprite,top,coords)
+    }
+    if visible[0] {
+        chunk.liquid(blocks,origin,tint,w.light.at(cell.add(NEIGHBORS[0])),0,still,
+                     [base[0],base[3],base[2],base[1]],[unit[0],unit[3],unit[2],unit[1]])
+    }
+    for d in 2..6u64 {
+        if !visible[d] { continue }
+        let a = [3u64,1,0,2][d-2]
+        let b = [0u64,2,1,3][d-2]
+        let name = w.types[neighbors[d]].name
+        let overlay = water && (name.ends_with("glass") || name.ends_with("_leaves") || name == "ice" || name == "brittle_ice")
+        let corner = origin.sub(NEIGHBORS[d].point().scale(0.001))
+        let coords = [math.Vec2.new(0.5,(1.0-top[a].y)*0.5),math.Vec2.splat(0.5),
+                      math.Vec2.new(0.0,0.5),math.Vec2.new(0.0,(1.0-top[b].y)*0.5)]
+        chunk.liquid(blocks,corner,tint,light,d,if overlay { 2 } else { still+1 },[top[a],base[a],base[b],top[b]],coords)
+    }
+}

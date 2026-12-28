@@ -6,7 +6,7 @@
 
 <p align="center">
   A fast, native desktop Minecraft skin editor for Windows, macOS, and Linux.<br />
-  Built in Rust as a modern port of <a href="https://github.com/karilaa-dev/mcskin3d/tree/e4b5a3b59663ed9e8a4b17f7a18eea08c2d55dae">MCSkin3D</a>.
+  Built in <a href="https://github.com/anomalyco/blood">Blood</a> as a modern port of <a href="https://github.com/karilaa-dev/mcskin3d/tree/e4b5a3b59663ed9e8a4b17f7a18eea08c2d55dae">MCSkin3D</a>.
 </p>
 
 <p align="center">
@@ -68,11 +68,15 @@ chmod +x ae-skin-3d-linux-x86_64.AppImage
 
 AE Skin 3D can check for updates at startup or manually via **Help → Check for updates**.
 
-Choose **Stable**, **Pre-release**, or **Nightly** under **Settings → Appearance → Update channel**. By default, the channel follows the build you installed. Stable and pre-release prompts show release notes when available. Nightly prompts show the new build number.
+Choose **Stable**, **Pre-release**, or **Nightly** under **Settings → Appearance → Update channel**. By default, the channel follows the build you installed. Stable and pre-release prompts show release notes when available.
+
+**Nightly** compares the UTC build time of the download with your installed build. A newer build can arrive on the same day, even if its run number is lower. **Skip this version** skips only that build. For older nightlies that list just a date, the editor uses the run number to break same-day ties.
 
 - **macOS** — Choose **Update and restart** to download and verify the update. A progress bar stays visible while the updater replaces the app in its current location and relaunches it. If the app is on a read-only disk image, install the updated DMG manually in Finder.
 - **Windows** — Choose **Update and restart** to download and launch the new executable in the same folder as the running one. The updater moves the previous executable into the `old` subfolder.
 - **Linux** — Open the release page from the update prompt, download the new AppImage, and make it executable as described above.
+
+Before installing an update, macOS and Windows check both its SHA-256 digest and its publisher signature. An unsigned build or one signed by a different publisher cannot replace the editor through the updater.
 
 If the new build fails to start on macOS or Windows, the updater restores and relaunches the previous version.
 
@@ -109,9 +113,9 @@ To back up your library or move it to another machine, quit the editor and copy 
 
 The skin explorer and color picker sit on the left, while the main canvas lets you switch freely between **3D**, **2D texture**, **Hybrid**, and **First-person** views. Pixels, brushes, and undo history stay in sync across all views.
 
-- **Arrange the panes** with the arrow on the active **Hybrid** button or **View → 3D preview layout…**. Choose the top, bottom, left or right edge for 3D. Drag the divider to resize the panes or double-click it for an even split. The editor remembers the layout and proportions.
+- **Arrange the panes** by clicking the active **Hybrid** button, its arrow in the compact toolbar, or **View → 3D preview layout…**. Choose the top, bottom, left or right edge for 3D. Drag the divider to resize the panes, press **Esc** during a drag to cancel, or double-click for an even split. The editor remembers the 3D pane’s share when you change sides.
 - **Reset the layout** with **Default** at the top of the menu. This puts 3D above the texture and gives each pane half the space.
-- **View → Open 3D preview window** gives the full editor canvas to the texture sheet. The preview follows the active skin, including unsaved strokes and layer changes. Drag the model to orbit, Shift-drag to pan, scroll to zoom or double-click to reset the camera. Close the preview or press **Esc** in it to restore the previous view. You can also assign a shortcut to **Toggle 3D preview window**.
+- Choose **Open 3D preview window** in **Hybrid** or **View** to give the full editor canvas to the texture sheet. The preview follows the active skin, including unsaved strokes and layer changes. Drag the model to orbit, Shift-drag to pan, scroll to zoom or double-click to reset the camera. Close the preview or press **Esc** in it to restore the previous view. You can also assign a shortcut to **Toggle 3D preview window**.
 - **Navigate the canvas**: With a painting tool active, left-drag to paint, right-drag to orbit (3D) or pan (2D), **Shift + right-drag** to pan in 3D, and scroll to zoom. Switch to the **Camera** tool (**C**) to orbit/pan with left-drag, or click any face on the orientation cube to snap the camera.
 - **Two editor layouts** (**Settings → Appearance → Editor layout**):
   - **Toolbars** *(default)* places a toolbar and tool-options bar above the canvas, with **Reset camera** and **Copy screenshot** in the corner of the 3D view. In narrow windows, display toggles fold into a **⋯** menu, view modes fold into a dropdown, and lighting folds into a popover while keeping paint tools visible.
@@ -148,7 +152,7 @@ The skin explorer and color picker sit on the left, while the main canvas lets y
   - **Settings → Mods** lets you enable or disable 3D Skin Layers and links to the original mod. Disabling it turns off raised layers and hides their controls. When enabled, **Settings → 3D skin layers** selects which outer parts render raised and how far they extend.
   - In a timed scene, enabling **Minecraft lighting** locks the skin to the scene's light. Turn off **Lock lighting to scene** in the lighting quick settings or **Settings → Lighting** to adjust the skin's brightness independently. Minecraft uses fixed directional shading for both flat and raised skin layers. **Smooth lighting** blends light across block faces and shades corners where blocks meet. Texture sheets always show original pixel colors.
   - In **First-person**, drag with the camera tool or right-drag while painting to look around. **Reset camera** centers your view. Set the vertical field of view beside the hand selector or in **Settings → Canvas**. The world uses 30°–110° (default 70°), and the hand keeps its Minecraft projection.
-  - In a custom scene, the footprints button beside **Reset camera** and **Copy screenshot** lets you walk around in first person. Look with the mouse, move with **WASD**, sprint forward with **Ctrl**, crouch with **Shift**, and jump with **Space**. Double-tap **Space** to toggle creative flight. While flying, hold **Space** to rise or **Shift** to descend. Left-click while walking to swing the selected hand in any of the three camera views. Press **N** to toggle noclip and fly through blocks. **F5** cycles through first person, a rear view, and a front-facing view. **Esc** releases the mouse at your current position. Switching skins or starting another walk in the same scene keeps that position for the session.
+  - In a custom scene, the footprints button beside **Reset camera** and **Copy screenshot** lets you walk around in first person. Look with the mouse, move with **WASD**, sprint forward with **Ctrl**, crouch with **Shift**, and jump with **Space**. Double-tap **Space** to toggle creative flight. While flying, hold **Space** to rise or **Shift** to descend. Left-click while walking to swing the selected hand in any of the three camera views. Press **N** to toggle noclip and fly through blocks. **F5** cycles through first person, a rear view, and a front-facing view. Switching apps pauses movement and frees the mouse. Returning to the editor resumes the same camera without another click. **Esc** releases the mouse where you stop. **3D**, **Hybrid**, and the detached preview show the player at that position, facing the direction you left them. You can switch skins or scenes and resume the walk during the same session. Walking leaves the scene’s saved placement unchanged.
   - **Settings → Canvas** customizes background, grid, guide, and transparent-pixel checkerboard colors.
 - **Skin + Cape & Official capes**:
   - Toggle **Skin + Cape** to preview and edit custom capes and elytra alongside a skin using separate document and edit-target selectors.
@@ -161,12 +165,12 @@ To start a project from scratch, right-click empty space in the gallery and choo
 
 To start from an existing skin, right-click a PNG in the explorer, gallery, or an editor tab and choose **Create project from skin**. The editor copies the current texture, including unsaved work, into a new project folder beside the original. Skins opened outside your libraries get a project in the first library. The original PNG stays in place.
 
-- In **Layers**, click **+** to add a transparent texture. Select its row to paint on it in 2D or 3D. Drag rows to reorder them, double-click to rename, and use the eye to toggle visibility. The top row draws last. Erasing on that layer reveals the layers below.
+- In **Layers**, click **+** to add a transparent texture. Select its row to paint on it in 2D or 3D. Drag a row to reorder it. The thumbnail follows the pointer and a line shows where the layer will land. Press **Esc** to cancel. Double-click to rename, and use the eye to toggle visibility. The top row draws last. Erasing on that layer reveals the layers below.
 - Right-click a layer to rename, hide or show, duplicate, move, merge or delete it. The project icon in tabs and the explorer uses the head from the bottom layer, even when hidden.
 - **Ctrl-click** (**Cmd-click** on macOS) to select individual layers or **Shift-click** for a range. Choose **Merge** in the toolbar or **Merge selected layers** in the context menu. Select at least two visible layers. The result takes the lowest selected position, so any layers in between stay separate above it. If a preset needs the originals separately or in a different order, the editor keeps them hidden and creates a merged copy. The confirmation explains which layers will change.
-- Drop one or more PNGs onto a project in the explorer, gallery, tab bar, or **Layers** panel. Each PNG must match the project dimensions. Use the folder icon to switch back to the explorer.
+- Drop one or more PNGs onto a project in the explorer, gallery, tab bar, or **Layers** panel. Each PNG must match the project dimensions. Use the folder icon to switch back to **Skin explorer** or the grid icon beside it to open **Skin gallery**.
 - In **Presets**, choose **Save as preset…** to remember the layer order and visibility for an outfit. Click a preset to restore both. Layers added later stay in their current positions and become hidden. To include them, make them visible and use the save icon beside the preset. Presets share pixels, so editing the base changes every outfit that uses it.
-- In **Notes**, draw with the primary color. Strokes go into one drawing layer until you select another or click **+** beside **Annotations**. Undo removes the last stroke, and the note eraser removes a stroke you click. Double-click a drawing layer to rename it or a text note to edit it.
+- Opening **Notes** brings the texture sheet forward. Choose a view to leave the sheet, or switch projects to return to your saved view. Draw with the primary color. Strokes go into one drawing layer until you select another or click **+** beside **Annotations**. Undo removes the last stroke, and the note eraser removes a stroke you click. Double-click a drawing layer to rename it or a text note to edit it.
 - Click with the text tool to place a label, or drop an image onto the sheet to add a reference. Use **Move** to drag an entire drawing, label or reference. Drag the lower-right corner of a selected reference to resize it proportionally. You can also select a row and use **−** or **+** beside the percentage. Right-drag to pan and scroll to zoom. The eye beside the tabs hides all notes and references. Switch to a skin painting tool to draw alongside your references.
 - The editor asks before deleting a layer, preset, drawing, text note or reference, and before replacing a preset. The layer deletion dialog lists affected presets. Undo and redo also cover these edits and merges.
 - **Save** writes the project and generates a complete skin PNG for each saved preset in `presets/` using that preset's own order and visibility.
@@ -262,32 +266,65 @@ All shortcuts can be viewed and customized in **Keyboard shortcuts…** (**AE Sk
 
 ## Build from source
 
-Install [stable Rust](https://www.rust-lang.org/tools/install) and your platform's native build tools.
+Install [Blood](https://github.com/anomalyco/blood#get-started) at the version pinned in [package.blood](package.blood). The editor uses Blood UI for controls and SDL3 for windows and rendering. Text uses the macOS system font through Core Text on Mac and SDL3_ttf on Windows and Linux.
 
 | Platform | Prerequisites |
 | --- | --- |
-| **Windows** | Visual Studio Build Tools (*Desktop development with C++* and the Windows SDK) with the MSVC Rust toolchain. |
-| **macOS** | Xcode and its command-line tools, with Metal development support enabled. |
-| **Linux** | A C/C++ compiler, `pkg-config`, `fontconfig`, X11/XCB, `xkbcommon`, Wayland, ALSA, OpenSSL dev libraries, and a Vulkan-capable driver. See [`.github/actions/build-desktop/action.yml`](.github/actions/build-desktop/action.yml) for the exact Ubuntu package list. |
+| **Windows x64** | Visual Studio with *Desktop development with C++*, the Windows SDK, LLVM (including LLD and `llvm-rc`), CMake and Python 3.13. Run `python packaging/dependencies.py sdl` to build the static libraries. |
+| **macOS 15+ on Apple Silicon** | Xcode Command Line Tools and Python 3.13. Run `python3 packaging/dependencies.py sdl` to prepare the arm64 libraries. |
+| **Linux x64** | Clang, GTK 3, Wayland, SDL3 and SDL3_ttf development packages, and a supported system font such as DejaVu Sans. The [desktop action](.github/actions/build-desktop/action.yml) includes the Ubuntu 24.04 dependencies and installation steps for the pinned SDL builds. |
 
-Run the editor:
+On Windows, run this script from the checkout root in PowerShell before the Blood commands. It selects the x64 SDK headers used by Blood UI for this shell.
 
-```sh
-cargo run --locked --release
-cargo run --locked --release -- "/path/to/skin.png"
+```powershell
+./tools/blood-ui-win.ps1
 ```
 
-Run the test suite:
+On all platforms, fetch the locked dependencies and initialize the workspace once. Run the checks and start the editor with an optional skin path.
 
 ```sh
-cargo test --workspace --locked
-# GPU viewport & picking tests (requires a graphics adapter):
-cargo test --locked -p mcskin-renderer --test viewport -- --ignored
+blood pkg fetch
+blood load .
+blood --frozen check
+blood --frozen test
+blood --frozen run --release
+blood --frozen run --release -- "/path/to/skin.png"
+blood --frozen run --release -- "/path/to/scene.litematic"
 ```
+
+After editing source, use `blood check`, `blood test` and `blood run --release` to pick up changes. Development builds use the checkout's `assets/` directory. Set `AE_SKIN_ASSETS` to the checkout root when running a standalone development binary elsewhere.
+
+After editing GLSL in `assets/shaders/`, run `tools/compile-preview-shaders` with `glslc`, `spirv-val` and `spirv-cross` on your path. Commit the generated SPIR-V and Metal files alongside the source.
+
+### Testing downloads
+
+The [desktop workflow](.github/workflows/desktop.yml) builds each pull request for all three platforms. Windows and macOS launch the packaged editor in a fresh profile and check that the updater rejects builds without the release signature, even with the correct digest. The macOS test also checks cancellation and draws a test scene with the packaged Metal shaders when a device is available. Signed release builds must complete replacement and restart. The Linux tests extract the AppImage and use Xvfb to exercise first launch, editing and the viewport with Vulkan, OpenGL and SDL software rendering.
+
+To repeat the Linux package tests on a machine with the [CI dependencies](.github/actions/build-desktop/action.yml), run the following from the checkout root.
+
+```sh
+mkdir -p target/release
+blood build --release -o target/release/ae-skin-3d
+bash packaging/package-appimage.sh target/release/ae-skin-3d dist/ae-skin-3d-linux-x86_64.AppImage
+bash tests/linux_package.sh dist/ae-skin-3d-linux-x86_64.AppImage
+```
+
+To time orbiting, hovering and painting, run the viewport benchmark under X11 with Pillow, python-xlib and xdotool. It generates the two Litematica scenes in a temporary folder and waits for terrain to appear before timing. The larger scene contains 365,083 non-air blocks. Keep the display and graphics driver the same when comparing builds. To check the software fallback, set `SDL_RENDER_DRIVER=software`.
+
+```sh
+xvfb-run -a -s "-screen 0 1600x1000x24" python3 tests/viewport_perf.py target/release/ae-skin-3d \
+  --scene plains meadow192 meadow320 --scenario orbit hover paint --rounds 3
+```
+
+For an app version bump, edit `version` in [package.blood](package.blood) and run `python3 packaging/build_info.py` to refresh the development defaults. Release tags must match that version with a leading `v`. CI stamps all three downloads with a single UTC build time and includes the same time in the rolling nightly release notes.
+
+To upgrade Blood, change `toolchain` in [package.blood](package.blood) and update the compiler and Windows installer checksums in [packaging/dependencies.py](packaging/dependencies.py). Run `blood pkg update` with the new compiler, commit `package.lock` and repeat the frozen checks above.
 
 ---
 
 ## Release signing setup
+
+The updater requires the [Apple Developer ID team](src/storage/update_bundle.blood) and the [Azure Artifact Signing profile](src/storage/update_windows.blood) used by Furry LLC. The Windows check uses the [profile-specific EKU](https://learn.microsoft.com/en-us/azure/artifact-signing/concept-certificate-management) so routine certificate renewal keeps working. Before changing teams or profiles, ship a transition build signed by the existing publisher that accepts the new identity. Otherwise users will need to install the new version manually.
 
 In the repository's [deployment environments](https://github.com/karilaa-dev/ae-skin-3d/settings/environments), restrict `windows` to branch `main` and tags matching `v[0-9]*`. Set `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, and `AZURE_SUBSCRIPTION_ID` there. Store Apple signing credentials in `macos-signing` and allow all branches and pull requests in `linux`. The [desktop workflow](.github/workflows/desktop.yml) defines the required variables and secrets.
 

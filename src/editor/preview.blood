@@ -1,0 +1,104 @@
+namespace skin
+
+const EMPTY_FACE: Face = Face { x:0,y:0,w:0,h:0 }
+
+fn Face.empty(r: Face) -> bool { r.w == 0 || r.h == 0 }
+
+fn Face.inside(r: Face, w: u32, h: u32) -> bool {
+    !r.empty() && r.x < w && r.y < h && r.w <= w-r.x && r.h <= h-r.y
+}
+
+/// Union of two rectangles already clipped to the same texture.
+fn Face.union(r: Face, other: Face) -> Face {
+    if r.empty() { return other }
+    if other.empty() { return r }
+    let x = std.num.min(r.x,other.x)
+    let y = std.num.min(r.y,other.y)
+    Face { x,y,w:std.num.max(r.x+r.w,other.x+other.w)-x,h:std.num.max(r.y+r.h,other.y+other.h)-y }
+}
+
+fn Brush.footprint(b: Brush, x: u32, y: u32, w: u32, h: u32) -> Face {
+    if x >= w || y >= h { return EMPTY_FACE }
+    let left = x.to_i64()-(b.w/2).to_i64()
+    let top = y.to_i64()-(b.h/2).to_i64()
+    let right = std.num.min(w.to_i64(),left+b.w.to_i64())
+    let bottom = std.num.min(h.to_i64(),top+b.h.to_i64())
+    left = std.num.max(0i64,left)
+    top = std.num.max(0i64,top)
+    Face { x:left.to_u32(),y:top.to_u32(),w:(right-left).to_u32(),h:(bottom-top).to_u32() }
+}
+
+struct PreviewPatch {
+    area: Face
+    pixels: image.Image
+}
+
+/// Translate the dab into a small copy of the active layer. Keeping the
+/// full brush (including its clipped texels) preserves the stamp indices,
+/// centering of even-sized brushes and order of seeded noise samples.
+fn Editor.preview_patch(e: Editor, x: u32, y: u32, paint: Paint, brush: Brush) -> Option<PreviewPatch> {
+    if e.painting || e.docs.is_empty() || !e.docs[e.active].editable() || paint.tool is .Camera | .Dropper {
+        return .None
+    }
+    let p = e.docs[e.active].project
+    let src = p.layers[p.active].texture
+    if x >= src.w || y >= src.h { return .None }
+    let ink = paint
+    let area = brush.footprint(x,y,src.w,src.h)
+    if paint.tool == .Fill {
+        area = Face { x,y,w:1,h:1 }
+        if paint.face is .Some(face) {
+            if x < face.x || y < face.y || x-face.x >= face.w || y-face.y >= face.h { return .None }
+            area = Face { x:face.x,y:face.y,w:std.num.min(face.w,src.w-face.x),h:std.num.min(face.h,src.h-face.y) }
+            ink.face = .Some(Face { x:0,y:0,w:area.w,h:area.h })
+        }
+    }
+    if area.empty() { return .None }
+    let img = blank(area.w,area.h)
+    let bytes = area.w.to_u64()*4
+    for row in 0..area.h.to_u64() {
+        let dest = row*bytes
+        let start = ((area.y.to_u64()+row)*src.w.to_u64()+area.x.to_u64())*4
+        let _ = std.slice.copy_from(mut img.pixels[dest..dest+bytes],src.pixels[start..start+bytes])
+    }
+    let stroke = Stroke { seed:e.revision+1 }
+    let stamp = if paint.tool == .Stamp && !paint.shift { e.stamp.clone() } else { Stamp {} }
+    stroke.dab(mut img,x-area.x,y-area.y,ink,brush,mut stamp,true)
+    if !stroke.changed() && paint.tool != .Fill && !(paint.tool == .Stamp && paint.shift) { return .None }
+    .Some(PreviewPatch { area,pixels:move img })
+}
+
+/// Restore from the document or substitute only the active layer under
+/// a preview. The first visible layer retains even fully transparent RGB.
+fn Project.compose_area(p: Project, mut out: image.Image, area: Face, preview: Option<PreviewPatch> = .None) {
+    if area.empty() { return }
+    let first = true
+    for i in 0..p.layers.len() {
+        if !p.layers[i].visible { continue }
+        if i == p.active && preview is .Some(patch) {
+            compose_rows(mut out,area,patch.pixels,0,0,first)
+        } else {
+            compose_rows(mut out,area,p.layers[i].texture,area.x,area.y,first)
+        }
+        first = false
+    }
+    if first {
+        for row in area.y..area.y+area.h {
+            let start = row.to_u64()*out.w.to_u64()+area.x.to_u64()
+            for i in start..start+area.w.to_u64() { put(mut out,i,[0;4]) }
+        }
+    }
+}
+
+priv fn compose_rows(mut out: image.Image, area: Face, src: image.Image, x: u32, y: u32, first: bool) {
+    let width = area.w.to_u64()
+    for row in 0..area.h.to_u64() {
+        let from = (row+y.to_u64())*src.w.to_u64()+x.to_u64()
+        let dest = (row+area.y.to_u64())*out.w.to_u64()+area.x.to_u64()
+        if first {
+            let _ = std.slice.copy_from(mut out.pixels[dest*4..(dest+width)*4],src.pixels[from*4..(from+width)*4])
+        } else {
+            composite_run(mut out,dest,src,from,width)
+        }
+    }
+}

@@ -1,0 +1,15 @@
+#!/bin/sh
+# Regenerate SDL GPU resources for Vulkan and Metal after editing the GLSL.
+set -eu
+cd "$(dirname "$0")/../assets/shaders"
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+for shader in preview.vert preview.frag terrain.vert terrain.frag; do
+    glslc -O "$shader" -o "$out/$shader.spv"
+    spirv-val "$out/$shader.spv"
+    # SDL binds by slot. SPIRV-Cross otherwise renumbers the Metal buffers
+    # in order of first use, swapping terrain's camera and light table.
+    spirv-cross "$out/$shader.spv" --msl --msl-version 20100 --msl-decoration-binding --output "$out/metal"
+    sed '${/^$/d;}' "$out/metal" > "$out/$shader.metal"
+done
+cp "$out"/*.metal "$out"/*.spv .

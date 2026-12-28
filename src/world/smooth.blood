@@ -1,0 +1,173 @@
+namespace skin
+
+/// Sky and block-light coordinates use sixteenths of a level. Ambient 0
+/// means the face uses a single sample (actual occlusion is at least 51).
+@derive(Copy, Eq)
+pub struct CornerLight {
+    pub sky: u8 = 0
+    pub block: u8 = 0
+    pub ambient: u8 = 0
+}
+
+@derive(Copy)
+priv struct LightSample {
+    light: u8
+    ambient: u8 = 255
+}
+
+priv fn blend_samples(center: LightSample, neighbors: [LightSample;3]) -> CornerLight {
+    let sky = center.light>>4
+    let block = center.light&15
+    let sum_sky = sky
+    let sum_block = block
+    let shade = center.ambient.to_u32()
+    for sample in neighbors {
+        let s = sample.light>>4
+        let b = sample.light&15
+        // Do not bleed black through a solid neighbor when the center
+        // receives light. Preserve genuine darkness at low light levels.
+        if (sky > 2 || block > 2) && s == 0 {
+            if b == 0 { b = block }
+            s = sky
+        }
+        sum_sky += s
+        sum_block += b
+        shade += sample.ambient.to_u32()
+    }
+    CornerLight { sky:sum_sky*4,block:sum_block*4,ambient:(shade/4).to_u8() }
+}
+
+priv fn World.lighting_sample(w: World, p: Pos) -> LightSample {
+    let kind = w.types[w.map.block(p).to_u64()]
+    LightSample {
+        light:if kind.fullbright { 255u8 } else { w.light.at(p) }
+        ambient:if kind.darkens { 51u8 } else { 255u8 }
+    }
+}
+
+priv fn World.face_corners(w: World, p: Pos, dir: u64, cubic: bool) -> [CornerLight;4] {
+    let normal = NEIGHBORS[dir]
+    let front = p.add(normal)
+    let base = if cubic { front } else { p }
+    let center = w.lighting_sample(base)
+    if !cubic && !w.opaque(front) { center.light = w.light.at(front) }
+    let u = if dir < 4 { 4u64 } else { 0u64 }
+    let v = if dir == 2 || dir == 3 { 0u64 } else { 2u64 }
+    let directions = [u,u+1,v,v+1]
+    let edges = [center;4]
+    let open = [false;4]
+    let first = center
+    for j in 0..4u64 {
+        let q = base.add(NEIGHBORS[directions[j]])
+        edges[j] = w.lighting_sample(q)
+        open[j] = !w.opaque(q.add(normal))
+        if directions[j] == [4u64,5,1,4,1,0][dir] { first = edges[j] }
+    }
+    let corners = [CornerLight {};4]
+    for j in 0..4u64 {
+        let x = j%2
+        let y = 2+j/2
+        let diagonal = if open[x] || open[y] {
+            w.lighting_sample(base.add(NEIGHBORS[directions[x]]).add(NEIGHBORS[directions[y]]))
+        } else { first }
+        corners[j] = blend_samples(center,[edges[x],edges[y],diagonal])
+    }
+    corners
+}
+
+priv fn sample_corners(corners: [CornerLight;4], u: f32, v: f32) -> CornerLight {
+    if (u == 0.0 || u == 1.0) && (v == 0.0 || v == 1.0) { return corners[u.to_u64()+2*v.to_u64()] }
+    let weights = [(1.0-u)*(1.0-v),u*(1.0-v),(1.0-u)*v,u*v]
+    let sky = 0.0f32
+    let block = 0.0f32
+    let ambient = 0.0f32
+    for i in 0..4u64 {
+        sky += corners[i].sky.to_f32()*weights[i]
+        block += corners[i].block.to_f32()*weights[i]
+        ambient += corners[i].ambient.to_f32()*weights[i]
+    }
+    CornerLight { sky:sky.to_u8(),block:block.to_u8(),ambient:ambient.to_u8() }
+}
+
+pub fn World.smooth_face(w: World, p: Pos, face: BlockFace, cubic: bool, mut cache: [[CornerLight;4];12]) -> [CornerLight;4] {
+    let d = face.dir
+    let slot = d+if cubic { 6u64 } else { 0u64 }
+    if cache[slot][0].ambient == 0 { cache[slot] = w.face_corners(p,d,cubic) }
+    let result = [CornerLight {};4]
+    for i in 0..4u64 {
+        let v = face.quad.p[i]
+        let x = if d < 4 { v.x } else { v.y }
+        let y = if d == 2 || d == 3 { v.y } else { v.z }
+        let light = sample_corners(cache[slot],x.clamp(0.0,1.0),y.clamp(0.0,1.0))
+        light.block = std.num.min(240u32,light.block.to_u32()+face.emissive*16).to_u8()
+        result[i] = light
+    }
+    result
+}
+
+/// Filter the 16×16 day/night lightmap at the fractional coordinates
+/// before perspective-correct RGB interpolation across the face.
+pub fn CornerLight.color(c: CornerLight, table: [math.Vec3;256]) -> math.Vec3 {
+    let s = (c.sky&240).to_u64()
+    let b = (c.block>>4).to_u64()
+    let top = std.num.min(s+16,240)
+    let right = std.num.min(b+1,15)
+    let x = (c.block&15).to_f32()/16.0
+    let y = (c.sky&15).to_f32()/16.0
+    let lo = table[s+b].lerp(table[s+right],x)
+    let hi = table[top+b].lerp(table[top+right],x)
+    lo.lerp(hi,y).scale(c.ambient.to_f32()/255.0)
+}
+
+test "corner light keeps fractional skylight and genuine darkness" {
+    let empty = LightSample { light:0 }
+    assert blend_samples(LightSample { light:2 },[empty;3]).block == 8
+    assert blend_samples(LightSample { light:3 },[empty;3]).block == 48
+    let mixed = blend_samples(LightSample { light:240 },[LightSample { light:11 },empty,LightSample { light:210 }])
+    assert mixed == CornerLight { sky:232,block:52,ambient:255 }
+    let table = [math.Vec3.ZERO;256]
+    table[14*16+3] = math.Vec3.X
+    table[15*16+3] = math.Vec3.Y
+    table[15*16+4] = math.Vec3.Z
+    assert mixed.color(table) == math.Vec3.new(0.375,0.375,0.125)
+}
+
+test "partial and solid block geometry use per-corner ambient and emitted light" {
+    provide { std.sys.Host } {
+        let pack = WorldPack.load(".")?
+        let grid = Schematic { min:pos(-1,0,-1),max:pos(3,2,2) }
+        for name in ["sandstone","glowstone","glass","magma_block","stone_slab"] {
+            grid.states.push(BlockState { name:"minecraft:$name" })
+        }
+        for p in [pos(0,0,0),pos(-1,1,0),pos(0,1,-1),pos(-1,1,-1)] { grid.set(p,1)? }
+        grid.set(pos(2,0,0),2)?
+        grid.set(pos(3,0,1),5)?
+        let world = World.build(move grid,pack.assets)?
+        assert world.types[1].darkens && !world.types[3].darkens && world.types[4].fullbright
+        let checked = 0u32
+        for part in world.chunks {
+            for face in part.faces {
+                if face.quad.normal().y < 0.99 { continue }
+                let middle = face.quad.p[0].add(face.quad.p[2]).scale(0.5)
+                if middle == math.Vec3.new(0.5,1.0,0.5) {
+                    for i in 0..4u64 {
+                        let p = face.quad.p[i]
+                        let c = face.smooth[i]
+                        assert c.sky == 240
+                        if p.x == 0.0 && p.z == 0.0 { assert c.ambient == 102; checked |= 1 }
+                        if p.x == 1.0 && p.z == 1.0 { assert c.ambient == 255; checked |= 2 }
+                    }
+                }
+                if middle == math.Vec3.new(2.5,1.0,0.5) {
+                    assert face.light&15 == 15 && face.smooth[0].ambient == 0
+                    checked |= 4
+                }
+                if middle == math.Vec3.new(3.5,0.5,1.5) {
+                    assert face.smooth[0].ambient > 0
+                    checked |= 8
+                }
+            }
+        }
+        assert checked == 15
+    }
+}

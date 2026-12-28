@@ -1,0 +1,93 @@
+namespace skin
+
+/// A gallery card is a flat cutout of the front faces. Use the skin's own
+/// colors and merge the outer layers in UV space, without loading a mesh.
+pub fn gallery_thumbnail(img: image.Image, model: str, show_map: bool) -> image.Image {
+    if show_map {
+        let longest = std.num.max(std.num.max(img.w,img.h),1)
+        let width = std.num.max((img.w.to_u64()*256/longest.to_u64()).to_u32(),1)
+        let height = std.num.max((img.h.to_u64()*256/longest.to_u64()).to_u32(),1)
+        return resized(img,width,height,true) ?? blank(0,0)
+    }
+    let modern = img.w == img.h
+    if img.w < 64 || (!modern && img.w.to_u64() != img.h.to_u64()*2) {
+        return head_image(img,96)
+    }
+    let slim = modern && match model {
+        "Players/Alex" | "Players/Alex (Minimal)" => true,
+        "Players/Steve" | "Players/Steve (Minimal)" => false,
+        _ => same_rect(img,54,20,2,12,[0;4]) && same_rect(img,46,52,2,12,[0;4]),
+    }
+    let arm = if slim { 3u32 } else { 4u32 }
+    let offset = 4-arm
+    let scale = img.w/64
+    let out = blank(96,192)
+    card_part(mut out,img,scale,[8,8,8,8,4,0])
+    card_part(mut out,img,scale,[20,20,8,12,4,8])
+    card_part(mut out,img,scale,[44,20,arm,12,offset,8])
+    card_part(mut out,img,scale,[4,20,4,12,4,20])
+    if modern {
+        card_part(mut out,img,scale,[36,52,arm,12,12,8])
+        card_part(mut out,img,scale,[20,52,4,12,8,20])
+    } else {
+        // Old 2:1 skins reuse the right arm and leg on the opposite side.
+        card_part(mut out,img,scale,[44,20,4,12,12,8],true)
+        card_part(mut out,img,scale,[4,20,4,12,8,20],true)
+    }
+    card_part(mut out,img,scale,[40,8,8,8,4,0])
+    if modern {
+        card_part(mut out,img,scale,[20,36,8,12,4,8])
+        card_part(mut out,img,scale,[44,36,arm,12,offset,8])
+        card_part(mut out,img,scale,[52,52,arm,12,12,8])
+        card_part(mut out,img,scale,[4,36,4,12,4,20])
+        card_part(mut out,img,scale,[4,52,4,12,8,20])
+    }
+    for i in 0..(out.pixels.len()/4) { if out.pixels[i*4+3] != 0 { return out } }
+    blank(0,0)
+}
+
+/// Six output pixels per UV unit. Sample at pixel centers to avoid building
+/// a temporary HD canvas for every card during scrolling.
+priv fn card_part(mut out: image.Image, img: image.Image, scale: u32, area: [u32;6], flip: bool = false) {
+    let sx = area[0]
+    let sy = area[1]
+    let w = area[2]
+    let h = area[3]
+    let dx = area[4]
+    let dy = area[5]
+    for y in 0u32..(h*6) {
+        let py = sy*scale+(y*2+1)*scale/12
+        let row = (dy*6+y)*out.w+dx*6
+        for x in 0u32..(w*6) {
+            let u = (x*2+1)*scale/12
+            let px = sx*scale+if flip { w*scale-1-u } else { u }
+            let source = texel(img,px,py)
+            if source[3] == 0 { continue }
+            let index = (row+x).to_u64()
+            let color = over(source,pixel_at(out,index))
+            put(mut out,index,color)
+        }
+    }
+}
+
+test "gallery cards composite each outer part, use slim arms and mirror legacy limbs" {
+    let img = blank(64,64)
+    let base: [u8;4] = [137,21,49,255]
+    let hat: [u8;4] = [94,122,233,128]
+    put(mut img,8*64+8,base)
+    put(mut img,8*64+40,hat)
+    put(mut img,20*64+44,base)
+    put(mut img,52*64+52,hat)
+    let card = gallery_thumbnail(img,ALEX,false)
+    assert card.w == 96 && card.h == 192
+    assert texel(card,24,0) == over(hat,base)
+    assert texel(card,0,48)[3] == 0 && texel(card,6,48) == base
+    assert texel(card,72,48) == hat
+    let old = resized(img,64,32,false)?
+    let mirrored = gallery_thumbnail(old,"Players/Alex (Minimal)",false)
+    assert texel(mirrored,0,48) == base && texel(mirrored,95,48) == base
+    assert texel(mirrored,72,48)[3] == 0
+    let map = gallery_thumbnail(old,STEVE,true)
+    assert map.w == 256 && map.h == 128
+    assert gallery_thumbnail(blank(64,64),STEVE,false).w == 0
+}

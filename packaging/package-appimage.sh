@@ -23,7 +23,14 @@ CHECKSUMS
 chmod +x linuxdeploy
 ./linuxdeploy --appimage-extract >/dev/null
 
+# SDL_GetBasePath points into usr/bin. Keep data under its parent so both
+# AppRun and the mounted executable can find it from any working directory.
+python3 "$packaging/resources.py" AppDir/usr
+
 # linuxdeploy resolves shared libraries and sets their relative search paths.
+# The bundled strip predates ELF RELR relocations emitted by Blood.
+# Release binaries and the runner's system libraries are already stripped.
+export NO_STRIP=1
 LDAI_RUNTIME_FILE="$PWD/runtime" LDAI_OUTPUT="$output" ./squashfs-root/AppRun \
     --appdir AppDir --executable "$binary" \
     --desktop-file "$packaging/ae-skin-3d.desktop" --icon-file "$packaging/ae-skin-3d.png" \

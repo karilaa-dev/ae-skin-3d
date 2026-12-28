@@ -1,0 +1,129 @@
+namespace skin
+
+pub fn document_name(id: str, project: bool) -> str {
+    let label = if project { "Project" } else { "Skin" }
+    "New $label ${basename(id)}"
+}
+
+pub fn App.creating(a: App) -> bool { a.dialog == "new" || a.dialog == "project" }
+
+// The two text widgets share the window's text input session. Keep their
+// values and selections separate when changing folders or filtering models.
+pub fn App.creation_key(mut a: App, e: Event) -> bool needs { Native } {
+    if e.scancode == 43 {
+        a.picker.listening = !a.picker.listening
+        return true
+    }
+    if !a.picker.listening || e.key == 27 { return false }
+    if e.key != 13 && e.scancode != 88 {
+        edit_field(mut a.picker.search,e,false)
+        a.popup_scroll = 0.0
+    }
+    true
+}
+
+pub fn App.creation_model(mut a: App, id: str) needs { std.sys.Fs } fails { Error } {
+    let model = a.get_model(id)?
+    let project = a.dialog == "project"
+    if a.input.value == document_name(a.chosen_model,project) {
+        a.input.set(document_name(id,project))
+        a.input.select_all()
+    }
+    a.chosen_model = id.clone()
+    a.prompt.detail = "Model · $id · ${model.w} × ${model.h}"
+    a.modal_error = ""
+}
+
+priv struct DocumentFields {
+    name: Rect
+    find: Rect
+    list: Rect
+    template: Rect
+    buttons: f32
+}
+
+priv fn document_fields(r: Rect, error: bool) -> DocumentFields {
+    let x = r.x+17.0
+    let w = r.w-34.0
+    let compact = r.h < 366.0
+    let paired = r.h < 272.0
+    let field = if paired { (w-8.0)*0.5 } else { w }
+    let name = rect(x,r.y+if paired { 51.0 } else if compact { 72.0 } else { 115.0 },field,24.0)
+    let find = rect(x+w-field,if paired { name.y } else if compact { name.bottom()+4.0 } else { r.y+176.0 },field,24.0)
+    let top = find.bottom()+if compact { 26.0f32 } else { 8.0f32 }
+    let template = rect(x,r.bottom()-if compact { 75.0f32 } else { 85.0f32 },w,28.0)
+    let gap = if compact { 4.0f32 } else if error { 35.0f32 } else { 8.0f32 }
+    let list = rect(x,top,w,template.y-gap-top)
+    let buttons = r.bottom()-if compact { 40.0f32 } else { 45.0f32 }
+    DocumentFields { name,find,list,template,buttons }
+}
+
+pub fn App.document_dialog(mut a: App, mut host: Ui) needs { Native,std.sys.Fs } {
+    let t = host.colors
+    let project = a.dialog == "project"
+    let title = if host.h < 284.0 { "${host.tr(a.prompt.title)} · ${a.prompt.source}" } else { a.prompt.title.clone() }
+    let r = host.fitted_modal(400.0,455.0,title)
+    let x = r.x+17.0
+    let w = r.w-34.0
+    let compact = r.h < 366.0
+    let error = !a.modal_error.is_empty()
+    let fields = document_fields(r,error)
+    let find = fields.find
+    let name = host.tr(if project { "Project name" } else { "Skin name" })
+    if find.y != fields.name.y { host.text(host.shortened(a.prompt.source,w),x,r.y+if compact { 58.0 } else { 67.0 },t.muted) }
+    if !compact { host.text(name,x,r.y+96.0,t.text) }
+    host.input_line(fields.name,"answer",field_text(a.input),if compact { name } else { "" },field_cursor(a.input),!a.picker.listening)
+    if !compact || !error { host.text(a.prompt.detail,x,if compact { find.bottom()+13.0 } else { r.y+157.0 },t.text,13,false,w) }
+    host.widget(Widget { kind:.Field,bounds:find,label:"Find a model…",active:a.picker.listening },"picker-find")
+    host.icon("search",rect(find.x+6.0,find.y,20.0,find.h),t.muted,14.0)
+    let text = rect(find.x+19.0,find.y,find.w-38.0,find.h)
+    host.input_contents(text,field_text(a.picker.search),host.tr("Find a model…"),field_cursor(a.picker.search),a.picker.listening)
+    if !a.picker.search.value.is_empty() {
+        host.icon_button(rect(find.right()-24.0,find.y,24.0,24.0),"x","picker-clear","Clear search",false,0,true,13.0)
+    }
+    let list = fields.list
+    host.rounded(list,t.line,6.0)
+    host.rounded(list.inset(1.0),t.panel,5.0)
+    let area = list.inset(5.0)
+    let menu = Menu {}
+    a.picker.rows(mut menu,a.catalog,a.chosen_model,"template-model",false)
+    a.popup_bounds = list
+    let scale = list_wheel_scale(area.h,28.0,54.0)
+    let top = area.y-list_offset(mut a.popup_scroll,menu.rows.len().to_f32()*28.0-area.h,scale)
+    host.clip(area)
+    for row in menu.rows {
+        let line = rect(area.x,top,area.w,28.0)
+        top += line.h
+        if line.bottom() <= area.y || line.y >= area.bottom() { continue }
+        host.widget(Widget { bounds:line,active:row.checked,enabled:row.enabled,label:row.label.clone() },row.id,row.arg)
+        if !row.icon.is_empty() { host.icon(row.icon,rect(line.x+7.0,line.y,16.0,28.0),t.text,15.0) }
+        host.text(row.label,line.x+31.0,line.cy(),if row.enabled { t.text } else { t.muted },13,false,line.w-60.0)
+        if row.checked { host.icon("check",rect(line.right()-23.0,line.y,16.0,28.0),t.text,13.0) }
+    }
+    host.unclip()
+    if error { host.text(a.modal_error,x,if compact { find.bottom()+13.0 } else { list.bottom()+15.0 },t.danger,13,false,w) }
+    host.choice(fields.template,"Template",["Model texture","UV face guide"],"template",if a.template { 0 } else { 1 })
+    let ok = host.tr(a.prompt.button)
+    let accept = (host.width(ok)+22.0).clamp(92.0,171.0)
+    host.box_button(rect(x+w-accept-74.0,fields.buttons,66.0,28.0),"Cancel","cancel")
+    host.box_button(rect(x+w-accept,fields.buttons,accept,28.0),ok,"accept",true)
+}
+
+test "new document keeps a scrollable model row and both actions at high zoom" {
+    for h in [223.0f32,271.0,272.0,365.0,366.0,375.0,455.0] {
+        let r = rect(6.0,6.0,338.0,h)
+        for error in [false,true] {
+            let fields = document_fields(r,error)
+            assert fields.name.intersection(fields.find).w == 0.0 || fields.name.bottom() < fields.find.y
+            assert fields.find.bottom() < fields.list.y && fields.list.inset(5.0).h >= 28.0
+            assert fields.list.bottom() < fields.template.y && fields.template.bottom() < fields.buttons
+            assert fields.buttons+28.0 < r.bottom()
+        }
+    }
+    assert document_fields(rect(0.0,0.0,400.0,455.0),false).list == rect(17.0,208.0,366.0,154.0)
+}
+
+test "default skin and project names follow the selected model" {
+    assert document_name(STEVE,false) == "New Skin Steve"
+    assert document_name("Mobs/Animals/Polar Bear",true) == "New Project Polar Bear"
+}

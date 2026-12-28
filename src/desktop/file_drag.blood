@@ -1,0 +1,140 @@
+namespace skin
+
+@target(os = "linux")
+@c_fn("skin_drag_data")
+pub fn provide_drag_data(_widget: u64, _context: u64, selection: u64, _info: u32, _time: u32, uri: u64) {
+    provide { Native } { let _ = Native.provide_uris(selection,[uri,0]) }
+}
+
+@target(os = "linux")
+@c_fn("skin_drag_end")
+pub fn finish_drag_source(widget: u64, _context: u64, uri: u64) {
+    provide { Native } {
+        let _ = Native.set_number(Native.properties(),c"skin.drag",0)
+        let _ = Native.reset_hint(c"SDL_MOUSE_AUTO_CAPTURE")
+        Native.gtk_destroy_widget(widget)
+        Native.gtk_release(uri)
+    }
+}
+
+/// Hand the saved file to the desktop with copy-only semantics. Never
+/// publish unsaved pixels or remove the source based on the drop result.
+pub fn App.export_drag(mut a: App, ui: Ui) needs { Native,std.sys.Fs } fails { Error } {
+    let file = a.drag_path.clone()
+    if a.drag != "entry" || file.is_empty() || !exists(file) || !std.path.is_abs_in(std.path.host_flavor(),file) { return }
+    let x = 0.0f32
+    let y = 0.0f32
+    if a.wayland.display != 0 {
+        if !a.wayland.begin(file) { return }
+    } else if Native.global_mouse(mut x,mut y)&1 == 0 { return }
+    else if std.os.linux() {
+        if native_text(Native.video_driver()) != "x11" || Native.gtk_init(0,0) == 0 { return }
+        if Native.read_number(Native.properties(),c"skin.drag",0) != 0 { return }
+        let targets = Native.drag_targets(0,0)
+        defer Native.release_targets(targets)
+        Native.uri_target(targets,0)
+        let uri = Native.file_uri(nul(file),0,0)
+        if uri == 0 { fail problem("Cannot create a file URL for $file") }
+        let widget = Native.drag_widget()
+        let _ = Native.signal(widget,c"drag-data-get",Native.provide_drag().raw(),uri,0,0)
+        let _ = Native.signal(widget,c"drag-end",Native.finish_drag().raw(),uri,0,0)
+        let _ = Native.set_hint(c"SDL_MOUSE_AUTO_CAPTURE",c"0")
+        let _ = Native.capture_mouse(false)
+        let _ = Native.global_mouse(mut x,mut y)
+        let context = Native.start_drag(widget,targets,2,1,0,-1,-1)
+        if context == 0 {
+            let _ = Native.reset_hint(c"SDL_MOUSE_AUTO_CAPTURE")
+            Native.gtk_destroy_widget(widget)
+            Native.gtk_release(uri)
+            fail problem("Cannot start a desktop file drag")
+        }
+        Native.drag_icon(context)
+        let _ = Native.set_number(Native.properties(),c"skin.drag",1)
+    } else if std.os.target_os() == 2u8 {
+        windows_file_drag(ui,file)?
+    } else if std.os.target_os() == 1u8 {
+        a.mac_file_drag(ui,file)?
+    } else { return }
+    a.drag = ""
+    a.drag_path = ""
+    a.drag_over = ""
+    a.redraw = true
+}
+
+priv fn windows_file_drag(ui: Ui, file: str) needs { Native } fails { Error } {
+    if std.os.target_os() == 2u8 {
+        if Native.ole_init(0) < 0 { fail problem("Cannot initialize Windows drag and drop") }
+        defer Native.ole_exit()
+        let wide = std.utf16.utf8_to_utf16(file.replace("/","\\"))
+        wide.push(0)
+        let full = Native.shell_path(wide)
+        if full == 0 { fail problem("Cannot locate the selected item in the shell") }
+        defer Native.shell_free(full)
+        let parent = Native.shell_clone(full)
+        if parent == 0 { fail problem("Cannot copy shell item information") }
+        defer Native.shell_free(parent)
+        let child = Native.shell_last(full)
+        if child == 0 || Native.shell_up(parent) == 0 { fail problem("Cannot drag a filesystem root") }
+        // IID_IDataObject. SHCreateDataObject requires a parent PIDL and a
+        // list of relative children. Both remain alive through the modal loop.
+        let iid = [0x10eu64,0x46000000000000c0u64]
+        let data = 0u64
+        if Native.shell_data(parent,1,[child],0,iid,mut data) < 0 || data == 0 { fail problem("Cannot prepare the Windows drag source") }
+        defer Native.shell_release(mut data)
+        let window = Native.read_pointer(Native.window_properties(ui.window),c"SDL.window.win32.hwnd",0)
+        let effect = 0u32
+        let _ = Native.capture_mouse(false)
+        if Native.shell_drag(window,data,0,1,mut effect) < 0 { fail problem("Windows could not send this file") }
+    }
+}
+
+@repr(C)
+@derive(Copy)
+pub struct DragRect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+@target(os = "macos")
+@c_fn("skin_copy_operation")
+pub fn copy_operation(_source: u64, _cmd: u64, _session: u64, _context: i64) -> u64 { 1 }
+
+priv fn mac_source() -> u64 needs { Native } fails { Error } {
+    if std.os.target_os() == 1u8 {
+        let cls = Native.objc_class(c"AESkinDragSource")
+        if cls == 0 {
+            cls = Native.make_class(Native.objc_class(c"NSObject"),c"AESkinDragSource",0)
+            if cls == 0 { fail problem("Cannot allocate drag source") }
+            let method = Native.selector(c"draggingSession:sourceOperationMaskForDraggingContext:")
+            if !Native.add_method(cls,method,Native.source_mask().raw(),c"Q@:@q") {
+                Native.discard_class(cls)
+                fail problem("Cannot configure the drag operation")
+            }
+            Native.register_class(cls)
+        }
+        Native.send0(cls,Native.selector(c"new"))
+    } else { 0u64 }
+}
+
+priv fn App.mac_file_drag(mut a: App, ui: Ui, file: str) needs { Native } fails { Error } {
+    if std.os.target_os() == 1u8 {
+        let pool = Native.send0(Native.objc_class(c"NSAutoreleasePool"),Native.selector(c"new"))
+        defer Native.release_object(pool)
+        if a.drag_source == 0 { a.drag_source = mac_source()? }
+        let window = Native.read_pointer(Native.window_properties(ui.window),c"SDL.window.cocoa.window",0)
+        let view = Native.send0(window,Native.selector(c"contentView"))
+        let app = Native.send0(Native.objc_class(c"NSApplication"),Native.selector(c"sharedApplication"))
+        let event = Native.send0(app,Native.selector(c"currentEvent"))
+        let name = Native.send_string(Native.objc_class(c"NSString"),Native.selector(c"stringWithUTF8String:"),nul(file))
+        let url = Native.send1(Native.objc_class(c"NSURL"),Native.selector(c"fileURLWithPath:"),name)
+        if view == 0 || event == 0 || url == 0 || a.drag_source == 0 { fail problem("The source window is unavailable") }
+        let workspace = Native.send0(Native.objc_class(c"NSWorkspace"),Native.selector(c"sharedWorkspace"))
+        let icon = Native.send1(workspace,Native.selector(c"iconForFile:"),name)
+        let instance = Native.send0(Native.objc_class(c"NSDraggingItem"),Native.selector(c"alloc"))
+        let item = Native.send1(instance,Native.selector(c"initWithPasteboardWriter:"),url)
+        if item == 0 { fail problem("Cannot attach this file to the pasteboard") }
+        defer Native.release_object(item)
+        let frame = DragRect { x:(ui.mx*ui.scale-16.0).to_f64(), y:((ui.h-ui.my)*ui.scale-16.0).to_f64(), w:32.0, h:32.0 }
+        Native.drag_frame(item,Native.selector(c"setDraggingFrame:contents:"),move frame,icon)
+        let items = Native.send1(Native.objc_class(c"NSArray"),Native.selector(c"arrayWithObject:"),item)
+        let begin = Native.selector(c"beginDraggingSessionWithItems:event:source:")
+        if Native.drag_session(view,begin,items,event,a.drag_source) == 0 { fail problem("Cannot start a drag session") }
+    }
+}

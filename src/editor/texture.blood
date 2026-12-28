@@ -1,0 +1,73 @@
+namespace skin
+
+/// Textures, strokes and swatches all use straight RGBA. In particular, never
+/// discard the RGB of a fully transparent texel when reading or resizing.
+pub fn blank(w: u32, h: u32) -> image.Image {
+    image.Image { w, h, pixels: Vec.filled(w.to_u64() * h.to_u64() * 4, 0) }
+}
+
+pub fn pixel_at(img: image.Image, index: u64) -> [u8; 4] {
+    let i = index * 4
+    [img.pixels[i], img.pixels[i + 1], img.pixels[i + 2], img.pixels[i + 3]]
+}
+
+pub fn put(mut img: image.Image, index: u64, rgba: [u8; 4]) {
+    let i = index * 4
+    img.pixels[i] = rgba[0]
+    img.pixels[i + 1] = rgba[1]
+    img.pixels[i + 2] = rgba[2]
+    img.pixels[i + 3] = rgba[3]
+}
+
+pub fn texel(img: image.Image, x: u32, y: u32) -> [u8; 4] {
+    pixel_at(img, y.to_u64() * img.w.to_u64() + x.to_u64())
+}
+
+pub fn png(bytes: [u8]) -> image.Image fails { image.Error } {
+    image.png_decode(bytes, image.Caps.default(), .Libpng)?
+}
+
+pub fn resized(src: image.Image, width: u32, height: u32, scale: bool) -> image.Image fails { image.Error } {
+    if width == 0 || height == 0 || width.to_u64() * height.to_u64() > image.DEFAULT_MAX_PIXELS {
+        fail .PixelLimit { w: width, h: height }
+    }
+    if scale { return image.resample(src, width, height, .Nearest)? }
+    let out = blank(width, height)
+    let bytes = std.num.min(width, src.w).to_u64() * 4
+    for row in 0..std.num.min(height, src.h).to_u64() {
+        let a = row * src.w.to_u64() * 4
+        let b = row * width.to_u64() * 4
+        for x in 0..bytes { out.pixels[b + x] = src.pixels[a + x] }
+    }
+    out
+}
+
+/// Project layers use source-over with one rounding step. Painting uses the
+/// additive alpha of the original editor instead (see paint_over).
+pub fn over(front: [u8; 4], back: [u8; 4]) -> [u8; 4] {
+    let a = front[3].to_u32()
+    if a == 0 { return back }
+    if a == 255 || back[3] == 0 { return front }
+    let f = a * 255
+    let b = back[3].to_u32() * (255 - a)
+    let sum = f + b
+    let result = back
+    for i in 0..3u64 {
+        result[i] = ((front[i].to_u32() * f + back[i].to_u32() * b + sum / 2) / sum).to_u8()
+    }
+    result[3] = ((sum + 127) / 255).to_u8()
+    result
+}
+
+pub fn paint_over(src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
+    if dst[3] == 0 || src[3] == 255 { return src }
+    if src[3] == 0 { return dst }
+    let a = src[3].to_f32() / 255.0
+    let out = dst
+    for i in 0..3u64 {
+        let mix = src[i].to_f32() / 255.0 * a + dst[i].to_f32() / 255.0 * (1.0 - a)
+        out[i] = (mix * 255.0).to_u8()
+    }
+    out[3] = std.num.min(255u32, dst[3].to_u32() + src[3].to_u32()).to_u8()
+    out
+}

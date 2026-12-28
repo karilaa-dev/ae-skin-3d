@@ -1,0 +1,203 @@
+namespace skin
+
+pub struct AssetFile {
+    pub label: str
+    pub relative: str
+    pub path: str
+}
+
+priv fn collect_assets(mut files: Vec<AssetFile>, folder: str, prefix: str, extensions: Vec<str>, depth: u64)
+    needs { std.sys.Fs } {
+    if depth > 32 || !is_dir(folder) { return }
+    let entries = std.sys.Fs.list(folder) ?? { return }
+    for entry in entries {
+        if entry.name == "." || entry.name == ".." || entry.name.contains("/") || entry.name.contains("\\") { continue }
+        let path = join_path(folder,entry.name)
+        if entry.kind == .Dir {
+            collect_assets(mut files,path,"$prefix${entry.name}/",extensions,depth+1)
+        } else if entry.kind == .File && extensions.contains(extension(entry.name)) {
+            files.push(AssetFile { label: "$prefix${stem(entry.name)}",relative: "$prefix${entry.name}",path: move path })
+        }
+    }
+}
+
+pub fn asset_files(folder: str, extensions: Vec<str>) -> Vec<AssetFile> needs { std.sys.Fs } {
+    let files: Vec<AssetFile> = []
+    collect_assets(mut files,folder,"",extensions,0)
+    files.sort_by_key { f => f.relative.lower() }
+    files
+}
+
+/// Walk each destination component separately. A linked folder must not
+/// redirect writes, and a repeat import leaves already installed files alone.
+priv fn copy_asset(base: str, file: AssetFile) -> bool needs { std.sys.Fs } fails { Error } {
+    ensure_dir(base)?
+    let dirs = file.relative.split("/")
+    let to = base.clone()
+    for i in 0..dirs.len() {
+        let name = dirs[i]
+        if !safe_name(name) { fail problem("Invalid asset file name") }
+        to = join_path(to,name)
+        if i+1 != dirs.len() { ensure_dir(to)? }
+    }
+    if exists(to) || (try std.sys.Fs.lstat(to)).is_ok() { return false }
+    create_file(to,read_file(file.path)?)?
+    true
+}
+
+pub fn legacy_path(base: str, raw: str, first: str = "") -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let value = raw.trim().trim_matches("\"").replace("\\","/")
+    if value.is_empty() { return .None }
+    let root = base.clone()
+    if value.starts_with("$(DataLocation)") {
+        value = std.text.strip_prefix(value,"$(DataLocation)") ?? ""
+        value = value.trim_matches("/")
+    } else if value.starts_with("$(DefaultSkinFolder)") {
+        if first.is_empty() { return .None }
+        root = first.clone()
+        value = std.text.strip_prefix(value,"$(DefaultSkinFolder)") ?? ""
+        value = value.trim_matches("/")
+    }
+    for key in ["USERPROFILE","HOME","APPDATA","LOCALAPPDATA","PUBLIC","HOMEDRIVE","HOMEPATH","OneDrive"] {
+        let token = "%$key%"
+        if value.contains(token) {
+            if std.sys.Env.var(key) is .Some(dir) { value = value.replace(token,dir) }
+        }
+    }
+    let direct = if std.path.is_abs_in(std.path.host_flavor(),value) { value.clone() } else { join_path(root,value) }
+    if exists(direct) { return .Some(std.sys.Fs.resolve(direct) ?? std.path.normalize_in(std.path.host_flavor(),direct)) }
+    let pieces = value.split("/")
+    let name = basename(root).lower()
+    let i = pieces.len()
+    while i > 0 {
+        i -= 1
+        if pieces[i].lower() != name { continue }
+        for j in (i+1)..pieces.len() { root = join_path(root,pieces[j]) }
+        if exists(root) { return .Some(std.sys.Fs.resolve(root) ?? std.path.normalize_in(std.path.host_flavor(),root)) }
+        break
+    }
+    .None
+}
+
+pub struct Imported {
+    pub last: Option<str> = .None
+    pub files: u64 = 0
+    pub attached: u64 = 0
+    pub missing: u64 = 0
+    pub languages: Languages
+}
+
+priv fn asset_types(group: str) -> Vec<str> {
+    match group {
+        "Models" => ["xml","tcn"],"Languages" => ["lang"],
+        "Swatches" => ["swtch","gpl","gimp","act","aco"],_ => ["png"],
+    }
+}
+
+/// Link folders in place. Copying editor assets never modifies a source skin,
+/// and retrying an import cannot revert subsequent changes to preferences.
+pub fn import_installation(paths: Paths, mut settings: Settings, selected: str)
+    -> Imported needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let base = std.sys.Fs.resolve(selected) ?? { fail problem("Cannot locate this installation") }
+    let ini = join_path(base,"settings.ini")
+    let skins = join_path(base,"Skins")
+    if !is_dir(base) || (!exists(ini) && !is_dir(skins) && !exists(join_path(base,"MCSkin3D.exe"))) {
+        fail problem("Choose the MCSkin3D folder containing settings.ini or Skins")
+    }
+    let source = if exists(ini) { legacy_text(read_file(ini,8388608)?)? } else { "" }
+    let prefs = LegacySettings.parse(source)
+    let next = settings.clone()
+    let files = 0u64
+    for group in ["Models","Languages","Brushes","Overlays","Swatches"] {
+        let dir = join_path(paths.data,group)
+        for item in asset_files(join_path(base,group),asset_types(group)) {
+            if copy_asset(dir,item)? { files += 1 }
+            if group != "Swatches" { continue }
+            let name = stem(item.path)
+            if name == next.swatch_palette || next.saved_palettes.contains(name) { continue }
+            let dest = join_path(dir,item.relative)
+            let bytes = read_file(dest,16777216) ?? { continue }
+            let p = Palette.decode(extension(dest),bytes) ?? { continue }
+            p.name = move name
+            next.park_palette(p)
+        }
+    }
+    let result = Imported { files,languages: Languages.load(paths)? }
+    let first = ""
+    let roots: Vec<str> = []
+    for old in prefs.get("SkinDirectories","./Skins").split(";") {
+        if old.trim().is_empty() { continue }
+        let .Some(path) = legacy_path(base,old,first) else { result.missing += 1; continue }
+        if !is_dir(path) { result.missing += 1; continue }
+        if roots.is_empty() { first = path.clone() }
+        if !roots.contains(path) { roots.push(move path) }
+    }
+    if roots.is_empty() && is_dir(skins) { first = skins.clone(); roots.push(skins.clone()) }
+    for root in roots {
+        if !next.skin_directories.contains(root) {
+            next.skin_directories.push(root.clone())
+            result.attached += 1
+        }
+    }
+    if !next.imported_installations.contains(base) {
+        prefs.apply(mut next,result.languages)
+        next.imported_installations.push(base.clone())
+        let last = prefs.get("LastSkin")
+        let restored = legacy_path(base,last,first)
+        if restored.is_none() {
+            for root in roots {
+                restored = legacy_path(root,last)
+                if restored.is_some() { break }
+            }
+        }
+        if restored is .Some(path) {
+            if extension(path) == "png" && (try checked_folder(roots,parent(path))).is_ok() {
+                result.last = .Some(path.clone())
+            }
+        }
+    }
+    save_settings(paths.config,next)?
+    settings = move next
+    result
+}
+
+test "portable installation import attaches skins and preserves edited assets and preferences on retry" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let old = tmp.join("MCSkin3D")?
+        let data = tmp.join("data")?
+        let paths = Paths { config: tmp.join("settings.json")?,data: data.clone(),database: tmp.join("library.db")?,cache: "",assets: "." }
+        for dir in ["Skins","Personal","Languages","Swatches","Overlays","Brushes/Favorites","Models/Animals"] {
+            ensure_dir(join_path(old,dir))?
+        }
+        let source = "[GlobalSettings]\nSkinDirectories=$(DataLocation)\\Skins\\;.\\Personal\nLastSkin=$(DefaultSkinFolder)\\Example.png\nGrass=False\nLanguageFile=xy\nShortcutKeys=T_TOOL_ERASER=X+Shift, Control\nLastPassword=ignore-this-field"
+        create_file(join_path(old,"settings.ini"),source)?
+        create_file(join_path(old,"Languages/xy.lang"),"MCSkin3D Language File\n#Name=Test language\n#Culture=xy\nM_TEXTURE=Planar\n")?
+        create_file(join_path(old,"Swatches/custom.gpl"),"GIMP Palette\n1 2 3 Named color\n")?
+        let img = read_file("assets/Steve.png")?
+        let src = join_path(old,"Skins/Example.png")
+        create_file(src,img)?
+        create_file(join_path(old,"Overlays/Outline.png"),img)?
+        create_file(join_path(old,"Brushes/Favorites/Star.png"),img)?
+        let model = std.sys.Fs.read_text("assets/Models/Players/Steve.xml")?
+        create_file(join_path(old,"Models/Animals/renamed.xml"),model.replace("<Name>Steve</Name>","<Name>Kitten</Name>"))?
+        let s = Settings {}
+        let first = import_installation(paths,mut s,old)?
+        assert first.last == .Some(src.clone()) && first.attached == 2 && first.files == 5
+        assert !s.grass && s.language == "Test language" && s.shortcuts.get("Eraser")? == "mod-shift-x"
+        assert first.languages.translations(s.language).get("2d")? == "Planar"
+        let catalog: Vec<ModelEntry> = []
+        discover_models(mut catalog,join_path(data,"Models"))
+        assert (catalog.find_index { item => item.id == "Animals/Kitten" }).is_some()
+        assert !std.sys.Fs.read_text(paths.config)?.contains("ignore-this-field")
+        assert asset_files(join_path(data,"Brushes"),["png"])[0].label == "Favorites/Star"
+        let target = join_path(data,"Overlays/Outline.png")
+        replace_file(target,"edited",digest(img))?
+        s.grass = true
+        let second = import_installation(paths,mut s,old)?
+        assert s.grass && second.files == 0 && second.attached == 0 && second.last.is_none()
+        assert std.sys.Fs.read_text(target)? == "edited" && read_file(src)? == img
+        assert s.take_palette("custom")?.colors[0].color == [1,2,3,255]
+    }
+}

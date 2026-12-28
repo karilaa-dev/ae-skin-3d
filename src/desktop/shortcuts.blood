@@ -1,0 +1,176 @@
+namespace skin
+
+pub struct Shortcut {
+    pub name: str
+    pub key: str
+    pub id: str
+    pub arg: u64 = 0
+}
+
+pub fn Shortcut.binding(s: Shortcut, settings: Settings) -> str {
+    if settings.shortcuts.lookup_str(s.name) is .Some(saved) { return saved.clone() }
+    if !s.key.is_empty() {
+        for value in settings.shortcuts.values_view() { if value == s.key { return "" } }
+    }
+    s.key.clone()
+}
+
+pub fn chord(e: Event) -> str {
+    let key = if e.key >= 32 && e.key < 127 { std.text.from_scalar(e.key).lower() } else { match e.scancode {
+        40 => "enter",41 => "escape",42 => "backspace",43 => "tab",73 => "insert",74 => "home",
+        75 => "pageup",76 => "delete",77 => "end",78 => "pagedown",79 => "right",80 => "left",
+        81 => "down",82 => "up",86 => "subtract",87 => "add",
+        _ => if e.scancode >= 58 && e.scancode < 70 { "f${e.scancode-57}" } else { "" },
+    } }
+    if key == " " { key = "space" }
+    if key.is_empty() { return "" }
+    let text = ""
+    if e.ctrl { text.push("mod-") }
+    if e.secondary_mod { text.push(if std.os.macos() { "ctrl-" } else { "super-" }) }
+    if e.alt { text.push("alt-") }
+    if e.shift { text.push("shift-") }
+    text.push(key)
+    text
+}
+
+pub fn display_chord(key: str) -> str {
+    let modifier = if std.os.macos() { "⌘" } else { "Ctrl+" }
+    key.upper().replace("MOD-",modifier).replace("CTRL-","Ctrl+").replace("SUPER-","Super+").replace("ALT-","Alt+").replace("SHIFT-","Shift+")
+}
+
+// Alternate spellings follow the original command, never an unrelated
+// command that has since taken its default shortcut.
+pub fn shortcut_alias(id: str, bound: str, key: str) -> bool {
+    match id {
+        "zoom-in" => bound == "mod-=" && (key == "mod-shift-=" || key == "mod-+" || key == "mod-shift-+" || key == "mod-add"),
+        "zoom-out" => bound == "mod--" && key == "mod-subtract",
+        "redo" => bound == "mod-y" && key == "mod-shift-z",
+        "swatch-larger" => bound == "=" && (key == "+" || key == "shift-+" || key == "shift-="),
+        _ => false,
+    }
+}
+
+priv fn Settings.key_action(s: Settings, key: str, swatches: bool) -> Option<Shortcut> {
+    if key.is_empty() { return .None }
+    let alternate: Option<Shortcut> = .None
+    for cmd in shortcuts() {
+        if (cmd.id == "swatch-larger" || cmd.id == "swatch-smaller") && !swatches { continue }
+        let bound = cmd.binding(s)
+        if bound == key { return .Some(cmd.clone()) }
+        if shortcut_alias(cmd.id,bound,key) { alternate = .Some(cmd.clone()) }
+    }
+    alternate
+}
+
+/// Window commands continue working while a search field or gallery owns
+/// keyboard focus. Keep ordinary editing chords scoped to that control.
+pub fn App.window_shortcut(mut a: App, mut host: Ui, e: Event) -> bool needs { Native,FileMove,ui.desktop.Host,std.sys.Host } fails { Error } {
+    if e.kind != KEY_DOWN || e.repeat || !(e.ctrl || e.secondary_mod || e.alt) || !a.dialog.is_empty() { return false }
+    if a.field.is_empty() && !a.gallery && !a.placement.active && !picking_model(a.popup) { return false }
+    let .Some(action) = a.s.key_action(chord(e),false) else { return false }
+    if action.id != "close-window" && action.id != "quit" && action.id != "settings" { return false }
+    if picking_model(a.popup) { a.picker_done(host) }
+    a.command(mut host,action.id)?
+    true
+}
+
+pub fn App.shortcut(mut a: App, mut ui: Ui, e: Event) needs { Native,FileMove, ui.desktop.Host, std.sys.Host } fails { Error } {
+    let key = chord(e)
+    if a.s.key_action(key,a.swatches.open) is .Some(cmd) {
+        if !e.repeat || cmd.id == "larger" || cmd.id == "smaller" { a.command(mut ui,cmd.id,cmd.arg)? }
+        return
+    }
+    if key == "f11" && !e.repeat { a.command(mut ui,"fullscreen")? }
+}
+
+test "alternate keyboard shortcuts never trigger a replacement command and exact bindings win" {
+    let s = Settings {}
+    let .Some(redo) = s.key_action("mod-shift-z",false) else { fail problem("Missing Redo alias") }
+    assert redo.id == "redo"
+    s.shortcuts.insert("Delete selection","mod-y")
+    assert s.key_action("mod-shift-z",false).is_none()
+    s.shortcuts.insert("Delete selection","mod-=")
+    assert s.key_action("mod-shift-=",false).is_none()
+    s.shortcuts.insert("Camera","shift-=")
+    let .Some(camera) = s.key_action("shift-=",true) else { fail problem("Missing custom camera binding") }
+    assert camera.id == "tool" && camera.arg == 0
+}
+
+pub const PART_KINDS: [str;12] = [
+    "Head","Chest","LeftArm","RightArm","LeftLeg","RightLeg",
+    "Helmet","ChestArmor","LeftArmArmor","RightArmArmor","LeftLegArmor","RightLegArmor"
+]
+
+pub fn shortcuts() -> Vec<Shortcut> {
+    [
+        Shortcut { name: "New skin", key: "mod-shift-m", id: "quick-new" },
+        Shortcut { name: "Open PNG", key: "", id: "open" },
+        Shortcut { name: "Import skins", key: "mod-i", id: "import" },
+        Shortcut { name: "Save", key: "mod-s", id: "save" },
+        Shortcut { name: "Save as", key: "mod-shift-s", id: "save-as" },
+        Shortcut { name: "Save all", key: "mod-shift-a", id: "save-all" },
+        Shortcut { name: "Undo", key: "mod-z", id: "undo" },
+        Shortcut { name: "Redo", key: "mod-y", id: "redo" },
+        Shortcut { name: "3D view", key: "alt-1", id: "mode", arg: 0 },
+        Shortcut { name: "2D view", key: "alt-2", id: "mode", arg: 1 },
+        Shortcut { name: "Hybrid view", key: "mod-h", id: "mode", arg: 2 },
+        Shortcut { name: "Toggle 3D preview window", key: "", id: "preview" },
+        Shortcut { name: "First-person view", key: "", id: "hand" },
+        Shortcut { name: "Skin gallery", key: "", id: "gallery" },
+        Shortcut { name: "Cycle view", key: "mod-v", id: "cycle" },
+        Shortcut { name: "Zoom interface in", key: "mod-=", id: "zoom-in" },
+        Shortcut { name: "Zoom interface out", key: "mod--", id: "zoom-out" },
+        Shortcut { name: "Reset interface zoom", key: "mod-0", id: "zoom-reset" },
+        Shortcut { name: "Reset camera", key: "mod-shift-r", id: "reset-angle" },
+        Shortcut { name: "Grass", key: "mod-g", id: "grass" },
+        Shortcut { name: "Ghost hidden parts", key: "mod-shift-g", id: "ghost" },
+        Shortcut { name: "Checkerboard", key: "mod-a", id: "checker" },
+        Shortcut { name: "Texture overlay", key: "mod-o", id: "guide" },
+        Shortcut { name: "Cycle transparency", key: "shift-u", id: "transparency" },
+        Shortcut { name: "Opaque", key: "mod-shift-j", id: "opaque" },
+        Shortcut { name: "Helmet transparency", key: "mod-shift-o", id: "helmet" },
+        Shortcut { name: "All transparency", key: "mod-shift-p", id: "all-transparency" },
+        Shortcut { name: "Copy screenshot", key: "mod-b", id: "copy-shot" },
+        Shortcut { name: "Save screenshot", key: "mod-shift-b", id: "screenshot" },
+        Shortcut { name: "Delete selection", key: "delete", id: "delete" },
+        Shortcut { name: "Duplicate skin", key: "mod-c", id: "clone" },
+        Shortcut { name: "Rename selection", key: "mod-r", id: "rename" },
+        Shortcut { name: "New folder", key: "mod-shift-n", id: "folder-plus" },
+        Shortcut { name: "Increase explorer row size", key: "", id: "row-larger" },
+        Shortcut { name: "Decrease explorer row size", key: "", id: "row-smaller" },
+        Shortcut { name: "Swap colors", key: "s", id: "swap" },
+        Shortcut { name: "Increase swatch size", key: "=", id: "swatch-larger" },
+        Shortcut { name: "Decrease swatch size", key: "-", id: "swatch-smaller" },
+        Shortcut { name: "Edit swatches", key: "shift-s", id: "edit-swatches" },
+        Shortcut { name: "Add swatch", key: "shift-a", id: "add-swatch" },
+        Shortcut { name: "Remove swatch", key: "shift-r", id: "remove-swatch" },
+        Shortcut { name: "Double resolution", key: "mod-shift-i", id: "double" },
+        Shortcut { name: "Halve resolution", key: "mod-shift-d", id: "halve" },
+        Shortcut { name: "Close window", key: "mod-w", id: "close-window" },
+        Shortcut { name: "Quit AE Skin 3D", key: "mod-q", id: "quit" },
+        Shortcut { name: "Settings", key: "mod-,", id: "settings" },
+        Shortcut { name: "Smaller brush", key: "[", id: "smaller" },
+        Shortcut { name: "Larger brush", key: "]", id: "larger" },
+        Shortcut { name: "Camera", key: "c", id: "tool", arg: 0 },
+        Shortcut { name: "Pencil", key: "p", id: "tool", arg: 1 },
+        Shortcut { name: "Eraser", key: "e", id: "tool", arg: 2 },
+        Shortcut { name: "Eyedropper", key: "d", id: "tool", arg: 3 },
+        Shortcut { name: "Dodge / Burn", key: "b", id: "tool", arg: 4 },
+        Shortcut { name: "Darken / Lighten", key: "l", id: "tool", arg: 5 },
+        Shortcut { name: "Fill", key: "f", id: "tool", arg: 6 },
+        Shortcut { name: "Noise", key: "n", id: "tool", arg: 7 },
+        Shortcut { name: "Stamp", key: "m", id: "tool", arg: 8 },
+        Shortcut { name: "Head", key: "mod-1", id: "body", arg: 0 },
+        Shortcut { name: "Torso", key: "mod-2", id: "body", arg: 1 },
+        Shortcut { name: "Left arm", key: "mod-3", id: "body", arg: 2 },
+        Shortcut { name: "Right arm", key: "mod-4", id: "body", arg: 3 },
+        Shortcut { name: "Left leg", key: "mod-5", id: "body", arg: 4 },
+        Shortcut { name: "Right leg", key: "mod-6", id: "body", arg: 5 },
+        Shortcut { name: "Hat", key: "mod-7", id: "body", arg: 6 },
+        Shortcut { name: "Jacket", key: "mod-8", id: "body", arg: 7 },
+        Shortcut { name: "Left sleeve", key: "mod-9", id: "body", arg: 8 },
+        Shortcut { name: "Right sleeve", key: "mod-alt-0", id: "body", arg: 9 },
+        Shortcut { name: "Left trouser layer", key: "mod-alt--", id: "body", arg: 10 },
+        Shortcut { name: "Right trouser layer", key: "mod-alt-=", id: "body", arg: 11 },
+    ]
+}

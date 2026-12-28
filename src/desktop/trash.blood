@@ -1,0 +1,39 @@
+namespace skin
+
+/// Use the desktop's recoverable trash operation. There is no permanent
+/// deletion fallback in the editor when the volume cannot recycle a file.
+pub fn move_to_trash(path: str) needs { Native } fails { Error } {
+    if !std.path.is_abs_in(std.path.host_flavor(),path) || std.path.is_root_in(std.path.host_flavor(),path) || path.contains("\0") {
+        fail problem("Select a file or folder inside a library")
+    }
+    if std.os.linux() {
+        let file = Native.file_ref(nul(path))
+        if file == 0 { fail problem("Cannot access the selected file") }
+        defer Native.gtk_unref(file)
+        if Native.trash(file,0,0) == 0 { fail problem("The trash is unavailable on this volume") }
+    } else if std.os.target_os() == 1u8 {
+        let pool = Native.send0(Native.objc_class(c"NSAutoreleasePool"),Native.selector(c"new"))
+        defer Native.release_object(pool)
+        let name = Native.send_string(Native.objc_class(c"NSString"),Native.selector(c"stringWithUTF8String:"),nul(path))
+        let url = Native.send1(Native.objc_class(c"NSURL"),Native.selector(c"fileURLWithPath:"),name)
+        let manager = Native.send0(Native.objc_class(c"NSFileManager"),Native.selector(c"defaultManager"))
+        if url == 0 || !Native.send_trash(manager,Native.selector(c"trashItemAtURL:resultingItemURL:error:"),url,0,0) {
+            fail problem("Cannot move this item to the Trash")
+        }
+    } else if std.os.target_os() == 2u8 {
+        // SHFILEOPSTRUCTW on Win64. A double-NUL full path is required
+        // for FO_DELETE with FOF_ALLOWUNDO. Preserve the shell's warning
+        // if it would permanently delete the item instead of recycling it.
+        let wide = std.utf16.utf8_to_utf16(path.replace("/","\\"))
+        wide.push(0)
+        wide.push(0)
+        let name = Native.allocate(wide.len()*2)
+        if name == 0 { fail native_error("Cannot prepare a Recycle Bin operation") }
+        defer Native.free(name)
+        let _ = Native.wide_copy(name,wide,wide.len()*2)
+        let op = [0u64,3,name,0,0x4050,0,0]
+        if Native.shell_file_operation(mut op) != 0 || (op[4]>>32) != 0 {
+            fail problem("The item was not moved to the Recycle Bin")
+        }
+    } else { fail problem("The system trash is unavailable") }
+}

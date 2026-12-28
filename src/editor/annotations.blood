@@ -1,0 +1,105 @@
+namespace skin
+
+pub fn SheetView.width(v: SheetView) -> f32 { v.pixel*v.w.to_f32() }
+
+pub fn SheetView.normalized(v: SheetView, x: f32, y: f32) -> [f32;2] {
+    let w = v.width().max(0.001)
+    [(x-v.x)/w,(y-v.y)/w]
+}
+
+pub fn SheetView.reference_box(v: SheetView, n: Note) -> Rect {
+    let w = v.width()
+    let unit = w*0.48*n.scale/std.num.max(1u32,std.num.max(n.reference.w,n.reference.h)).to_f32()
+    rect(v.x+w*n.position[0],v.y+w*n.position[1],unit*n.reference.w.to_f32(),unit*n.reference.h.to_f32())
+}
+
+pub fn Project.reference_color(p: Project, sheet: SheetView, x: f32, y: f32) -> Option<[u8;4]> {
+    if !p.show_overlays { return .None }
+    let i = p.notes.len()
+    while i > 0 {
+        i -= 1
+        if !p.notes[i].visible || p.notes[i].kind != .Reference { continue }
+        let box = sheet.reference_box(p.notes[i])
+        if !box.contains(x,y) { continue }
+        let w = p.notes[i].reference.w
+        let h = p.notes[i].reference.h
+        let u = std.num.min(w-1,((x-box.x)*w.to_f32()/box.w).floor().to_u32())
+        let v = std.num.min(h-1,((y-box.y)*h.to_f32()/box.h).floor().to_u32())
+        let c = texel(p.notes[i].reference,u,v)
+        if c[3] != 0 { return .Some(c) }
+    }
+    .None
+}
+
+priv fn Ink.near(ink: Ink, x: f32, y: f32, tolerance: f32) -> bool {
+    let radius = tolerance+ink.width*0.003
+    if ink.points.is_empty() { return false }
+    let a = ink.points[0]
+    for b in ink.points {
+        let dx = b[0]-a[0]
+        let dy = b[1]-a[1]
+        let u = x-a[0]
+        let v = y-a[1]
+        let k = ((u*dx+v*dy)/(dx*dx+dy*dy).max(0.000000000001)).clamp(0.0,1.0)
+        let px = u-dx*k
+        let py = v-dy*k
+        if px*px+py*py <= radius*radius { return true }
+        a = b
+    }
+    false
+}
+
+pub fn Note.stroke_at(n: Note, at: [f32;2], tolerance: f32) -> Option<u64> {
+    let x = (at[0]-n.position[0])/n.scale
+    let y = (at[1]-n.position[1])/n.scale
+    let i = n.strokes.len()
+    while i > 0 {
+        i -= 1
+        if n.strokes[i].near(x,y,tolerance/n.scale) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Project.note_at(p: Project, sheet: SheetView, x: f32, y: f32) -> Option<u64> {
+    if !p.show_overlays { return .None }
+    let at = sheet.normalized(x,y)
+    let under: Option<u64> = .None
+    let i = p.notes.len()
+    while i > 0 {
+        i -= 1
+        if !p.notes[i].visible { continue }
+        match p.notes[i].kind {
+            .Reference => {
+                if under.is_none() && sheet.reference_box(p.notes[i]).contains(x,y) { under = .Some(i) }
+            },
+            .Text => {
+                let u = (at[0]-p.notes[i].position[0])/p.notes[i].scale
+                let v = (at[1]-p.notes[i].position[1])/p.notes[i].scale
+                if u >= -0.02 && u < 0.025*p.notes[i].name.char_count().to_f32() && v >= -0.02 && v <= 0.06 { return .Some(i) }
+            },
+            .Drawing => { if p.notes[i].stroke_at(at,5.0/sheet.width()).is_some() { return .Some(i) } },
+        }
+    }
+    under
+}
+
+test "annotation picking respects transparent references and continuous strokes" {
+    let v = SheetView { x: 40.0, y: 20.0, w: 64, h: 32, pixel: 10.0, row: 10.0 }
+    let p = Project.new("Base",blank(64,32))
+    let img = blank(2,1)
+    put(mut img,0,[45,55,61,255])
+    put(mut img,1,[70,80,90,255])
+    let note = Note { kind: .Drawing,name: "Ink" }
+    note.append(Ink { points: [[0.0,0.0],[0.4,0.0]], color: [255,0,0,255], width: 1.0 },[1.1,0.2])
+    p.notes.push(move note)
+    p.notes.push(Note { kind: .Reference,name: "Behind",id: 2,position: [1.05,0.1],reference: move img })
+    p.notes.push(Note { kind: .Reference,name: "Clear",id: 3,position: [1.05,0.1],reference: blank(2,1) })
+    assert p.note_at(v,860.0,148.0) == .Some(0)
+    assert p.reference_color(v,860.0,148.0) == .Some([45,55,61,255])
+    assert p.reference_color(v,945.0,148.0) == .Some([70,80,90,255])
+    assert p.note_at(v,860.0,165.0) == .Some(2)
+    p.show_overlays = false
+    assert p.reference_color(v,860.0,148.0).is_none()
+    assert p.note_at(v,860.0,148.0).is_none()
+    assert texel(p.composite(),0,0) == [0,0,0,0]
+}
