@@ -22,11 +22,11 @@ from PIL import Image
 
 DEST = Path(__file__).resolve().parent
 MODELS = DEST.parent / "Models"
-client_path = Path(sys.argv[1])
+client_path = Path(sys.argv[1]).resolve()
 server_path = Path(sys.argv[2])
 archive = zipfile.ZipFile(client_path)
 
-# Dump every vanilla 26.3 ModelLayerLocation via DumpEntities.java.
+# Dump every vanilla 26.4 ModelLayerLocation via DumpEntities.java.
 with TemporaryDirectory() as tmp:
     with zipfile.ZipFile(server_path) as server:
         lib_jars = [
