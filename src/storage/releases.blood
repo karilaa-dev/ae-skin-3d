@@ -6,7 +6,7 @@ priv const RELEASES_API: str = "https://api.github.com/repos/karilaa-dev/ae-skin
 pub struct Release {
     pub title: str, version: str, tag: str, notes: str, channel: str
     pub run: u64 = 0, published: str = ""
-    pub attempt: u64 = 0, date: str = ""
+    pub attempt: u64 = 0, date: str = "", build_utc: str = ""
     pub assets: Vec<ReleaseFile> = []
 }
 
@@ -22,7 +22,10 @@ priv struct ReleaseData {
 }
 
 pub fn Release.skip_id(r: Release) -> str {
-    if r.channel == "nightly" { "nightly:${r.run}" } else { "${r.channel}:${r.tag}" }
+    if r.channel != "nightly" { return "${r.channel}:${r.tag}" }
+    if !r.build_utc.is_empty() { return "nightly:${r.build_utc}" }
+    if !r.date.is_empty() { return "nightly:${r.date}:${r.run}.${r.attempt}" }
+    "nightly:${r.run}"
 }
 
 pub fn Release.skipped(r: Release, value: Option<str>) -> bool {
@@ -58,7 +61,17 @@ priv struct InstalledBuild {
 }
 
 priv fn Release.newer_than(r: Release, current: InstalledBuild) -> bool {
-    if r.channel == "nightly" { return r.run > current.run }
+    if r.channel == "nightly" {
+        // The rolling tag keeps its original publication time. CI stamps the same
+        // UTC instant into the executable and notes, before any file is uploaded.
+        if current.utc.len() == 20 {
+            if !r.build_utc.is_empty() { return r.build_utc > current.utc }
+            // Older releases only have a day. Use the run to break same-day ties.
+            let day = current.utc[0..10]
+            if !r.date.is_empty() && r.date != day { return r.date > day }
+        }
+        return r.run > current.run
+    }
     if r.tag == current.tag { return false }
     let ordered = r.run != 0 && current.run != 0
     let local = if current.tag.is_empty() { current.version.clone() } else { current.tag.clone() }
@@ -137,12 +150,20 @@ priv fn ReleaseData.candidate(data: ReleaseData, channel: str) -> Option<Release
     if channel == "nightly" {
         if !data.prerelease || tag != "nightly" { return .None }
         let .Some((run,attempt,date)) = nightly_identity(title,body) else { return .None }
-        let version = if date.is_empty() { "Nightly $run" } else { "Nightly $run · $date" }
+        let build_utc = ""
+        if (try body.strip_prefix("<!-- ae-skin-build-utc: ")) is .Ok(rest) {
+            let marker = rest.split_once(" -->") ?? { return .None }
+            let utc = marker.before
+            if utc.len() != 20 || !utc.starts_with("${date}T") || !utc.ends_with("Z") ||
+                (try std.time.parse_rfc3339(utc)).is_err() { return .None }
+            build_utc = utc.clone()
+        }
+        let version = if date.is_empty() { "Nightly $run" } else { title.clone() }
         let notes = ""
         if (try body.split_once("<!-- ae-skin-nightly-changelog -->")) is .Ok(start) {
             if (try start.after.split_once("<!-- /ae-skin-nightly-changelog -->")) is .Ok(end) { notes = end.before.trim() }
         }
-        return .Some(Release { title,version,tag:tag.clone(),notes,channel:channel.clone(),run,attempt,date,assets:data.assets.clone() })
+        return .Some(Release { title,version,tag:tag.clone(),notes,channel:channel.clone(),run,attempt,date,build_utc,assets:data.assets.clone() })
     }
     if data.prerelease != (channel == "prerelease") || nightly_title(title) { return .None }
     for word in tag.lower().replace("-",".").replace("_",".").replace("+",".").split(".") {
@@ -234,15 +255,42 @@ test "version checks separate stable releases, release candidates and historical
     assert data.candidate("prerelease").is_none()
 }
 
-test "nightly selection uses the published run, filters download links and rejects invalid dates" {
+test "older nightly titles use the date before the run and reject invalid dates" {
     let data = ReleaseData { tag_name:"nightly",draft:false,prerelease:true,name:.Some("Nightly 53.2 · 2026-02-18"),
         body:.Some("Other links\n<!-- ae-skin-nightly-changelog -->\nChanges\n<!-- /ae-skin-nightly-changelog -->") }
     let .Some(nightly) = data.candidate("nightly") else { assert false; return }
-    assert nightly.notes == "Changes" && nightly.skip_id() == "nightly:53"
+    assert nightly.notes == "Changes" && nightly.skip_id() == "nightly:2026-02-18:53.2"
+    assert nightly.newer_than(InstalledBuild { version:"0.1.0",run:120,utc:"2026-02-17T23:59:59Z" })
+    assert !nightly.newer_than(InstalledBuild { version:"0.1.0",run:1,utc:"2026-02-19T00:00:00Z" })
+    assert nightly.newer_than(InstalledBuild { version:"0.1.0",run:52,utc:"2026-02-18T02:00:00Z" })
+    assert !nightly.newer_than(InstalledBuild { version:"0.1.0",run:53,utc:"2026-02-18T02:00:00Z" })
     assert data.candidate("stable").is_none()
     assert data.candidate("prerelease").is_none()
     data.name = .Some("Nightly 53.2 · 2026-02-30")
     assert data.candidate("nightly").is_none()
+}
+
+test "nightly retries use the exact build time even when the tag and run are reused" {
+    let installed = InstalledBuild { version:"0.1.0",run:82,utc:"2026-01-02T03:04:05Z" }
+    let data = ReleaseData { tag_name:"nightly",draft:false,prerelease:true,name:.Some("Nightly 82.2 · 2026-01-02"),
+        published_at:.Some("2025-01-01T12:00:00Z"),body:.Some("<!-- ae-skin-build-utc: 2026-01-02T03:04:06Z -->\n\n<!-- ae-skin-nightly-changelog -->\nFix\n<!-- /ae-skin-nightly-changelog -->") }
+    let .Some(next) = data.candidate("nightly") else { assert false; return }
+    assert next.newer_than(installed) && next.notes == "Fix"
+    assert !next.skipped(.Some("nightly:82"))
+    assert next.skipped(.Some(next.skip_id()))
+    data.name = .Some("Nightly 1.1 · 2026-01-02")
+    let .Some(reset) = data.candidate("nightly") else { assert false; return }
+    assert reset.newer_than(installed)
+    data.name = .Some("Nightly 100.1 · 2026-01-02")
+    for time in ["03:04:04","03:04:05"] {
+        data.body = .Some("<!-- ae-skin-build-utc: 2026-01-02T${time}Z -->")
+        let .Some(older) = data.candidate("nightly") else { assert false; return }
+        assert !older.newer_than(installed) && !next.skipped(.Some(older.skip_id()))
+    }
+    for time in ["2026-01-03T03:04:06Z","2026-01-02T25:04:06Z","broken"] {
+        data.body = .Some("<!-- ae-skin-build-utc: $time -->")
+        assert data.candidate("nightly").is_none()
+    }
 }
 
 test "release channels follow the distribution until explicitly overridden" {

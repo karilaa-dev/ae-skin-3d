@@ -1,8 +1,8 @@
 """Read the Blood manifest and stamp the CI checkout before loading its workspace."""
-from datetime import datetime
 import os
-from pathlib import Path
 import re
+from datetime import datetime
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SDK = ROOT / "target/sdl"
@@ -29,16 +29,21 @@ def build_info(env):
 
     if env.get("GITHUB_REF_TYPE") == "tag" and env["GITHUB_REF_NAME"] != "v" + VERSION:
         raise ValueError("Release tag must match the version in package.blood")
+    # Test downloads have a build time but no release identity. The updater
+    # compares these fixed-width UTC timestamps in chronological order.
+    if channel or utc:
+        built = datetime.strptime(utc, "%Y-%m-%dT%H:%M:%SZ")
+        if built.isoformat() + "Z" != utc:
+            raise ValueError("Expected a zero-padded UTC build time")
     if channel:
         if channel not in ("nightly", "stable", "prerelease") or run <= 0:
             raise ValueError("Expected a release channel and a positive CI run number")
-        datetime.strptime(utc, "%Y-%m-%dT%H:%M:%SZ")
         if channel == "nightly":
             if tag or date != utc[:10]:
                 raise ValueError("Nightly date must match the UTC build date")
         elif tag != "v" + VERSION or date or (channel == "prerelease") != ("-" in tag.split("+")[0]):
             raise ValueError("Release tag, channel and package.blood do not match")
-    elif tag or run or date or utc:
+    elif tag or run or date:
         raise ValueError("Incomplete build identity")
 
     return f'''namespace skin

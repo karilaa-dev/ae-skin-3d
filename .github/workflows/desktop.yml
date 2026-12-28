@@ -33,6 +33,9 @@ jobs:
     steps:
       - id: identity
         run: |
+          # Stamp test downloads too so they can distinguish older nightlies.
+          utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          echo "utc=$utc" >> "$GITHUB_OUTPUT"
           if [[ "$GITHUB_REF" == refs/heads/main ]]; then
             channel=nightly
           elif [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag ]]; then
@@ -45,13 +48,10 @@ jobs:
           else
             exit 0
           fi
-          utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          # The last nightly before the SHA-1 migration was 81.1. Installed apps
-          # and the publisher both compare build numbers across repositories.
+          # Preserve numbering for older clients that only compare run numbers.
           {
             echo "build_run=$((81 + GITHUB_RUN_NUMBER))"
             echo "channel=$channel"
-            echo "utc=$utc"
             if [[ "$channel" == nightly ]]; then
               echo "date=${utc%T*}"
             fi
@@ -192,5 +192,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           AE_SKIN_BUILD_RUN: ${{ needs.identify.outputs.build_run }}
           AE_SKIN_BUILD_CHANNEL: ${{ needs.identify.outputs.channel }}
+          AE_SKIN_BUILD_UTC: ${{ needs.identify.outputs.utc }}
           AE_SKIN_NIGHTLY_DATE: ${{ needs.identify.outputs.nightly_date }}
         run: bash packaging/publish-release.sh dist

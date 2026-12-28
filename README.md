@@ -68,7 +68,9 @@ chmod +x ae-skin-3d-linux-x86_64.AppImage
 
 AE Skin 3D can check for updates at startup or manually via **Help → Check for updates**.
 
-Choose **Stable**, **Pre-release**, or **Nightly** under **Settings → Appearance → Update channel**. By default, the channel follows the build you installed. Stable and pre-release prompts show release notes when available. Nightly prompts show the new build number.
+Choose **Stable**, **Pre-release**, or **Nightly** under **Settings → Appearance → Update channel**. By default, the channel follows the build you installed. Stable and pre-release prompts show release notes when available.
+
+**Nightly** compares the UTC build time of the download with your installed build. A newer build can arrive on the same day, even if its run number is lower. **Skip this version** skips only that build. For older nightlies that list just a date, the editor uses the run number to break same-day ties.
 
 - **macOS** — Choose **Update and restart** to download and verify the update. A progress bar stays visible while the updater replaces the app in its current location and relaunches it. If the app is on a read-only disk image, install the updated DMG manually in Finder.
 - **Windows** — Choose **Update and restart** to download and launch the new executable in the same folder as the running one. The updater moves the previous executable into the `old` subfolder.
@@ -314,7 +316,9 @@ xvfb-run -a -s "-screen 0 1600x1000x24" python3 tests/viewport_perf.py target/re
   --scene plains meadow192 meadow320 --scenario orbit hover paint --rounds 3
 ```
 
-For a version bump, edit `version` in [package.blood](package.blood) and run `python3 packaging/build_info.py` to refresh the development defaults. Release tags must match that version with a leading `v`. CI writes the build channel and run number into its checkout before compiling.
+For an app version bump, edit `version` in [package.blood](package.blood) and run `python3 packaging/build_info.py` to refresh the development defaults. Release tags must match that version with a leading `v`. CI stamps all three downloads with a single UTC build time and includes the same time in the rolling nightly release notes.
+
+To upgrade Blood, change `toolchain` in [package.blood](package.blood) and update the compiler and Windows installer checksums in [packaging/dependencies.py](packaging/dependencies.py). Run `blood pkg update` with the new compiler, commit `package.lock` and repeat the frozen checks above.
 
 ---
 

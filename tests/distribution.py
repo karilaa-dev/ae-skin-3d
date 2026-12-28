@@ -1,11 +1,11 @@
 """Offline checks for build metadata and the files shared by native downloads."""
 import io
-from pathlib import Path
 import re
 import shutil
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,9 +34,18 @@ class Distribution(unittest.TestCase):
     def test_development_defaults_follow_the_manifest(self):
         self.assertEqual((ROOT / "src/storage/build.blood").read_text(), build_info.build_info({}))
 
+    def test_pr_downloads_have_a_time_without_a_release_identity(self):
+        source = build_info.build_info({"AE_SKIN_BUILD_UTC": "2026-02-01T00:03:00Z"})
+        self.assertIn('BUILD_UTC: str = "2026-02-01T00:03:00Z"', source)
+        self.assertIn('BUILD_TAG: str = ""', source)
+        self.assertIn("BUILD_RUN: u64 = 0", source)
+        for invalid in ("2026-2-01T00:03:00Z", "2026-02-30T00:03:00Z", "2026-02-01T00:03:00"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                build_info.build_info({"AE_SKIN_BUILD_UTC": invalid})
+
     def test_nightly_and_tag_identity(self):
-        env = dict(AE_SKIN_BUILD_CHANNEL="nightly", AE_SKIN_BUILD_RUN="82",
-                   AE_SKIN_BUILD_UTC="2026-02-01T00:03:00Z", AE_SKIN_NIGHTLY_DATE="2026-02-01")
+        env = {"AE_SKIN_BUILD_CHANNEL": "nightly", "AE_SKIN_BUILD_RUN": "82",
+               "AE_SKIN_BUILD_UTC": "2026-02-01T00:03:00Z", "AE_SKIN_NIGHTLY_DATE": "2026-02-01"}
         source = build_info.build_info(env)
         self.assertIn('BUILD_CHANNEL: str = "nightly"', source)
         self.assertIn("BUILD_RUN: u64 = 82", source)
