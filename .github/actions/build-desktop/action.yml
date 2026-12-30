@@ -69,6 +69,12 @@ runs:
         set -euo pipefail
         blood --version
         python packaging/build_info.py
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          # Blood uses tar to inspect and extract the pinned AWS-LC ZIP.
+          # Prefer Windows bsdtar over Git Bash's GNU tar, which cannot read ZIPs.
+          export PATH="$(cygpath -S):$PATH"
+          tar --version
+        fi
         blood pkg fetch
         # Reused runners may have accepted a different build identity.
         blood load .
@@ -86,6 +92,12 @@ runs:
         python packaging/windows.py target/release/ae-skin-3d.exe "dist/$env:ASSET"
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         python tests/windows_package.py "dist/$env:ASSET"
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        if ([Environment]::UserInteractive) {
+          python tests/windows_updater.py
+        } else {
+          Write-Host "WinSparkle button automation requires an interactive Windows session."
+        }
     - name: Test rendering and editing inside the AppImage
       if: runner.os == 'Linux'
       shell: bash

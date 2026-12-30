@@ -45,14 +45,14 @@ Nightly and version-tag releases are Authenticode-signed and timestamped with Az
 
 ### macOS (Apple Silicon)
 
-1. Download `ae-skin-3d-macos-aarch64.dmg` (or the nightly `.dmg`).
+1. Download `ae-skin-3d-macos-arm64.dmg` (or the nightly `.dmg`).
 2. Open the disk image, drag **AE Skin 3D** into **Applications**, and eject the disk image.
 3. Launch **AE Skin 3D** from **Applications**.
 
 Release builds are signed with Furry LLC's Developer ID certificate and notarized by Apple.
 
 > [!NOTE]
-> If you previously installed a build using the former bundle ID (`org.mcskin3d.editor`), install the first signed release from the DMG in Finder. Its updater recognizes the current bundle ID (`org.furryllc.aeskin3d`).
+> **Upgrading from a pre-Sparkle Mac build?** Install the first Sparkle build from the DMG in Finder once. The previous updater rejects the symbolic links in a standard macOS framework. The new download name lets it offer **Open release page** instead. Your library and settings stay in place. This also applies to builds with the former bundle ID (`org.mcskin3d.editor`).
 
 ### Linux (x64)
 
@@ -72,13 +72,11 @@ Choose **Stable**, **Pre-release**, or **Nightly** under **Settings → Appearan
 
 **Nightly** compares the UTC build time of the download with your installed build. A newer build can arrive on the same day, even if its run number is lower. **Skip this version** skips only that build. For older nightlies that list just a date, the editor uses the run number to break same-day ties.
 
-- **macOS** — Choose **Update and restart** to download and verify the update. A progress bar stays visible while the updater replaces the app in its current location and relaunches it. If the app is on a read-only disk image, install the updated DMG manually in Finder.
-- **Windows** — Choose **Update and restart** to download and launch the new executable in the same folder as the running one. The updater moves the previous executable into the `old` subfolder.
+- **macOS** — Sparkle shows the standard macOS update window and handles installation and relaunch. Install the editor in Applications first. Sparkle verifies the signed feed and disk image before extraction. The app is signed with Developer ID and notarized by Apple.
+- **Windows** — WinSparkle offers **Install update**, **Remind me later** and **Skip this version**. You can cancel the download. The editor checks the WinSparkle signature, GitHub SHA-256 digest and Authenticode publisher. It replaces the portable EXE under its existing name, keeping a temporary rollback copy until the new editor opens. Existing `old` folders remain untouched.
 - **Linux** — Open the release page from the update prompt, download the new AppImage, and make it executable as described above.
 
-Before installing an update, macOS and Windows check both its SHA-256 digest and its publisher signature. An unsigned build or one signed by a different publisher cannot replace the editor through the updater.
-
-If the new build fails to start on macOS or Windows, the updater restores and relaunches the previous version.
+If you have unsaved edits, macOS and Windows ask before saving all open skins and restarting. A save failure leaves the editor open. On macOS, use **Check for updates** again to resume a postponed restart.
 
 If an older Windows or macOS build only offers **Open release page**, install the current release manually once to resume in-app updates.
 
@@ -266,7 +264,7 @@ All shortcuts can be viewed and customized in **Keyboard shortcuts…** (**AE Sk
 
 ## Build from source
 
-Install [Blood](https://github.com/anomalyco/blood#get-started) at the version pinned in [package.blood](package.blood). The editor uses Blood UI for controls and SDL3 for windows and rendering. Text uses the macOS system font through Core Text on Mac and SDL3_ttf on Windows and Linux.
+Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), the version pinned in [package.blood](package.blood). The editor uses Blood UI for controls and SDL3 for windows and rendering. Text uses the macOS system font through Core Text on Mac and SDL3_ttf on Windows and Linux.
 
 | Platform | Prerequisites |
 | --- | --- |
@@ -280,7 +278,7 @@ On Windows, run this script from the checkout root in PowerShell before the Bloo
 ./tools/blood-ui-win.ps1
 ```
 
-On all platforms, fetch the locked dependencies and initialize the workspace once. Run the checks and start the editor with an optional skin path.
+On all platforms, fetch the locked dependencies and initialize the workspace once. The first fetch includes the pinned AWS-LC archive for Blood’s HTTPS client. Run the checks and start the editor with an optional skin path.
 
 ```sh
 blood pkg fetch
@@ -298,7 +296,7 @@ After editing GLSL in `assets/shaders/`, run `tools/compile-preview-shaders` wit
 
 ### Testing downloads
 
-The [desktop workflow](.github/workflows/desktop.yml) builds each pull request for all three platforms. Windows and macOS launch the packaged editor in a fresh profile and check that the updater rejects builds without the release signature, even with the correct digest. The macOS test also checks cancellation and draws a test scene with the packaged Metal shaders when a device is available. Signed release builds must complete replacement and restart. The Linux tests extract the AppImage and use Xvfb to exercise first launch, editing and the viewport with Vulkan, OpenGL and SDL software rendering.
+The [desktop workflow](.github/workflows/desktop.yml) builds each pull request for all three platforms. Windows tests launch the portable editor, check that WinSparkle loads from embedded resources, exercise its dialogs and signed download against a local feed, reject unsigned and wrong-publisher downloads and check replacement and relaunch on signed builds. macOS tests check the embedded framework and helpers, exercise signing and verification using an ephemeral test key, launch the installed editor with automatic checks off and check that Sparkle loaded. Signed builds also verify the Developer ID team, notarization and production update signatures. Before publishing, test an upgrade between two signed builds on a Mac, including Skip, manual recheck, unsaved edits, postponed restart and failed saves. The Linux tests extract the AppImage and use Xvfb to exercise first launch, editing and the viewport with Vulkan, OpenGL and SDL software rendering.
 
 To repeat the Linux package tests on a machine with the [CI dependencies](.github/actions/build-desktop/action.yml), run the following from the checkout root.
 
@@ -324,9 +322,29 @@ To upgrade Blood, change `toolchain` in [package.blood](package.blood) and updat
 
 ## Release signing setup
 
-The updater requires the [Apple Developer ID team](src/storage/update_bundle.blood) and the [Azure Artifact Signing profile](src/storage/update_windows.blood) used by Furry LLC. The Windows check uses the [profile-specific EKU](https://learn.microsoft.com/en-us/azure/artifact-signing/concept-certificate-management) so routine certificate renewal keeps working. Before changing teams or profiles, ship a transition build signed by the existing publisher that accepts the new identity. Otherwise users will need to install the new version manually.
+The updater requires the [Apple Developer ID team](packaging/sign-macos.sh) and the [Azure Artifact Signing profile](src/storage/update_windows.blood) used by Furry LLC. The Windows check uses the [profile-specific EKU](https://learn.microsoft.com/en-us/azure/artifact-signing/concept-certificate-management) so routine certificate renewal keeps working. Before changing teams or profiles, ship a transition build signed by the existing publisher that accepts the new identity. Otherwise users will need to install the new version manually.
 
 In the repository's [deployment environments](https://github.com/karilaa-dev/ae-skin-3d/settings/environments), restrict `windows` to branch `main` and tags matching `v[0-9]*`. Set `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, and `AZURE_SUBSCRIPTION_ID` there. Store Apple signing credentials in `macos-signing` and allow all branches and pull requests in `linux`. The [desktop workflow](.github/workflows/desktop.yml) defines the required variables and secrets.
+
+### Update keys
+
+Store one `SPARKLE_PRIVATE_KEY` secret in each GitHub environment. Use different Ed25519 seeds for `macos-signing` and `windows`. Each seed is 32 random bytes encoded in base64. Transfer it by private stdin and preserve the original in the signing credential store. A key change needs a transition plan for installed clients.
+
+[The build](packaging/update-key.mjs) derives `SPARKLE_PUBLIC_KEY` in memory and passes it to later steps through the job environment. No public-key repository variable is required. The app embeds the verification key. Only key derivation and signing steps receive the private seed. Unsigned test builds use disposable keys.
+
+### macOS updates
+
+Keep the existing Apple signing and notarization credentials for team `2N5KR68546` and bundle ID `org.furryllc.aeskin3d`. [Sparkle 2.11.2](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.2) checks updates against the derived `SUPublicEDKey`.
+
+[Packaging](packaging/package.py) embeds the checksum-pinned framework, signs nested code before the app and staples both the app and DMG. [Sparkle signing](packaging/sparkle.py) checks the key pair, signs the stapled DMG and appcast via `sign_update` over stdin, and verifies both before upload. Missing or mismatched keys block publication. Pull requests use a disposable in-memory signing key and cannot install production updates.
+
+Blood selects the GitHub release using the existing channel, skipped build and startup preferences. Sparkle’s independent scheduler is disabled. Tagged releases attach `appcast.xml`. The rolling nightly attaches a feed and DMG named for the published run, attempt and date, so clients only see a matching pair. The bundle and feed share a numeric build version derived from UTC seconds. The new Mac filename deliberately avoids recognition by the pre-Sparkle installer. Windows and Linux names stay unchanged.
+
+### Windows signing
+
+[WinSparkle 0.9.4](https://github.com/vslavik/winsparkle/releases/tag/v0.9.4) is checksum-pinned. The portable EXE embeds the x64 DLL, notices and public key. The editor loads the DLL from its private temporary resource directory. Blood selects the release and initiates one check. WinSparkle handles the dialog, download and Ed25519 verification. Its install callback passes the file to the portable helper after the editor has verified the digest and publisher and saved any changes.
+
+After Azure signing and timestamping, [the Windows packaging step](packaging/winsparkle.py) signs the final EXE, verifies the signature and writes a separate `windows-appcast.xml` for tagged builds. Nightly feed and EXE names include the run, attempt and UTC date. Older clients can still install the same EXE. If an earlier release lacks a WinSparkle feed, open its GitHub release page to download manually. To test the bridge on Windows with Node.js installed, run `python tests/windows_updater.py` in the build shell.
 
 For a new Windows signing identity, set `AZURE_CLIENT_ID` to the Entra application ID, `AZURE_SUBSCRIPTION_ID` to the signing subscription, and `RESOURCE_GROUP` to the signing account's resource group. Run these commands from the repository root with an Azure CLI account authorized to configure the application and role assignment.
 

@@ -14,9 +14,9 @@ DOWNLOADS = TARGET / "downloads"
 BLOOD = TARGET / "blood"
 # Hashes of the native compiler archives for the toolchain in package.blood.
 COMPILERS = {
-    "linux": ("linux-x86_64.tar.gz", "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"),
-    "darwin": ("macos-arm64.tar.gz", "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566"),
-    "win32": ("windows-x86_64.zip", "5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914"),
+    "linux": ("linux-x86_64.tar.gz", "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"),
+    "darwin": ("macos-arm64.tar.gz", "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1"),
+    "win32": ("windows-x86_64.zip", "096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b"),
 }
 # The application uses the SDL GPU renderer and SDL_ttf 3.2 font API.
 SDL = {
@@ -61,10 +61,10 @@ def install_blood():
     if sys.platform == "win32":
         # The installer restores the packaged standard library's proof timestamps.
         installer = fetch(f"https://raw.githubusercontent.com/anomalyco/blood/v{TOOLCHAIN}/tools/install/install.ps1",
-                          "d9d321a1b85fa34f6dd2ba8ebcf2ab4229d657381c043e84cebd7d6b281574df",
+                          "f61a2ef0cac6a53b01fede3aec66e14a67085d99371b6b1c7f7e8d3a12a784af",
                           f"install-{TOOLCHAIN}.ps1")
         sums = fetch(f"https://github.com/anomalyco/blood/releases/download/v{TOOLCHAIN}/SHA256SUMS.txt",
-                     "d7dd09e1e62810dd0f5e1f4718a248fb5ba74f5f84a6119ba427ac52635c12f9",
+                     "4aeba791cf32f29ca111e3b9774d04d0cbb91a7f79244fd4e271384c8a890150",
                      f"SHA256SUMS-{TOOLCHAIN}.txt")
         run("pwsh", "-NoProfile", "-File", installer, "-Version", TOOLCHAIN, "-InstallRoot", BLOOD,
             "-NoPathUpdate", "-ArchivePath", archive, "-ChecksumsPath", sums, "-ExpectedSha256", checksum)

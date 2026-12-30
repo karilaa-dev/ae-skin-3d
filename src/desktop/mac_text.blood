@@ -51,7 +51,7 @@ test "Core Text UTF-16 positions resolve to complete UTF-8 graphemes" {
     assert line_byte(line,6) == line.len() && line_byte("",3) == 0
 }
 
-fn mac_field(text: str, s: ui.FieldSelection, r: Rect, pointer: Option<f32> = .None) -> Option<FieldLayout> needs { Native } {
+fn mac_field(text: str, s: ui.doc.Selection, r: Rect, pointer: Option<f32> = .None) -> Option<FieldLayout> needs { Native } {
     if std.os.target_os() == 1u8 {
         if text.is_empty() { return .None }
         let line = mac_line(text,13,false,false)

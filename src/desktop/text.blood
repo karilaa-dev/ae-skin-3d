@@ -51,7 +51,7 @@ struct FieldLayout {
     byte: u64 = 0
 }
 
-fn field_layout(s: ui.FieldSelection, mut ui: Ui, text: str, r: Rect) -> FieldLayout needs { Native } {
+fn field_layout(s: ui.doc.Selection, mut ui: Ui, text: str, r: Rect) -> FieldLayout needs { Native } {
     if mac_field(text,s,r) is .Some(layout) { return layout }
     let left = ui.width(text[0..s.start()].clone())
     let right = if s.start() == s.end() { left } else { ui.width(text[0..s.end()].clone()) }
@@ -94,7 +94,7 @@ pub fn field_text(field: ui.TextField) -> str {
     if field.marked_line.is_empty() { field.value.clone() } else { field.marked_line.clone() }
 }
 
-pub fn field_cursor(field: ui.TextField) -> ui.FieldSelection {
+pub fn field_cursor(field: ui.TextField) -> ui.doc.Selection {
     if field.marked_line.is_empty() { field.selection } else { field.clause }
 }
 

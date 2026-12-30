@@ -9,15 +9,15 @@ pub fn color_hex(c: [u8;4]) -> str {
 pub fn App.text_field(a: App, mut ui: Ui, r: Rect, id: str, value: str, hint: str = "") needs { Native } {
     let active = a.field == id
     if active { ui.input_line(r,id,field_text(a.input),hint,field_cursor(a.input),true) }
-    else { ui.input_line(r,id,value,hint,ui.FieldSelection {},false) }
+    else { ui.input_line(r,id,value,hint,ui.doc.Selection {},false) }
 }
 
-pub fn Ui.input_line(mut ui: Ui, r: Rect, id: str, text: str, hint: str, cursor: ui.FieldSelection, active: bool) needs { Native } {
+pub fn Ui.input_line(mut ui: Ui, r: Rect, id: str, text: str, hint: str, cursor: ui.doc.Selection, active: bool) needs { Native } {
     ui.widget(Widget { kind:.Field,bounds:r,label:hint.clone(),active },id)
     ui.input_contents(r,text,hint,cursor,active)
 }
 
-pub fn Ui.input_contents(mut ui: Ui, r: Rect, text: str, hint: str, cursor: ui.FieldSelection, active: bool) needs { Native } {
+pub fn Ui.input_contents(mut ui: Ui, r: Rect, text: str, hint: str, cursor: ui.doc.Selection, active: bool) needs { Native } {
     let t = ui.colors
     if text.is_empty() {
         ui.text(hint,r.x+8.0,r.cy(),t.muted,13,false,r.w-16.0)

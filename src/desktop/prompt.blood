@@ -103,7 +103,7 @@ pub fn Ui.wrap(mut ui: Ui, value: str, x: f32, y: f32, width: f32, rgb: u32, lim
 pub fn App.draw_prompt(mut a: App, mut ui: Ui) needs { Native, std.sys.Fs } {
     let t = ui.colors
     if a.creating() { a.document_dialog(mut ui); return }
-    if a.dialog == "updating" || a.dialog == "restart" { a.update_prompt(mut ui); return }
+    if a.dialog == "updating" { return }
     if a.dialog == "download" || a.dialog == "downloading" {
         let busy = a.dialog == "downloading"
         let extra = if a.modal_error.is_empty() { 0.0f32 } else { 44.0f32 }
@@ -285,8 +285,7 @@ pub fn App.accept(mut a: App, ui: Ui) needs { Native,FileMove, ui.desktop.Host, 
         "rename-swatch" => { if arg < a.palette.colors.len() { a.palette.colors[arg].name = text.clone(); a.save_palette() } },
         "about" | "credits" => {},
         "updating" => return,
-        "restart" => a.restart_editor()?,
-        "release" => a.request_update(ui)?,
+        "release" => { if !Native.open_url(nul(a.prompt.source)) { fail problem("Could not open the web browser") } },
         _ => a.project_answer(kind,text,arg)?,
     }
     if a.dialog == kind { a.dismiss(ui) }

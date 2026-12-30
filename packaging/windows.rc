@@ -1,6 +1,9 @@
 LANGUAGE 9, 1
 1 ICON "ae-skin-3d.ico"
 1 RCDATA "assets.zip"
+2 RCDATA "WinSparkle.dll"
+3 RCDATA "public.key"
+4 RCDATA "notices.txt"
 
 1 VERSIONINFO
 FILEVERSION @VERSION_NUMERIC@

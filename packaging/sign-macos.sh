@@ -42,8 +42,8 @@ security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password
 # this export even when its spelling differs from the organization name.
 identities=$(security find-identity -v -p codesigning "$keychain")
 identity=$(awk '/"Developer ID Application: / {print $2}' <<< "$identities")
-if ! [[ "$identity" =~ ^[[:xdigit:]]{40}$ ]]; then
-    echo "Expected one valid Developer ID Application signing identity in the imported keychain." >&2
+if ! [[ "$identity" =~ ^[[:xdigit:]]{40}$ ]] || ! grep -F "(2N5KR68546)" <<< "$identities" >/dev/null; then
+    echo "Expected one valid Developer ID Application signing identity for team 2N5KR68546 in the imported keychain." >&2
     printf '%s\n' "$identities" >&2
     exit 1
 fi

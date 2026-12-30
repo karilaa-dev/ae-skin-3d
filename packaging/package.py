@@ -1,5 +1,7 @@
 """Build a drag-to-Applications macOS disk image from the native executable."""
 import argparse
+import base64
+import os
 import json
 import plistlib
 import shutil
@@ -10,12 +12,13 @@ from pathlib import Path
 
 from build_info import ROOT, SDK, VERSION
 from resources import copy_resources
+import sparkle
+from sparkle import BUNDLE_ID
 
 APP_NAME = "AE Skin 3D"
-BUNDLE_ID = "org.furryllc.aeskin3d"
 
 
-def build_app(app, executable, version):
+def build_app(app, executable, version, public_key):
     contents = app / "Contents"
     binary = contents / "MacOS" / "ae-skin-3d"
     binary.parent.mkdir(parents=True)
@@ -48,7 +51,8 @@ def build_app(app, executable, version):
             "CFBundlePackageType": "APPL",
             "CFBundleIconFile": "MCSkin3D.icns",
             "CFBundleShortVersionString": bundle_version,
-            "CFBundleVersion": bundle_version,
+            **sparkle.settings(os.environ, public_key),
+            "NSPrincipalClass": "NSApplication",
             "NSHighResolutionCapable": True,
             "LSMinimumSystemVersion": "15.0",
             "CFBundleDocumentTypes": [{
@@ -61,7 +65,6 @@ def build_app(app, executable, version):
 
 
 def embed_sdl(app, keychain, identity):
-    # Existing installers reject symbolic links anywhere inside the bundle.
     # Ship the two arm64 libraries without the SDK frameworks' header links.
     contents = app / "Contents"
     binary = contents / "MacOS/ae-skin-3d"
@@ -76,6 +79,19 @@ def embed_sdl(app, keychain, identity):
                         f"@loader_path/../Frameworks/{library.name}", binary], check=True)
         subprocess.run(["install_name_tool", "-id", f"@rpath/{library.name}", library], check=True)
         sign(library, keychain, identity)
+
+
+def embed_sparkle(app, scratch, keychain, identity):
+    sparkle.extract(scratch)
+    contents = app / "Contents"
+    framework = contents / "Frameworks/Sparkle.framework"
+    subprocess.run(["ditto", scratch / "Sparkle.framework", framework], check=True)
+    shutil.copyfile(scratch / "LICENSE", contents / "Resources/Sparkle-LICENSE.txt")
+    # Sign nested code from the inside out, preserving the versioned framework.
+    version = framework / "Versions/B"
+    for name in ("XPCServices/Downloader.xpc", "XPCServices/Installer.xpc", "Autoupdate", "Updater.app"):
+        sign(version / name, keychain, identity)
+    sign(framework, keychain, identity)
 
 
 def sign(target, keychain, identity):
@@ -135,11 +151,19 @@ def main():
         parser.error("--signing-keychain and --signing-identity must be supplied together")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output.parent) as scratch:
-        stage = Path(scratch) / "volume"
+        scratch = Path(scratch)
+        stage = scratch / "volume"
+        public = os.environ.get("SPARKLE_PUBLIC_KEY")
+        if not args.signing_keychain:
+            # PR builds exercise real signatures with a disposable in-memory key.
+            seed = base64.b64encode(os.urandom(32))
+            public = sparkle.public_key(seed)
         app = stage / "MCSkin3D.app"
-        build_app(app, args.binary, VERSION)
+        build_app(app, args.binary, VERSION, public)
         embed_sdl(app, args.signing_keychain, args.signing_identity)
+        embed_sparkle(app, scratch, args.signing_keychain, args.signing_identity)
         sign(app, args.signing_keychain, args.signing_identity)
+        subprocess.run(["codesign", "--verify", "--strict", "--deep", app], check=True)
         if args.signing_keychain:
             archive = Path(scratch) / "app.zip"
             subprocess.run(["/usr/bin/ditto", "-c", "-k", "--keepParent", app, archive], check=True)
@@ -150,6 +174,10 @@ def main():
         if args.signing_keychain:
             sign(image, args.signing_keychain, args.signing_identity)
             notarize(image, image, args.signing_keychain)
+        else:
+            test = dict(AE_SKIN_BUILD_CHANNEL="nightly", AE_SKIN_BUILD_RUN="1", GITHUB_RUN_ATTEMPT="1",
+                        AE_SKIN_BUILD_UTC="2026-01-01T00:00:00Z", AE_SKIN_NIGHTLY_DATE="2026-01-01")
+            sparkle.sign_feed(scratch / "bin/sign_update", seed, image, scratch / "test.xml", test)
         image.replace(args.output)
 
 

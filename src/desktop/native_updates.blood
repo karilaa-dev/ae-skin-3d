@@ -1,0 +1,84 @@
+namespace skin
+
+priv fn Ui.update_owner(ui: Ui) -> u64 needs { Native } {
+    Native.read_pointer(Native.window_properties(ui.window),c"SDL.window.win32.hwnd",0)
+}
+
+pub fn Ui.update_dialog(ui: Ui, title: str, body: str, action: str = "", later: str = "Cancel") -> i32 needs { Native } {
+    if std.os.target_os() == 2u8 {
+        let choice = Native.update_dialog(ui.update_owner(),nul(ui.tr(title)),nul(body),nul(ui.tr(action)),nul(ui.tr(later)))
+        if choice < 0 { let _ = Native.show_error(0x10,c"AE Skin 3D",nul(ui.tr("Could not open the update dialog")),ui.window) }
+        return choice
+    }
+    0
+}
+
+pub fn App.update_result(mut a: App, ui: Ui, title: str, message: str) needs { Native } {
+    if std.os.windows() { let _ = ui.update_dialog(title,ui.tr(message)) }
+    else { a.message(message) }
+}
+
+pub fn Release.appcast(r: Release, windows: bool = false) -> str {
+    let prefix = if windows { "windows-" } else { "" }
+    let name = if r.channel == "nightly" { "ae-skin-3d-${prefix}appcast-nightly-${r.run}.${r.attempt}-${r.date}.xml" } else { "${prefix}appcast.xml" }
+    "$RELEASES_PAGE/download/${r.tag.replace("+","%2B")}/$name"
+}
+
+pub fn App.start_sparkle(mut a: App, embedded: str) needs { Native } {
+    if std.os.target_os() == 2u8 {
+        if embedded.is_empty() { return }
+        let culture = if a.languages.catalogs.lookup_str(a.s.language) is .Some(lang) { lang.text("#Culture") } else { "en-US" }
+        let installed = if BUILD_CHANNEL == "nightly" { "Nightly $BUILD_UTC" } else { APP_VERSION.clone() }
+        a.updates.sparkle = Native.winsparkle_start(nul(join_path(embedded,"WinSparkle.dll")),nul(installed),nul(culture.replace("-","_")))
+    }
+    if std.os.target_os() == 1u8 {
+        a.updates.sparkle = Native.sparkle_start()
+        if a.updates.sparkle < 0 { a.message("Could not start Sparkle. Install the latest disk image from GitHub.") }
+    }
+}
+
+pub fn App.save_for_update(mut a: App) needs { std.sys.Host } fails { Error } {
+    a.editor.end()
+    a.save(true)?
+    a.store()?
+}
+
+pub fn App.poll_sparkle(mut a: App, ui: Ui) needs { Native,std.sys.Host } {
+    if std.os.target_os() == 1u8 {
+        if a.updates.sparkle != 1 { return }
+        let event = Native.sparkle_poll()
+        if event == 1 {
+            a.s.skipped_update_version = .Some(a.updates.sparkle_skip.clone())
+            a.changed()
+        } else if event == 2 && a.update_idle() {
+            a.editor.end()
+            if (a.editor.docs.any { d => d.dirty() }) {
+                if Native.sparkle_confirm(nul(ui.tr("Save your edits before restarting?")),nul(ui.tr("Save all and restart")),nul(ui.tr("Later"))) == 0 {
+                    Native.sparkle_finish(0)
+                    return
+                }
+            }
+            if (try a.save_for_update()) is .Err(err) {
+                Native.sparkle_finish(0)
+                a.message(err.message)
+            } else { Native.sparkle_finish(1) }
+        }
+        if event != 0 && a.updates.manual {
+            a.updates.manual = false
+            if event == 3 { Native.sparkle_check(nul(""),1) }
+        }
+    }
+}
+
+test "Sparkle feed follows the exact release and staged nightly" {
+    let r = Release { title:"",version:"",tag:"v1.2.0-beta.2+7",notes:"",channel:"prerelease" }
+    assert r.appcast() == "$RELEASES_PAGE/download/v1.2.0-beta.2%2B7/appcast.xml"
+    assert r.appcast(true) == "$RELEASES_PAGE/download/v1.2.0-beta.2%2B7/windows-appcast.xml"
+    r.tag = "nightly"
+    r.channel = "nightly"
+    r.run = 14
+    r.attempt = 3
+    r.date = "2026-12-28"
+    assert r.appcast(true) == "$RELEASES_PAGE/download/nightly/ae-skin-3d-windows-appcast-nightly-14.3-2026-12-28.xml"
+    assert r.appcast() == "$RELEASES_PAGE/download/nightly/ae-skin-3d-appcast-nightly-14.3-2026-12-28.xml"
+}
