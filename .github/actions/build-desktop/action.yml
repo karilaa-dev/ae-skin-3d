@@ -69,6 +69,12 @@ runs:
         set -euo pipefail
         blood --version
         python packaging/build_info.py
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          # Blood uses tar to inspect and extract the pinned AWS-LC ZIP.
+          # Prefer Windows bsdtar over Git Bash's GNU tar, which cannot read ZIPs.
+          export PATH="$(cygpath -S):$PATH"
+          tar --version
+        fi
         blood pkg fetch
         # Reused runners may have accepted a different build identity.
         blood load .
