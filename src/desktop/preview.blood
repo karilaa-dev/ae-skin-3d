@@ -27,6 +27,7 @@ pub fn App.close_preview(mut a: App) needs { Native } {
 }
 
 pub fn App.release(move a: App) needs { Native,std.sys.Fs } {
+    if std.os.target_os() == 2u8 { Native.winsparkle_close() }
     if a.updates.staged is .Some(job) { job.cancel() }
     a.mac.close()
     if std.os.target_os() == 1u8 { if a.drag_source != 0 { Native.release_object(a.drag_source) } }

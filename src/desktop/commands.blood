@@ -119,8 +119,7 @@ pub fn App.command(mut a: App, mut ui: Ui, id: str, arg: u64 = 0) needs { Native
         "show-mobs" => { a.s.scene_show_mobs = !a.s.scene_show_mobs; a.changed_view() },
         "auto-update" => { a.s.auto_update = !a.s.auto_update; a.config_dirty = true },
         "updates" => {
-            a.updates.manual = true
-            a.message("Checking for updates…")
+            if a.updates.staged.is_none() { a.updates.manual = true; a.message("Checking for updates…") }
         },
         "skip-update" => {
             if a.dialog == "release" {

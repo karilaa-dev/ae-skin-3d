@@ -86,6 +86,12 @@ runs:
         python packaging/windows.py target/release/ae-skin-3d.exe "dist/$env:ASSET"
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         python tests/windows_package.py "dist/$env:ASSET"
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        if ([Environment]::UserInteractive) {
+          python tests/windows_updater.py
+        } else {
+          Write-Host "WinSparkle button automation requires an interactive Windows session."
+        }
     - name: Test rendering and editing inside the AppImage
       if: runner.os == 'Linux'
       shell: bash

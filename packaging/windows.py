@@ -1,5 +1,6 @@
 """Add the icon, version and asset archive before Authenticode signing."""
 import ctypes
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -10,9 +11,14 @@ from zipfile import ZipFile, ZipInfo
 
 from build_info import ROOT, VERSION
 from resources import resources
+from winsparkle import updater_resources
 
 
-def compile_resources(work):
+def compile_resources(work, updater):
+    dll, key, notices = updater
+    (work / "WinSparkle.dll").write_bytes(dll)
+    (work / "public.key").write_bytes(key)
+    (work / "notices.txt").write_bytes(notices)
     with ZipFile(work / "assets.zip", "w") as archive:
         for source, relative in resources():
             # Already compressed artwork dominates the file. Store each entry
@@ -42,8 +48,53 @@ def records(data):
         offset += (size + 3) & ~3
 
 
+def common_controls(manifest):
+    """Extend Blood's DPI-aware manifest without losing its other settings."""
+    if b"PerMonitorV2" not in manifest or manifest.count(b"</assembly>") != 1:
+        raise ValueError("Missing Blood DPI manifest")
+    dependency = b"""<dependency><dependentAssembly>
+    <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls"
+        version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*" />
+    </dependentAssembly></dependency>"""
+    if b"Microsoft.Windows.Common-Controls" in manifest:
+        raise ValueError("Check the toolchain's new Common Controls dependency")
+    return manifest.replace(b"</assembly>", dependency + b"</assembly>")
+
+
+def read_manifest(binary):
+    # Replace exactly RT_MANIFEST #1, including its original language. Adding
+    # another language can select v5 or v6 depending on the user's locale.
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    ptr = ctypes.c_void_p
+    enum = ctypes.WINFUNCTYPE(ctypes.c_int, ptr, ptr, ptr, ctypes.c_ushort, ctypes.c_ssize_t)
+    languages = []
+    callback = enum(lambda module, kind, name, lang, arg: languages.append(lang) or 1)
+    kernel.LoadLibraryExW.argtypes = [ctypes.c_wchar_p, ptr, ctypes.c_uint32]
+    kernel.LoadLibraryExW.restype = ptr
+    kernel.FreeLibrary.argtypes = [ptr]
+    kernel.EnumResourceLanguagesW.argtypes = [ptr, ptr, ptr, enum, ctypes.c_ssize_t]
+    kernel.FindResourceW.argtypes, kernel.FindResourceW.restype = [ptr, ptr, ptr], ptr
+    kernel.SizeofResource.argtypes = [ptr, ptr]
+    kernel.LoadResource.argtypes, kernel.LoadResource.restype = [ptr, ptr], ptr
+    kernel.LockResource.argtypes, kernel.LockResource.restype = [ptr], ptr
+    module = kernel.LoadLibraryExW(str(binary.resolve()), None, 2)  # LOAD_LIBRARY_AS_DATAFILE
+    if not module:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not kernel.EnumResourceLanguagesW(module, 24, 1, callback, 0) or len(languages) != 1:
+            raise ValueError("Expected one application manifest")
+        entry = kernel.FindResourceW(module, 1, 24)
+        size = kernel.SizeofResource(module, entry)
+        address = kernel.LockResource(kernel.LoadResource(module, entry))
+        if not address or not size:
+            raise ctypes.WinError(ctypes.get_last_error())
+        return languages[0], ctypes.string_at(address, size)
+    finally:
+        kernel.FreeLibrary(module)
+
+
 def embed(binary, data):
-    # Preserve Blood's PerMonitorV2 manifest and replace its compiler version.
+    language, manifest = read_manifest(binary)
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     ptr = ctypes.c_void_p
     begin = kernel.BeginUpdateResourceW
@@ -56,7 +107,7 @@ def embed(binary, data):
     if not handle:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
-        for kind, name, lang, blob in records(data):
+        for kind, name, lang, blob in [*records(data), (24, 1, language, common_controls(manifest))]:
             if not update(handle, kind, name, lang, blob, len(blob)):
                 raise ctypes.WinError(ctypes.get_last_error())
     except BaseException:
@@ -70,6 +121,6 @@ if __name__ == "__main__":
     source, destination = map(Path, sys.argv[1:])
     destination.parent.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory() as directory:
-        payload = compile_resources(Path(directory))
+        payload = compile_resources(Path(directory), updater_resources(os.environ))
         shutil.copyfile(source, destination)
         embed(destination, payload)

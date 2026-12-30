@@ -1,5 +1,7 @@
 """Offline checks for build metadata and the files shared by native downloads."""
+import base64
 import io
+import xml.etree.ElementTree as ET
 import re
 import shutil
 import sys
@@ -12,8 +14,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "packaging"))
 
 import build_info
+import sparkle
+import winsparkle
 from resources import resources
-from windows import compile_resources, records
+from windows import common_controls, compile_resources, records
 
 
 class Distribution(unittest.TestCase):
@@ -62,6 +66,50 @@ class Distribution(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_info.build_info(dict(env, AE_SKIN_BUILD_TAG="wrong-tag"))
 
+    def test_native_windows_manifest_keeps_dpi(self):
+        old = b'<assembly xmlns="urn:schemas-microsoft-com:asm.v1"><dpi>PerMonitorV2</dpi></assembly>'
+        root = ET.fromstring(common_controls(old))
+        self.assertEqual(root.findtext("{*}dpi"), "PerMonitorV2")
+        identity = root.find(".//{*}assemblyIdentity")
+        self.assertEqual(identity.get("name"), "Microsoft.Windows.Common-Controls")
+        self.assertEqual(identity.get("version"), "6.0.0.0")
+        with self.assertRaises(ValueError):
+            common_controls(b"<assembly/>")
+
+    def test_sparkle_identity_and_nightly_order(self):
+        env = dict(AE_SKIN_BUILD_CHANNEL="nightly", AE_SKIN_BUILD_RUN="82", GITHUB_RUN_ATTEMPT="2",
+                   AE_SKIN_BUILD_UTC="2026-01-02T03:04:05Z", AE_SKIN_NIGHTLY_DATE="2026-01-02")
+        older = dict(env, AE_SKIN_BUILD_RUN="999", AE_SKIN_BUILD_UTC="2026-01-02T03:04:04Z")
+        with self.assertRaises(ValueError):
+            sparkle.settings(env, "")
+        key = base64.b64encode(bytes(range(32))).decode()
+        info = sparkle.settings(env, key)
+        self.assertGreater(int(info["CFBundleVersion"]), int(sparkle.build_number(older)))
+        self.assertTrue(info["SURequireSignedFeed"] and info["SUVerifyUpdateBeforeExtraction"])
+        self.assertFalse(info["SUEnableAutomaticChecks"])
+        win = ET.fromstring(winsparkle.appcast(env, "edsig", 456, "<b>Notes</b>"))
+        enclosure = win.find("./channel/item/enclosure")
+        self.assertEqual(enclosure.get("url"), sparkle.RELEASES +
+                         "/download/nightly/ae-skin-3d-windows-x86_64-nightly-82.2-2026-01-02.exe")
+        self.assertEqual(enclosure.get(sparkle.NS + "edSignature"), "edsig")
+        self.assertEqual(enclosure.get(sparkle.NS + "version"), info["CFBundleVersion"])
+        self.assertEqual(enclosure.get(sparkle.NS + "os"), "windows-x64")
+        self.assertNotIn("<b>", win.findtext("./channel/item/description"))
+        feed = ET.fromstring(sparkle.appcast(env, "signature", 234, "One < Two & Three"))
+        self.assertEqual(feed.findtext("./channel/{*}bundleIdentifier"), "org.furryllc.aeskin3d")
+        item = feed.find("./channel/item")
+        self.assertEqual(item.findtext(sparkle.NS + "version"), info["CFBundleVersion"])
+        self.assertEqual(item.findtext("description"), "One < Two & Three")
+        enclosure = item.find("enclosure")
+        self.assertEqual(enclosure.get("url"), sparkle.RELEASES +
+                         "/download/nightly/ae-skin-3d-macos-arm64-nightly-82.2-2026-01-02.dmg")
+        self.assertEqual(enclosure.get(sparkle.NS + "edSignature"), "signature")
+        self.assertEqual(enclosure.get("length"), "234")
+        tag = "v" + build_info.VERSION
+        channel = "prerelease" if "-" in tag.split("+")[0] else "stable"
+        env.update(AE_SKIN_BUILD_CHANNEL=channel, AE_SKIN_BUILD_TAG=tag, AE_SKIN_NIGHTLY_DATE="")
+        self.assertEqual(sparkle.release_target(env), (tag.replace("+", "%2B"), "ae-skin-3d-macos-arm64.dmg"))
+
     def test_runtime_files(self):
         paths = {relative.as_posix() for _, relative in resources()}
         for path in ("assets/Steve.png", "assets/Models/Players/Steve.xml", "assets/Quick Picks.swtch",
@@ -79,7 +127,8 @@ class Distribution(unittest.TestCase):
     def test_windows_resource_table_preserves_icons_version_and_all_files(self):
         with tempfile.TemporaryDirectory() as work:
             entries = {(kind, name): raw for kind, name, lang, raw
-                       in records(compile_resources(Path(work))) if lang == 0x0409}
+                       in records(compile_resources(Path(work), (b"dll", b"key", b"license"))) if lang == 0x0409}
+        self.assertEqual([entries[10, i] for i in (2, 3, 4)], [b"dll", b"key", b"license"])
         self.assertIn((3, 1), entries)
         self.assertIn((14, 1), entries)
         self.assertIn(build_info.VERSION.encode("utf-16le"), entries[16, 1])

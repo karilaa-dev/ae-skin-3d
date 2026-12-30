@@ -12,11 +12,49 @@ import tempfile
 import time
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packaging"))
+from windows import read_manifest
+
+
 def verify_headers(binary):
     headers = subprocess.check_output(["llvm-readobj", "--file-headers", "--coff-imports", binary], text=True)
     assert "IMAGE_FILE_MACHINE_AMD64" in headers and "IMAGE_SUBSYSTEM_WINDOWS_GUI" in headers
     assert "sdl3" not in headers.lower(), "Portable downloads must not import SDL DLLs"
+    assert "winsparkle.dll" not in headers.lower(), "Updater must be embedded"
+    assert b"win_sparkle_set_user_run_installer_callback" in binary.read_bytes()
+    _, manifest = read_manifest(binary)
+    assert b"PerMonitorV2" in manifest and b"Microsoft.Windows.Common-Controls" in manifest
+    assert b'version="6.0.0.0"' in manifest
     assert "WinVerifyTrust" in headers and "CertGetEnhancedKeyUsage" in headers
+
+
+def verify_native_error(installed, env):
+    # Invalid arguments must exit through the interactive helper's TaskDialog.
+    # Find only our child and require the v6 DirectUI surface, then dismiss it.
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    hwnd = ctypes.c_void_p
+    user.FindWindowExW.argtypes = [hwnd, hwnd, ctypes.c_wchar_p, ctypes.c_wchar_p]
+    user.FindWindowExW.restype = hwnd
+    user.GetWindowThreadProcessId.argtypes = [hwnd, ctypes.POINTER(ctypes.c_ulong)]
+    user.PostMessageW.argtypes = [hwnd, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+    with subprocess.Popen([installed, "--mcskin-apply-update"], cwd=installed.parent,
+                          env=dict(env, MCSKIN3D_UPDATE_HELPER_UI="1")) as process:
+        try:
+            deadline = time.monotonic() + 20
+            while process.poll() is None and time.monotonic() < deadline:
+                window = None
+                while window := user.FindWindowExW(None, window, "#32770", "AE Skin 3D"):
+                    pid = ctypes.c_ulong()
+                    user.GetWindowThreadProcessId(window, ctypes.byref(pid))
+                    if pid.value == process.pid and user.FindWindowExW(window, None, "DirectUIHWND", None):
+                        assert user.PostMessageW(window, 0x10, 0, 0)  # WM_CLOSE
+                        assert process.wait(timeout=10) == 1
+                        return
+                time.sleep(0.1)
+            raise RuntimeError("The packaged update helper did not present a v6 task dialog")
+        finally:
+            if process.poll() is None:
+                process.kill()
 
 
 def sha256(path):
@@ -57,8 +95,8 @@ def verify_update(installed, env, candidate, rejection=None):
                     assert not archive.parent.exists() and not (root / asset).exists()
                     return
                 assert updater.returncode == 0, stderr
-                assert archive.is_file() and not installed.exists()
-                assert sha256(root / asset) == sha256(archive) == digest
+                assert not archive.parent.exists() and not (root / asset).exists()
+                assert sha256(installed) == digest
                 deadline = time.monotonic() + 30
                 while job.exists():
                     if time.monotonic() > deadline:
@@ -108,6 +146,11 @@ def verify_startup(binary, signed=False):
                     time.sleep(0.1)
                 assert editor.poll() is None
                 assert not list(skins.iterdir())
+                assert not (root / "WinSparkle.dll").exists()
+                assert len(list(root.glob("ae-skin-3d-*/WinSparkle.dll"))) == 1
+                modules = subprocess.check_output([str(system / "System32/tasklist.exe"), "/FI",
+                                                   f"PID eq {editor.pid}", "/M", "WinSparkle.dll"])
+                assert b"winsparkle.dll" in modules.lower(), modules
                 (job / "cleanup").touch(exist_ok=False)
                 while job.exists():
                     if time.monotonic() > deadline or editor.poll() is not None:
@@ -118,6 +161,7 @@ def verify_startup(binary, signed=False):
                     editor.terminate()
                     editor.wait(timeout=15)
         del env["MCSKIN3D_UPDATE_JOB"]
+        verify_native_error(installed, env)
         if signed:
             verify_update(installed, env, installed)
         else:

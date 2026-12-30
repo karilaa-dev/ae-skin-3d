@@ -1,7 +1,7 @@
 namespace skin
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { Native, FileMove, WindowsTrust, std.os.Libc, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+    provide { Native, FileMove, WindowsTrust, std.os.Libc, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
         let result = try run()
         if result is .Err(err) {
             report_startup_failure(err.message)
@@ -9,6 +9,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
             // An update child has to exit before the helper can roll back.
             let helper = std.sys.Env.arg(0) == .Some(APPLY_UPDATE.clone())
             if std.sys.Env.var(STARTUP_JOB).is_none() && (!helper || interactive_update_helper()) {
+                if std.os.target_os() == 2u8 {
+                    if helper && Native.update_dialog(0,nul("Update failed"),nul(err.message),nul(""),nul("")) >= 0 { return 1 }
+                }
                 let _ = Native.show_error(0x10,c"AE Skin 3D",nul(err.message),0)
             }
             return 1
@@ -21,7 +24,7 @@ priv fn run() needs { Native, FileMove, WindowsTrust, std.os.Libc, ui.desktop.Ho
     let exe = update_executable() ?? ""
     if std.sys.Env.arg(0) == .Some(APPLY_UPDATE.clone()) {
         let job = update_request(exe)?
-        if job.bundle() { job.install_with_progress()? } else { job.apply(update_environment())? }
+        job.apply(update_environment())?
         return
     }
     // Keep GTK from changing the encoding SDL uses for X11 window captions.
@@ -52,6 +55,7 @@ priv fn run() needs { Native, FileMove, WindowsTrust, std.os.Libc, ui.desktop.Ho
     defer Ui.close(move ui)
     app.updates.executable = exe.clone()
     app.updates.automatic = app.s.auto_update
+    app.start_sparkle(embedded)
     app.draw(mut ui)
     let _ = Native.show(ui.window)
     app.updates.cleanup = acknowledge_update(exe)
@@ -171,7 +175,11 @@ priv fn asset_root() -> str needs { Native, std.sys.Fs, std.sys.Env } fails { Er
 }
 
 priv fn App.step(mut a: App, mut ui: Ui) needs { Native,FileMove,WindowsTrust, ui.desktop.Host, std.sys.Host, http.Client, std.tasks.Tasks } {
-    if a.updates.manual || a.updates.automatic && a.waiting.is_empty() && a.pending_scene.is_empty() {
+    a.poll_sparkle(ui)
+    if a.updates.staged.is_some() {
+        a.poll_windows(mut ui)
+        if a.stopped { return }
+    } else if a.updates.manual || a.updates.automatic && a.waiting.is_empty() && a.pending_scene.is_empty() {
         a.check_version(mut ui)
     }
     if a.stopped { return }
@@ -188,13 +196,6 @@ pub fn App.advance(mut a: App, mut ui: Ui) needs { Native,FileMove,WindowsTrust,
         a.scan_library(mut ui)
         if a.stopped { return }
     }
-    if a.updates.staged.is_some() {
-        if a.dialog == "updating" { a.run_download(mut ui) }
-        else if a.dialog != "restart" {
-            if std.mem.replace(mut a.updates.staged,.None) is .Some(job) { job.cancel() }
-        }
-    }
-    if a.stopped { return }
     if !a.pending_scene.is_empty() {
         let key = a.pending_scene.clone()
         a.prepare_world(mut ui,key)

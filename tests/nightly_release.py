@@ -44,9 +44,11 @@ class NightlyRelease(unittest.TestCase):
             body = f"<!-- ae-skin-build-utc: {previous_utc} -->\n\nNotes" if previous_utc else "Notes"
             releases = [{"tag_name": "nightly", "name": previous, "body": body}] if has_release else []
             (tmp / "releases").write_text(json.dumps(releases))
-            for target in ("windows-x86_64.exe", "macos-aarch64.dmg", "linux-x86_64.AppImage"):
+            for target in ("windows-x86_64.exe", "macos-arm64.dmg", "linux-x86_64.AppImage"):
                 stem, ext = target.split(".")
                 (tmp / f"ae-skin-3d-{stem}-2026-01-02.{ext}").touch()
+            (tmp / "ae-skin-3d-appcast.xml").write_bytes(b"signed")
+            (tmp / "ae-skin-3d-windows-appcast.xml").write_bytes(b"signed")
             env = dict(os.environ, PATH=path + os.pathsep + os.environ["PATH"], BASE=base,
                        GITHUB_REF="refs/heads/main", GITHUB_SHA=HEAD, GITHUB_REPOSITORY="test/app",
                        GITHUB_SERVER_URL="https://example.org", GITHUB_RUN_NUMBER="1",
@@ -58,6 +60,13 @@ class NightlyRelease(unittest.TestCase):
                 self.assertNotIn("release ", calls)
                 self.assertNotIn("PATCH", calls)
                 return
+            feed = "ae-skin-3d-appcast-nightly-82.1-2026-01-02.xml"
+            winfeed = feed.replace("3d-appcast", "3d-windows-appcast")
+            self.assertIn(winfeed, calls)
+            self.assertIn(winfeed, (tmp / "ae-skin-3d-SHA256SUMS-nightly-82.1-2026-01-02.txt").read_text())
+            self.assertIn(feed, calls)
+            self.assertEqual((tmp / feed).read_bytes(), b"signed")
+            self.assertIn(feed, (tmp / "ae-skin-3d-SHA256SUMS-nightly-82.1-2026-01-02.txt").read_text())
             self.assertIn("release edit nightly", calls)
             self.assertIn("--title Nightly 82.1 ", calls)
             self.assertEqual("release create nightly" in calls, not has_release)
@@ -117,10 +126,12 @@ class NightlyRelease(unittest.TestCase):
                 gh = tmp / "gh"
                 gh.write_text(GH)
                 gh.chmod(0o755)
-                downloads = ["ae-skin-3d-windows-x86_64.exe", "ae-skin-3d-macos-aarch64.dmg",
+                downloads = ["ae-skin-3d-windows-x86_64.exe", "ae-skin-3d-macos-arm64.dmg",
                              "ae-skin-3d-linux-x86_64.AppImage"]
                 for name in downloads:
                     (tmp / name).write_bytes(name.encode())
+                (tmp / "ae-skin-3d-appcast.xml").write_bytes(b"signed")
+                (tmp / "ae-skin-3d-windows-appcast.xml").write_bytes(b"signed")
                 env = dict(os.environ, PATH=directory + os.pathsep + os.environ["PATH"],
                            GITHUB_REF=f"refs/tags/{tag}", GITHUB_REF_NAME=tag, GITHUB_REPOSITORY="test/app",
                            AE_SKIN_BUILD_RUN="83", AE_SKIN_BUILD_CHANNEL=channel, AE_SKIN_NIGHTLY_DATE="",
@@ -129,7 +140,7 @@ class NightlyRelease(unittest.TestCase):
                 command = (tmp / "calls").read_text().strip()
                 self.assertTrue(command.startswith(f"release create {tag} --verify-tag "))
                 self.assertEqual("--prerelease --latest=false" in command, channel == "prerelease")
-                self.assertTrue(command.endswith(" ".join(downloads + ["SHA256SUMS.txt"])))
+                self.assertTrue(command.endswith(" ".join(downloads + ["appcast.xml", "windows-appcast.xml", "SHA256SUMS.txt"])))
                 self.assertEqual((tmp / "build-id.md").read_text(), "<!-- ae-skin-build-run: 83 -->\n")
                 subprocess.run(["sha256sum", "--check", "--quiet", "SHA256SUMS.txt"], check=True, cwd=tmp)
 

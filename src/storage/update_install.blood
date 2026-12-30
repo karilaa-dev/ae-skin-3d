@@ -5,30 +5,21 @@ pub const APPLY_UPDATE: str = "--mcskin-apply-update"
 priv const UPDATE_HELPER_UI: str = "MCSKIN3D_UPDATE_HELPER_UI"
 
 /// The verified download is staged beside its destination so publication
-/// never needs a cross-volume copy. A saved DMG has no restart helper.
+/// never needs a cross-volume copy. Only Windows uses this installer.
 pub struct UpdateJob {
     pub folder: str
     pub installed: str
     pub asset: UpdateAsset
-    pub manual: bool = false
 }
 
 pub fn UpdateJob.payload(j: UpdateJob) -> str { join_path(j.folder,"download") }
 
-pub fn UpdateJob.bundle(j: UpdateJob) -> bool { j.asset.name == MAC_ASSET }
-
-priv fn UpdateJob.helper(j: UpdateJob) -> str {
-    if j.bundle() { join_path(join_path(j.folder,"helper.app"),MAC_BINARY) }
-    else { join_path(j.folder,"helper.exe") }
-}
-
-priv fn UpdateJob.executable(j: UpdateJob) -> str {
-    if j.bundle() { join_path(j.installed,MAC_BINARY) } else { j.installed.clone() }
-}
+priv fn UpdateJob.helper(j: UpdateJob) -> str { join_path(j.folder,"helper.exe") }
 
 pub fn writable_install(asset: UpdateAsset, executable: str) -> Option<str> needs { std.sys.Fs } {
-    let path = update_install_path(executable,asset.name == MAC_ASSET) ?? { return .None }
-    // Both installers need a private sibling directory. Test the same
+    if asset.name != WINDOWS_ASSET { return .None }
+    let path = update_install_path(executable,false) ?? { return .None }
+    // Test the same private sibling directory creation
     // operation as the download, without opening the running app for write.
     let probe = update_folder(parent(path)) ?? { return .None }
     std.sys.Fs.remove(probe) ?? { return .None }
@@ -42,15 +33,11 @@ pub fn UpdateJob.cancel(j: UpdateJob) needs { std.sys.Fs } {
     }
 }
 
-pub fn UpdateJob.prepare_bundle(j: UpdateJob, temp: str, cancelled: std.sync.Atomic<bool>)
-    needs { std.sys.Fs,std.sys.Process } fails { Error } {
-    if cancelled.load(.Acquire) { fail problem("Update cancelled") }
-    inspect_image(j.payload(),.None,temp)?
-    if cancelled.load(.Acquire) { fail problem("Update cancelled") }
-    if !j.manual { copy_update_helper(j.installed,join_path(j.folder,"helper.app"))? }
-}
-
 pub fn UpdateJob.prepare_portable(j: UpdateJob) needs { WindowsTrust,std.sys.Fs } fails { Error } {
+    let downloaded = std.sys.Fs.lstat(j.payload()) ?? { fail problem("Missing update file") }
+    if downloaded.len != j.asset.bytes || update_checksum(j.payload())? != j.asset.sha256 {
+        fail problem("The update did not match GitHub's SHA-256 checksum and size")
+    }
     verify_windows_update(j.payload())?
     let stat = std.sys.Fs.lstat(j.installed) ?? { fail problem("Cannot locate the installed editor") }
     let _ = transfer_file(j.installed,j.helper(),stat)?
@@ -88,8 +75,7 @@ priv fn checked_job(dir: str, root: str) -> bool needs { std.sys.Fs } {
     stat.kind == .Dir && (std.sys.Fs.resolve(dir) ?? "") == dir
 }
 
-// Capture process-global state before the macOS install worker starts.
-pub struct UpdateEnvironment { vars: Vec<str>, temp: str }
+pub struct UpdateEnvironment { vars: Vec<str> }
 
 /// Direct helper invocations report errors on stderr. Only a helper
 /// detached by the desktop editor needs to show its own error dialog.
@@ -104,7 +90,7 @@ pub fn update_environment() -> UpdateEnvironment needs { std.sys.Env } {
         let name = key.upper()
         if !key.is_empty() && name != STARTUP_JOB && name != UPDATE_HELPER_UI { env.push("$key=$value") }
     }
-    UpdateEnvironment { vars:move env,temp:std.sys.temp_dir() }
+    UpdateEnvironment { vars:move env }
 }
 
 /// Only set the startup handshake for the newly installed executable.
@@ -130,7 +116,7 @@ priv fn release_child(move child: std.sys.IoChild) needs { std.sys.Process } fai
 /// Both executables must be running before the parent may quit. A crash
 /// between spawning the helper and authorizing it leaves the app untouched.
 pub fn UpdateJob.handoff(j: UpdateJob) needs { std.sys.Host } fails { Error } {
-    if j.manual || !checked_job(j.folder,parent(j.installed)) { fail problem("Invalid staging directory") }
+    if j.asset.name != WINDOWS_ASSET || !checked_job(j.folder,parent(j.installed)) { fail problem("Invalid staging directory") }
     let args: Vec<str> = [APPLY_UPDATE.clone(),basename(j.installed),j.asset.sha256.clone(),j.asset.name.clone()]
     let env = update_environment()
     env.vars.push("$UPDATE_HELPER_UI=1")
@@ -150,24 +136,6 @@ pub fn UpdateJob.handoff(j: UpdateJob) needs { std.sys.Host } fails { Error } {
     fail problem("The update helper did not start")
 }
 
-priv fn exchange_bundle(app: str, previous: str) needs { FileMove } fails { Error } {
-    if std.os.target_os() == 1u8 {
-        if FileMove.move_macos(nul(app),nul(previous),2) == 0 { return }
-    }
-    fail problem("Could not exchange the installed and staged applications")
-}
-
-priv fn archive_target(root: str, file: str) -> str needs { std.sys.Fs } fails { Error } {
-    let original = join_path(root,file)
-    if (try std.sys.Fs.lstat(original)).is_err() { return original }
-    let base = stem(file)
-    for n in 2..10001u64 {
-        let dest = join_path(root,"$base ($n).exe")
-        if (try std.sys.Fs.lstat(dest)).is_err() { return dest }
-    }
-    fail problem("Could not reserve a name for the executable")
-}
-
 pub struct InstalledUpdate {
     updated: str
     backup: str
@@ -175,12 +143,8 @@ pub struct InstalledUpdate {
 
 /// Windows may keep the old executable locked briefly as its window closes.
 priv fn UpdateJob.swap_portable(j: UpdateJob) -> InstalledUpdate needs { FileMove,std.sys.Fs,std.sys.Process,std.sys.Clock } fails { Error } {
-    let dir = parent(j.installed)
-    let archive = join_path(dir,"old")
-    ensure_dir(archive)?
-    if (std.sys.Fs.resolve(archive) ?? "") != archive { fail problem("Archive points outside the installation") }
-    let backup = archive_target(archive,basename(j.installed))?
-    let target = if j.installed == join_path(dir,j.asset.name) { j.installed.clone() } else { archive_target(dir,j.asset.name)? }
+    let backup = join_path(j.folder,"previous")
+    let target = j.installed.clone()
     for n in 0..201u64 {
         if (try move_exclusive(j.installed,backup)).is_ok() {
             if (try move_exclusive(j.payload(),target)).is_err() {
@@ -196,26 +160,17 @@ priv fn UpdateJob.swap_portable(j: UpdateJob) -> InstalledUpdate needs { FileMov
 }
 
 pub fn UpdateJob.restore(j: UpdateJob, stage: InstalledUpdate) needs { FileMove } fails { Error } {
-    if j.bundle() { exchange_bundle(j.installed,stage.backup)? }
-    else {
-        move_exclusive(stage.updated,j.payload())?
-        move_exclusive(stage.backup,j.installed)?
-    }
+    move_exclusive(stage.updated,j.payload())?
+    move_exclusive(stage.backup,j.installed)?
 }
 
-priv fn UpdateJob.install(j: UpdateJob, temp: str) -> InstalledUpdate needs { FileMove,WindowsTrust,std.sys.Fs,std.sys.Process,std.sys.Clock } fails { Error } {
+priv fn UpdateJob.install(j: UpdateJob) -> InstalledUpdate needs { FileMove,WindowsTrust,std.sys.Fs,std.sys.Process,std.sys.Clock } fails { Error } {
     let download = j.payload()
     if (std.sys.Fs.resolve(download) ?? "") != download || update_checksum(download)? != j.asset.sha256 {
         fail problem("Update verification failed")
     }
-    if !j.bundle() {
-        verify_windows_update(download)?
-        return j.swap_portable()?
-    }
-    let backup = join_path(j.folder,"previous.app")
-    inspect_image(download,.Some(backup.clone()),temp)?
-    exchange_bundle(j.installed,backup)?
-    InstalledUpdate { updated:j.executable(),backup:move backup }
+    verify_windows_update(download)?
+    j.swap_portable()?
 }
 
 priv fn UpdateEnvironment.restart_original(e: UpdateEnvironment, path: str) needs { std.sys.Process } fails { Error } {
@@ -246,7 +201,7 @@ priv fn UpdateJob.launch_checked(j: UpdateJob, stage: InstalledUpdate, env: Upda
         if !exited { fail problem("The editor is still running. The previous version is in ${stage.backup}") }
     }
     j.restore(stage)?
-    env.restart_original(j.executable())?
+    env.restart_original(j.installed)?
     if (try read_file(join_path(j.folder,"startup-error"),65536)) is .Ok(reason) {
         let description = std.text.from_utf8_lossy(reason)
         fail problem("Restored the previous version. $description")
@@ -271,17 +226,16 @@ pub fn UpdateJob.apply(j: UpdateJob, env: UpdateEnvironment) needs { FileMove,Wi
     let fd = std.sys.Fs.open(lock,.ReadWriteCreateNoFollow) ?? { fail problem("Cannot open the install lock") }
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.lock(fd,.ExclusiveNonBlocking) ?? { fail problem("Another update is in progress") }
-    if (std.sys.Fs.resolve(j.installed) ?? "") != j.installed || update_checksum(j.executable())? != update_checksum(j.helper())? {
+    if (std.sys.Fs.resolve(j.installed) ?? "") != j.installed || update_checksum(j.installed)? != update_checksum(j.helper())? {
         fail problem("The installed editor changed during download")
     }
-    if j.bundle() { verify_local_bundle(j.installed)? }
     create_file(join_path(j.folder,"helper-ready"),[])?
     if !wait_for_commit(j.folder) { return }
-    match (try j.install(env.temp)) {
+    match (try j.install()) {
         .Ok(stage) => j.launch_checked(stage,env)?,
         .Err(err) => {
-            if (update_checksum(j.executable()) ?? "") == update_checksum(j.helper())? {
-                env.restart_original(j.executable())?
+            if (update_checksum(j.installed) ?? "") == update_checksum(j.helper())? {
+                env.restart_original(j.installed)?
             }
             fail err
         },
@@ -294,14 +248,13 @@ pub fn update_request(exe: str) -> UpdateJob needs { std.sys.Fs,std.sys.Env } fa
     let name = std.sys.Env.arg(1) ?? ""
     let hash = std.sys.Env.arg(2) ?? ""
     let asset = std.sys.Env.arg(3) ?? ""
-    if !safe_name(name) || !update_digest(hash) || native_asset_name() != .Some(asset.clone()) || std.sys.Env.arg(4).is_some() {
+    if !std.os.windows() || !safe_name(name) || !update_digest(hash) || native_asset_name() != .Some(asset.clone()) || std.sys.Env.arg(4).is_some() {
         fail problem("Invalid update arguments")
     }
-    let bundle = asset == MAC_ASSET
-    let helper = update_install_path(exe,bundle) ?? { fail problem("Invalid update helper") }
+    let helper = update_install_path(exe,false) ?? { fail problem("Invalid update helper") }
     let folder = parent(helper)
     let root = parent(folder)
-    if !checked_job(folder,root) || extension(name) != (if bundle { "app" } else { "exe" }) { fail problem("Invalid helper directory") }
+    if !checked_job(folder,root) || extension(name) != "exe" { fail problem("Invalid helper directory") }
     let job = UpdateJob {
         folder, installed:join_path(root,name)
         asset:UpdateAsset { name:asset.clone(),url:"",bytes:0,sha256:hash.clone() }
@@ -367,7 +320,7 @@ priv fn clean_bundle(dir: str) -> bool needs { std.sys.Host } {
 }
 
 /// Only remove files defined by the startup protocol. Unknown files, links
-/// and failed updates are left alone, including the Windows archive.
+/// and failed updates are left alone, including any legacy Windows archives.
 pub fn finish_update(dir: str) -> bool needs { std.sys.Host } {
     if !checked_job(dir,parent(dir)) || !marker(join_path(dir,"started")) { return true }
     if !marker(join_path(dir,"cleanup")) { return false }
@@ -460,7 +413,7 @@ test "matching the release digest does not authorize an unsigned Windows update"
         assert update_checksum(j.payload())? == j.asset.sha256
         assert (try j.prepare_portable()).is_err()
         assert !exists(j.helper())
-        assert (try j.install(root)).is_err()
+        assert (try j.install()).is_err()
         assert !exists(join_path(root,"old")) && !exists(join_path(root,WINDOWS_ASSET))
         assert read_file(original)? == [1u8] && read_file(j.payload())? == [2u8]
     }
@@ -489,6 +442,7 @@ test "portable updater preserves old archives and rolls back without overwriting
         assert read_file(original)? == [1u8]
         create_file(j.payload(),[2])?
         let stage = j.swap_portable()?
+        assert stage.updated == original && stage.backup == join_path(j.folder,"previous")
         assert read_file(stage.backup)? == [1u8]
         assert read_file(stage.updated)? == [2u8]
         j.restore(stage)?

@@ -3,6 +3,27 @@ namespace skin
 /// Thin SDL3 ABI boundary. The OS owns windows, input, the clipboard and
 /// system fonts. Layout, hit testing, texture editing and rendering are Blood.
 pub extern service Native {
+    @target(os = "macos")
+    fn sparkle_start() -> i32 = "skin_sparkle_start"
+    @target(os = "macos")
+    fn sparkle_check(@ptr feed: [u8], manual: i32) = "skin_sparkle_check"
+    @target(os = "macos")
+    fn sparkle_poll() -> i32 = "skin_sparkle_poll"
+    @target(os = "macos")
+    fn sparkle_confirm(@ptr title: [u8], @ptr save: [u8], @ptr later: [u8]) -> i32 = "skin_sparkle_confirm"
+    @target(os = "macos")
+    fn sparkle_finish(saved: i32) = "skin_sparkle_finish"
+    @target(os = "windows")
+    fn update_dialog(owner: u64, @ptr title: [u8], @ptr body: [u8], @ptr action: [u8], @ptr later: [u8]) -> i32 = "skin_update_dialog"
+    @target(os = "windows")
+    fn winsparkle_start(@ptr library: [u8], @ptr version: [u8], @ptr language: [u8]) -> i32 = "skin_update_start"
+    @target(os = "windows")
+    fn winsparkle_check(@ptr feed: [u8], @ptr path: [u8], manual: i32) = "skin_update_check"
+    @target(os = "windows")
+    fn winsparkle_poll() -> i32 = "skin_update_poll"
+    @target(os = "windows")
+    fn winsparkle_close() = "skin_update_close"
+
     fn init(flags: u32) -> bool = "SDL_Init"
     fn quit() = "SDL_Quit"
     fn length(address: u64) -> u64 = "SDL_strlen"

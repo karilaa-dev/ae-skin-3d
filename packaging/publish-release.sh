@@ -7,10 +7,13 @@ export GH_REPO="$GITHUB_REPOSITORY"
 suffix=${AE_SKIN_NIGHTLY_DATE:+-$AE_SKIN_NIGHTLY_DATE}
 downloads=(
     "ae-skin-3d-windows-x86_64${suffix}.exe"
-    "ae-skin-3d-macos-aarch64${suffix}.dmg"
+    "ae-skin-3d-macos-arm64${suffix}.dmg"
     "ae-skin-3d-linux-x86_64${suffix}.AppImage"
 )
 if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+    mv ae-skin-3d-appcast.xml appcast.xml
+    mv ae-skin-3d-windows-appcast.xml windows-appcast.xml
+    downloads+=(appcast.xml windows-appcast.xml)
     sha256sum "${downloads[@]}" > SHA256SUMS.txt
     flags=()
     if [[ "$AE_SKIN_BUILD_CHANNEL" == prerelease ]]; then
@@ -91,8 +94,12 @@ for file in "${downloads[@]}"; do
     mv -- "$file" "$filename"
     assets+=("$filename")
 done
+feed="ae-skin-3d-appcast${build}${suffix}.xml"
+mv ae-skin-3d-appcast.xml "$feed"
+winfeed="ae-skin-3d-windows-appcast${build}${suffix}.xml"
+mv ae-skin-3d-windows-appcast.xml "$winfeed"
 checksum="ae-skin-3d-SHA256SUMS${build}${suffix}.txt"
-sha256sum "${assets[@]}" > "$checksum"
+sha256sum "${assets[@]}" "$feed" "$winfeed" > "$checksum"
 assets+=("$checksum")
 for file in "${assets[@]}"; do
     printf -- '- [%s](%s/releases/download/nightly/%s)\n' "$file" "$base_url" "$file" >> "$notes"
@@ -101,6 +108,7 @@ done
 if [[ -z "$previous_title" ]]; then
     gh release create nightly --draft --prerelease --latest=false --title "$title" --target "$GITHUB_SHA" --notes-file "$notes"
 fi
+assets+=("$feed" "$winfeed")
 gh release upload nightly "${assets[@]}" --clobber
 gh release edit nightly --draft=false --prerelease --latest=false --target "$GITHUB_SHA" --title "$title" --notes-file "$notes"
 if [[ -n "$tag_sha" && "$tag_sha" != "$GITHUB_SHA" ]]; then
@@ -113,7 +121,7 @@ date_pattern='[0-9]{4}-[0-9]{2}-[0-9]{2}'
 while IFS= read -r name; do
     [[ " ${assets[*]} " != *" $name "* ]] || continue
     # Older Linux nightlies shipped a standalone executable.
-    for file in "${downloads[@]}" "ae-skin-3d-linux-x86_64${suffix}" "SHA256SUMS${suffix}.txt"; do
+    for file in "${downloads[@]}" "ae-skin-3d-appcast${suffix}.xml" "ae-skin-3d-windows-appcast${suffix}.xml" "ae-skin-3d-macos-aarch64${suffix}.dmg" "ae-skin-3d-linux-x86_64${suffix}" "SHA256SUMS${suffix}.txt"; do
         stem=${file%"$suffix"*}
         ext=${file#*"$suffix"}
         ext=${ext/./\\.}
